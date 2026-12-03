@@ -69,9 +69,21 @@ jobs:
             -Xswiftc -warnings-as-errors
           xcodebuild -project Laer.xcodeproj -scheme Laer -configuration Debug \
             -destination 'platform=macOS,arch=arm64' -derivedDataPath "$RUNNER_TEMP/dd-test" \
-            -onlyUsePackageVersionsFromResolvedFile -skip-testing:LaerMacUITests \
+            -onlyUsePackageVersionsFromResolvedFile -only-testing:LaerMacTests \
             COMPILER_INDEX_STORE_ENABLE=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= \
-            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES LAER_BUNDLE_SUFFIX=.tests \
+            test | xcbeautify --renderer github-actions
+
+      - name: Run macOS UI smoke tests
+        timeout-minutes: 10
+        run: |
+          xcodebuild -project Laer.xcodeproj -scheme Laer -configuration Debug \
+            -destination 'platform=macOS,arch=arm64' -derivedDataPath "$RUNNER_TEMP/dd-test" \
+            -onlyUsePackageVersionsFromResolvedFile -only-testing:LaerMacUITests/LaerSmokeUITests \
+            -parallel-testing-enabled NO -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 60 -maximum-test-execution-time-allowance 90 \
+            COMPILER_INDEX_STORE_ENABLE=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES LAER_BUNDLE_SUFFIX=.tests \
             test | xcbeautify --renderer github-actions
 
       # MACOS_CERTIFICATE_P12_BASE64 / MACOS_CERTIFICATE_PASSWORD: a Developer ID Application

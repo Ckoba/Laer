@@ -29,6 +29,11 @@ struct ViewerSplit<Detail: View>: View {
                 let detailWidth = max(total - panel, 0)
                 HStack(spacing: 0) {
                     detail()
+                        .transaction(value: hasFile) { transaction in
+                            // Reflow the page together when the reader opens or closes. Otherwise a
+                            // wrapping title can land before its metadata and tabs move out of the way.
+                            transaction.animation = nil
+                        }
                         .frame(width: detailWidth, alignment: .topLeading)
                         .clipped()
                         .contentShape(Rectangle())
@@ -171,6 +176,14 @@ struct FileViewerHost: View {
                 }
             }
         }
+        // For Close Tab and Show Previous or Next Tab, in this window only.
+        .fileTabActions(
+            isActive: model.viewerItem != nil,
+            hasOthers: model.viewerTabs.count > 1,
+            close: { if let item = model.viewerItem { model.closeTab(item) } },
+            previous: { model.showTab(offset: -1) },
+            next: { model.showTab(offset: 1) }
+        )
     }
 }
 
@@ -185,27 +198,42 @@ private struct FileTab: View {
     private var hasSiblings: Bool { model.viewerTabs.count > 1 }
 
     var body: some View {
-        HStack(spacing: Space.s6) {
-            Image(systemName: item.isNewTab ? Symbol.newTab : Symbol.file(extension: (item.title as NSString).pathExtension))
-                .font(.system(size: 12))
-                .foregroundStyle(Color.textMuted)
-            Text(item.title)
-                .font(Type.t12)
-                .foregroundStyle(isCurrent ? Color.text : Color.textMuted)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(maxWidth: 150, alignment: .leading)
+        Button { model.viewerItem = item } label: {
+            HStack(spacing: Space.s6) {
+                Image(systemName: item.isNewTab ? Symbol.newTab : Symbol.file(extension: (item.title as NSString).pathExtension))
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.textMuted)
+                Text(item.title)
+                    .font(Type.t12)
+                    .foregroundStyle(isCurrent ? Color.text : Color.textMuted)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 150, alignment: .leading)
+                if hasSiblings {
+                    Color.clear.frame(width: Size.icon, height: Size.icon)
+                }
+            }
+            .padding(.leading, Space.s8)
+            .padding(.trailing, hasSiblings ? Space.s4 : Space.s8)
+            .frame(height: Size.control)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(QuietButtonStyle(isSelected: isCurrent))
+        .focusEffectDisabled()
+        .accessibilityLabel(item.title)
+        .accessibilityAddTraits(isCurrent ? .isSelected : [])
+        .overlay(alignment: .trailing) {
             Button {
                 model.closeTab(item)
             } label: {
                 Image(systemName: Symbol.close)
                     .font(.system(size: 9, weight: .semibold))
-                    .frame(width: hasSiblings ? 16 : 0, height: 16)
+                    .frame(width: hasSiblings ? Size.icon : 0, height: Size.icon)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            // With one tab the hidden ✕ takes no room, but stays in the accessibility tree.
-            .padding(.leading, hasSiblings ? 0 : -Space.s6)
+            .focusEffectDisabled()
+            .padding(.trailing, hasSiblings ? Space.s4 : Space.s8)
             .foregroundStyle(Color.textMuted)
             // With one tab open the reader's own Close is the only ✕; this one stays for assistive tech.
             .opacity(hasSiblings && (isCurrent || isHovering) ? 1 : 0)
@@ -213,17 +241,7 @@ private struct FileTab: View {
             .help("Close tab")
             .accessibilityLabel("Close \(item.title)")
         }
-        .padding(.leading, Space.s8)
-        .padding(.trailing, hasSiblings ? Space.s4 : Space.s8)
-        .frame(height: 28)
-        .background(
-            RoundedRectangle(cornerRadius: Radius.l, style: .continuous)
-                .fill(isCurrent ? Color.selected : (isHovering ? Color.hover : Color.clear))
-        )
-        .contentShape(Rectangle())
-        .onTapGesture { model.viewerItem = item }
         .accessibilityElement(children: .contain)
-        .accessibilityAddTraits(.isButton)
         .onHover { inside in
             isHovering = inside
             hoverTask?.cancel()
@@ -256,10 +274,12 @@ private struct FileMenu: View {
     @Environment(AppModel.self) private var model
     let item: ViewerItem
     let onToggleFull: () -> Void
+    @State private var isHovering = false
+    @FocusState private var isFocused: Bool
 
     private var source: URL { model.shownURL(for: item) ?? URL(fileURLWithPath: "/") }
-    private var converted: URL? { model.convertedFiles[item.id] }
-    private var showsOriginal: Bool { model.officeFilesShownAsOriginal.contains(item.id) }
+    private var converted: URL? { model.office.pdf(for: item.id, source: item.fileURL) }
+    private var showsOriginal: Bool { model.office.showsOriginal(item.id) }
 
     var body: some View {
         Menu {
@@ -267,11 +287,7 @@ private struct FileMenu: View {
                 .keyboardShortcut("f", modifiers: [.shift, .command])
             if item.supportsPDFConversion, converted != nil {
                 Button(showsOriginal ? "View as PDF" : (item.isWord ? "View as Word" : "View as PowerPoint")) {
-                    if showsOriginal {
-                        model.officeFilesShownAsOriginal.remove(item.id)
-                    } else {
-                        model.officeFilesShownAsOriginal.insert(item.id)
-                    }
+                    model.office.setShowsOriginal(!showsOriginal, for: item.id)
                 }
             }
             Divider()
@@ -293,10 +309,11 @@ private struct FileMenu: View {
             }
             Button("Export…") { export() }
         } label: {
-            Image(systemName: "ellipsis")
+            Image(systemName: Symbol.actions)
                 .font(.system(size: 13))
-                .foregroundStyle(Color.textMuted)
+                .foregroundStyle(isHovering ? Color.text : Color.textMuted)
                 .frame(width: Size.controlSmall, height: Size.controlSmall)
+                .background(RoundedRectangle(cornerRadius: Radius.m, style: .continuous).fill(isHovering ? Color.hover : Color.clear))
                 .contentShape(Rectangle())
         }
         // A plain button menu keeps the label's own colour, so the dots match the icon buttons beside them.
@@ -305,6 +322,17 @@ private struct FileMenu: View {
         .foregroundStyle(Color.textMuted)
         .menuIndicator(.hidden)
         .fixedSize()
+        .focusEffectDisabled()
+        .focused($isFocused)
+        .overlay(
+            isFocused
+                ? RoundedRectangle(cornerRadius: Radius.m + 2, style: .continuous)
+                    .strokeBorder(Color.accent, lineWidth: 2)
+                    .padding(-4)
+                    .allowsHitTesting(false)
+                : nil
+        )
+        .highlightOnHover { isHovering = $0 }
         .accessibilityLabel("File actions")
         .help("File actions")
     }
@@ -335,8 +363,7 @@ private struct FileMenu: View {
 extension AppModel {
     /// The converted PDF unless the person chose to view the original.
     func shownURL(for item: ViewerItem) -> URL? {
-        if officeFilesShownAsOriginal.contains(item.id) { return item.fileURL }
-        return convertedFiles[item.id] ?? item.fileURL
+        office.shownURL(id: item.id, source: item.fileURL)
     }
 
     /// The PDF page in view for a file the reader has loaded, zero-based, so history can return to it.
@@ -374,7 +401,7 @@ private final class ExportFormatPicker: NSObject {
             let ext = url.pathExtension.lowercased()
             let label = if ext == "pdf" {
                 "PDF"
-            } else if ViewerItem.wordExtensions.contains(ext) {
+            } else if OfficeConversions.isWord(extension: ext) {
                 "Word (.\(ext))"
             } else {
                 "PowerPoint (.\(ext))"
@@ -394,7 +421,6 @@ enum ViewerFiles {
     /// Named copies hold course files, so they don't outlive the account's session.
     @MainActor
     static func removeDerivedFiles() {
-        OfficePDFConverter.removeCachedFiles()
         guard let caches = try? FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: false) else { return }
         for name in ["NamedFiles", "ConvertedSlides"] {
             try? FileManager.default.removeItem(at: caches.appending(path: name, directoryHint: .isDirectory))
@@ -427,15 +453,17 @@ private struct FileContent: View {
     @Environment(AppModel.self) private var model
     let item: ViewerItem
     let isCurrent: Bool
-    @State private var conversion: OfficePDFConverter?
+    /// This view's own attempt failed, so it shows the original. A new attempt starts each time
+    /// the view opens, even if look-ahead failed on the file earlier.
     @State private var conversionFailed = false
+    @State private var mediaFailed = false
 
     private var displayURL: URL? { model.shownURL(for: item) }
 
     private var officePreview: OfficePDFConverter? {
-        guard let conversion, conversion.source == item.fileURL, conversion.hasPreview,
-              !model.officeFilesShownAsOriginal.contains(item.id) else { return nil }
-        return conversion
+        guard let job = model.office.job(for: item.id, source: item.fileURL), job.hasPreview,
+              !model.office.showsOriginal(item.id) else { return nil }
+        return job
     }
 
     var body: some View {
@@ -448,36 +476,31 @@ private struct FileContent: View {
                          firstPDFPage: item.firstPDFPage)
                     .id(item.openingID.map(AnyHashable.init) ?? AnyHashable(item.fileURL))
             } else if item.supportsPDFConversion,
-                      !model.officeFilesShownAsOriginal.contains(item.id), !conversionFailed {
+                      !model.office.showsOriginal(item.id), !conversionFailed {
                 Spinner().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let displayURL {
-                QuickLookContent(url: displayURL)
+                if !mediaFailed, CourseMedia.fileKind(extension: displayURL.pathExtension) != nil {
+                    LocalMediaPlayer(url: displayURL, active: isCurrent) { mediaFailed = true }
+                } else {
+                    QuickLookContent(url: displayURL)
+                }
             } else {
                 Spinner()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .task(id: item.fileURL) { await convertIfNeeded() }
+        .onChange(of: displayURL) { mediaFailed = false }
     }
 
     private func convertIfNeeded() async {
         conversionFailed = false
         guard item.supportsPDFConversion, let source = item.fileURL else { return }
-        if let cached = OfficePDFConverter.cachedPDF(for: source, id: item.id) {
-            model.convertedFiles[item.id] = cached
-            return
-        }
-        let job = OfficePDFConverter.conversion(for: source, id: item.id)
-        conversion = job
-        let result = try? await job.result()
-        guard !Task.isCancelled, conversion === job,
+        let office = model.office
+        let converted = try? await office.convert(source, id: item.id)
+        guard !Task.isCancelled, converted == nil, office.failed.contains(item.id),
               model.viewerTabs.contains(where: { $0.id == item.id && $0.fileURL == source }) else { return }
-        if let result {
-            model.convertedFiles[item.id] = result
-        } else {
-            conversionFailed = true
-        }
-        conversion = nil
+        conversionFailed = true
     }
 }
 
@@ -507,7 +530,7 @@ private enum PDFControllers {
 }
 
 /// A PDF view whose right-click menu also rotates the page under the pointer or the whole file.
-private final class LaerPDFView: PDFView {
+final class LaerPDFView: PDFView {
     var onRotate: ((PDFPage?, Bool, Bool) -> Void)?
     var onReset: (() -> Void)?
     var allowsRotation = true
@@ -539,9 +562,23 @@ private final class LaerPDFView: PDFView {
     }
 }
 
+@MainActor
+private final class OfficePreviewDocument: PDFDocument {
+    // An imported page loses its backing Core Graphics document when the source is released.
+    // PDFKit's accessibility queries need that backing document for as long as the preview lives.
+    private var pageSources: [CGPDFDocument] = []
+
+    func page(from bytes: Data) -> PDFPage? {
+        guard let source = PDFDocument(data: bytes), let backing = source.documentRef,
+              let page = source.page(at: 0) else { return nil }
+        pageSources.append(backing)
+        return page
+    }
+}
+
 /// Holds the PDF view, so the page and its thumbnails share one document.
 @MainActor
-private final class PDFController: ObservableObject {
+final class PDFController: ObservableObject {
     let view: LaerPDFView
     @Published private(set) var pageCount = 0
     @Published private(set) var pageIndex = 0
@@ -622,18 +659,19 @@ private final class PDFController: ObservableObject {
     }
 
     func showPages(from office: OfficePDFConverter) {
+        let installed = view.document as? OfficePreviewDocument
+        guard view.document == nil || installed != nil else { return }
+        let document = installed ?? OfficePreviewDocument()
         if allowsRotation != office.isFinished { allowsRotation = office.isFinished }
 
-        let installed = view.document != nil
-        let document = view.document ?? PDFDocument()
-        if !installed, office.capturedPages.isEmpty,
-           let bytes = office.coverPDF, let page = PDFDocument(data: bytes)?.page(at: 0) {
+        if installed == nil, office.capturedPages.isEmpty,
+           let bytes = office.coverPDF, let page = document.page(from: bytes) {
             document.insert(page, at: 0)
             hasCover = true
         }
 
         let replacedCover: Bool
-        if hasCover, let bytes = office.capturedPages.first, let page = PDFDocument(data: bytes)?.page(at: 0) {
+        if hasCover, let bytes = office.capturedPages.first, let page = document.page(from: bytes) {
             replaceCover(with: page, in: document)
             hasCover = false
             replacedCover = true
@@ -642,13 +680,13 @@ private final class PDFController: ObservableObject {
         }
 
         for bytes in office.capturedPages.dropFirst(document.pageCount) {
-            guard let page = PDFDocument(data: bytes)?.page(at: 0) else { break }
-            if installed { applyRotation(to: page, at: document.pageCount) }
+            guard let page = document.page(from: bytes) else { break }
+            if installed != nil { applyRotation(to: page, at: document.pageCount) }
             document.insert(page, at: document.pageCount)
         }
 
         guard document.pageCount > 0 else { return }
-        if !installed {
+        if installed == nil {
             install(document)
             Perf.mark("office first PDF page usable")
         } else if pageCount != document.pageCount || replacedCover {
@@ -849,7 +887,7 @@ private struct PDFPanel: View {
                         if isOpen { pagesPanel.transition(.opacity) }
                         PageTicks(count: controller.pageCount, current: controller.pageIndex)
                             .opacity(isHovering || isOpen ? 1 : 0)
-                            .animation(Motion.fast, value: isHovering)
+                            .motion(Motion.fast, value: isHovering)
                     }
                     // The ticks sit in the page's own 12pt gutter, so nothing is drawn over the page.
                     .padding(.trailing, 0)

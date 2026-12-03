@@ -7,16 +7,18 @@ public struct RichRun: Hashable, Sendable {
     public var italic = false
     public var code = false
     public var link: String?
+    public var imageSource: String?
     public var underline = false
     public var strikethrough = false
 
-    public init(text: String, bold: Bool = false, italic: Bool = false, code: Bool = false, link: String? = nil,
+    public init(text: String, bold: Bool = false, italic: Bool = false, code: Bool = false, link: String? = nil, imageSource: String? = nil,
                 underline: Bool = false, strikethrough: Bool = false) {
         self.text = text
         self.bold = bold
         self.italic = italic
         self.code = code
         self.link = link
+        self.imageSource = imageSource
         self.underline = underline
         self.strikethrough = strikethrough
     }
@@ -48,6 +50,7 @@ public enum RichBlock: Hashable, Sendable {
     case code(String)
     case image(source: String, alt: String?)
     case embed(source: String)
+    case media(sources: [String], kind: CourseMedia.Kind)
     case table(rows: [[RichTableCell]])
     case rule
 }
@@ -59,6 +62,24 @@ public enum RichText {
         var reader = Reader()
         reader.read(html)
         return reader.finish()
+    }
+
+    static func links(in html: String) -> [String] {
+        func links(in runs: [RichRun]) -> [String] { runs.flatMap { [$0.link, $0.imageSource].compactMap { $0 } } }
+        return blocks(fromHTML: html).flatMap { block in
+            switch block {
+            case .heading(_, let runs), .paragraph(let runs), .quote(let runs), .listItem(_, _, _, let runs):
+                return links(in: runs)
+            case .table(let rows):
+                return rows.flatMap { $0.flatMap { links(in: $0.runs) } }
+            case .image(let source, _), .embed(let source):
+                return [source]
+            case .media(let sources, _):
+                return sources
+            case .code, .rule:
+                return []
+            }
+        }
     }
 
     /// Plain text with paragraph breaks, for accessibility and copying.
@@ -76,7 +97,7 @@ public enum RichText {
             case .image(_, let alt): return alt.flatMap { $0.isEmpty ? nil : $0 }
             case .table(let rows):
                 return rows.map { $0.map { $0.runs.map(\.text).joined() }.joined(separator: "\t") }.joined(separator: "\n")
-            case .embed, .rule: return nil
+            case .embed, .media, .rule: return nil
             }
         }
     }
@@ -157,11 +178,14 @@ public enum RichText {
         var tableRows: [[RichTableCell]] = []
         var tableRow: [RichTableCell]?
         var cell: RichTableCell?
+        var media: (kind: CourseMedia.Kind, sources: [String])?
 
         mutating func read(_ html: String) {
             var index = html.startIndex
             while index < html.endIndex {
-                if html[index] == "<", let close = html[index...].firstIndex(of: ">") {
+                if html[index...].hasPrefix("<!--") {
+                    index = html[index...].range(of: "-->")?.upperBound ?? html.endIndex
+                } else if html[index] == "<", let close = Self.tagEnd(in: html, after: index) {
                     let tag = String(html[html.index(after: index)..<close])
                     handle(tag: tag)
                     index = html.index(after: close)
@@ -179,7 +203,27 @@ public enum RichText {
             }
         }
 
+        private static func tagEnd(in html: String, after start: String.Index) -> String.Index? {
+            var quote: Character?
+            var index = html.index(after: start)
+            while index < html.endIndex {
+                let character = html[index]
+                if let openQuote = quote {
+                    if character == openQuote { quote = nil }
+                } else if character == "\"" || character == "'" {
+                    quote = character
+                } else if character == ">" {
+                    return index
+                } else if character == "<" {
+                    return nil
+                }
+                html.formIndex(after: &index)
+            }
+            return nil
+        }
+
         mutating func finish() -> [RichBlock] {
+            finishMedia()
             if tableDepth > 0 {
                 tableDepth = 1
                 closeTable()
@@ -189,7 +233,7 @@ public enum RichText {
         }
 
         mutating func text(_ raw: String) {
-            guard skipDepth == 0 else { return }
+            guard skipDepth == 0, media == nil else { return }
             let decoded = Entities.decode(raw)
             if preText != nil {
                 preText! += decoded
@@ -231,6 +275,15 @@ public enum RichText {
                 return
             }
             guard skipDepth == 0 else { return }
+
+            if media != nil {
+                if (name == "video" || name == "audio") && isClosing {
+                    finishMedia()
+                } else if name == "source", !isClosing, let source = attributes["src"].flatMap(Self.safeLink) {
+                    media?.sources.append(source)
+                }
+                return
+            }
 
             if let frame = Self.inlineFrame(name, attributes: attributes, inPre: preText != nil) {
                 if isClosing {
@@ -316,23 +369,40 @@ public enum RichText {
             case ("hr", _):
                 flush()
                 if cell == nil { blocks.append(.rule) }
-            case ("img", _):
+            case ("img", false):
                 let alt = attributes["alt"].map(Entities.decode).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                if let source = attributes["src"].flatMap(Self.safeLink), cell == nil {
+                if let source = attributes["src"].flatMap(Self.safeLink), !source.lowercased().hasPrefix("mailto:") {
                     flush()
-                    blocks.append(.image(source: source, alt: alt))
+                    if cell != nil {
+                        if !cell!.runs.isEmpty { cell!.runs.append(RichRun(text: "\n")) }
+                        cell!.runs.append(RichRun(text: alt ?? "", imageSource: source))
+                    } else {
+                        blocks.append(.image(source: source, alt: alt))
+                    }
                 } else if let alt, !alt.isEmpty {
-                    // An image the app cannot open (inline data, or inside a table) keeps its description.
+                    // Unsupported sources, such as inline data, keep their descriptions.
                     append(alt)
                 }
-            case ("iframe", false), ("video", false), ("audio", false), ("embed", false), ("object", false):
-                if let source = (attributes["src"] ?? attributes["data"]).flatMap(Self.safeLink), cell == nil {
+            case ("video", false), ("audio", false):
+                guard cell == nil else { break }
+                flush()
+                let source = attributes["src"].flatMap(Self.safeLink)
+                media = (name == "video" ? .video : .audio, source.map { [$0] } ?? [])
+                if raw.hasSuffix("/") { finishMedia() }
+            case ("iframe", false), ("embed", false), ("object", false):
+                if cell == nil {
                     flush()
-                    blocks.append(.embed(source: source))
+                    blocks.append(.embed(source: (attributes["src"] ?? attributes["data"]).flatMap(Self.safeLink) ?? ""))
                 }
             default:
                 break
             }
+        }
+
+        mutating func finishMedia() {
+            guard let media else { return }
+            self.media = nil
+            blocks.append(.media(sources: media.sources, kind: media.kind))
         }
 
         /// The inline styling a tag stands for, or nil when the tag is not an inline style tag.
@@ -469,7 +539,7 @@ public enum RichText {
     enum Entities {
         static let named: [String: String] = {
             var table: [String: String] = [
-                "amp": "&", "lt": "<", "gt": ">", "quot": "\"", "apos": "'",
+                "amp": "&", "lt": "<", "gt": ">", "quot": "\"", "apos": "'", "quest": "?",
                 "ndash": "\u{2013}", "mdash": "\u{2014}", "hellip": "\u{2026}", "rsquo": "\u{2019}", "lsquo": "\u{2018}",
                 "rdquo": "\u{201D}", "ldquo": "\u{201C}", "sbquo": "\u{201A}", "bdquo": "\u{201E}", "bull": "\u{2022}",
                 "euro": "\u{20AC}", "trade": "\u{2122}", "larr": "\u{2190}", "rarr": "\u{2192}", "uarr": "\u{2191}",

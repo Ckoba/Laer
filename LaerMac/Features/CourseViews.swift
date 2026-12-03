@@ -37,66 +37,189 @@ enum CourseTab: Hashable, CaseIterable {
         case .participants: Symbol.account
         }
     }
-
-    /// Tabs whose routes are in use. Grades is last, so the other tabs keep their shortcuts
-    /// whether or not the site allows it. See `ParityGate`.
-    static func available(grades: Bool = false) -> [CourseTab] {
-        allCases.filter { tab in
-            switch tab {
-            case .calendar: ParityGate.courseCalendar
-            case .participants: ParityGate.participants
-            case .grades: ParityGate.grades && grades
-            default: true
-            }
-        }
-    }
 }
 
 struct CourseDetailView: View {
-    @Environment(AppModel.self) private var model
-    @Environment(Navigation.self) private var navigation
     let course: Course
-    private var grades: GradesAvailability { .shared }
 
     var body: some View {
+        CourseDetailContent(course: course).id(course.courseId)
+    }
+}
+
+private struct CourseDetailContent: View {
+    @Environment(AppModel.self) private var model
+    @Environment(Navigation.self) private var navigation
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let course: Course
+    @State private var visited: Set<CourseTab> = []
+    @State private var pending: TabChange?
+    private struct TabChange: Equatable {
+        private static let shift: CGFloat = 12
+        let from: CourseTab
+        let to: CourseTab
+
+        var offset: CGFloat {
+            let order = CourseTab.allCases
+            let movesRight = (order.firstIndex(of: to) ?? 0) > (order.firstIndex(of: from) ?? 0)
+            return movesRight ? Self.shift : -Self.shift
+        }
+    }
+
+    private var tabSelection: Binding<CourseTab> {
+        let selection = navigation.tabBinding(for: course.courseId)
+        return Binding(
+            get: { selection.wrappedValue },
+            set: { tab in
+                if reduceMotion {
+                    pending = nil
+                    selection.wrappedValue = tab
+                } else {
+                    pending = TabChange(from: selection.wrappedValue, to: tab)
+                }
+            }
+        )
+    }
+
+    var body: some View {
+        let selected = navigation.tab(for: course.courseId)
+        let plan = selected == .plans ? openedPlan : nil
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
-                header
+                if let plan {
+                    planHeader(plan)
+                } else {
+                    header
+                }
                 CourseTabBar(
-                    selection: navigation.tabBinding(for: course.courseId),
-                    tabs: CourseTab.available(grades: grades.isAvailable(courseId: course.courseId, model: model)))
+                    selection: tabSelection,
+                    tabs: navigation.availableCourseTabs(for: course.courseId),
+                    onReselect: showRoot
+                )
             }
             // The same full-width column as the tab content below (`PageScroll`): the title row, the
             // tab bar and the rows start 24pt from the leading edge and end 24pt from the trailing one.
             .pageColumn()
             .padding(.top, Space.s24)
-            Group {
-                switch navigation.tab(for: course.courseId) {
-                case .updates:
-                    if ParityGate.bulletins { BulletinsView(course: course) } else { UpdatesView(course: course) }
-                case .materials: MaterialsView(course: course)
-                case .plans: PlansView(course: course)
-                case .calendar: CourseCalendarView(course: course)
-                case .grades: GradesView(course: course)
-                case .participants: ParticipantsView(course: course)
+            ZStack(alignment: .topLeading) {
+                ForEach(CourseTab.allCases, id: \.self) { tab in
+                    let staged = pending.flatMap { $0.from == selected && $0.to == tab ? $0 : nil }
+                    let isActive = tab == selected
+                    if isActive || staged != nil || visited.contains(tab) {
+                        page(for: tab)
+                            .environment(\.courseTabActive, isActive)
+                            .offset(x: staged?.offset ?? 0)
+                            .opacity(isActive ? 1 : 0)
+                            .zIndex(isActive ? 1 : 0)
+                            .allowsHitTesting(isActive)
+                            .accessibilityHidden(!isActive)
+                            .disabled(!isActive)
+                            .task(id: staged) {
+                                guard let staged else { return }
+                                // Install and lay out a newly visited page with no animation.
+                                // Only the layers and tab fill move on the following update.
+                                await Task.yield()
+                                guard !Task.isCancelled, pending == staged,
+                                      navigation.tab(for: course.courseId) == staged.from else { return }
+                                visited.formUnion([staged.from, staged.to])
+                                withMotion(Motion.base, reduceMotion: reduceMotion) {
+                                    pending = nil
+                                    navigation.selectCourseTab(staged.to, courseId: course.courseId)
+                                }
+                            }
+                    }
                 }
             }
             // One 20pt gap from the tab bar to the first content on every tab.
             .environment(\.pageTopInset, Space.s16 + Space.s4)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .clipped()
         }
-        .navigationTitle(course.shortTitle)
+        .onChange(of: selected, initial: true) { _, tab in
+            visited.insert(tab)
+            if pending?.from != tab { pending = nil }
+        }
+        .navigationTitle(plan?.displayTitle ?? course.shortTitle)
         // The open search palette uses ⌘1–6 for its own tabs, so the course tabs step aside.
-        .focusedSceneValue(\.courseTab, navigation.isPaletteOpen ? nil : navigation.tabBinding(for: course.courseId))
-        .task { await grades.probe(courseId: course.courseId, using: model) }
+        .courseTabAction(isActive: !navigation.isPaletteOpen) { tab in
+            navigation.selectCourseTab(tab, courseId: course.courseId)
+        }
+        .task { await navigation.probeCourseTabs(for: course.courseId) }
     }
 
-    /// The course's colour and name, with "Open in itslearning" at the column's trailing edge.
+    private var openedPlan: PlanPreview? {
+        guard let planId = navigation.openedPlanId(in: course.courseId) else { return nil }
+        return model.plans[course.courseId]?.first { $0.planId == planId }
+    }
+
+    @ViewBuilder
+    private func page(for tab: CourseTab) -> some View {
+        switch tab {
+        case .updates:
+            if ParityGate.bulletins { BulletinsView(course: course) } else { UpdatesView(course: course) }
+        case .materials: MaterialsView(course: course)
+        case .plans: PlansView(course: course)
+        case .calendar: CourseCalendarView(course: course)
+        case .grades: GradesView(course: course)
+        case .participants: ParticipantsView(course: course)
+        }
+    }
+
+    /// Clicking the tab already shown returns it to its top: the whole list rather than one plan or
+    /// update, and Files at its root. Each is a history entry, so Back returns to what was open.
+    private func showRoot(_ tab: CourseTab) {
+        pending = nil
+        navigation.showCourseTabRoot(tab, courseId: course.courseId)
+    }
+
+    /// The course's colour and name, with "Open on the website" at the column's trailing edge.
     /// The name truncates before the link gives way.
     private var header: some View {
-        let url = model.absoluteURL(course.url)
-        return PageHeader(title: course.shortTitle, dot: Color.course(course.courseId)) {
-            if let url { WebsiteLink("Open in itslearning") { NSWorkspace.shared.open(url) }.fixedSize() }
+        PageHeader(title: course.shortTitle, dot: Color.course(course.courseId)) {
+            websiteLink
+        }
+    }
+
+    private func planHeader(_ plan: PlanPreview) -> some View {
+        VStack(alignment: .leading, spacing: Space.s4) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: Space.s8) {
+                    planTitle(plan).fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: Space.s8)
+                    websiteLink
+                }
+                HStack(alignment: .top, spacing: Space.s8) {
+                    planTitle(plan)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if let url = model.absoluteURL(course.url) {
+                        IconLinkButton(label: "Open on the website") { NSWorkspace.shared.open(url) }
+                    }
+                }
+            }
+            if let metadata = plan.detailMetadata {
+                Text(metadata)
+                    .font(Type.t13)
+                    .foregroundStyle(Color.textMuted)
+                    .lineLimit(2)
+                    .accessibilityIdentifier("plan.metadata")
+            }
+        }
+        .padding(.bottom, Space.s16)
+    }
+
+    private func planTitle(_ plan: PlanPreview) -> some View {
+        Text(plan.displayTitle)
+            .font(Type.title)
+            .foregroundStyle(Color.text)
+            .lineLimit(3)
+            .help(plan.displayTitle)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityIdentifier("search.plan.\(plan.planId)")
+    }
+
+    @ViewBuilder private var websiteLink: some View {
+        if let url = model.absoluteURL(course.url) {
+            WebsiteLink("Open on the website") { NSWorkspace.shared.open(url) }.fixedSize()
         }
     }
 }
@@ -108,7 +231,9 @@ struct CourseDetailView: View {
 private struct CourseTabBar: View {
     @Binding var selection: CourseTab
     let tabs: [CourseTab]
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// A click on the tab already selected.
+    let onReselect: (CourseTab) -> Void
+    @Namespace private var pill
 
     var body: some View {
         // Icons alone when the labels don't fit, rather than cutting a word.
@@ -122,8 +247,12 @@ private struct CourseTabBar: View {
     private func row(showsLabels: Bool) -> some View {
         HStack(spacing: Space.s2) {
             ForEach(tabs, id: \.self) { tab in
-                CourseTabButton(tab: tab, showsLabel: showsLabels, isSelected: tab == selection) {
-                    withMotion(Motion.fast, reduceMotion: reduceMotion) { selection = tab }
+                CourseTabButton(
+                    tab: tab, showsLabel: showsLabels, isSelected: tab == selection,
+                    pill: pill, pillID: showsLabels ? "labels" : "icons"
+                ) {
+                    // The selection binding stages the page and moves the pill with it.
+                    if tab == selection { onReselect(tab) } else { selection = tab }
                 }
             }
         }
@@ -137,9 +266,12 @@ private struct CourseTabButton: View {
     let tab: CourseTab
     let showsLabel: Bool
     let isSelected: Bool
+    let pill: Namespace.ID
+    let pillID: String
     let action: () -> Void
     @State private var isHovering = false
-    @Environment(\.isFocused) private var isFocused
+    // The button's own focus: `\.isFocused` read here, outside the button, is always false.
+    @FocusState private var isFocused: Bool
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Radius.m, style: .continuous)
@@ -161,6 +293,7 @@ private struct CourseTabButton: View {
             .background {
                 if isSelected {
                     shape.fill(Color.segmentSelected).shadow(color: Color.shadowPopup, radius: 1, y: 0.5)
+                        .matchedGeometryEffect(id: pillID, in: pill)
                 } else if isHovering {
                     shape.fill(Color.hover)
                 }
@@ -168,19 +301,34 @@ private struct CourseTabButton: View {
             .contentShape(shape)
         }
         .buttonStyle(.plain)
+        .focused($isFocused)
         .focusEffectDisabled()
         .overlay(isFocused ? shape.strokeBorder(Color.accent, lineWidth: 2).padding(-Space.s2) : nil)
-        .onHover { hovering in
-            if hovering {
-                isHovering = true
-            } else {
-                hoverEnded { isHovering = false }
-            }
-        }
+        .highlightOnHover { isHovering = $0 }
         .help(showsLabel ? "" : tab.title)
         .accessibilityLabel(tab.title)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityIdentifier(tab.identifier)
+    }
+}
+
+extension EnvironmentValues {
+    @Entry fileprivate var courseTabActive = true
+}
+
+/// Only the selected pane in a course supplies the window's Refresh action.
+private struct CourseRefresh: ViewModifier {
+    @Environment(\.courseTabActive) private var isActive
+    let run: @MainActor () async -> Void
+
+    func body(content: Content) -> some View {
+        content.refreshAction(active: isActive, run)
+    }
+}
+
+extension View {
+    func courseRefresh(_ run: @escaping @MainActor () async -> Void) -> some View {
+        modifier(CourseRefresh(run: run))
     }
 }
 
@@ -197,10 +345,11 @@ struct UpdatesView: View {
                 EmptyState(state: state, empty: "No recent updates")
             }
             ForEach(items) { update in
-                UpdateRow(update: update)
+                UpdateRow(update: update, courseNames: [course.title, course.displayTitle])
             }
         }
         .dividedRows()
+        .accessibilityIdentifier("course.updates")
         .task { await model.loadUpdates(courseId: course.courseId) }
     }
 }
@@ -209,10 +358,20 @@ struct UpdatesView: View {
 private struct UpdateRow: View {
     @Environment(AppModel.self) private var model
     let update: CourseUpdate
+    /// The course this list belongs to, so a line never repeats it.
+    let courseNames: [String]
     @State private var isExpanded = false
 
     private var html: String {
         update.lightBulletin?.text.flatMap { $0.isEmpty ? nil : $0 } ?? update.text ?? ""
+    }
+
+    /// One line beside the author's name: a post's own text, or the website's sentence
+    /// without the author and course the row already shows.
+    private var preview: String {
+        if update.lightBulletin?.text?.isEmpty == false { return RichTextCache.preview(html) }
+        let names = [update.locationTitle].compactMap { $0 } + courseNames
+        return update.droppingAuthor(from: update.text(withoutCourse: names))
     }
 
     var body: some View {
@@ -226,7 +385,7 @@ private struct UpdateRow: View {
                         .lineLimit(1)
                         .layoutPriority(1)
                     if !isExpanded {
-                        Text(RichTextCache.preview(html))
+                        Text(preview)
                             .font(Type.t13)
                             .foregroundStyle(Color.textMuted)
                             .lineLimit(1)
@@ -261,68 +420,131 @@ struct PlansView: View {
     @Environment(Navigation.self) private var navigation
     let course: Course
     @State private var showsPrevious = false
+    /// Dotless key so SwiftUI `@AppStorage` observes it via KVO instead of process-wide
+    /// `UserDefaults.didChangeNotification`.
+    static let showsTopicsKey = "plansShowsTopics"
+    static let legacyShowsTopicsKey = "plans.showsTopics"
+
+    /// Courses with topics show them by default; the person can list the plans on their own instead.
+    @AppStorage(Self.showsTopicsKey) private var showsTopics = true
     /// Topic groups the person opened or closed; the others follow the current plan.
     @State private var topicExpansion: [String: Bool] = [:]
-    @State private var memo = Memo<[PlanPreview], PlanSections>()
-    @State private var groupMemo = Memo<TopicKey, [PlanTopicGroup]?>()
+    @State private var listMemo = Memo<ListKey, ListContent>()
 
     /// How far plans sit in from their topic's leading edge: the one chevron column's width and gap.
     private static let topicIndent: CGFloat = 20
 
-    private struct TopicKey: Equatable {
+    private struct ListKey: Equatable {
         var plans: [PlanPreview]
         var topics: [Topic]
         var minute: Date
+        var locale: Locale
+        var timeZone: TimeZone
+    }
+
+    private struct ListContent {
+        var sections: PlanSections
+        var groups: [PlanTopicGroup]?
+        var planRanges: [Int: String]
+        var topicRanges: [String: String]
+    }
+
+    private func listContent(for plans: [PlanPreview]) -> ListContent {
+        let key = ListKey(
+            plans: plans, topics: model.topics[course.courseId] ?? [], minute: currentMinute(),
+            locale: .current, timeZone: .current
+        )
+        return listMemo.value(for: key) {
+            let now = Date()
+            let groups = PlanTopics.groups(plans, topics: key.topics, now: now)
+            var planRanges: [Int: String] = [:]
+            for plan in plans { planRanges[plan.id] = plan.rangeText }
+            var topicRanges: [String: String] = [:]
+            for group in groups ?? [] { topicRanges[group.id] = group.rangeText }
+            return ListContent(
+                sections: PlanOrder.sections(plans, now: now), groups: groups,
+                planRanges: planRanges, topicRanges: topicRanges
+            )
+        }
     }
 
     var body: some View {
         let items = model.plans[course.courseId] ?? []
         let state = model.plansState[course.courseId] ?? CollectionState()
-        let topics = model.topics[course.courseId] ?? []
-        let sections = memo.value(for: items) { PlanOrder.sections(items, now: Date()) }
-        let groups = groupMemo.value(for: TopicKey(plans: items, topics: topics, minute: currentMinute())) {
-            PlanTopics.groups(items, topics: topics, now: Date())
-        }
-        // Eager, not lazy: a course has few plans, and its current plan, briefs and open topics are
-        // tall rows whose height follows the width. When the file panel opened beside a scrolled
-        // list, LazyVStack kept re-placing those rows and the window froze.
+        // Rich descriptions and expanded rows change height when the reader narrows this pane.
+        // Keep the stack eager: lazy scroll offset correction repeatedly repositioned those rows
+        // during the split layout and could freeze the window.
         PageScroll(spacing: 0) {
             FreshnessLine(state: state)
-            if case .plan(let courseId, let planId) = navigation.searchTarget?.destination, courseId == course.courseId {
-                if let plan = items.first(where: { $0.planId == planId }) {
-                    PageHeader(title: plan.name ?? "Untitled plan")
-                        .accessibilityElement(children: .combine)
-                        .accessibilityIdentifier("search.plan.\(planId)")
-                    PlanContents(plan: plan, courseId: courseId, note: model.lectureNote(for: plan, course: course))
+            if let planId = navigation.openedPlanId(in: course.courseId) {
+                let plan = items.first { $0.planId == planId }
+                HStack(alignment: .firstTextBaseline, spacing: Space.s12) {
+                    if plan != nil {
+                        Text(course.shortTitle)
+                            .font(Type.t13)
+                            .foregroundStyle(Color.textMuted)
+                            .lineLimit(1)
+                            .help(course.shortTitle)
+                    }
+                    InlineLink("All plans") { navigation.showCourseTabRoot(.plans, courseId: course.courseId) }
+                        .fixedSize()
+                }
+                .padding(.bottom, Space.s8)
+                if let plan {
+                    PlanContents(
+                        plan: plan, courseId: course.courseId, note: model.lectureNote(for: plan, course: course),
+                        flushLeading: true
+                    )
                 } else {
                     EmptyState(state: state, empty: "This plan is unavailable")
                 }
             } else {
+                let list = listContent(for: items)
                 if items.isEmpty { EmptyState(state: state, empty: "No plans") }
-                if let groups {
-                    topicGroups(groups, current: sections.next)
+                if list.groups != nil { showSwitch }
+                if let groups = list.groups, showsTopics {
+                    topicGroups(groups, list: list)
                 } else {
-                    if let next = sections.next {
+                    if let next = list.sections.next {
                         CurrentPlan(
-                            plan: next, courseId: course.courseId, note: model.lectureNote(for: next, course: course)
+                            plan: next, courseId: course.courseId, note: model.lectureNote(for: next, course: course),
+                            timeZone: model.profileTimeZone
                         )
                         .padding(.bottom, Space.s8)
                     }
-                    flatSections(sections)
+                    flatSections(list)
                 }
             }
         }
+        .accessibilityIdentifier("course.plans")
         .dividedRows()
         .task {
             async let plans: Void = model.loadPlans(courseId: course.courseId)
             async let topics: Void = model.loadTopics(courseId: course.courseId)
             _ = await (plans, topics)
         }
+        .courseRefresh { [courseId = course.courseId] in
+            async let plans: Void = model.loadPlans(courseId: courseId, force: true)
+            async let topics: Void = model.loadTopics(courseId: courseId, force: true)
+            _ = await (plans, topics)
+        }
+    }
+
+    /// Topics or plans alone, for a course that has topics.
+    private var showSwitch: some View {
+        SectionTabs(
+            selection: $showsTopics,
+            items: [(true, "Topics", Symbol.folder), (false, "Plans", Symbol.brief)],
+            identifier: { $0 ? "plans.mode.topics" : "plans.mode.plans" }
+        )
+        .accessibilityLabel("Show")
+        .padding(.bottom, Space.s12)
     }
 
     /// Each topic as a group that opens in place, in the course's topic order, then plans without one.
     /// The topic holding the current plan is open, with that plan first.
-    @ViewBuilder private func topicGroups(_ groups: [PlanTopicGroup], current: PlanPreview?) -> some View {
+    @ViewBuilder private func topicGroups(_ groups: [PlanTopicGroup], list: ListContent) -> some View {
+        let current = list.sections.next
         ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
             let holdsCurrent = current.map { next in group.plans.contains { $0.planId == next.planId } } ?? false
             let isExpanded = Binding(
@@ -331,7 +553,7 @@ struct PlansView: View {
             )
             Disclosure(
                 title: group.name ?? "Other plans", count: group.plans.count,
-                isExpanded: isExpanded, isTopic: true
+                isExpanded: isExpanded, isTopic: true, trailing: list.topicRanges[group.id]
             )
             .padding(.horizontal, -Space.s8)
             .padding(.top, index == 0 ? 0 : Space.s8)
@@ -341,7 +563,8 @@ struct PlansView: View {
                 let rest = group.plans.filter { $0.planId != lead?.planId }
                 if let lead {
                     CurrentPlan(
-                        plan: lead, courseId: course.courseId, note: model.lectureNote(for: lead, course: course)
+                        plan: lead, courseId: course.courseId, note: model.lectureNote(for: lead, course: course),
+                        timeZone: model.profileTimeZone
                     )
                     .padding(.leading, Self.topicIndent)
                     .padding(.bottom, rest.isEmpty ? 0 : Space.s8)
@@ -349,7 +572,7 @@ struct PlansView: View {
                 ForEach(rest) { plan in
                     PlanRow(
                         plan: plan, courseId: course.courseId, note: model.lectureNote(for: plan, course: course),
-                        isLast: plan.id == rest.last?.id
+                        range: list.planRanges[plan.id], isLast: plan.id == rest.last?.id
                     )
                     .padding(.leading, Self.topicIndent - Space.s8)
                     .padding(.trailing, -Space.s8)
@@ -358,24 +581,28 @@ struct PlansView: View {
         }
     }
 
-    /// A course without topics: later plans, plans without dates, and earlier ones collapsed.
-    @ViewBuilder private func flatSections(_ sections: PlanSections) -> some View {
+    @ViewBuilder private func flatSections(_ list: ListContent) -> some View {
+        let sections = list.sections
         // Row text starts at the page's inset, like the title: the rows reach 8pt into the gutter.
+        let startsPage = sections.next == nil && list.groups == nil
         if !sections.upcoming.isEmpty {
-            PlanSectionHeader(title: "Later", count: sections.upcoming.count, first: sections.next == nil)
+            PlanSectionHeader(title: "Later", count: sections.upcoming.count, first: startsPage)
             ForEach(sections.upcoming) { plan in
                 PlanRow(
                     plan: plan, courseId: course.courseId, note: model.lectureNote(for: plan, course: course),
-                    isLast: plan.id == sections.upcoming.last?.id
+                    range: list.planRanges[plan.id], isLast: plan.id == sections.upcoming.last?.id
                 )
                 .padding(.horizontal, -Space.s8)
             }
         }
         if !sections.undated.isEmpty {
-            PlanSectionHeader(title: "Without dates", count: sections.undated.count, first: sections.next == nil && sections.upcoming.isEmpty)
+            PlanSectionHeader(title: "Without dates", count: sections.undated.count, first: startsPage && sections.upcoming.isEmpty)
             ForEach(sections.undated) { plan in
-                PlanRow(plan: plan, courseId: course.courseId, note: nil, isLast: plan.id == sections.undated.last?.id)
-                    .padding(.horizontal, -Space.s8)
+                PlanRow(
+                    plan: plan, courseId: course.courseId, note: nil,
+                    range: list.planRanges[plan.id], isLast: plan.id == sections.undated.last?.id
+                )
+                .padding(.horizontal, -Space.s8)
             }
         }
         if !sections.previous.isEmpty {
@@ -386,7 +613,7 @@ struct PlansView: View {
                 ForEach(sections.previous) { plan in
                     PlanRow(
                         plan: plan, courseId: course.courseId, note: model.lectureNote(for: plan, course: course),
-                        isLast: plan.id == sections.previous.last?.id
+                        range: list.planRanges[plan.id], isLast: plan.id == sections.previous.last?.id
                     )
                     .padding(.horizontal, -Space.s8)
                 }
@@ -396,13 +623,33 @@ struct PlansView: View {
 }
 
 extension PlanPreview {
+    fileprivate var displayTitle: String {
+        name?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? "Untitled plan"
+    }
+
+    fileprivate var detailMetadata: String? {
+        let topicName = topic?.name?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+        let distinctTopic = topicName.flatMap { $0.compare(displayTitle, options: .caseInsensitive) == .orderedSame ? nil : $0 }
+        let date = start != nil || stop != nil ? rangeText : nil
+        return [distinctTopic, date].compactMap { $0 }.joined(separator: " · ").nonEmpty
+    }
+
     /// The plan's dates in the one week-range format Plans and Calendar share; "From" or "Until"
     /// when only one end is known, "No dates" when neither is.
     fileprivate var rangeText: String {
-        if let start = StudyDates.usable(start), let stop = StudyDates.usable(stop) {
+        if let start, let stop {
             return StudyDates.weekRange(start, stop)
         }
         return StudyDates.planRange(start: start, stop: stop)
+    }
+}
+
+extension PlanTopicGroup {
+    /// The span of the topic's dated plans, in the plans' own range format, or nil when none has dates.
+    fileprivate var rangeText: String? {
+        let dates = plans.flatMap { [$0.start, $0.stop] }.compactMap { $0 }
+        guard let first = dates.min(), let last = dates.max() else { return nil }
+        return first < last ? StudyDates.weekRange(first, last) : first.formatted(.dateTime.day().month(.abbreviated))
     }
 }
 
@@ -427,16 +674,18 @@ struct Disclosure: View {
     /// A topic heading over plans: a 15pt group header, its chevron 14pt wide so the
     /// plans below can start 20pt in, under its label.
     var isTopic = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// Quiet text at the trailing edge, such as a topic's dates.
+    var trailing: String? = nil
 
     var body: some View {
-        RowButton(action: { withMotion(Motion.base, reduceMotion: reduceMotion) { isExpanded.toggle() } }) {
+        RowButton(action: { isExpanded.toggle() }) {
             // Expands in place: a leading triangle that turns, the count after the title.
             HStack(spacing: Space.s6) {
                 Image(systemName: Symbol.disclosure)
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(Color.textMuted)
                     .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    .motion(Motion.fast, value: isExpanded)
                     .frame(width: isTopic ? 14 : Size.iconSmall)
                     .accessibilityHidden(true)
                 Text(title)
@@ -446,6 +695,14 @@ struct Disclosure: View {
                     Text(count.formatted()).font(isTopic ? Type.groupCount : Type.t11).monospacedDigit().foregroundStyle(Color.textMuted)
                 }
                 Spacer(minLength: 0)
+                if let trailing {
+                    Text(trailing)
+                        .font(Type.t12)
+                        .foregroundStyle(Color.textMuted)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .fixedSize()
+                }
             }
         }
         .undividedRows()
@@ -454,18 +711,12 @@ struct Disclosure: View {
 }
 
 /// The current plan, leading its topic with no card behind it: its title (13pt semibold, under the 15pt topic header) with
-/// its week trailing on the same line, its files 16pt in below it, then its brief.
+/// its time trailing on the same line, its files 16pt in below it, then its brief.
 private struct CurrentPlan: View {
     let plan: PlanPreview
     let courseId: Int
     let note: LectureNote?
-
-    /// True while today falls inside the plan's dates.
-    private var isCurrent: Bool {
-        guard let start = plan.start else { return false }
-        let now = Date()
-        return start <= now && (plan.stop.map { now <= $0 } ?? true)
-    }
+    let timeZone: TimeZone?
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s8) {
@@ -476,7 +727,7 @@ private struct CurrentPlan: View {
                     .lineLimit(2)
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: Space.s8)
-                Text(isCurrent ? "This week" : plan.rangeText)
+                Text(StudyDates.lecture(plan, timeZone: timeZone) ?? plan.rangeText)
                     .font(Type.t12)
                     .foregroundStyle(Color.textMuted)
                     .monospacedDigit()
@@ -512,18 +763,17 @@ private struct CurrentPlan: View {
 /// Any other plan: a divided row that opens its description and files in place. The week range
 /// and the chevron sit together at the trailing edge, never right after the title.
 private struct PlanRow: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let plan: PlanPreview
     let courseId: Int
     let note: LectureNote?
+    let range: String?
     /// The last row of its group draws no hairline.
     var isLast = false
     @State private var isExpanded = false
 
     var body: some View {
-        let range = plan.rangeText
-        return VStack(alignment: .leading, spacing: 0) {
-            RowButton(action: { withMotion(Motion.base, reduceMotion: reduceMotion) { isExpanded.toggle() } }) {
+        VStack(alignment: .leading, spacing: 0) {
+            RowButton(action: { isExpanded.toggle() }) {
                 HStack(alignment: .firstTextBaseline, spacing: Space.s8) {
                     Text(plan.name ?? "Untitled plan")
                         .font(Type.t13)
@@ -574,6 +824,7 @@ private struct PlanContents: View {
     let plan: PlanPreview
     let courseId: Int
     let note: LectureNote?
+    var flushLeading = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s2) {
@@ -584,8 +835,10 @@ private struct PlanContents: View {
                     .padding(.bottom, Space.s4)
             }
             ForEach(plan.elements ?? []) { element in
-                PlanElementRow(element: element, courseId: courseId)
-                    .accessibilityIdentifier("plan.resource.\(element.id)")
+                PlanElementRow(
+                    element: element, courseId: courseId, iconAlignment: flushLeading ? .leading : .center
+                )
+                .accessibilityIdentifier("plan.resource.\(element.id)")
             }
             .looksUpFilesAhead(plan: plan, courseId: courseId)
             if let note, note.brief != nil || note.status == .noTeaching {
@@ -595,6 +848,8 @@ private struct PlanContents: View {
             }
         }
         .undividedRows()
+        // Prose and file labels share the row's 8pt inset. In a single plan, start both at the page gutter.
+        .padding(.horizontal, flushLeading ? -Space.s8 : 0)
         .padding(.bottom, Space.s8)
     }
 }
@@ -630,7 +885,7 @@ private struct PlanElementRow: View {
     @Environment(Navigation.self) private var navigation
     let element: PlanPreview.Element
     let courseId: Int
-    @State private var isOpening = false
+    var iconAlignment: Alignment = .center
 
     private var opensInApp: Bool { element.isFolder != true && element.isResource != false }
     private var resource: Resource { Resource(planElement: element, courseId: courseId) }
@@ -647,7 +902,7 @@ private struct PlanElementRow: View {
             HStack(spacing: Space.s6) {
                 Image(systemName: symbol)
                     .font(.system(size: 13, weight: .regular))
-                    .frame(width: Size.icon, height: Size.icon)
+                    .frame(width: Size.icon, height: Size.icon, alignment: iconAlignment)
                     .foregroundStyle(Color.textMuted)
                     .accessibilityHidden(true)
                 Text(element.title ?? "Untitled")
@@ -660,46 +915,26 @@ private struct PlanElementRow: View {
                         .foregroundStyle(Color.textMuted)
                 }
                 Spacer(minLength: Space.s8)
-                if isOpening || model.downloadStates[resource.id] == .downloading {
+                if model.downloadStates[resource.id] == .downloading {
                     Spinner()
                 } else if case .failed(let message)? = model.downloadStates[resource.id] {
                     ErrorLine(message)
-                } else if isWebsiteOnly {
-                    EmptyView()
                 } else if model.savedAssets[resource.id] != nil {
-                    Image(systemName: Symbol.saved)
-                        .font(.system(size: 12, weight: .regular))
-                        .foregroundStyle(Color.textMuted)
-                        .help("Saved on this Mac")
-                        .accessibilityLabel("Saved")
-                }
-                // A file opens in the panel with no mark; the website gets its arrow, as in Files.
-                if isWebsiteOnly {
-                    WebsiteMark()
+                    SavedMark()
                 }
             }
         }
         .accessibilityElement(children: .combine)
         .onHover { if opensInApp { model.pointer(resource, isOver: $0) } }
         .contextMenu {
-            if let url = model.absoluteURL(element.url) {
-                Button("Open on the website") { NSWorkspace.shared.open(url) }
-            }
+            MaterialActions(resource: resource, allowsSaving: allowsSaving, openSaved: open, openUnsaved: open)
         }
     }
 
-    private var isWebsiteOnly: Bool { !opensInApp || model.downloadStates[resource.id] == .websiteOnly }
+    private var allowsSaving: Bool { opensInApp && model.downloadStates[resource.id] != .websiteOnly }
 
     private func open() {
-        if isWebsiteOnly, let url = model.absoluteURL(element.url) {
-            if !navigation.openSiteLink(url, courseId: courseId) { NSWorkspace.shared.open(url) }
-        } else if opensInApp {
-            isOpening = true
-            Task {
-                await model.open(element, courseId: courseId)
-                isOpening = false
-            }
-        }
+        navigation.openPlanElement(element, courseId: courseId)
     }
 }
 
@@ -710,23 +945,26 @@ struct UpcomingView: View {
     @State private var memo = Memo<UpcomingKey, UpcomingSections>()
 
     /// In `Navigation`, so the open assignment is a history entry.
-    private var openAssignment: StudyTask? {
-        get { navigation.openTask }
-        nonmutating set { navigation.openTask = newValue }
-    }
+    private var openAssignment: StudyTask? { navigation.openTask }
 
     var body: some View {
         Group {
             if let task = openAssignment, let elementId = task.elementId {
                 if task.opensAssignment {
-                    AssignmentView(elementId: elementId, title: task.title) { openAssignment = nil }
+                    AssignmentView(
+                        elementId: elementId, title: task.title, draft: navigation.assignmentDraft(for: elementId)
+                    ) { navigation.closeTask() }
+                        .id(elementId)
                 } else {
-                    PageReaderView(resource: task.pageResource(elementId: elementId)) { openAssignment = nil }
+                    PageReaderView(resource: task.pageResource(elementId: elementId)) { navigation.closeTask() }
                 }
             } else if case .task(let id) = navigation.searchTarget?.destination {
                 PageScroll {
+                    // A task opened on its own from Search keeps a way to the whole list.
+                    InlineLink("All assignments") { navigation.clearSearchTarget() }
+                        .padding(.bottom, Space.s8)
                     if let task = model.tasks.first(where: { $0.taskId == id }) {
-                        TaskRow(task: task) { openAssignment = task }
+                        TaskRow(task: task)
                     } else {
                         EmptyState(state: model.tasksState, empty: "This task is unavailable")
                     }
@@ -737,14 +975,7 @@ struct UpcomingView: View {
         }
         // Only for a result just opened from search, never one Back returns to, which keeps its own state.
         .task(id: navigation.searchArrival) {
-            guard navigation.searchArrival != nil, case .task(let id) = navigation.searchTarget?.destination else { return }
-            // The previously opened assignment must not obscure a new search target.
-            navigation.settle { openAssignment = nil }
-            await model.loadTasks()
-            guard !Task.isCancelled, let task = model.tasks.first(where: { $0.taskId == id }), task.elementId != nil,
-                  task.opensAssignment ? ParityGate.assignments : ParityGate.pages else { return }
-            // Part of opening the result, not a move of its own.
-            navigation.settle { openAssignment = task }
+            await navigation.finishOpeningSearchTask()
         }
     }
 
@@ -765,7 +996,7 @@ struct UpcomingView: View {
         }
         let groups: [(String, [StudyTask])] = [
             ("Overdue", sections.overdue), ("Today", sections.today),
-            ("Next 7 days", sections.thisWeek), ("Later", sections.later),
+            ("This week", sections.thisWeek), ("Later", sections.later),
         ]
         let firstGroup = groups.first { !$0.1.isEmpty }?.0 ?? (sections.noDeadline.isEmpty ? nil : "No deadline")
         // The header scrolls with the list, inside the one page inset, so nothing is reserved
@@ -773,10 +1004,10 @@ struct UpcomingView: View {
         return PageScroll(spacing: 0, lazy: true) {
             PageHeader(title: "Assignments") {
                 if model.archivedCourses.isEmpty == false {
-                    HStack(spacing: Space.s4) {
-                        Chip("Active courses", isSelected: onlyActive) { onlyActive = true }
-                        Chip("All courses", isSelected: !onlyActive) { onlyActive = false }
-                    }
+                    SectionTabs(
+                        selection: $onlyActive,
+                        items: [(true, "Active courses", Symbol.star), (false, "All courses", Symbol.course)]
+                    )
                 }
             }
             FreshnessLine(state: state)
@@ -789,7 +1020,7 @@ struct UpcomingView: View {
                         TaskRow(
                             task: task,
                             isOverdue: StudyDates.usable(task.deadline).map { $0 < now } ?? false
-                        ) { openAssignment = task }
+                        )
                     }
                 }
                 .padding(.top, Self.groupTopAdjustment(isFirst: title == firstGroup))
@@ -798,7 +1029,7 @@ struct UpcomingView: View {
                 // A plain heading like the others; its rows are always shown.
                 ListGroup(title: "No deadline", count: sections.noDeadline.count) {
                     ForEach(sections.noDeadline) { task in
-                        TaskRow(task: task) { openAssignment = task }
+                        TaskRow(task: task)
                     }
                 }
                 .padding(.top, Self.groupTopAdjustment(isFirst: firstGroup == "No deadline"))
@@ -811,40 +1042,23 @@ struct UpcomingView: View {
 }
 
 /// An assignment: title and course on the left, the status and deadline on one line on the right.
-/// The Assignments screen and Home's Due section share it.
 struct TaskRow: View {
     @Environment(AppModel.self) private var model
     @Environment(Navigation.self) private var navigation
     let task: StudyTask
     /// Draws the date in `Color.danger`. There is no "Overdue" word or badge.
     var isOverdue = false
-    let onOpen: () -> Void
     @State private var action = WriteAction()
 
     private var isAssignment: Bool { task.opensAssignment }
 
-    /// Assignments open their details, other tasks with an element open as a page,
-    /// and the website is the last resort.
-    private enum Primary { case open, website(URL), none }
-
-    private var primary: Primary {
-        if task.elementId != nil, ParityGate.assignments || ParityGate.pages {
-            if task.opensAssignment ? ParityGate.assignments : ParityGate.pages { return .open }
-        }
-        if let url = model.absoluteURL(task.url) { return .website(url) }
-        return .none
-    }
+    private var destination: Navigation.TaskDestination { navigation.taskDestination(for: task) }
 
     private var canComplete: Bool { ParityGate.writes && task.elementId != nil }
 
     private var opens: (() -> Void)? {
-        switch primary {
-        case .open: return onOpen
-        case .website(let url): return {
-            if !navigation.openSiteLink(url, courseId: task.courseId) { NSWorkspace.shared.open(url) }
-        }
-        case .none: return nil
-        }
+        if case .unavailable = destination { return nil }
+        return { navigation.openTask(task) }
     }
 
     var body: some View {
@@ -857,6 +1071,7 @@ struct TaskRow: View {
             action: opens,
             meta: { meta }
         )
+        .accessibilityIdentifier("assignment.task.\(task.taskId)")
         .contextMenu { menu }
     }
 
@@ -865,7 +1080,7 @@ struct TaskRow: View {
     @ViewBuilder private var meta: some View {
         let deadline = StudyDates.usable(task.deadline)
         let date = deadline.map { StudyDates.relative($0) }
-        let leavesApp: Bool = { if case .website = primary { return true } else { return false } }()
+        let leavesApp: Bool = { if case .website = destination { return true } else { return false } }()
         if date != nil || leavesApp {
             HStack(spacing: Space.s8) {
                 RowTrailing(date: date, isOverdue: isOverdue)
@@ -878,8 +1093,8 @@ struct TaskRow: View {
     }
 
     @ViewBuilder private var menu: some View {
-        if case .open = primary {
-            Button("Open", action: onOpen)
+        if case .native = destination {
+            Button("Open") { navigation.openTask(task) }
         }
         if canComplete {
             Button("Mark complete") { Task { await markComplete() } }
@@ -920,8 +1135,4 @@ extension StudyTask {
     func pageResource(elementId: Int) -> Resource {
         Resource(elementId: elementId, elementType: elementType ?? "CustomActivity", title: title, courseId: courseId, url: url)
     }
-}
-
-extension FocusedValues {
-    @Entry var courseTab: Binding<CourseTab>?
 }

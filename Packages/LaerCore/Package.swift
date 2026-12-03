@@ -5,10 +5,12 @@ let package = Package(
     name: "LaerCore",
     platforms: [.macOS(.v14), .iOS(.v17)],
     products: [
-        .library(name: "LaerCore", targets: ["LaerCore"])
+        .library(name: "LaerCore", targets: ["LaerCore"]),
+        .library(name: "LaerFixtures", targets: ["LaerFixtures"]),
     ],
     targets: [
         .target(name: "LaerCore"),
-        .testTarget(name: "LaerCoreTests", dependencies: ["LaerCore"]),
+        .target(name: "LaerFixtures", dependencies: ["LaerCore"]),
+        .testTarget(name: "LaerCoreTests", dependencies: ["LaerCore", "LaerFixtures"]),
     ]
 )

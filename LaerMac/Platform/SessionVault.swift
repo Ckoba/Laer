@@ -11,9 +11,7 @@ struct SessionVault {
 
     let site: Site
 
-    private var hosts: [String] {
-        [site.baseURL.host() ?? "", "resource.itslearning.com"]
-    }
+    private var hosts: [String] { ItslearningHosts.sessionHosts(site: site.baseURL) }
 
     /// False when the Keychain refused the write; the previously saved cookies stay as they were.
     @discardableResult

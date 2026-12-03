@@ -10,6 +10,7 @@ public enum SearchDatabaseError: Error, Equatable, Sendable {
 /// One account's metadata index. Source collections refresh in independent transactions.
 public actor SearchDatabase {
     private let db: SearchConnection
+    private let decoder = JSONDecoder()
 
     init(url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -83,7 +84,6 @@ public actor SearchDatabase {
             let hit: SearchHit
             let body: String
         }
-        let decoder = JSONDecoder()
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         var changed = false
@@ -100,7 +100,7 @@ public actor SearchDatabase {
                         try db.check(status, expected: SQLITE_ROW)
                         rows.append(Row(
                             rowid: sqlite3_column_int64(statement, 0),
-                            hit: try decoder.decode(SearchHit.self, from: db.data(statement, column: 1)),
+                            hit: try decodeHit(from: statement, column: 1),
                             body: String(decoding: db.data(statement, column: 2), as: UTF8.self)
                         ))
                     }
@@ -130,7 +130,7 @@ public actor SearchDatabase {
                     hit.courseId = courseId
                     hit.resource = enriched
                     hit.fileExtension = fileExtension
-                    let searchable = ([hit.detail ?? ""] + (hit.contexts ?? []) + [row.body]).joined(separator: " ")
+                    let searchable = [hit.searchableDetail, row.body].joined(separator: " ")
                     try db.run("""
                         UPDATE search_records SET course = ?, format = ?, title = ?, detail = ?, payload = ?
                         WHERE rowid = ?
@@ -198,13 +198,12 @@ public actor SearchDatabase {
                     AND hit_id IN (SELECT value FROM json_each(?))
                     """) { statement in
                     try db.bind([.text(group), .text(ids)], to: statement)
-                    let decoder = JSONDecoder()
                     var previous: [SearchHit] = []
                     while true {
                         let status = sqlite3_step(statement)
                         if status == SQLITE_DONE { return previous }
                         try db.check(status, expected: SQLITE_ROW)
-                        previous.append(try decoder.decode(SearchHit.self, from: db.data(statement, column: 0)))
+                        previous.append(try decodeHit(from: statement, column: 0))
                     }
                 }
                 hits = SearchHit.unique(hits + retained)
@@ -220,7 +219,7 @@ public actor SearchDatabase {
                 for hit in hits {
                     try Task.checkCancellation()
                     let body = bodies[hit.id]
-                    let detail = ([hit.detail ?? ""] + (hit.contexts ?? []) + [body ?? ""]).joined(separator: " ")
+                    let detail = [hit.searchableDetail, body ?? ""].joined(separator: " ")
                     try db.bind([
                         .text(group), .text(hit.id), .text(hit.kind.rawValue),
                         hit.courseId.map { .integer(Int64($0)) } ?? .null,
@@ -281,7 +280,6 @@ public actor SearchDatabase {
         }
         let filters = clauses.joined(separator: " AND ")
         let exact = SearchBinding.text(SearchIndex.normalize(input))
-        let decoder = JSONDecoder()
         var seen = Set<String>()
         var ranked: [SearchHit] = []
         // The limit counts results a person sees: every matching page of one document is one result.
@@ -300,7 +298,7 @@ public actor SearchDatabase {
                     let status = sqlite3_step(statement)
                     if status == SQLITE_DONE { return }
                     try db.check(status, expected: SQLITE_ROW)
-                    var hit = try decoder.decode(SearchHit.self, from: db.data(statement, column: 0))
+                    var hit = try decodeHit(from: statement, column: 0)
                     guard !seen.contains(hit.id) else { continue }
                     let key = hit.document?.resourceKey ?? hit.id
                     guard results.count < limit || (hit.document != nil && results.contains(key)) else { continue }
@@ -349,10 +347,14 @@ public actor SearchDatabase {
                 let status = sqlite3_step(statement)
                 if status == SQLITE_DONE { return hits }
                 try db.check(status, expected: SQLITE_ROW)
-                hits.append(try decoder.decode(SearchHit.self, from: db.data(statement, column: 0)))
+                hits.append(try decodeHit(from: statement, column: 0))
             }
         }
         return SearchHit.unique(ranked + variants)
+    }
+
+    private func decodeHit(from statement: OpaquePointer, column: Int32) throws -> SearchHit {
+        try decoder.decode(SearchHit.self, from: db.data(statement, column: column)).upgradingLegacyAuthor()
     }
 
     public func count() throws -> Int {

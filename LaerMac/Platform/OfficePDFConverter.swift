@@ -11,51 +11,46 @@ enum OfficePDFConverterError: Error {
     case printFailed
 }
 
-/// Quick Look produces the local HTML preview. WebKit captures it as PDF pages.
+/// One Office file becoming a PDF. Quick Look produces the local HTML preview and WebKit captures
+/// it as PDF pages. `OfficeConversions` creates, caches and invalidates these jobs.
 @MainActor
 @Observable
 final class OfficePDFConverter: NSObject, WKNavigationDelegate {
-    private static var conversions: [String: OfficePDFConverter] = [:]
     private static let websiteData = WKWebsiteDataStore.nonPersistent()
-    private struct Preparation {
+    struct Preparation {
         let view: WKWebView
         // Keeps the helper running until the conversion opens its own connection.
         let connection: NSXPCConnection
     }
-    private static var preparation: Preparation?
 
     @ObservationIgnored private var loaded: CheckedContinuation<Void, Error>?
     @ObservationIgnored private var previewNavigation: WKNavigation?
     @ObservationIgnored private var task: Task<URL, Error>?
+    @ObservationIgnored private let folder: URL
+    @ObservationIgnored private let connect: @Sendable () -> NSXPCConnection
+    @ObservationIgnored private var prepared: Preparation?
     let source: URL
     private(set) var coverPDF: Data?
     private(set) var capturedPages: [Data] = []
     var hasPreview: Bool { coverPDF != nil || !capturedPages.isEmpty }
     private(set) var isFinished = false
 
-    private init(source: URL) {
+    init(source: URL, folder: URL, connect: @escaping @Sendable () -> NSXPCConnection, prepared: Preparation?) {
         self.source = source
+        self.folder = folder
+        self.connect = connect
+        self.prepared = prepared
         super.init()
     }
 
-    static func cachedPDF(for source: URL, id: String) -> URL? {
-        let url = cacheDirectory(for: id).appending(path: source.lastPathComponent + ".pdf")
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
-    }
-
-    static func removeCached(for id: String) {
-        conversions.removeValue(forKey: id)?.task?.cancel()
-        try? FileManager.default.removeItem(at: cacheDirectory(for: id))
-    }
-
-    static func prepareRenderer() {
-        guard preparation == nil else { return }
+    /// A blank render view and a warmed helper connection for the next job.
+    static func prepare(_ connection: NSXPCConnection) -> Preparation {
         let view = makeRenderView()
         view.loadHTMLString("", baseURL: nil)
-        let connection = makeConnection()
+        connection.remoteObjectInterface = NSXPCInterface(with: QuickLookPreviewing.self)
+        connection.resume()
         prepareService(on: connection)
-        preparation = Preparation(view: view, connection: connection)
-        Perf.mark("office renderer preparation started")
+        return Preparation(view: view, connection: connection)
     }
 
     static func prepareService(
@@ -70,48 +65,25 @@ final class OfficePDFConverter: NSObject, WKNavigationDelegate {
         service.preparePreview { @Sendable in completion(true) }
     }
 
-    static func cancelConversions() {
-        preparation?.connection.invalidate()
-        preparation = nil
-        for conversion in conversions.values { conversion.task?.cancel() }
-        conversions.removeAll()
-    }
-
-    private static var cacheRoot: URL {
-        let caches = (try? FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true))
-            ?? FileManager.default.temporaryDirectory
-        return caches.appending(path: "ConvertedOffice", directoryHint: .isDirectory)
-    }
-
-    private static func cacheDirectory(for id: String) -> URL {
-        let safe = id.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
-        return cacheRoot.appending(path: safe, directoryHint: .isDirectory)
-    }
-
-    /// Converted copies hold course content, so they go with the account.
-    static func removeCachedFiles() {
-        cancelConversions()
-        try? FileManager.default.removeItem(at: cacheRoot)
-    }
-
-    static func convert(_ source: URL, id: String) async throws -> URL {
-        try Task.checkCancellation()
-        if let cached = cachedPDF(for: source, id: id) { return cached }
-        return try await conversion(for: source, id: id).result()
-    }
-
-    static func conversion(for source: URL, id: String) -> OfficePDFConverter {
-        if let existing = conversions[id], existing.source == source { return existing }
-        conversions.removeValue(forKey: id)?.task?.cancel()
-        let conversion = OfficePDFConverter(source: source)
-        conversion.task = Task {
-            defer {
-                if conversions[id] === conversion { conversions[id] = nil }
+    /// Runs the conversion once; `finished` hears the outcome on the main actor before any waiter.
+    func start(finished: @escaping @MainActor (Result<URL, Error>) -> Void) {
+        guard task == nil else { return }
+        task = Task {
+            do {
+                let url = try await run()
+                finished(.success(url))
+                return url
+            } catch {
+                finished(.failure(error))
+                throw error
             }
-            return try await conversion.convertUncached(source, id: id)
         }
-        conversions[id] = conversion
-        return conversion
+    }
+
+    func cancel() {
+        task?.cancel()
+        prepared?.connection.invalidate()
+        prepared = nil
     }
 
     func result() async throws -> URL {
@@ -119,14 +91,14 @@ final class OfficePDFConverter: NSObject, WKNavigationDelegate {
         return try await task.value
     }
 
-    private func convertUncached(_ source: URL, id: String) async throws -> URL {
+    private func run() async throws -> URL {
         let work = FileManager.default.temporaryDirectory.appending(path: "LaerOffice-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: work) }
 
         let log = Logger(subsystem: "app.laer.Laer", category: "convert")
-        let prepared = Self.preparation
-        Self.preparation = nil
+        let prepared = self.prepared
+        self.prepared = nil
         defer { prepared?.connection.invalidate() }
         let view = prepared?.view ?? Self.makeRenderView()
         if prepared == nil {
@@ -135,7 +107,6 @@ final class OfficePDFConverter: NSObject, WKNavigationDelegate {
         } else {
             Perf.mark("office prepared renderer used")
         }
-        let folder = Self.cacheDirectory(for: id)
         let destination = folder.appending(path: source.lastPathComponent + ".pdf")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let staged = work.appending(path: "output.pdf")
@@ -151,7 +122,7 @@ final class OfficePDFConverter: NSObject, WKNavigationDelegate {
             try FileManager.default.moveItem(at: staged, to: destination)
         } catch let error as CocoaError where error.code == .fileWriteFileExists {
             // A second Laer process can finish the same file while this one is saving it.
-            guard Self.cachedPDF(for: source, id: id) != nil else { throw error }
+            guard FileManager.default.fileExists(atPath: destination.path) else { throw error }
         }
         isFinished = true
         Perf.mark("office full PDF ready")
@@ -166,15 +137,15 @@ final class OfficePDFConverter: NSObject, WKNavigationDelegate {
         let input = work.appendingPathComponent("Document." + ext, isDirectory: false)
         try FileManager.default.copyItem(at: source, to: input)
         // The system's own picture of the first slide shows while Quick Look writes the whole deck.
-        let cover = ViewerItem.slideExtensions.contains(ext) ? Task { [weak self] in
+        let cover = OfficeConversions.isSlides(extension: ext) ? Task { [weak self] in
             guard let page = await Self.coverPage(for: source), !Task.isCancelled,
                   let self, self.capturedPages.isEmpty else { return }
             self.coverPDF = page
             Perf.mark("office first page rendered")
         } : nil
         defer { cover?.cancel() }
-        let preview = try await Self.quickLookHTML(for: input, in: complete)
-        return try await render(preview, in: view, isWord: ViewerItem.wordExtensions.contains(ext))
+        let preview = try await Self.quickLookHTML(for: input, in: complete, connect: connect)
+        return try await render(preview, in: view, isWord: OfficeConversions.isWord(extension: ext))
     }
 
     /// A one-page PDF of the file's Quick Look thumbnail, or nil if the system has none.
@@ -190,19 +161,16 @@ final class OfficePDFConverter: NSObject, WKNavigationDelegate {
         return document.dataRepresentation()
     }
 
-    private nonisolated static func makeConnection() -> NSXPCConnection {
-        let connection = NSXPCConnection(serviceName: "app.laer.Laer.QuickLookService")
-        connection.remoteObjectInterface = NSXPCInterface(with: QuickLookPreviewing.self)
-        connection.resume()
-        return connection
-    }
-
     /// Asks the helper service to run Quick Look. Its sandbox rules forbid running it from this app.
     /// Cancelling the task closes the connection, which stops Quick Look in the helper at once,
     /// and removes the partial output instead of waiting for the helper's own time limit.
-    private nonisolated static func quickLookHTML(for source: URL, in directory: URL) async throws -> URL {
+    private nonisolated static func quickLookHTML(
+        for source: URL, in directory: URL, connect: @Sendable () -> NSXPCConnection
+    ) async throws -> URL {
         try Task.checkCancellation()
-        let connection = makeConnection()
+        let connection = connect()
+        connection.remoteObjectInterface = NSXPCInterface(with: QuickLookPreviewing.self)
+        connection.resume()
         defer { connection.invalidate() }
         let closer = ConnectionCloser(connection)
         let succeeded: Bool = await withTaskCancellationHandler {
@@ -360,6 +328,7 @@ final class OfficePDFConverter: NSObject, WKNavigationDelegate {
             width: 504px; height: 684px;
             column-width: 504px; column-gap: 108px; column-fill: auto;
         }
+        #laer-word-pages > div { min-height: 0 !important; padding-bottom: 0 !important; }
         img { max-width: 100%; max-height: 684px; object-fit: contain; }
     `;
     document.head.appendChild(style);
@@ -379,15 +348,19 @@ final class OfficePDFConverter: NSObject, WKNavigationDelegate {
 
     /// Blocks every load that is not a local file or inline data. Compiled once per launch.
     private static var localOnlyRuleList: WKContentRuleList?
-    private static let localOnlyRuleSource = """
+    // Content rules reject regex disjunctions, so each allowed scheme gets its own rule.
+    static let localOnlyRuleSource = """
         [{"trigger":{"url-filter":".*"},"action":{"type":"block"}},
-         {"trigger":{"url-filter":"^(file|data|about|blob):"},"action":{"type":"ignore-previous-rules"}}]
+         {"trigger":{"url-filter":"^file:"},"action":{"type":"ignore-previous-rules"}},
+         {"trigger":{"url-filter":"^data:"},"action":{"type":"ignore-previous-rules"}},
+         {"trigger":{"url-filter":"^about:"},"action":{"type":"ignore-previous-rules"}},
+         {"trigger":{"url-filter":"^blob:"},"action":{"type":"ignore-previous-rules"}}]
         """
 
     private static func localOnlyRules() async -> WKContentRuleList? {
         if let localOnlyRuleList { return localOnlyRuleList }
         let store = WKContentRuleListStore.default()
-        let identifier = "LaerOfficeLocalOnly-1"
+        let identifier = "LaerOfficeLocalOnly-2"
         guard let store else { return nil }
         let list = try? await store.compileContentRuleList(forIdentifier: identifier, encodedContentRuleList: localOnlyRuleSource)
         localOnlyRuleList = list

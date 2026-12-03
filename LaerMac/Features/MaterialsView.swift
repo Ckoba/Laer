@@ -9,15 +9,8 @@ struct MaterialsView: View {
     @Environment(Navigation.self) private var navigation
     let course: Course
 
-    private var path: [Resource] {
-        get { navigation.folder(for: course.courseId).path }
-        nonmutating set { navigation.folders[course.courseId, default: FolderPlace()].path = newValue }
-    }
-
-    private var reading: Resource? {
-        get { navigation.folder(for: course.courseId).reading }
-        nonmutating set { navigation.folders[course.courseId, default: FolderPlace()].reading = newValue }
-    }
+    private var path: [Resource] { navigation.folder(for: course.courseId).path }
+    private var reading: Resource? { navigation.folder(for: course.courseId).reading }
 
     private var folderId: Int? { path.last?.elementId }
     private var key: String { AppModel.folderKey(courseId: course.courseId, folderId: folderId) }
@@ -25,7 +18,8 @@ struct MaterialsView: View {
     var body: some View {
         Group {
             if let reading {
-                PageReaderView(resource: reading) { self.reading = nil }
+                PageReaderView(resource: reading) { navigation.closePage(courseId: course.courseId) }
+                    .id(reading.id)
             } else {
                 list
             }
@@ -46,10 +40,10 @@ struct MaterialsView: View {
                 EmptyState(state: state, empty: "This folder is empty")
             }
             ForEach(items) { resource in
-                ResourceRow(
-                    resource: resource,
-                    onOpenFolder: { path.append(resource) },
-                    onRead: { reading = resource })
+                ResourceRow(resource: resource) {
+                    navigation.openFilesRow(resource, courseId: course.courseId)
+                }
+                .accessibilityIdentifier("materials.resource.\(resource.id)")
                 .environment(\.rowDividerHidden, resource.id == items.last?.id)
                 // Row text starts at the page's inset, like the title: rows reach 8pt into the gutter,
                 // so the hairline and the selected fill share the row's edges as they do in Plans.
@@ -57,7 +51,12 @@ struct MaterialsView: View {
             }
         }
         .dividedRows()
+        .accessibilityIdentifier("course.files")
         .task(id: key) { await model.loadFolder(courseId: course.courseId, folderId: folderId) }
+        // Refresh reads the folder on screen, however fresh its saved listing is.
+        .courseRefresh { [courseId = course.courseId, folderId = self.folderId] in
+            await model.refreshFolder(courseId: courseId, folderId: folderId)
+        }
         .looksUpFilesAhead(items.filter { !$0.isFolder }, place: key)
     }
 }
@@ -87,7 +86,7 @@ extension MaterialsView {
     }
 
     private func crumb(_ title: String, levels: Int) -> some View {
-        Button { path = Array(path.prefix(levels)) } label: {
+        Button { navigation.showFolderLevel(levels, courseId: course.courseId) } label: {
             Text(title)
                 .font(Type.body)
                 .lineLimit(1)
@@ -113,12 +112,11 @@ struct ResourceRow: View {
     @Environment(\.rowsDivided) private var divided
     @Environment(\.rowDividerHidden) private var dividerHidden
     let resource: Resource
-    let onOpenFolder: () -> Void
-    let onRead: () -> Void
+    let open: () -> Void
 
     /// Items that are not files may be pages; the reader falls back to the website if not.
     private var canRead: Bool {
-        ParityGate.pages && !resource.isFolder && !FileAcquirer.canAttempt(resource)
+        ParityGate.pages && FileOpen.Classification(resource).canReadAsPage
     }
 
     private var isSaved: Bool { model.savedAssets[resource.id] != nil }
@@ -127,15 +125,7 @@ struct ResourceRow: View {
 
     /// A downloadable file, as opposed to a page or link that only opens in the reader or on the website.
     private var isFile: Bool {
-        guard FileAcquirer.canAttempt(resource) else { return false }
-        if resource.learningObjectId != nil || resource.learningObjectInstanceId != nil { return true }
-        let ext = (resource.title as NSString).pathExtension
-        return !ext.isEmpty && ext.count <= 5 && !ext.contains(" ")
-    }
-
-    private var sizeLabel: String? {
-        guard let asset = model.savedAssets[resource.id], asset.byteCount > 0 else { return nil }
-        return asset.byteCount.formatted(.byteCount(style: .file))
+        FileOpen.Classification(resource).showsFileActions
     }
 
     /// A folder glyph for folders, a link glyph for web items, and the shared per-type file glyph
@@ -147,7 +137,7 @@ struct ResourceRow: View {
 
     // A button, so Tab reaches every file and Space or Return opens it.
     var body: some View {
-        RowButton(selected: model.viewerItem?.id == resource.id, action: primaryAction) { content }
+        RowButton(selected: model.viewerItem?.id == resource.id, action: open) { content }
             // The shared hairline starts at the icon; this one starts at the title.
             .environment(\.rowDividerHidden, true)
             .background(alignment: .bottom) {
@@ -155,7 +145,7 @@ struct ResourceRow: View {
                     Rectangle()
                         .fill(Color.border)
                         .frame(height: 1)
-                        .padding(.leading, Space.s8 + Size.icon + Space.s8)
+                        .padding(.leading, Space.s8 + Size.icon + Space.s6)
                         .padding(.trailing, Space.s8)
                 }
             }
@@ -163,11 +153,18 @@ struct ResourceRow: View {
                 isHovered = $0
                 model.pointer(resource, isOver: $0)
             }
-            .contextMenu { menu }
+            .contextMenu {
+                MaterialActions(
+                    resource: resource,
+                    allowsSaving: isFile && !isWebsiteOnly,
+                    openSaved: open,
+                    openUnsaved: isWebsiteOnly || canRead ? open : nil
+                )
+            }
     }
 
     private var content: some View {
-        HStack(spacing: Space.s8) {
+        HStack(spacing: Space.s6) {
             Image(systemName: rowSymbol)
                 .font(.system(size: 13, weight: .regular))
                 .frame(width: Size.icon, height: Size.icon)
@@ -185,10 +182,7 @@ struct ResourceRow: View {
             Spacer(minLength: Space.s8)
             actions
                 .frame(width: Size.icon, alignment: .center)
-            // A chevron only where a folder opens; an arrow where the website does.
-            if isWebsiteOnly {
-                WebsiteMark()
-            } else if resource.isFolder {
+            if resource.isFolder {
                 RowTrailing(date: nil, chevron: true)
             }
         }
@@ -202,25 +196,35 @@ struct ResourceRow: View {
             Spinner()
         } else if isSaved, model.viewerItem?.id != resource.id {
             // The open row is already marked by its selection.
-            Image(systemName: Symbol.saved)
-                .font(.system(size: 11, weight: .regular))
-                .foregroundStyle(Color.textMuted)
-                .accessibilityLabel("Downloaded")
-                .help("Downloaded")
+            SavedMark()
         } else if isFile, isHovered {
-            IconButton(Symbol.save, label: "Download") {
+            IconButton(Symbol.save, label: "Save") {
                 Task {
                     await model.download(resource)
-                    // Not a file after all: it opens where it lives.
-                    if isWebsiteOnly, let url = originalURL { NSWorkspace.shared.open(url) }
+                    if isWebsiteOnly { open() }
                 }
             }
         }
     }
 
-    @ViewBuilder private var menu: some View {
+    private var isWebsiteOnly: Bool { model.downloadStates[resource.id] == .websiteOnly }
+}
+
+/// File actions shared by Files and plan readings.
+struct MaterialActions: View {
+    @Environment(AppModel.self) private var model
+    let resource: Resource
+    let allowsSaving: Bool
+    let openSaved: () -> Void
+    var openUnsaved: (() -> Void)? = nil
+
+    private var originalURL: URL? {
+        model.absoluteURL(resource.url) ?? model.absoluteURL(resource.contentUrl)
+    }
+
+    @ViewBuilder var body: some View {
         if let asset = model.savedAssets[resource.id] {
-            Button("Open") { Task { await openSaved() } }
+            Button("Open", action: openSaved)
             // Only known document and media formats open directly; anything else is shown in Finder.
             if DownloadStore.canOpenDirectlyInDefaultApp(pathExtension: (asset.relativePath as NSString).pathExtension) {
                 Button("Open in default app") {
@@ -238,54 +242,19 @@ struct ResourceRow: View {
             }
             Button("Export…") { Task { await export(asset) } }
             Button("Save newer copy") { Task { await model.download(resource, replaceExisting: true) } }
-        } else if FileAcquirer.canAttempt(resource) {
-            Button("Save") { Task { await model.download(resource) } }
-        } else if canRead {
-            Button("Open", action: onRead)
+        } else {
+            if let openUnsaved { Button("Open", action: openUnsaved) }
+            if allowsSaving, FileOpen.Classification(resource).canAcquire {
+                Button("Save") { Task { await model.download(resource) } }
+            }
         }
         if let url = originalURL {
             Button("Open on the website") { NSWorkspace.shared.open(url) }
         }
-        if isSaved {
+        if model.savedAssets[resource.id] != nil {
             Divider()
             Button("Remove saved copy", role: .destructive) { Task { await model.removeSavedFile(resource) } }
         }
-    }
-
-    private var isWebsiteOnly: Bool { model.downloadStates[resource.id] == .websiteOnly }
-
-    private var originalURL: URL? {
-        model.absoluteURL(resource.url) ?? model.absoluteURL(resource.contentUrl)
-    }
-
-    private func primaryAction() {
-        guard model.downloadStates[resource.id] != .downloading else { return }
-        if resource.isFolder {
-            onOpenFolder()
-        } else if isWebsiteOnly, let url = originalURL {
-            NSWorkspace.shared.open(url)
-        } else if isSaved {
-            Task { await openSaved() }
-        } else if FileAcquirer.canAttempt(resource) {
-            Task {
-                // The same path as a plan's files: a tab at once, and the first page while the rest downloads.
-                await model.open(resource)
-                if model.savedAssets[resource.id] == nil, ParityGate.pages {
-                    // Not a file: it may be a page, which reads natively. The reader falls back to the website.
-                    model.clearDownloadState(resource)
-                    onRead()
-                }
-            }
-        } else if canRead {
-            onRead()
-        } else if let url = originalURL {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
-    private func openSaved() async {
-        // Only bytes on disk open here, in the right panel. A missing file clears the saved mark through the store.
-        await model.open(resource)
     }
 
     private func export(_ asset: LocalAsset) async {

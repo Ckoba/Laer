@@ -19,6 +19,15 @@ struct HomeTileSize: Codable, Hashable, Sendable {
     var accessibilityDescription: String {
         "\(columns) by \(rows)"
     }
+
+    var updateLimit: Int {
+        switch self {
+        case .s1x1: 1
+        case .s2x1: 3
+        case .s2x2: 4
+        default: 6
+        }
+    }
 }
 
 /// One of Home's sections, as the person arranges them.
@@ -33,7 +42,7 @@ enum HomeBlock: String, CaseIterable, Codable, Identifiable, Sendable {
         case .schedule: String(localized: "Schedule")
         case .updates: String(localized: "Updates")
         case .messages: String(localized: "Messages")
-        case .plans: String(localized: "Next plan")
+        case .plans: String(localized: "Next lectures")
         case .exams: String(localized: "Exams")
         }
     }
@@ -342,6 +351,9 @@ struct HomeLayout: Codable, Equatable {
     }
 
     static func load() -> HomeLayout {
+        #if DEBUG
+        if ScheduledLectureFixtures.isOn { return ScheduledLectureFixtures.homeLayout }
+        #endif
         guard let key, let data = UserDefaults.standard.data(forKey: key),
               let decoded = try? JSONDecoder().decode(HomeLayout.self, from: data) else { return .standard }
         var seen: Set<HomeBlock> = []

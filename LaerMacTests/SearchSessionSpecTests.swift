@@ -1,0 +1,418 @@
+import Foundation
+import LaerCore
+import LaerFixtures
+import SwiftUI
+import Testing
+@testable import Laer
+
+/// What the palette shows for a query: sections, paging, merged results, second lines and the
+/// status of the search, without drawing the palette.
+@Suite(.serialized)
+@MainActor
+struct SearchSessionSpecTests {
+    private static let courses = [
+        Course(courseId: 11, title: "Course one"),
+        Course(courseId: 12, title: "Course two"),
+    ]
+
+    private func session(
+        _ local: [SearchHit], online: [SearchHit] = [], text: String = "query", scope: SearchSession.Scope = .everywhere,
+        kind: SearchKind? = nil, visibleCount: Int = SearchSession.pageSize, expanded: Set<String> = [],
+        summary: OnlineSearchSummary? = nil
+    ) -> SearchSession {
+        SearchSession(restoring: SearchReturnState(
+            text: text, scope: scope, kind: kind, fileType: nil, selectedID: nil, visibleCount: visibleCount,
+            localHits: local, onlineHits: online, onlineSummary: summary, expandedDocuments: expanded
+        ))
+    }
+
+    private func hit(_ id: String, _ kind: SearchKind, title: String? = nil, detail: String? = nil,
+                     courseId: Int? = 11, date: Date? = nil) -> SearchHit {
+        SearchHit(id: id, kind: kind, title: title ?? id, detail: detail, courseId: courseId, date: date)
+    }
+
+    private func page(_ resourceKey: String, _ page: Int, recognized: Bool? = nil) -> SearchHit {
+        var hit = SearchHit(id: "document-\(resourceKey)-\(page)", kind: .material, title: "Reading.pdf",
+                            detail: "Course one / Week 1", courseId: 11)
+        hit.document = SearchDocumentPosition(resourceKey: resourceKey, version: "v1", page: page, recognizedText: recognized)
+        return hit
+    }
+
+    private func withCoursesLoaded(transport: (any ReadTransport)? = nil, _ body: (AppModel) async throws -> Void) async throws {
+        try await withTestModel(transport: transport) { model in
+            await model.refreshCourses()
+            try await body(model)
+        }
+    }
+
+    // MARK: Sections
+
+    @Test func allShowsTheBestMatchThenAFewRowsOfEachKindInOrder() {
+        let hits = [hit("course-11", .course)]
+            + (1...6).map { hit("material-\($0)", .material) }
+            + [hit("event-1", .event), hit("event-2", .event)]
+            + (1...5).map { hit("plan-\($0)", .plan) }
+            + [hit("announcement-1", .announcement), hit("task-1", .task), hit("thread-1", .message)]
+        let sections = session(hits).sections(courses: Self.courses)
+
+        #expect(sections.map(\.id) == ["best", "material", "plan", "task", "announcement", "message", "event"])
+        #expect(sections.map(\.title) == ["Best match", "Files", "Plans", "Assignments", "Updates", "Messages", "Calendar"])
+        #expect(sections[0].rows.map(\.id) == ["course-11"])
+        // The best match is not repeated, and a kind with its own tab shows four rows and a link to the rest.
+        #expect(sections[1].rows.map(\.id) == ["material-1", "material-2", "material-3", "material-4"])
+        #expect(sections[1].more == .material)
+        #expect(sections[2].rows.count == 4)
+        #expect(sections[2].more == .plan)
+        #expect(sections[3].more == nil)
+        // Calendar entries have no tab, so all of them show and there is no link.
+        #expect(sections[6].rows.map(\.id) == ["event-1", "event-2"])
+        #expect(sections[6].more == nil)
+    }
+
+    @Test func oneKindOrOneTabIsOneUntitledList() {
+        let files = (1...6).map { hit("material-\($0)", .material) }
+        let single = session(files).sections(courses: Self.courses)
+        #expect(single.map(\.id) == ["all"])
+        #expect(single[0].title == nil)
+        #expect(single[0].rows.count == 6)
+
+        let mixed = files + [hit("plan-1", .plan)]
+        let tab = session(mixed, kind: .material).sections(courses: Self.courses)
+        #expect(tab.map(\.id) == ["all"])
+        #expect(tab[0].rows.count == 7)
+    }
+
+    // MARK: Paging
+
+    @Test func aTabShowsAPageAtATimeUpToTheCap() {
+        let hits = (1...130).map { hit("material-\($0)", .material) }
+        let search = session(hits, kind: .material)
+        #expect(search.sections(courses: Self.courses)[0].rows.count == 60)
+        #expect(search.paging == .more)
+
+        search.showMore()
+        #expect(search.sections(courses: Self.courses)[0].rows.count == 120)
+        #expect(search.paging == .more)
+        search.showMore()
+        #expect(search.sections(courses: Self.courses)[0].rows.count == 130)
+        #expect(search.paging == .complete)
+
+        let capped = session((1...501).map { hit("material-\($0)", .material) }, kind: .material, visibleCount: 480)
+        capped.showMore()
+        #expect(capped.visibleCount == 500)
+        #expect(capped.paging == .capped)
+        // Under All the tabs hold the rest, so there is no paging.
+        #expect(session(hits).paging == .complete)
+    }
+
+    @Test func aDocumentsMatchingPagesCountAsOneResultAndFoldUnderItsFirstPage() {
+        let hits = [page("doc-a", 0), page("doc-a", 3), hit("material-2", .material), page("doc-a", 5)]
+        let search = session(hits, kind: .material, visibleCount: 2)
+        var rows = search.sections(courses: Self.courses)[0].rows
+        #expect(rows.map(\.id) == ["document-doc-a-0", "material-2"])
+        #expect(rows[0].document == SearchSession.DocumentMatches(key: "doc-a", count: 3, isExpanded: false))
+        #expect(rows[1].document == nil)
+        #expect(search.paging == .complete)
+
+        search.toggleDocument("doc-a")
+        rows = search.sections(courses: Self.courses)[0].rows
+        #expect(rows.map(\.id) == ["document-doc-a-0", "document-doc-a-3", "material-2", "document-doc-a-5"])
+        #expect(rows[0].document?.isExpanded == true)
+    }
+
+    @Test func aNewQueryStartsAtTheFirstPageWithDocumentsFolded() {
+        let search = session([page("doc-a", 0), page("doc-a", 1)], kind: .material, expanded: ["doc-a"])
+        search.showMore()
+        search.text = "query  "
+        #expect(search.visibleCount == 120)
+        #expect(search.expandedDocuments == ["doc-a"])
+
+        search.text = "other"
+        #expect(search.visibleCount == 60)
+        #expect(search.expandedDocuments.isEmpty)
+        // The previous results stay until the new ones arrive.
+        #expect(search.localHits.count == 2)
+        #expect(!search.isCurrent)
+    }
+
+    @Test func leavingFilesDropsTheFileType() {
+        let search = SearchSession()
+        search.kind = .material
+        search.fileType = "pdf"
+        #expect(search.query.fileType == "pdf")
+        search.kind = .plan
+        #expect(search.fileType == nil)
+    }
+
+    // MARK: Merge
+
+    @Test func onlineResultsFollowLocalOnesAndEachObjectShowsOnce() {
+        let local = [hit("material-11-a", .material), hit("plan-1", .plan)]
+        var duplicate = hit("material-11-a", .material)
+        duplicate.url = "/file/a"
+        let online = [duplicate, hit("material-11-b", .material)]
+        let search = session(local, online: online)
+        #expect(search.allHits.map(\.id) == ["material-11-a", "plan-1", "material-11-b"])
+        #expect(search.allHits[0].url == "/file/a")
+    }
+
+    // MARK: Second lines
+
+    @Test func eachKindHasItsOwnSecondLine() {
+        let date = Date().addingTimeInterval(2 * 86_400)
+        let when = StudyDates.relative(date)
+        let search = session([])
+        func line(_ hit: SearchHit) -> String? { search.subtitle(for: hit, courses: Self.courses) }
+
+        // Calendar: when, then a location that is neither the course nor the title.
+        #expect(line(hit("e1", .event, title: "Lab", detail: "Room 4", date: date)) == "\(when) · Room 4")
+        #expect(line(hit("e2", .event, title: "Lab", detail: "Course one", date: date)) == when)
+        #expect(line(hit("e3", .event, title: "Lab", detail: "lab", date: date)) == when)
+        // Assignments: the detail, or the course, then the deadline.
+        #expect(line(hit("t1", .task, detail: "Course two", courseId: 12, date: date)) == "Course two · \(when)")
+        #expect(line(hit("t2", .task, date: date)) == "Course one · \(when)")
+        // Files: page, saved copy and recognized text, then the path with arrows.
+        #expect(line(hit("m1", .material, detail: "Course one / Week 1, Notes")) == "Course one › Week 1 › Notes")
+        #expect(line(page("doc-a", 2)) == "Page 3 · Saved copy · Course one › Week 1")
+        #expect(line(page("doc-a", 0, recognized: true)) == "Page 1 · Saved copy · OCR · may contain errors · Course one › Week 1")
+        // Anything else: its detail, or the course.
+        #expect(line(hit("p1", .plan, detail: "Course one › Topic")) == "Course one › Topic")
+        #expect(line(hit("p2", .plan)) == "Course one")
+        // A line that repeats the title says nothing.
+        #expect(line(hit("course-11", .course, title: "Course one", detail: "course one")) == nil)
+        #expect(line(hit("x", .plan, detail: nil, courseId: nil)) == nil)
+    }
+
+    @Test func insideACourseTheCourseIsNotRepeated() {
+        let search = session([], scope: .course(11))
+        func line(_ hit: SearchHit) -> String? { search.subtitle(for: hit, courses: Self.courses) }
+        #expect(line(hit("m1", .material, detail: "Course one / Week 1")) == "Week 1")
+        #expect(line(hit("m2", .material, detail: "Course one")) == nil)
+        #expect(line(hit("p1", .plan)) == nil)
+        #expect(search.scopedCourse == 11)
+    }
+
+    @Test func anUpdateShowsItsAuthorCourseAndDate() async throws {
+        try await withCoursesLoaded { model in
+            await model.waitForSearchReadyForTesting()
+            let published = Date(timeIntervalSince1970: (Date().timeIntervalSince1970 - 86_400).rounded(.down))
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let bulletins = try decoder.decode([Bulletin].self, from: Data("""
+                [{"LightBulletinId": 1, "Text": "<p>Field trip moved to Friday</p>", "PublishedDate": "\(published.ISO8601Format())",
+                  "PublishedBy": {"PersonId": 5, "FullName": "Robin Teacher"}},
+                 {"LightBulletinId": 2, "Text": "Field trip packing list", "PublishedDate": "\(published.ISO8601Format())"}]
+                """.utf8))
+            await model.indexBulletins(bulletins, courseId: 11, store: model.snapshots)
+            let course = try #require(model.courses.first { $0.courseId == 11 }).shortTitle
+
+            let search = SearchSession()
+            search.text = "field trip"
+            _ = await search.runLocal(model)
+            let rows = search.sections(courses: model.courses).flatMap(\.rows)
+            let when = StudyDates.relative(published)
+            #expect(rows.first { $0.id == "announcement-11-1" }?.subtitle == "Robin Teacher · \(course) · \(when)")
+            #expect(rows.first { $0.id == "announcement-11-2" }?.subtitle == "\(course) · \(when)")
+            #expect(rows.first { $0.id == "announcement-11-1" }?.hit.title == "Field trip moved to Friday")
+
+            // The author is searchable.
+            search.text = "Robin"
+            _ = await search.runLocal(model)
+            #expect(search.localHits.map(\.id).contains("announcement-11-1"))
+        }
+    }
+
+    // MARK: Searching
+
+    @Test func anEmptyQueryShowsNothingAndAsksForText() async throws {
+        try await withCoursesLoaded { model in
+            await model.waitForSearchReadyForTesting()
+            let search = SearchSession()
+            #expect(await search.runLocal(model) == nil)
+            #expect(search.emptyText(model) == "Type to search")
+            #expect(search.statusLines(model, recognizesScans: false).isEmpty)
+
+            search.text = "Course two"
+            _ = await search.runLocal(model)
+            #expect(!search.localHits.isEmpty)
+            search.text = "   "
+            #expect(search.localHits.isEmpty)
+            #expect(!search.hasSearched)
+            #expect(search.sections(courses: model.courses).flatMap(\.rows).isEmpty)
+        }
+    }
+
+    @Test func localResultsArriveForTheCurrentQuery() async throws {
+        try await withCoursesLoaded { model in
+            await model.waitForSearchReadyForTesting()
+            let search = SearchSession()
+            search.text = "Course two"
+            let arrival = try #require(await search.runLocal(model))
+            #expect(arrival.isNewQuery)
+            #expect(arrival.firstID == search.localHits.first?.id)
+            #expect(search.localHits.contains { $0.id == "course-12" })
+            #expect(search.isCurrent)
+            #expect(search.hasSearched)
+
+            // The same query again, as after an index write, is not a new query.
+            #expect(await search.runLocal(model)?.isNewQuery == false)
+        }
+    }
+
+    @Test func nothingFoundSaysSo() async throws {
+        try await withCoursesLoaded { model in
+            await model.waitForSearchReadyForTesting()
+            let search = SearchSession()
+            search.text = "zzzzqqq"
+            _ = await search.runLocal(model)
+            #expect(search.hasSearched)
+            #expect(search.sections(courses: model.courses).flatMap(\.rows).isEmpty)
+            let expected = model.searchCoverageIncomplete ? "No matches in the sources searched" : "Nothing matches"
+            #expect(search.emptyText(model) == expected)
+        }
+    }
+
+    @Test func onlineResultsMergeWithLocalOnesWithoutDuplicates() async throws {
+        try await withCoursesLoaded { model in
+            await model.waitForSearchReadyForTesting()
+            await model.loadFolder(courseId: 11, folderId: nil)
+            let search = SearchSession()
+            search.text = "Syllabus"
+            _ = await search.runLocal(model)
+            #expect(search.localHits.contains { $0.id == "material-11-learningtoolelement-702" })
+
+            await search.runOnline(model, enabled: true)
+            #expect(search.onlineHits.contains { $0.id == "material-11-learningtoolelement-702" })
+            #expect(search.onlineSummary?.searched == model.courses.count)
+            #expect(!search.searchingOnline)
+            let ids = search.allHits.map(\.id)
+            #expect(ids.filter { $0 == "material-11-learningtoolelement-702" }.count == 1)
+            #expect(ids.contains("material-11-learningtoolelement-799"))
+            // Local results come first.
+            #expect(Array(ids.prefix(search.localHits.count)) == search.localHits.map(\.id))
+
+            // Turned off, or a short query, asks nothing and drops the online rows.
+            await search.runOnline(model, enabled: false)
+            #expect(search.onlineHits.isEmpty)
+            #expect(search.onlineSummary == nil)
+        }
+    }
+
+    @Test func offlineOnlineSearchSaysWhichSourcesWereSearched() async throws {
+        let transport = RecordingTransport(fallback: FixtureTransport()) { request in
+            if request.routeTemplate == "courses/{id}/resources/search/v1" { throw APIError.offline }
+            return nil
+        }
+        try await withCoursesLoaded(transport: transport) { model in
+            await model.waitForSearchReadyForTesting()
+            let search = SearchSession()
+            search.text = "zzzz offline"
+            _ = await search.runLocal(model)
+            await search.runOnline(model, enabled: true)
+
+            #expect(search.onlineHits.isEmpty)
+            #expect(search.onlineSummary?.error == "You appear to be offline.")
+            #expect(search.statusLines(model, recognizesScans: false).contains("itslearning: You appear to be offline."))
+            #expect(search.emptyText(model) == "No matches in the sources searched")
+        }
+    }
+
+    @Test func aNewQueryDropsOldOnlineResultsWhileItSearches() async throws {
+        try await withCoursesLoaded { model in
+            await model.waitForSearchReadyForTesting()
+            let search = SearchSession()
+            search.text = "Syllabus"
+            await search.runOnline(model, enabled: true)
+            try #require(search.onlineHits.contains { $0.id == "material-11-learningtoolelement-799" })
+
+            search.text = "Course two"
+            _ = await search.runLocal(model)
+
+            #expect(search.localHits.contains { $0.id == "course-12" })
+            #expect(search.onlineHits.isEmpty)
+            #expect(search.onlineSummary == nil)
+        }
+    }
+
+    // MARK: History (decision 0018)
+
+    @Test func backFromAResultRestoresTheSameQueryFiltersResultsAndRow() async throws {
+        try await withCoursesLoaded { model in
+            await model.waitForSearchReadyForTesting()
+            await model.loadFolder(courseId: 11, folderId: nil)
+            let navigation = model.navigation
+            let search = SearchSession()
+            search.scope = .course(11)
+            search.kind = .material
+            search.fileType = "pdf"
+            search.text = "Syllabus"
+            _ = await search.runLocal(model)
+            await search.runOnline(model, enabled: true)
+            let shown = search.sections(courses: model.courses).flatMap(\.rows)
+            let chosen = try #require(shown.first)
+
+            navigation.openPalette()
+            navigation.openSearchResult(chosen.hit, from: search.returnState(selecting: chosen.id))
+            #expect(!navigation.isPaletteOpen)
+            navigation.goBack()
+            #expect(navigation.isPaletteOpen)
+            let state = try #require(navigation.paletteRestore)
+            #expect(state.selectedID == chosen.id)
+
+            let restored = SearchSession(restoring: state)
+            #expect(restored.isRestored)
+            #expect(restored.text == "Syllabus")
+            #expect(restored.scope == .course(11))
+            #expect(restored.kind == .material)
+            #expect(restored.fileType == "pdf")
+            let rows = restored.sections(courses: model.courses).flatMap(\.rows)
+            #expect(rows.map(\.id) == shown.map(\.id))
+            #expect(rows.map(\.subtitle) == shown.map(\.subtitle))
+            #expect(restored.onlineSummary?.searched == search.onlineSummary?.searched)
+
+            let refreshed = try #require(await restored.runLocal(model))
+            #expect(!refreshed.isNewQuery, "Refreshing restored results should keep the selected row")
+
+            // The restored online results stay instead of being asked for again.
+            await restored.runOnline(model, enabled: false)
+            #expect(restored.onlineHits.map(\.id) == search.onlineHits.map(\.id))
+        }
+    }
+
+    @Test func backWithNoSelectedRowDoesNotTreatFirstRefreshAsANewQuery() async throws {
+        try await withCoursesLoaded { model in
+            await model.waitForSearchReadyForTesting()
+            let search = SearchSession()
+            search.text = "Course"
+            _ = await search.runLocal(model)
+            try #require(!search.localHits.isEmpty)
+
+            let restored = SearchSession(restoring: search.returnState(selecting: nil))
+            #expect(restored.isCurrent)
+            let refreshed = try #require(await restored.runLocal(model))
+            #expect(!refreshed.isNewQuery)
+        }
+    }
+
+    @Test func stationaryPointerUnderRestoredPaletteDoesNotStealSelection() {
+        var pointer = PalettePointer()
+        let resting = CGPoint(x: 200, y: 180)
+        // A row appearing directly under a still pointer on Back seeds the pointer without selecting.
+        let initial = pointer.moved(.active(resting))
+        #expect(!initial)
+        // Another row scrolling under the same still pointer also leaves the selection alone.
+        let scrolled = pointer.moved(.active(resting))
+        #expect(!scrolled)
+        // Actual pointer motion selects the hovered row.
+        let moved = pointer.moved(.active(CGPoint(x: 200, y: 184)))
+        #expect(moved)
+        let ended = pointer.moved(.ended)
+        #expect(!ended)
+
+        // Seeding over the scrim lets the very first entry onto a row select it.
+        var seeded = PalettePointer()
+        seeded.seed(.active(CGPoint(x: 20, y: 20)))
+        let entered = seeded.moved(.active(resting))
+        #expect(entered)
+    }
+}

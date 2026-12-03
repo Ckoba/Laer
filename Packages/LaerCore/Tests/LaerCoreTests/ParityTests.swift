@@ -1,39 +1,15 @@
 import Foundation
 import Testing
 @testable import LaerCore
-
-/// Records requests and answers from a route-keyed table of synthetic JSON.
-final class RecordingTransport: ReadTransport, @unchecked Sendable {
-    private let lock = NSLock()
-    private var recorded: [ReadRequest] = []
-    let responses: [String: String]
-
-    init(_ responses: [String: String]) {
-        self.responses = responses
-    }
-
-    var requests: [ReadRequest] { lock.withLock { recorded } }
-
-    func send(_ request: ReadRequest) async throws -> ReadResponse {
-        lock.withLock { recorded.append(request) }
-        guard let body = responses[request.routeTemplate] else {
-            return ReadResponse(status: 404, contentType: "application/json", body: Data())
-        }
-        return .json(body)
-    }
-}
-
-private func page(_ items: String, total: Int) -> String {
-    #"{"EntityArray": [\#(items)], "Total": \#(total), "CurrentPageIndex": 0, "PageSize": 100}"#
-}
+import LaerFixtures
 
 @Suite struct ParityTests {
     @Test func personalCalendarSendsFromDateAndDecodes() async throws {
-        let transport = RecordingTransport(["calendar/events/v1": page(#"""
+        let transport = RecordingTransport(routes: ["calendar/events/v1": FixtureResponses.page(#"""
             {"EventId": 41, "EventTitle": "Lecture", "FromDate": "2026-11-02T09:00:00Z", "ToDate": "2026-11-02T10:00:00Z",
              "EventType": "Course", "LocationId": 11, "LocationTitle": "Course one"},
             {"EventId": 42, "EventTitle": "Personal", "FromDate": "2026-11-03T09:00:00Z", "EventType": "Personal", "LocationId": 5}
-            """#, total: 2)])
+            """#, count: 2)])
         let client = ItslearningClient(transport: transport)
         let result = try await client.calendarEvents(from: Date(timeIntervalSince1970: 1_790_000_000))
         #expect(result.isComplete)
@@ -45,9 +21,9 @@ private func page(_ items: String, total: Int) -> String {
     }
 
     @Test func courseCalendarUsesIdKey() async throws {
-        let transport = RecordingTransport(["courses/{id}/calendarevents/v1": page(#"""
+        let transport = RecordingTransport(routes: ["courses/{id}/calendarevents/v1": FixtureResponses.page(#"""
             {"Id": 51, "EventTitle": "Seminar", "FromDate": "2026-11-04T12:00:00Z", "CourseId": 11}
-            """#, total: 1)])
+            """#, count: 1)])
         let result = try await ItslearningClient(transport: transport)
             .courseCalendarEvents(courseId: 11, from: .now, to: .now.addingTimeInterval(86_400))
         #expect(result.items.first?.eventId == 51)
@@ -63,7 +39,7 @@ private func page(_ items: String, total: Int) -> String {
     }
 
     @Test func pageDecodesRecordedBlockShape() async throws {
-        let transport = RecordingTransport(["pages/{id}/v1": #"""
+        let transport = RecordingTransport(routes: ["pages/{id}/v1": #"""
             {"elementId": 90, "title": "Week page", "layout": "OneColumn", "isActive": true, "contentBlocks": [
               {"contentBlockId": 2, "type": "Text", "title": "Second", "rawText": "raw", "processedText": "<p>Two</p>",
                "order": 2, "layoutZone": "Main", "color": "None"},
@@ -80,20 +56,20 @@ private func page(_ items: String, total: Int) -> String {
     }
 
     @Test func pageWithoutBlocksIsValid() async throws {
-        let transport = RecordingTransport(["pages/{id}/v1": #"{"elementId": 91, "title": "Empty", "contentBlocks": null}"#])
+        let transport = RecordingTransport(routes: ["pages/{id}/v1": #"{"elementId": 91, "title": "Empty", "contentBlocks": null}"#])
         let page = try await ItslearningClient(transport: transport).page(elementId: 91)
         #expect(page.contentBlocks == nil)
     }
 
     @Test func pageMissingIdentityIsSchemaError() async throws {
-        let transport = RecordingTransport(["pages/{id}/v1": #"{"title": "No id"}"#])
+        let transport = RecordingTransport(routes: ["pages/{id}/v1": #"{"title": "No id"}"#])
         await #expect(throws: APIError.schema("pages/{id}/v1: missing elementId")) {
             try await ItslearningClient(transport: transport).page(elementId: 1)
         }
     }
 
     @Test func assignmentAndAnswerDecode() async throws {
-        let transport = RecordingTransport([
+        let transport = RecordingTransport(routes: [
             "assignments/{id}/v1": #"""
                 {"ElementId": 70, "Title": "Essay", "Text": "<p>Write 500 words.</p>", "Deadline": "2026-11-10T22:00:00Z",
                  "MaxScore": 10.0, "SubmissionType": "Individual",
@@ -111,12 +87,12 @@ private func page(_ items: String, total: Int) -> String {
     }
 
     @Test func topicsAndParticipantsDecode() async throws {
-        let transport = RecordingTransport([
-            "courses/{id}/topics/v1": page(#"{"TopicId": 1, "TopicName": "Unit one", "FolderId": 701, "Color": "x", "TopicMode": 1}"#, total: 1),
-            "courses/{id}/participants/v3": page(#"""
+        let transport = RecordingTransport(routes: [
+            "courses/{id}/topics/v1": FixtureResponses.page(#"{"TopicId": 1, "TopicName": "Unit one", "FolderId": 701, "Color": "x", "TopicMode": 1}"#, count: 1),
+            "courses/{id}/participants/v3": FixtureResponses.page(#"""
                 {"PersonId": 1, "FullName": "Sam Teacher", "Role": "Teacher", "RoleId": 2},
                 {"PersonId": 2, "FullName": "Alex Example", "Role": "Student", "LastVisited": "2026-10-01T08:00:00Z"}
-                """#, total: 2),
+                """#, count: 2),
         ])
         let client = ItslearningClient(transport: transport)
         #expect(try await client.topics(courseId: 11).items.first?.name == "Unit one")
@@ -127,7 +103,7 @@ private func page(_ items: String, total: Int) -> String {
     }
 
     @Test func messageThreadsDecodeWithEmbeddedMessages() async throws {
-        let transport = RecordingTransport(["instantmessages/messagethreads/v4": #"""
+        let transport = RecordingTransport(routes: ["instantmessages/messagethreads/v4": #"""
             {"Threads": {"EntityArray": [
               {"InstantMessageThreadId": 300, "Name": "Group work", "SortIndex": 900, "LastReadInstantMessageId": 10,
                "Participants": [{"PersonId": 1, "FullName": "Sam Teacher"}],
@@ -147,7 +123,7 @@ private func page(_ items: String, total: Int) -> String {
     }
 
     @Test func threadMessagesDecode() async throws {
-        let transport = RecordingTransport(["instantmessages/messagethreads/{id}/messages/v3": #"""
+        let transport = RecordingTransport(routes: ["instantmessages/messagethreads/{id}/messages/v3": #"""
             {"Messages": {"EntityArray": [{"MessageId": 9, "InstantMessageThreadId": 300, "Text": "Older",
               "AttachmentName": "a.pdf", "AttachmentUrl": "/file/1"}], "Total": 1}, "HasMore": true}
             """#])
@@ -157,27 +133,26 @@ private func page(_ items: String, total: Int) -> String {
     }
 
     @Test func unreadCountIsABareInteger() async throws {
-        let transport = RecordingTransport(["instantmessages/messagethreads/unread/count/v1": "3"])
+        let transport = RecordingTransport(routes: ["instantmessages/messagethreads/unread/count/v1": "3"])
         #expect(try await ItslearningClient(transport: transport).unreadThreadCount() == 3)
     }
 
     @Test func loginPageOnParityRouteIsSignedOut() async throws {
-        struct LoginTransport: ReadTransport {
-            func send(_ request: ReadRequest) async throws -> ReadResponse {
-                ReadResponse(status: 200, contentType: "text/html", body: Data("<html></html>".utf8))
-            }
+        let login = RecordingTransport(fallback: nil) { _ in
+            ReadResponse(status: 200, contentType: "text/html", body: Data("<html></html>".utf8))
         }
         await #expect(throws: APIError.signedOut) {
-            try await ItslearningClient(transport: LoginTransport()).messageThreads()
+            try await ItslearningClient(transport: login).messageThreads()
         }
+        #expect(login.requests.map(\.routeTemplate) == ["instantmessages/messagethreads/v4"])
     }
 
     @Test func notificationsAndCountDecode() async throws {
-        let transport = RecordingTransport([
-            "notifications/v2": page(#"""
+        let transport = RecordingTransport(routes: [
+            "notifications/v2": FixtureResponses.page(#"""
                 {"NotificationId": 1, "Text": "New update", "PublishedDate": "2026-10-30T10:00:00Z", "IsRead": false,
                  "PublishedBy": {"PersonId": 2, "FullName": "Sam Teacher"}, "Type": "Bulletin", "Url": "/n/1"}
-                """#, total: 1),
+                """#, count: 1),
             "notifications/unread/count/v1": "4",
         ])
         let client = ItslearningClient(transport: transport)
@@ -188,12 +163,12 @@ private func page(_ items: String, total: Int) -> String {
     }
 
     @Test func bulletinsAndElementsDecode() async throws {
-        let transport = RecordingTransport([
-            "courses/{id}/bulletins/v1": page(#"""
+        let transport = RecordingTransport(routes: [
+            "courses/{id}/bulletins/v1": FixtureResponses.page(#"""
                 {"LightBulletinId": 5, "Text": "<p>Exam moved</p>", "Pinned": true, "CommentsCount": 2,
                  "AttachedImages": [{"PreviewFileUrl": "/p/1"}], "PublishedDate": "2026-10-28T08:00:00Z"}
-                """#, total: 1),
-            "courses/bulletins/{id}/elements/v1": page(#"{"ElementId": 9, "ElementType": "LearningToolElement", "Title": "Slides"}"#, total: 1),
+                """#, count: 1),
+            "courses/bulletins/{id}/elements/v1": FixtureResponses.page(#"{"ElementId": 9, "ElementType": "LearningToolElement", "Title": "Slides"}"#, count: 1),
         ])
         let client = ItslearningClient(transport: transport)
         let bulletin = try #require(try await client.bulletins(courseId: 11).items.first)
@@ -203,15 +178,15 @@ private func page(_ items: String, total: Int) -> String {
     }
 
     @Test func assessmentRecordDecodes() async throws {
-        let transport = RecordingTransport([
+        let transport = RecordingTransport(routes: [
             "course/{id}/assessmentrecord/assessmentrecordelements/v1": #"""
                 {"AssessmentRecordItems": [{"GradeBookItemId": 1, "Title": "Essay", "MaxScore": 10, "UseScore": true}],
                  "FinalAssessmentRecordItems": [], "AssessmentScales": [{"AssessmentScaleId": 3, "Title": "A-F",
                  "Values": [{"AssessmentItemId": 31, "Title": "A", "OrderPosition": 1}]}], "IsScoreInUse": true}
                 """#,
-            "course/{id}/assessmentrecord/assessmentrecordpersonitems/v1": page(#"""
+            "course/{id}/assessmentrecord/assessmentrecordpersonitems/v1": FixtureResponses.page(#"""
                 {"PersonId": 1001, "PersonAssessments": [{"GradeBookItemId": 1, "Score": 8.5, "AssessmentVisible": true}]}
-                """#, total: 1),
+                """#, count: 1),
         ])
         let client = ItslearningClient(transport: transport)
         let record = try await client.assessmentRecord(courseId: 11)
@@ -222,8 +197,8 @@ private func page(_ items: String, total: Int) -> String {
     }
 
     @Test func starredCardsAndRecipientsDecode() async throws {
-        let transport = RecordingTransport([
-            "courses/cards/starred/v1": page(#"{"CourseId": 11, "Title": "Course one", "IsFavouriteCourse": true, "NumberOfTasks": 2}"#, total: 1),
+        let transport = RecordingTransport(routes: [
+            "courses/cards/starred/v1": FixtureResponses.page(#"{"CourseId": 11, "Title": "Course one", "IsFavouriteCourse": true, "NumberOfTasks": 2}"#, count: 1),
             "instantmessages/recipients/search/v1": #"""
                 [{"Id": 2, "Label": "Sam Teacher", "UserName": "sam", "TypeName": "Person", "CanReceive": true},
                  {"Id": "40", "Label": "Course one", "TypeName": "Course", "ParticipantsCount": 30}]
@@ -289,6 +264,22 @@ private func page(_ items: String, total: Int) -> String {
             .code("let x = 1\n  y"),
             .embed(source: "https://video.example.com/1"),
             .rule,
+        ])
+    }
+
+    @Test func imageNodesKeepAddressesAndAccessibleDescriptions() {
+        let html = """
+        <p>Before <img src="https://example.itslearning.com/chart.png?v=1&amp;size=2" alt="  Totals &amp; trends  "> after</p>
+        <table><tr><td><img src="/legend.png"></td><td><img src="/scale.png" alt="Scale"></td></tr></table>
+        <img src="mailto:example@example.itslearning.com" alt="Unsupported source">
+        """
+        #expect(RichText.blocks(fromHTML: html) == [
+            .paragraph([RichRun(text: "Before")]),
+            .image(source: "https://example.itslearning.com/chart.png?v=1&size=2", alt: "Totals & trends"),
+            .paragraph([RichRun(text: "after")]),
+            .table(rows: [[RichTableCell(runs: [RichRun(text: "", imageSource: "/legend.png")]),
+                           RichTableCell(runs: [RichRun(text: "Scale", imageSource: "/scale.png")])]]),
+            .paragraph([RichRun(text: "Unsupported source")]),
         ])
     }
 

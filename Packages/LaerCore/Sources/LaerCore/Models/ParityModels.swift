@@ -134,6 +134,24 @@ public struct PageContent: Codable, Sendable, Hashable, Identifiable {
             return lhs.offset < rhs.offset
         }.map(\.element)
     }
+
+    func carryingDownloadHistory(from old: Self) -> Self {
+        guard old.elementId == elementId else { return self }
+        let oldBlocks = Dictionary(grouping: old.contentBlocks ?? [], by: \.id)
+        var page = self
+        page.contentBlocks = contentBlocks?.map { block in
+            guard let matches = oldBlocks[block.id], matches.count == 1, let oldBlock = matches.first else { return block }
+            let oldFiles = Dictionary(grouping: oldBlock.files ?? [], by: \.downloadIdentifier)
+            var updated = block
+            updated.files = block.files?.map { file in
+                guard let matches = oldFiles[file.downloadIdentifier], matches.count == 1,
+                      let oldFile = matches.first else { return file }
+                return file.carryingDownloadHistory(from: oldFile)
+            }
+            return updated
+        }
+        return page
+    }
 }
 
 /// One block on a page. Keys follow a recorded live shape; block types other than text may
@@ -151,6 +169,7 @@ public struct ContentBlock: Codable, Sendable, Hashable, Identifiable {
 
     public var id: Int { contentBlockId }
     public var html: String? { processedText ?? rawText }
+    public var needsFreshHTML: Bool { html?.contains(SignedQuery.redactedValue) == true }
 
     public init(contentBlockId: Int, type: String? = nil, title: String? = nil, processedText: String? = nil, order: Int? = nil, files: [ContentFile]? = nil) {
         self.contentBlockId = contentBlockId
@@ -159,6 +178,52 @@ public struct ContentBlock: Codable, Sendable, Hashable, Identifiable {
         self.processedText = processedText
         self.order = order
         self.files = files
+    }
+
+    public static func hasSignedLink(_ link: String) -> Bool {
+        guard let items = URLComponents(string: link)?.queryItems else { return false }
+        return !SignedQuery.credentials(in: items).isEmpty
+    }
+
+    public static func isRedactedLink(_ link: String) -> Bool {
+        link.contains(SignedQuery.redactedValue)
+    }
+
+    /// Only open a destination the fresh page still contains unambiguously.
+    public func freshLink(matching link: String, relativeTo base: URL? = nil) -> String? {
+        func address(_ value: String) -> String? {
+            guard let base else { return value }
+            return URL(string: value, relativeTo: base)?.absoluteURL.absoluteString
+        }
+        guard let html, let link = address(link), let identity = SignedQuery.documentURL(link) else { return nil }
+        let matches = Set(RichText.links(in: html).compactMap(address).filter {
+            !Self.isRedactedLink($0) && SignedQuery.documentURL($0) == identity
+        })
+        return matches.count == 1 ? matches.first : nil
+    }
+
+    var snapshotBlock: Self {
+        var block = self
+        block.rawText = rawText.map(SignedQuery.redactHTML)
+        block.processedText = processedText.map(SignedQuery.redactHTML)
+        return block
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case contentBlockId, type, title, rawText, processedText, order, layoutZone, files
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        let block = snapshotBlock
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(contentBlockId, forKey: .contentBlockId)
+        try c.encodeIfPresent(type, forKey: .type)
+        try c.encodeIfPresent(title, forKey: .title)
+        try c.encodeIfPresent(block.rawText, forKey: .rawText)
+        try c.encodeIfPresent(block.processedText, forKey: .processedText)
+        try c.encodeIfPresent(order, forKey: .order)
+        try c.encodeIfPresent(layoutZone, forKey: .layoutZone)
+        try c.encodeIfPresent(files, forKey: .files)
     }
 }
 
@@ -169,8 +234,162 @@ public struct ContentFile: Codable, Sendable, Hashable {
     public var size: Int64?
     public var url: String?
 
+    private var cachedLink: LinkIdentity?
+    private var earlierDownloadIdentifier: String?
+
+    /// Positive IDs identify files directly. Older pages sometimes omit the ID or return zero.
+    public var downloadIdentifier: String {
+        if let fileId, fileId > 0 { return String(fileId) }
+        return linkIdentity?.downloadIdentifier ?? name ?? ""
+    }
+
+    /// The prior hash of the full URL, used for a file saved before signatures were removed from the key.
+    public var previousDownloadIdentifier: String? {
+        guard (fileId ?? 0) <= 0 else { return nil }
+        return linkIdentity?.previous
+    }
+
+    public var previousDownloadIdentifiers: [String] {
+        guard (fileId ?? 0) <= 0 else { return [] }
+        let candidates = [previousDownloadIdentifier, earlierDownloadIdentifier]
+        var seen = Set([downloadIdentifier])
+        return candidates.compactMap { $0 }.filter { seen.insert($0).inserted }
+    }
+
+    fileprivate func carryingDownloadHistory(from old: Self) -> Self {
+        // A re-signed URL can inherit a full-URL hash only when the old page proves
+        // the document query matched. Path-only keys have no such proof.
+        guard let link = linkIdentity, let path = link.bare, link.stable != path,
+              old.linkIdentity?.stable == link.stable, (fileId ?? 0) <= 0, (old.fileId ?? 0) <= 0 else { return self }
+        var file = self
+        file.earlierDownloadIdentifier = old.earlierDownloadIdentifier ?? old.previousDownloadIdentifier
+        return file
+    }
+
+    public var needsFreshURL: Bool { url == nil && cachedLink != nil }
+
+    private var linkIdentity: LinkIdentity? { url.map(LinkIdentity.init) ?? cachedLink }
+
+    var snapshotURL: String? {
+        guard let url, var components = URLComponents(string: url),
+              components.query == nil, components.user == nil, components.password == nil else { return nil }
+        components.fragment = nil
+        return components.string
+    }
+
     enum CodingKeys: String, CodingKey {
-        case fileId, name, mimeType, size, url
+        case fileId, name, mimeType, size, url, cachedLink, earlierDownloadIdentifier
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(fileId, forKey: .fileId)
+        try c.encodeIfPresent(name, forKey: .name)
+        try c.encodeIfPresent(mimeType, forKey: .mimeType)
+        try c.encodeIfPresent(size, forKey: .size)
+        let retainedURL = snapshotURL
+        try c.encodeIfPresent(retainedURL, forKey: .url)
+        try c.encodeIfPresent(earlierDownloadIdentifier, forKey: .earlierDownloadIdentifier)
+        if retainedURL == nil {
+            // Keep enough identity to reopen saved bytes, without persisting any query values or credentials.
+            try c.encodeIfPresent(linkIdentity, forKey: .cachedLink)
+        }
+    }
+
+    private struct LinkIdentity: Codable, Sendable, Hashable {
+        let stable: String
+        let previous: String?
+        let bare: String?
+
+        // A path-only manifest entry could have come from any query on that path.
+        // Use a separate key even when the current title and URL path match.
+        var downloadIdentifier: String {
+            stable == bare ? "url:" + stable : stable
+        }
+
+        init(_ url: String) {
+            guard var components = URLComponents(string: url) else {
+                stable = Self.hash(url)
+                previous = stable
+                bare = nil
+                return
+            }
+            previous = (components.query != nil || components.user != nil || components.password != nil)
+                ? Self.hash(url) : nil
+            let items = components.queryItems ?? []
+            components.query = nil
+            components.fragment = nil
+            components.user = nil
+            components.password = nil
+            bare = components.string
+
+            let identity = SignedQuery.documentItems(items)
+            if identity.isEmpty {
+                stable = bare ?? Self.hash(url)
+            } else {
+                components.queryItems = identity
+                stable = Self.hash(components.string ?? url)
+            }
+        }
+
+        private static func hash(_ url: String) -> String { "sha256:" + StableHash.hex(url) }
+    }
+}
+
+private enum SignedQuery {
+    static let redactedValue = "laer-redacted-link"
+    private static let signatureItems: Set<String> = [
+        "signature", "sig", "token", "accesstoken", "access_token", "auth_token",
+        "expires", "expiry", "key-pair-id", "policy",
+    ]
+    private static let azureSignatureItems: Set<String> = [
+        "sv", "se", "sp", "sr", "st", "spr", "sip", "srt", "ss", "skoid", "sktid", "skt", "ske", "sks", "skv",
+    ]
+
+    // Includes queries in plain text and attributes. A numeric HTML entity can occur
+    // inside a query even though a literal "#" ends it.
+    private static let htmlQueries = try? NSRegularExpression(pattern: #"(?:\?|&(?:quest|#0*63|#[xX]0*3[fF]);)(?:&#[xX]?[0-9a-fA-F]+;|[^\s"'<>#])+"#)
+
+    static func credentials(in items: [URLQueryItem]) -> Set<Int> {
+        let names = Set(items.map { $0.name.lowercased() })
+        let azureSignature = names.contains("sig") && names.contains("sv")
+        return Set(items.indices.filter { index in
+            let name = items[index].name.lowercased()
+            return signatureItems.contains(name) || name.hasPrefix("x-amz-") || name.hasPrefix("x-goog-")
+                || (azureSignature && azureSignatureItems.contains(name))
+        })
+    }
+
+    static func documentItems(_ items: [URLQueryItem]) -> [URLQueryItem] {
+        let credentials = credentials(in: items)
+        return items.indices.filter { !credentials.contains($0) }.map { items[$0] }.sorted { $0.name < $1.name }
+    }
+
+    static func documentURL(_ link: String) -> String? {
+        guard var url = URLComponents(string: link), url.user == nil, url.password == nil else { return nil }
+        let items = documentItems(url.queryItems ?? [])
+        url.queryItems = items.isEmpty ? nil : items
+        return url.string
+    }
+
+    static func redactHTML(_ html: String) -> String {
+        guard html.contains("?") || html.contains("&"), let htmlQueries else { return html }
+        let output = NSMutableString(string: html)
+        for match in htmlQueries.matches(in: html, range: NSRange(html.startIndex..., in: html)).reversed() {
+            guard let range = Range(match.range, in: html),
+                  var url = URLComponents(string: RichText.Entities.decode(String(html[range]))),
+                  let items = url.queryItems, var encoded = url.percentEncodedQueryItems else { continue }
+            let credentials = credentials(in: items)
+            guard !credentials.isEmpty else { continue }
+            for index in credentials {
+                encoded[index].value = redactedValue
+            }
+            url.percentEncodedQueryItems = encoded
+            if let query = url.string {
+                output.replaceCharacters(in: match.range, with: query.replacingOccurrences(of: "&", with: "&amp;"))
+            }
+        }
+        return output as String
     }
 }
 

@@ -23,17 +23,8 @@ struct ViewerItem: Identifiable, Hashable {
         ViewerItem(id: newTabPrefix + UUID().uuidString, title: "New tab", fileURL: nil)
     }
 
-    static let slideExtensions: Set<String> = ["ppt", "pptx", "key", "pps", "ppsx"]
-    static let wordExtensions: Set<String> = ["doc", "docx"]
-    private static let pdfConvertibleExtensions = slideExtensions.union(wordExtensions)
-
-    var isPDF: Bool { fileURL?.pathExtension.lowercased() == "pdf" }
-    var isWord: Bool { Self.wordExtensions.contains(fileURL?.pathExtension.lowercased() ?? "") }
-    var supportsPDFConversion: Bool { Self.pdfConvertibleExtensions.contains(fileURL?.pathExtension.lowercased() ?? "") }
-
-    static func mayNeedPDFConversion(named filename: String) -> Bool {
-        pdfConvertibleExtensions.contains((filename as NSString).pathExtension.lowercased())
-    }
+    var isWord: Bool { OfficeConversions.isWord(fileURL) }
+    var supportsPDFConversion: Bool { OfficeConversions.converts(fileURL) }
 
     /// Such as "PDF · 567 KB".
     var typeAndSize: String {

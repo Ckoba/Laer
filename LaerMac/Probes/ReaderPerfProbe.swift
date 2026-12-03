@@ -1,44 +1,79 @@
+#if DEBUG
 import AppKit
 import Foundation
+import LaerCore
 import OSLog
 import PDFKit
 import QuickLookThumbnailing
-import Testing
 import WebKit
-@testable import Laer
-@testable import LaerCore
+
+/// A number passed as `-LaerProbeReaderPerf.<name> <value>`, for narrowing a run.
+private func liveProbeOption(_ name: String) -> Int? {
+    UserDefaults.standard.string(forKey: "\(ReaderPerfProbe.argument).\(name)").flatMap { Int($0) }
+}
 
 /// Live timing against the signed-in account in the Debug app's container. Reads only.
-private var liveProbeRequested: Bool {
-    guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return false }
-    return FileManager.default.fileExists(atPath: caches.appending(path: "LaerLiveProbe").path)
-}
-
-/// A number written on a line `name=value` in the marker file, for narrowing a run.
-private func liveProbeOption(_ name: String) -> Int? {
-    guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first,
-          let text = try? String(contentsOf: caches.appending(path: "LaerLiveProbe"), encoding: .utf8) else { return nil }
-    return text.split(separator: "\n").compactMap { line -> Int? in
-        let parts = line.split(separator: "=")
-        return parts.count == 2 && parts[0] == name ? Int(parts[1]) : nil
-    }.first
-}
-
-/// Off unless asked for: create an empty `LaerLiveProbe` file in the Debug app's Caches folder,
-/// run with `-only-testing:LaerMacTests/ReaderPerfProbeTests`, then remove the file.
-@Suite(.serialized, .enabled(if: liveProbeRequested))
+/// Off unless asked for: `just probe-reader` launches the Debug app windowless with
+/// `-LaerProbeReaderPerf <measurement>`, prints `[PERF_PROBE]` lines and quits.
 @MainActor
-struct ReaderPerfProbeTests {
+final class ReaderPerfProbe {
+    nonisolated static let argument = "LaerProbeReaderPerf"
+
+    /// The measurement the launch asked for, or nil for a normal launch.
+    static var requested: String? { UserDefaults.standard.string(forKey: argument) }
+
+    /// Runs the requested measurement without the normal windows or startup, then quits.
+    static func runAndQuit(_ selection: String) {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        Task { @MainActor in
+            let succeeded = await run(selection)
+            fflush(stdout)
+            // A blocked, failed or unknown measurement exits non-zero so scripts notice.
+            exit(succeeded ? EXIT_SUCCESS : EXIT_FAILURE)
+        }
+        app.run()
+    }
+
+    private static func run(_ selection: String) async -> Bool {
+        let probe = ReaderPerfProbe()
+        let measurements: [(name: String, run: () async throws -> Void)] = [
+            ("office-conversion", { try await probe.measureSavedOfficeConversion() }),
+            ("office-cover", { try await probe.measureOfficeCover() }),
+            ("pointer-rest", { try await probe.measurePointerRestThenClick() }),
+            ("pipeline", { try await probe.measureReaderPipelineAndRoutes() }),
+        ]
+        let chosen = measurements.filter { selection == "all" || selection == $0.name }
+        guard !chosen.isEmpty else {
+            probe.emit("UNKNOWN measurement; use all or one of: \(measurements.map(\.name).joined(separator: ", "))")
+            return false
+        }
+        for measurement in chosen {
+            probe.emit("RUN \(measurement.name)")
+            do {
+                try await measurement.run()
+            } catch {
+                probe.emit("FAILED \(measurement.name) \(type(of: error))")
+            }
+        }
+        probe.emit("DONE")
+        return !probe.hasFailed
+    }
+
     private let log = Logger(subsystem: "app.laer.Laer", category: "perfprobe")
 
+    /// Set once any measurement reports BLOCKED or FAILED.
+    private var hasFailed = false
+
     private func emit(_ line: String) {
+        if line.hasPrefix("BLOCKED") || line.hasPrefix("FAILED") { hasFailed = true }
         print("[PERF_PROBE] \(line)")
         log.notice("\(line, privacy: .public)")
     }
 
     // MARK: - URL & Error Sanitization
 
-    private struct Sanitizer: Sendable {
+    struct Sanitizer: Sendable {
         let siteHost: String
 
         init(site: Site) {
@@ -52,34 +87,23 @@ struct ReaderPerfProbeTests {
             if host.hasSuffix(".blob.core.windows.net") { return "cdn-blob" }
             if host.hasSuffix(".cloudfront.net") { return "cdn-cf" }
             if host.hasSuffix(".itslearning.com") { return "itsl-other" }
-            let parts = host.split(separator: ".")
-            if parts.count >= 2 {
-                return "ext-\(parts.suffix(2).joined(separator: "."))"
-            }
             return "ext-other"
         }
 
         func urlTemplate(_ url: URL?) -> String {
             guard let url else { return "nil" }
-            let host = hostCategory(url)
-            let segments = url.path().split(separator: "/").map { seg -> String in
-                let text = String(seg)
-                let isRoute = text.range(
-                    of: #"^(?:[A-Za-z]{1,28}(?:\.(?:aspx|ashx|txt|html|js))?|v[0-9]+)$"#,
-                    options: .regularExpression
-                ) != nil
-                if isRoute { return text }
-                let ext = (text as NSString).pathExtension.lowercased()
-                if !ext.isEmpty, ext.count <= 6, ext.allSatisfy({ $0.isLetter || $0.isNumber }) {
-                    return "{file.\(ext)}"
-                }
-                return "{id}"
+            let route = switch url.path().lowercased() {
+            case "/": "/"
+            case "/file/view.aspx": "/File/View.aspx"
+            case "/loginsso.aspx": "/LoginSSO.aspx"
+            case "/proxy/downloadredirect.ashx": "/Proxy/DownloadRedirect.ashx"
+            case "/learningtoolelement/viewlearningtoolelement.aspx": "/LearningToolElement/ViewLearningToolElement.aspx"
+            case "/restapi/pageurl/viewlearningtoolelement": "/restapi/pageurl/viewLearningToolElement"
+            case "/restapi/personal/sso/url/v1": "/restapi/personal/sso/url/v1"
+            case "/robots.txt": "/robots.txt"
+            default: "/{path}"
             }
-            let keys = (URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? [])
-                .map(\.name)
-                .sorted()
-            let path = "/" + segments.joined(separator: "/")
-            return keys.isEmpty ? "\(host) \(path)" : "\(host) \(path) ?\(keys.joined(separator: ","))"
+            return "\(hostCategory(url)) \(route)"
         }
 
         func urlTemplate(string: String, relativeTo base: URL) -> String {
@@ -208,7 +232,7 @@ struct ReaderPerfProbeTests {
             let fromTpl = sanitizer.urlTemplate(task.currentRequest?.url ?? task.originalRequest?.url)
             let toTpl = sanitizer.urlTemplate(request.url)
             let cookieCount = Self.setCookieCount(in: response)
-            let elapsed = ReaderPerfProbeTests.msSince(startedAt)
+            let elapsed = ReaderPerfProbe.msSince(startedAt)
 
             return lock.withLock {
                 hops.append(HopRecord(
@@ -242,7 +266,7 @@ struct ReaderPerfProbeTests {
             dataTask: URLSessionDataTask,
             didReceive response: URLResponse
         ) async -> URLSession.ResponseDisposition {
-            let elapsed = ReaderPerfProbeTests.msSince(startedAt)
+            let elapsed = ReaderPerfProbe.msSince(startedAt)
             guard let http = response as? HTTPURLResponse else { return .cancel }
             let ct = (http.value(forHTTPHeaderField: "Content-Type") ?? "-")
                 .split(separator: ";").first.map(String.init) ?? "-"
@@ -279,7 +303,7 @@ struct ReaderPerfProbeTests {
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-            let elapsed = ReaderPerfProbeTests.msSince(startedAt)
+            let elapsed = ReaderPerfProbe.msSince(startedAt)
             lock.withLock {
                 if streamStats.firstByteMs == "-" { streamStats.firstByteMs = elapsed }
                 if firstBytes.count < 16 {
@@ -304,11 +328,11 @@ struct ReaderPerfProbeTests {
             let lines = metrics.transactionMetrics.enumerated().map { idx, tx in
                 let tpl = sanitizer.urlTemplate(tx.request.url)
                 let status = (tx.response as? HTTPURLResponse)?.statusCode ?? 0
-                let dns = ReaderPerfProbeTests.ms(tx.domainLookupStartDate, tx.domainLookupEndDate)
-                let tcp = ReaderPerfProbeTests.ms(tx.connectStartDate, tx.secureConnectionStartDate ?? tx.connectEndDate)
-                let tls = ReaderPerfProbeTests.ms(tx.secureConnectionStartDate, tx.secureConnectionEndDate)
-                let ttfb = ReaderPerfProbeTests.ms(tx.requestStartDate, tx.responseStartDate)
-                let xfer = ReaderPerfProbeTests.ms(tx.responseStartDate, tx.responseEndDate)
+                let dns = ReaderPerfProbe.ms(tx.domainLookupStartDate, tx.domainLookupEndDate)
+                let tcp = ReaderPerfProbe.ms(tx.connectStartDate, tx.secureConnectionStartDate ?? tx.connectEndDate)
+                let tls = ReaderPerfProbe.ms(tx.secureConnectionStartDate, tx.secureConnectionEndDate)
+                let ttfb = ReaderPerfProbe.ms(tx.requestStartDate, tx.responseStartDate)
+                let xfer = ReaderPerfProbe.ms(tx.responseStartDate, tx.responseEndDate)
                 let proto = tx.networkProtocolName ?? "-"
                 return "tx[\(idx)] status=\(status) proto=\(proto) reused=\(tx.isReusedConnection) dns=\(dns)ms tcp=\(tcp)ms tls=\(tls)ms ttfb=\(ttfb)ms xfer=\(xfer)ms url=\(tpl)"
             }
@@ -316,7 +340,7 @@ struct ReaderPerfProbeTests {
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            let elapsed = ReaderPerfProbeTests.msSince(startedAt)
+            let elapsed = ReaderPerfProbe.msSince(startedAt)
             let cont: CheckedContinuation<Void, Never>? = lock.withLock {
                 streamStats.completeMs = elapsed
                 try? fileHandle?.close()
@@ -368,7 +392,7 @@ struct ReaderPerfProbeTests {
     // MARK: - Main Probe
 
     /// Office conversion of files already saved on this Mac: when the cover, the first page and the whole file appear.
-    @Test func measureSavedOfficeConversion() async throws {
+    func measureSavedOfficeConversion() async throws {
         let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
         let files = (FileManager.default.enumerator(at: support.appending(path: "Laer"), includingPropertiesForKeys: [.fileSizeKey])?
             .compactMap { $0 as? URL } ?? [])
@@ -377,16 +401,17 @@ struct ReaderPerfProbeTests {
         let work = FileManager.default.temporaryDirectory.appending(path: "LaerOfficeProbe-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: work) }
-        OfficePDFConverter.prepareRenderer()
+        let office = OfficeConversions()
+        office.prepare()
         try? await Task.sleep(for: .milliseconds(500))
         for (index, file) in files.enumerated() {
             let copy = work.appending(path: "\(index).\(file.pathExtension.lowercased())")
             try FileManager.default.copyItem(at: file, to: copy)
             let id = "officeprobe-\(index)-\(UUID().uuidString.prefix(6))"
-            defer { OfficePDFConverter.removeCached(for: id) }
+            defer { office.invalidate(id) }
             let kb = ((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) / 1024
             let start = ContinuousClock.now
-            let job = OfficePDFConverter.conversion(for: copy, id: id)
+            let job = office.start(copy, id: id)
             var cover: Duration?
             var first: Duration?
             let deadline = start + .seconds(45)
@@ -400,7 +425,7 @@ struct ReaderPerfProbeTests {
         }
     }
 
-    @Test func measureOfficeCover() async throws {
+    func measureOfficeCover() async throws {
         let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
         let files = (FileManager.default.enumerator(at: support.appending(path: "Laer"), includingPropertiesForKeys: [.fileSizeKey])?
             .compactMap { $0 as? URL } ?? [])
@@ -418,12 +443,12 @@ struct ReaderPerfProbeTests {
     }
 
     /// The pointer-rest path: find the link first, then time the click on its own against a cold open.
-    @Test func measurePointerRestThenClick() async throws {
+    func measurePointerRestThenClick() async throws {
         let defaults = UserDefaults.standard
         guard let siteData = defaults.data(forKey: "selectedSite"),
               let site = try? JSONDecoder().decode(Site.self, from: siteData),
               var tokens = TokenVault(site: site).load() else {
-            emit("BLOCKED: missing selectedSite or OAuthTokens in test host")
+            emit("BLOCKED: missing selectedSite or OAuthTokens")
             return
         }
         if tokens.expiresAt < Date().addingTimeInterval(45) {
@@ -502,7 +527,7 @@ struct ReaderPerfProbeTests {
             let ext = (resource.title as NSString).pathExtension.lowercased()
             let restStart = ContinuousClock.now
             await FileAcquirer(session: session, client: client).resolveAhead(resource)
-            let link = session.resolvedLink(for: resource.id)
+            let link = session.fileLookup.resolvedLink(for: resource.id)
             emit("REST [\(ext)#\(index)] lookup found=\(link != nil) native=\(link?.cookies != nil) ms=\(Self.ms(ContinuousClock.now - restStart)) link=\(sanitizer.urlTemplate(link?.url))")
             try? await Task.sleep(for: .milliseconds(200))
             await click(resource, label: "[\(ext)#\(index)] afterRest")
@@ -516,13 +541,14 @@ struct ReaderPerfProbeTests {
         return String(format: "%.0f", Double(c.seconds) * 1000 + Double(c.attoseconds) / 1e15)
     }
 
-    @Test func measureReaderPipelineAndRoutes() async throws {
+    func measureReaderPipelineAndRoutes() async throws {
         let tempRoot = FileManager.default.temporaryDirectory.appending(path: "LaerPerfProbe-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
         var officeProbeIDs: [String] = []
+        let office = OfficeConversions()
         defer {
-            OfficePDFConverter.cancelConversions()
-            for id in officeProbeIDs { OfficePDFConverter.removeCached(for: id) }
+            office.cancelAll()
+            for id in officeProbeIDs { office.invalidate(id) }
             try? FileManager.default.removeItem(at: tempRoot)
         }
 
@@ -531,8 +557,7 @@ struct ReaderPerfProbeTests {
         guard let siteData = defaults.data(forKey: "selectedSite"),
               let site = try? JSONDecoder().decode(Site.self, from: siteData),
               var tokens = TokenVault(site: site).load() else {
-            emit("BLOCKED: missing selectedSite or OAuthTokens in test host")
-            Issue.record("Missing selectedSite or OAuthTokens")
+            emit("BLOCKED: missing selectedSite or OAuthTokens")
             return
         }
 
@@ -604,10 +629,12 @@ struct ReaderPerfProbeTests {
         var withContentUrl = 0
         var urlTemplates: Set<String> = []
         var contentUrlTemplates: Set<String> = []
+        let knownExtensions = OfficeConversions.wordExtensions.union(OfficeConversions.slideExtensions).union(["pdf"])
 
         for r in allCandidates {
             let ext = (r.title as NSString).pathExtension.lowercased()
-            extCounts[ext.isEmpty ? "<none>" : ext, default: 0] += 1
+            let category = knownExtensions.contains(ext) ? ext : (ext.isEmpty ? "<none>" : "<other>")
+            extCounts[category, default: 0] += 1
             if r.learningObjectId != nil && r.learningObjectInstanceId != nil { withLoIds += 1 }
             if let u = r.url, !u.isEmpty {
                 withUrl += 1
@@ -670,9 +697,8 @@ struct ReaderPerfProbeTests {
                 ))
                 let elapsed = Self.msSince(t0)
                 let mime = resp.contentType.split(separator: ";").first.map(String.init) ?? "-"
-                let shape = ShapeReport.describe(json: resp.body)?.replacingOccurrences(of: "\n", with: " ") ?? "(not-json)"
                 let urls = extractSanitizedJSONURLs(from: resp.body, base: site.baseURL, sanitizer: sanitizer)
-                emit("ALT_ROUTE [\(label)] courses/resources/{id}/v1 status=\(resp.status) mime=\(mime) ms=\(elapsed) urls=[\(urls.joined(separator: "; "))] shape=\(shape)")
+                emit("ALT_ROUTE [\(label)] courses/resources/{id}/v1 status=\(resp.status) mime=\(mime) ms=\(elapsed) urls=[\(urls.joined(separator: "; "))]")
             } catch {
                 emit("ALT_ROUTE [\(label)] courses/resources/{id}/v1 err=\(sanitizer.errorTag(error))")
             }
@@ -885,7 +911,7 @@ struct ReaderPerfProbeTests {
                     URLQueryItem(name: "LearningObjectInstanceId", value: String(iid)),
                 ]
                 let scRes2 = await perform(URLRequest(url: comps2.url!), on: nativeSession, sanitizer: sanitizer, followMode: .stopOnRedirect)
-                emit("SHORTCUT observedPattern(\(pat)) status=\(scRes2.stats.statusCode) ms=\(scRes2.stats.completeMs) loc=\(scRes2.hops.first?.toTemplate ?? "-")")
+                emit("SHORTCUT observedPath status=\(scRes2.stats.statusCode) ms=\(scRes2.stats.completeMs) loc=\(scRes2.hops.first?.toTemplate ?? "-")")
             }
 
             if let checkEl = elementURL(for: untouched, base: site.baseURL) {
@@ -900,7 +926,7 @@ struct ReaderPerfProbeTests {
         let webSession = WebSession(site: site)
         await webSession.prepareFileSession(client: client)
         FileAcquirer.prepareResolver(for: webSession)
-        OfficePDFConverter.prepareRenderer()
+        office.prepare()
         try? await Task.sleep(for: .milliseconds(300))
 
         // Pick up to 3 PDFs (mix of sizes if possible), up to 3 PPTXs (largest first), up to 2 DOCXs
@@ -931,11 +957,11 @@ struct ReaderPerfProbeTests {
 
         for target in baselineTargets {
             for run in 1...2 {
-                OfficePDFConverter.prepareRenderer()
+                office.prepare()
                 try? await Task.sleep(for: .milliseconds(50))
                 let probeId = "perfprobe-\(target.label)-\(run)-\(UUID().uuidString.prefix(6))"
                 officeProbeIDs.append(probeId)
-                defer { OfficePDFConverter.removeCached(for: probeId) }
+                defer { office.invalidate(probeId) }
 
                 final class CallbackTime: @unchecked Sendable {
                     var ms: String?
@@ -985,7 +1011,7 @@ struct ReaderPerfProbeTests {
                         let named = tempRoot.appending(path: "\(probeId).\(target.ext)")
                         try? FileManager.default.removeItem(at: named)
                         try FileManager.default.copyItem(at: staged.file, to: named)
-                        let job = OfficePDFConverter.conversion(for: named, id: probeId)
+                        let job = office.start(named, id: probeId)
                         var coverMs: String?
                         var firstCapturedMs: String?
                         let deadline = ContinuousClock.now + .seconds(45)
@@ -1096,24 +1122,20 @@ struct ReaderPerfProbeTests {
 
     private func extractSanitizedJSONURLs(from data: Data, base: URL, sanitizer: Sanitizer) -> [String] {
         guard let obj = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else { return [] }
-        var results: [String] = []
-        func walk(_ val: Any, path: String) {
+        var results: Set<String> = []
+        func walk(_ val: Any) {
             if let str = val as? String {
                 if str.hasPrefix("http://") || str.hasPrefix("https://") || str.hasPrefix("/") {
-                    results.append("\(path)=\(sanitizer.urlTemplate(string: str, relativeTo: base))")
+                    results.insert(sanitizer.urlTemplate(string: str, relativeTo: base))
                 }
             } else if let dict = val as? [String: Any] {
-                for key in dict.keys.sorted() {
-                    walk(dict[key]!, path: path.isEmpty ? key : "\(path).\(key)")
-                }
+                for value in dict.values { walk(value) }
             } else if let arr = val as? [Any] {
-                for (idx, item) in arr.prefix(3).enumerated() {
-                    walk(item, path: "\(path)[\(idx)]")
-                }
+                for item in arr.prefix(3) { walk(item) }
             }
         }
-        walk(obj, path: "")
-        return results
+        walk(obj)
+        return results.sorted()
     }
 
     private func extractLoginSSOURL(in html: String, base: URL, elementId: Int) -> (url: URL, byteOffset: Int)? {
@@ -1264,7 +1286,7 @@ struct ReaderPerfProbeTests {
     }
 
     private func runQuickLookXPC(source: URL, output: URL) async -> Bool {
-        let connection = NSXPCConnection(serviceName: "app.laer.Laer.QuickLookService")
+        let connection = NSXPCConnection(serviceName: (Bundle.main.bundleIdentifier ?? "app.laer.Laer") + ".QuickLookService")
         connection.remoteObjectInterface = NSXPCInterface(with: QuickLookPreviewing.self)
         connection.resume()
         defer { connection.invalidate() }
@@ -1403,3 +1425,4 @@ struct ReaderPerfProbeTests {
         return Array.from({length: count}, (_, page) => [page * stride, 0, stride, height]);
         """
 }
+#endif

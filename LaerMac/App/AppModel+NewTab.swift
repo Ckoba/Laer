@@ -27,6 +27,14 @@ extension AppModel {
         if let tab = viewerTabs.first(where: \.isNewTab) { closeTab(tab) }
     }
 
+    /// Shows the tab `offset` places along from the one showing, wrapping round at either end.
+    func showTab(offset: Int) {
+        guard let current = viewerItem, viewerTabs.count > 1,
+              let index = viewerTabs.firstIndex(where: { $0.id == current.id }) else { return }
+        let count = viewerTabs.count
+        viewerItem = viewerTabs[((index + offset) % count + count) % count]
+    }
+
     func noteRecent(_ resource: Resource) {
         recentFiles.removeAll { $0.id == resource.id }
         recentFiles.insert(RecentFile(resource: resource, openedAt: Date()), at: 0)

@@ -5,11 +5,11 @@ import SwiftUI
 /// refreshing, failed, partial, or older than the freshness threshold.
 struct FreshnessLine: View {
     let state: CollectionState
-    static let staleAfter: TimeInterval = 5 * 60
 
+    /// Past `SnapshotFreshness.staleAfter`, the same age at which the collection is read again.
     private var isStale: Bool {
         guard let date = state.lastSuccess else { return false }
-        return Date().timeIntervalSince(date) > Self.staleAfter
+        return SnapshotFreshness.isDue(lastSuccess: date)
     }
 
     /// A refresh over cached content shows nothing: what's on screen is already the answer.
@@ -289,14 +289,48 @@ enum StudyDates {
         }
     }
 
+    static func lecture(_ plan: PlanPreview, now: Date = .now, timeZone: TimeZone?) -> String? {
+        switch PlanOrder.lectureTiming(plan, now: now) {
+        case .none:
+            return nil
+        case .ended:
+            return String(localized: "Ended")
+        case .range(let start, let stop):
+            return weekRange(start, stop, now: now)
+        case .ongoing:
+            return String(localized: "Now")
+        case .starts(let start):
+            var calendar = Calendar.current
+            if let timeZone { calendar.timeZone = timeZone }
+            let isDateOnly: Bool
+            if start == calendar.startOfDay(for: start) {
+                if let stop = plan.stop {
+                    let day = calendar.dateInterval(of: .day, for: start)
+                    let wholeDay = day.map { stop >= $0.end.addingTimeInterval(-60) } ?? false
+                    isDateOnly = stop == start || stop == calendar.startOfDay(for: stop) || wholeDay
+                } else {
+                    isDateOnly = true
+                }
+            } else {
+                isDateOnly = false
+            }
+            if isDateOnly {
+                let day = Date.FormatStyle(calendar: calendar, timeZone: calendar.timeZone)
+                    .weekday(.abbreviated).day().month(.abbreviated)
+                return start.formatted(day)
+            }
+            return relative(start, now: now)
+        }
+    }
+
     /// A compact week range ("9-15 Nov", "30 Nov - 6 Dec"), one format for Plans and Calendar.
     /// The year is added only when the range is not in the current year.
-    static func weekRange(_ start: Date, _ end: Date) -> String {
+    static func weekRange(_ start: Date, _ end: Date, now: Date = .now) -> String {
         let calendar = Calendar.current
         let lower = min(start, end)
         let upper = max(start, end)
-        let current = calendar.isDate(lower, equalTo: .now, toGranularity: .year)
-            && calendar.isDate(upper, equalTo: .now, toGranularity: .year)
+        let current = calendar.isDate(lower, equalTo: now, toGranularity: .year)
+            && calendar.isDate(upper, equalTo: now, toGranularity: .year)
         return current
             ? (lower..<upper).formatted(.interval.day().month(.abbreviated))
             : (lower..<upper).formatted(.interval.day().month(.abbreviated).year())
@@ -318,7 +352,7 @@ enum StudyDates {
     }
 
     static func planRange(start: Date?, stop: Date?) -> String {
-        switch (usable(start), usable(stop)) {
+        switch (start, stop) {
         case let (a?, b?): (a..<max(a, b)).formatted(.interval.day().month(.abbreviated).year())
         case let (a?, nil): "From \(a.formatted(date: .abbreviated, time: .omitted))"
         case let (nil, b?): "Until \(b.formatted(date: .abbreviated, time: .omitted))"
@@ -326,11 +360,8 @@ enum StudyDates {
         }
     }
 
-    /// A far-future placeholder year is not a real date.
-    static func usable(_ date: Date?) -> Date? {
-        guard let date else { return nil }
-        return Calendar(identifier: .gregorian).component(.year, from: date) >= 9000 ? nil : date
-    }
+    /// A far-future placeholder year is not a real date. Plans arrive without them; task deadlines still need this.
+    static func usable(_ date: Date?) -> Date? { realDate(date) }
 }
 
 extension String {
@@ -435,14 +466,15 @@ final class AvatarLoader {
         if let running = inflight[key] {
             task = running
         } else {
-            let session = Self.isTrusted(url, site: model.site) ? model.webSession : nil
+            let session = ItslearningHosts.isPictureHost(url, site: model.site?.baseURL) ? model.webSession : nil
+            let network = model.hostedNetwork
             task = Task {
-                let cookieHeader = await Self.cookieHeader(for: url, session: session)
+                let cookies = await session?.allCookies() ?? []
                 guard !Task.isCancelled else { return nil }
-                if let data = await Self.download(url, cookieHeader: cookieHeader, authorization: nil) { return data }
+                if let data = await Self.download(url, cookies: cookies, authorization: nil, network: network) { return data }
                 guard !Task.isCancelled, let value = await model.avatarAuthorization(for: url),
                       !Task.isCancelled else { return nil }
-                return await Self.download(url, cookieHeader: nil, authorization: value)
+                return await Self.download(url, cookies: [], authorization: value, network: network)
             }
             inflight[key] = task
         }
@@ -474,56 +506,17 @@ final class AvatarLoader {
         inflight = [:]
     }
 
-    private static func isTrusted(_ url: URL, site: Site?) -> Bool {
-        guard let host = url.host()?.lowercased() else { return false }
-        if let origin = site?.baseURL, AvatarSession.sameOrigin(url, origin) { return true }
-        guard url.port == nil || url.port == 443 else { return false }
-        return host == "itslearning.com" || host.hasSuffix(".itslearning.com")
-    }
-
-    private static func cookieHeader(for url: URL, session: WebSession?) async -> String? {
-        guard let session, let host = url.host()?.lowercased() else { return nil }
-        let path = url.path.isEmpty ? "/" : url.path
-        let now = Date()
-        let cookies = await session.allCookies().filter { cookie in
-            let domain = cookie.domain.lowercased()
-            let matchesHost = domain.hasPrefix(".")
-                ? host == domain.dropFirst() || host.hasSuffix(domain)
-                : host == domain
-            guard matchesHost, cookie.expiresDate.map({ $0 > now }) ?? true else { return false }
-            let prefix = cookie.path.hasSuffix("/") ? cookie.path : cookie.path + "/"
-            return path == cookie.path || path.hasPrefix(prefix)
-        }
-        return cookies.isEmpty ? nil : HTTPCookie.requestHeaderFields(with: cookies)["Cookie"]
-    }
-
     /// Returns a small PNG, or nil when the answer is not an image.
-    private nonisolated static func download(_ url: URL, cookieHeader: String?, authorization: String?) async -> Data? {
-        #if DEBUG
-        if UserDefaults.standard.bool(forKey: "LaerFixtureMode"), url.host() == FixtureTransport.site.baseURL.host() {
-            return FixtureAvatars.png(for: url)
+    private nonisolated static func download(
+        _ url: URL, cookies: [HTTPCookie], authorization: String?, network: HostedNetwork
+    ) async -> Data? {
+        let data = await HostedFetch.picture(
+            url, cookies: cookies, authorization: authorization, scope: .anyHTTPS, maxBytes: maxBytes, network: network
+        ) { http in
+            http.statusCode == 200 && http.value(forHTTPHeaderField: "Content-Type")?.lowercased().hasPrefix("image/") == true
+                && http.expectedContentLength <= maxBytes
         }
-        #endif
-        var request = URLRequest(url: url, timeoutInterval: 15)
-        request.setValue("image/*", forHTTPHeaderField: "Accept")
-        if let cookieHeader { request.setValue(cookieHeader, forHTTPHeaderField: "Cookie") }
-        if let authorization { request.setValue(authorization, forHTTPHeaderField: "Authorization") }
-        do {
-            let (bytes, response) = try await AvatarSession.shared.bytes(for: request)
-            defer { bytes.task.cancel() }
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-                  http.value(forHTTPHeaderField: "Content-Type")?.lowercased().hasPrefix("image/") == true,
-                  http.expectedContentLength <= maxBytes else { return nil }
-            var data = Data()
-            if http.expectedContentLength > 0 { data.reserveCapacity(Int(http.expectedContentLength)) }
-            for try await byte in bytes {
-                guard data.count < maxBytes else { return nil }
-                data.append(byte)
-            }
-            return thumbnail(data)
-        } catch {
-            return nil
-        }
+        return data.flatMap(thumbnail)
     }
 
     private nonisolated static func thumbnail(_ data: Data) -> Data? {
@@ -538,43 +531,5 @@ final class AvatarLoader {
         guard let destination = CGImageDestinationCreateWithData(output, "public.png" as CFString, 1, nil) else { return nil }
         CGImageDestinationAddImage(destination, image, nil)
         return CGImageDestinationFinalize(destination) ? output as Data : nil
-    }
-}
-
-/// Picture requests use a separate session. Cookies are selected for the original path only, and
-/// redirects can carry authorization only within the same HTTPS origin.
-enum AvatarSession {
-    static let shared: URLSession = {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpShouldSetCookies = false
-        configuration.httpCookieAcceptPolicy = .never
-        configuration.urlCache = nil
-        configuration.httpMaximumConnectionsPerHost = 4
-        return URLSession(configuration: configuration, delegate: Redirects(), delegateQueue: nil)
-    }()
-
-    nonisolated static func sameOrigin(_ lhs: URL, _ rhs: URL) -> Bool {
-        lhs.scheme == "https" && rhs.scheme == "https"
-            && lhs.host()?.lowercased() == rhs.host()?.lowercased()
-            && (lhs.port ?? 443) == (rhs.port ?? 443)
-    }
-
-    private final class Redirects: NSObject, URLSessionTaskDelegate {
-        func urlSession(
-            _ session: URLSession,
-            task: URLSessionTask,
-            willPerformHTTPRedirection response: HTTPURLResponse,
-            newRequest request: URLRequest
-        ) async -> URLRequest? {
-            guard let destination = request.url, destination.scheme == "https",
-                  destination.user() == nil, destination.password() == nil else { return nil }
-            var next = request
-            next.setValue(nil, forHTTPHeaderField: "Cookie")
-            if let source = task.originalRequest?.url, sameOrigin(source, destination) {
-                return next
-            }
-            next.setValue(nil, forHTTPHeaderField: "Authorization")
-            return next
-        }
     }
 }

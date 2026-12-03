@@ -12,14 +12,15 @@ struct EventList: View {
     var action: (CalendarEvent) -> (() -> Void)? = { _ in nil }
 
     var body: some View {
+        let groups = days
         FreshnessLine(state: state)
         if events.isEmpty {
             EmptyState(state: state, empty: "No events in this period")
         }
-        ForEach(days, id: \.day) { group in
+        ForEach(groups, id: \.day) { group in
             SectionHeader(title: group.day.formatted(.dateTime.weekday(.wide).day().month(.wide)))
                 // The header's own 20 pt leads the first group; later groups get 24.
-                .padding(.top, group.day == days.first?.day ? 0 : Space.s4)
+                .padding(.top, group.day == groups.first?.day ? 0 : Space.s4)
             // Row text starts on the day heading's edge; the rows reach 8pt into the gutter.
             ForEach(group.events) { event in
                 EventRow(event: event, showsLocation: showsLocation, courseNames: courseNames, action: action(event))
@@ -127,11 +128,6 @@ private struct EventRow: View {
     }
 }
 
-enum CalendarWindow {
-    /// How far ahead the calendar screens read.
-    static let length: TimeInterval = 90 * 24 * 3600
-}
-
 /// A course's events for the coming weeks.
 struct CourseCalendarView: View {
     @Environment(AppModel.self) private var model
@@ -144,17 +140,13 @@ struct CourseCalendarView: View {
         let courseId = course.courseId
         self.courseId = courseId
         courseNames = [course.shortTitle, course.displayTitle, course.title].compactMap { $0 }
-        _loader = State(initialValue: CollectionLoader(key: "course-calendar-\(courseId)", coverage: .recentWindow) { client in
-            let start = Calendar.current.startOfDay(for: Date())
-            return try await client.courseCalendarEvents(courseId: courseId, from: start, to: start.addingTimeInterval(CalendarWindow.length))
-        })
+        _loader = State(initialValue: CollectionLoader(.courseCalendar(courseId: courseId)))
     }
 
     var body: some View {
         PageScroll(spacing: 0, lazy: true) {
             EventList(events: loader.records, state: loader.state, showsLocation: false, courseNames: courseNames) { event in
-                guard let plan = model.plan(for: event, courseId: courseId) else { return nil }
-                return { navigation.open(plan, courseId: courseId) }
+                { Task { await navigation.openScheduledEvent(event, courseId: courseId) } }
             }
         }
         .dividedRows()
@@ -163,7 +155,7 @@ struct CourseCalendarView: View {
             async let plans: Void = model.loadPlans(courseId: courseId)
             _ = await (events, plans)
         }
-        .focusedSceneValue(\.refreshCurrent, RefreshAction { await loader.refresh(using: model) })
+        .courseRefresh { await loader.refresh(using: model) }
     }
 }
 
@@ -171,37 +163,30 @@ struct CourseCalendarView: View {
 struct PersonalCalendarView: View {
     @Environment(AppModel.self) private var model
     @Environment(Navigation.self) private var navigation
-    @State private var weekStart = Self.defaultWeek()
-    @State private var weekMemo = Memo<WeekKey, [ScheduleDay]>()
-    @State private var events: [CalendarEvent] = []
-    @State private var loadedWeek: Date?
-    @State private var loadedSession: CollectionSession?
-    @State private var activeRequest: UUID?
-    @State private var failure: (request: WeekRequest, message: String)?
-    @State private var isIncomplete = false
-
-    private struct WeekRequest: Equatable {
-        var week: Date
-        var session: CollectionSession
-    }
-
-    private var request: WeekRequest {
-        WeekRequest(week: weekStart, session: CollectionSession(model))
-    }
-
-    private var isShowingWeek: Bool { loadedWeek == weekStart && loadedSession == request.session }
-    private var visibleEvents: [CalendarEvent] { isShowingWeek ? events : [] }
+    @State private var weekStart = WeekSchedule.defaultWeek()
     @State private var mode: CalendarMode = .week
     @State private var selectedDay = Calendar.current.startOfDay(for: Date())
 
+    private var request: ScheduleWeeks.Request {
+        ScheduleWeeks.Request(weekContaining: weekStart, model: model)
+    }
+
     var body: some View {
+        let target = request
+        let week = model.scheduleWeeks.week(target, on: .calendar, including: navigation.selectedCalendarEvent)
+        let isDay = mode == .day
+        let days = week.visibleDays(on: .calendar, selectedDay: isDay ? selectedDay : nil)
+        let isLoading = week.state.phase == .loading
         VStack(alignment: .leading, spacing: 0) {
-            PageHeader(title: weekTitle) {
+            PageHeader(title: week.title(for: days, isDay: isDay)) {
                 HStack(spacing: Space.s8) {
-                    if activeRequest != nil, !isShowingWeek { Spinner() }
+                    if isLoading, !week.hasResult { Spinner() }
                     SectionTabs(
-                        selection: $mode,
-                        items: CalendarMode.allCases.map { ($0, $0.label) },
+                        selection: Binding(get: { mode }, set: {
+                            navigation.cancelScheduledEventOpening()
+                            mode = $0
+                        }),
+                        items: CalendarMode.allCases.map { ($0, $0.label, $0.symbol) },
                         identifier: { "calendar.mode.\($0.rawValue)" }
                     )
                     CalendarNavigation(
@@ -213,95 +198,53 @@ struct PersonalCalendarView: View {
             .padding(.leading, Space.page)
             .padding(.trailing, Space.page)
             .padding(.top, Space.page)
-            if let failure, failure.request == request {
+            if case .failed(let message) = week.state.phase {
                 HStack(spacing: Space.s8) {
-                    ErrorLine(failure.message)
-                    TextButton("Retry") { Task { await load() } }
-                        .disabled(activeRequest != nil)
+                    ErrorLine(message)
+                    TextButton("Retry") { Task { await load(request) } }
+                        .disabled(isLoading)
                 }
                 .padding(.horizontal, Space.page)
-            } else if isShowingWeek, isIncomplete {
+            } else if week.state.isIncomplete {
                 Text("Partial week")
                     .font(Type.t11)
                     .foregroundStyle(Color.textMuted)
                     .padding(.horizontal, Space.page)
             }
-            if case .event(let id) = navigation.searchTarget?.destination, let hit = navigation.searchTarget {
-                PageScroll {
-                    Button("Show calendar", systemImage: Symbol.back) { navigation.searchTarget = nil }
-                    if let event = visibleEvents.first(where: { $0.eventId == id }) {
-                        EventRow(event: event, showsLocation: true)
-                            .padding(.horizontal, -Space.s8)
-                    } else {
-                        Text(hit.title).font(Type.t13)
-                        if let date = hit.date { Text(date, style: .date) }
-                        if let detail = hit.detail { Text(detail) }
-                        Text(activeRequest == nil || isShowingWeek ? "Showing indexed details" : "Loading event…")
-                            .font(Type.t11)
-                            .foregroundStyle(Color.textMuted)
-                    }
-                }
-            } else {
-                WeekGrid(allDays: visibleDays, showsHeader: mode == .week)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
-            }
+            WeekGrid(
+                days: days, showsHeader: mode == .week,
+                selectedEventID: navigation.selectedCalendarEvent?.id,
+                selectionArrival: navigation.searchArrival
+            )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .navigationTitle("Calendar")
+        .accessibilityIdentifier("screen.calendar")
         .onChange(of: mode) { _, mode in
-            if mode == .day { weekStart = Self.start(of: selectedDay) }
+            if mode == .day { weekStart = ScheduleWeek.start(of: selectedDay) }
         }
-        .task(id: request) { await load() }
-        .task(id: navigation.searchTarget?.id) {
-            guard navigation.searchTarget?.kind == .event, let date = navigation.searchTarget?.date else { return }
+        .task(id: target) { await load(target) }
+        .task(id: navigation.searchArrival?.uuidString ?? navigation.searchTarget?.id) {
+            guard let date = navigation.selectedCalendarEvent?.fromDate else { return }
+            mode = .week
             selectedDay = Calendar.current.startOfDay(for: date)
-            weekStart = Self.start(of: date)
+            weekStart = ScheduleWeek.start(of: date)
         }
-        .focusedSceneValue(\.refreshCurrent, RefreshAction { await load() })
+        .refreshAction { await load(request) }
     }
 
-    private func load() async {
-        guard !Task.isCancelled else { return }
-        let target = request
-        let id = UUID()
-        activeRequest = id
-        if loadedSession != target.session {
-            loadedSession = target.session
-            loadedWeek = nil
-            events = []
-        }
-        failure = nil
-        defer { if activeRequest == id { activeRequest = nil } }
-
-        func isCurrent() -> Bool { !Task.isCancelled && activeRequest == id && target == request }
-
-        if !isShowingWeek, let cached = await model.cachedWeekEvents(weekContaining: target.week) {
-            guard isCurrent() else { return }
-            events = cached.records
-            loadedWeek = target.week
-            isIncomplete = cached.coverage == .incomplete
-        }
-        guard isCurrent() else { return }
-        let result = await model.loadWeekEvents(weekContaining: target.week)
-        guard isCurrent() else { return }
-        switch result {
-        case .loaded(let items, let complete):
-            events = items
-            loadedWeek = target.week
-            isIncomplete = !complete
-        case .failed(let message):
-            failure = (target, message)
-        case .cancelled:
-            break
-        }
+    private func load(_ target: ScheduleWeeks.Request) async {
+        await model.scheduleWeeks.load(target, on: .calendar, using: model)
     }
 
     private func shift(_ steps: Int) {
+        navigation.cancelScheduledEventOpening()
         let calendar = Calendar.current
         if mode == .day {
             selectedDay = calendar.date(byAdding: .day, value: steps, to: selectedDay) ?? selectedDay
-            let week = Self.start(of: selectedDay)
+            let week = ScheduleWeek.start(of: selectedDay)
             if week != weekStart { weekStart = week }
         } else {
             weekStart = calendar.date(byAdding: .weekOfYear, value: steps, to: weekStart) ?? weekStart
@@ -310,53 +253,24 @@ struct PersonalCalendarView: View {
     }
 
     private func goToToday() {
-        selectedDay = Calendar.current.startOfDay(for: Date())
-        weekStart = mode == .day ? Self.start(of: selectedDay) : Self.defaultWeek(now: selectedDay)
+        navigation.cancelScheduledEventOpening()
+        let today = ScheduleWeek.today(now: Date(), calendar: .current)
+        selectedDay = today.day
+        weekStart = today.week
     }
+}
 
-    private static func start(of date: Date) -> Date {
-        Calendar.current.dateInterval(of: .weekOfYear, for: date)?.start ?? date
-    }
-
-    /// The current week, or the coming one when only weekend days are left in it.
-    static func defaultWeek(now: Date = Date(), calendar: Calendar = .current) -> Date {
-        guard let week = calendar.dateInterval(of: .weekOfYear, for: now) else { return now }
-        var day = calendar.startOfDay(for: now)
-        while day < week.end {
-            if !calendar.isDateInWeekend(day) { return week.start }
-            day = calendar.date(byAdding: .day, value: 1, to: day) ?? week.end
+extension View {
+    /// Only the schedule clock observes minute ticks. The surrounding page updates on rollover.
+    func onDefaultScheduleWeekChange(_ action: @escaping (Date) -> Void) -> some View {
+        background {
+            TimelineView(.everyMinute) { context in
+                Color.clear
+                    .onChange(of: WeekSchedule.defaultWeek(now: context.date), initial: true) { _, week in action(week) }
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
-        return week.end
-    }
-
-    private var weekDays: [ScheduleDay] {
-        weekMemo.value(for: WeekKey(events: visibleEvents, weekStart: weekStart)) {
-            WeekSchedule.days(events: visibleEvents, weekContaining: weekStart, calendar: Calendar.current)
-        }
-    }
-
-    /// Weekend days appear only when something is on, so the working week gets the width.
-    private var visibleDays: [ScheduleDay] {
-        let calendar = Calendar.current
-        let all = weekDays
-        if mode == .day {
-            let one = all.filter { calendar.isDate($0.date, inSameDayAs: selectedDay) }
-            return one.isEmpty ? Array(all.prefix(1)) : one
-        }
-        return all.filter { !calendar.isDateInWeekend($0.date) || !$0.blocks.isEmpty }
-    }
-
-    /// The range of the visible columns, so the header always matches the grid.
-    private var weekTitle: String {
-        let days = visibleDays
-        let start = days.first?.date ?? weekStart
-        let end = days.last?.date ?? (Calendar.current.date(byAdding: .day, value: 6, to: weekStart) ?? weekStart)
-        if mode == .day { return start.formatted(.dateTime.weekday(.wide).day().month(.wide)) }
-        let calendar = Calendar.current
-        if end <= start || calendar.isDate(start, equalTo: end, toGranularity: .month) {
-            return start.formatted(.dateTime.month(.wide).year())
-        }
-        return (start..<end).formatted(.interval.month(.abbreviated).year())
     }
 }
 
@@ -364,6 +278,7 @@ private enum CalendarMode: String, CaseIterable, Identifiable {
     case day, week
     var id: String { rawValue }
     var label: String { self == .day ? "Day" : "Week" }
+    var symbol: String { self == .day ? Symbol.calendarDay : Symbol.plan }
 }
 
 /// Previous, Today and Next as plain buttons with no track, so they don't read as a second segmented control.
@@ -398,18 +313,35 @@ private struct CalendarNavigation: View {
     }
 }
 
-private struct WeekKey: Equatable {
-    var events: [CalendarEvent]
-    var weekStart: Date
-}
-
 /// Seven columns of hours with events placed by time. All-day events sit in a strip above.
 private struct WeekGrid: View {
-    let allDays: [ScheduleDay]
+    let days: [ScheduleDay]
     /// The day names row; the single-day view leaves it out, since the page title says the day.
     var showsHeader = true
-    /// Hour rows are sized so the week's events fill the view, within these bounds; the full day scrolls.
-    private let hourHeightRange: ClosedRange<CGFloat> = 40...56
+    var selectedEventID: Int?
+    var selectionArrival: UUID?
+
+    private var scrollTarget: ScrollTarget? {
+        guard let selectedEventID,
+              let block = days.lazy.flatMap(\.blocks).first(where: { $0.event.eventId == selectedEventID })
+        else { return nil }
+        let calendar = Calendar.current
+        let day = calendar.startOfDay(for: block.start)
+        return ScrollTarget(
+            day: day,
+            hour: block.isAllDay ? nil : Int(WeekSchedule.hour(of: block.start, on: day, calendar: calendar)),
+            arrival: selectionArrival
+        )
+    }
+
+    private struct ScrollTarget: Equatable {
+        var day: Date
+        var hour: Int?
+        var arrival: UUID?
+    }
+
+    /// Hour rows are sized to the available height in Calendar.
+    private let hourHeightRange: ClosedRange<CGFloat> = 58...64
     private var headerHeight: CGFloat { showsHeader ? 32 : 0 }
     private let gutter: CGFloat = 50
     /// No room after the last column: rules and hairlines end at its closing border.
@@ -417,41 +349,23 @@ private struct WeekGrid: View {
     /// Narrower than this and a block's words break mid-word; the grid scrolls sideways instead.
     private let minColumn: CGFloat = 64
 
-    /// The visible days, already filtered by the caller to match the header.
-    private var days: [ScheduleDay] { allDays }
-
-    private let hours: ClosedRange<Int> = 0...24
-
-    private func minutes(_ date: Date) -> Int {
-        let calendar = Calendar.current
-        return calendar.component(.hour, from: date) * 60 + calendar.component(.minute, from: date)
-    }
-
-    private var timedBlocks: [ScheduleBlock] { days.flatMap(\.blocks).filter { !isAllDay($0) } }
-
-    /// Minutes after midnight, 15 before the first timed event of the week, or 7:30 when nothing is on.
-    private var scrollMinutes: Int {
-        let early = 7 * 60 + 30
-        guard let first = timedBlocks.map({ minutes($0.start) }).min() else { return early }
-        return max(first - 15, 0)
-    }
-
-    /// Hours the view should show: first event's lead-in to 30 minutes after the last, at least 8.
-    private var visibleHours: Double {
-        let blocks = timedBlocks
-        guard !blocks.isEmpty else { return 8 }
-        // An event that runs past midnight counts to the day's end.
-        let last = blocks.map { Calendar.current.isDate($0.end, inSameDayAs: $0.start) ? minutes($0.end) : 24 * 60 }.max() ?? 0
-        return max(Double(last + 30 - scrollMinutes) / 60, 8)
-    }
+    private var minimumWidth: CGFloat { gutter + edge + minColumn * CGFloat(max(days.count, 1)) }
 
     var body: some View {
+        let hours = WeekSchedule.hours(for: days)
         GeometryReader { proxy in
-            let width = max(proxy.size.width, gutter + edge + minColumn * CGFloat(max(days.count, 1)))
+            let width = max(proxy.size.width, minimumWidth)
             let strip = allDayLayout(width: width)
-            // The view's height less the header and all-day lane, shared by `visibleHours` hours.
-            let viewport = proxy.size.height - headerHeight - strip.height - Space.s4 - (strip.spans.isEmpty ? 2 : 3)
-            let hourHeight = min(max((viewport / CGFloat(visibleHours)).rounded(.down), hourHeightRange.lowerBound), hourHeightRange.upperBound)
+            let viewport = proxy.size.height - headerHeight - strip.height - Space.s8 - (strip.spans.isEmpty ? 2 : 3)
+            let row = (viewport / CGFloat(hours.count - 1)).rounded(.down)
+            let hourHeight = min(max(row, hourHeightRange.lowerBound), hourHeightRange.upperBound)
+            grid(width: width, strip: strip, hours: hours, hourHeight: hourHeight)
+        }
+    }
+
+    private func grid(width: CGFloat, strip: AllDayLayout, hours: ClosedRange<Int>, hourHeight: CGFloat) -> some View {
+        let target = scrollTarget
+        return ScrollViewReader { week in
             ScrollView(.horizontal) {
                 VStack(spacing: 0) {
                     rule
@@ -463,38 +377,33 @@ private struct WeekGrid: View {
                         allDayStrip(strip)
                         rule
                     }
-                    ScrollViewReader { reader in
+                    ScrollViewReader { day in
                         ScrollView(.vertical) {
-                            HStack(alignment: .top, spacing: 0) {
-                                hourLabels(hourHeight: hourHeight)
-                                ForEach(days) { day in
-                                    DayColumn(day: day, hours: hours, hourHeight: hourHeight, isAllDay: isAllDay)
-                                }
-                                Color.clear.frame(width: edge, height: 1)
-                            }
-                            .background(alignment: .top) {
-                                // An invisible marker at the start minute, so the view opens just before the first event.
-                                VStack(spacing: 0) {
-                                    Color.clear.frame(width: 1, height: CGFloat(scrollMinutes) / 60 * hourHeight)
-                                    Color.clear.frame(width: 1, height: 1).id("grid.start")
-                                    Spacer(minLength: 0)
-                                }
-                            }
+                            timeRows(hours: hours, hourHeight: hourHeight)
                         }
-                        // Margins, not padding, so scrolling still leaves the labels whole.
-                        .contentMargins(.top, Space.s4, for: .scrollContent)
-                        .contentMargins(.bottom, Space.s32, for: .scrollContent)
-                        .onAppear { reader.scrollTo("grid.start", anchor: .top) }
-                        .onChange(of: scrollMinutes) { _, _ in reader.scrollTo("grid.start", anchor: .top) }
-                        .onChange(of: hourHeight) { _, _ in reader.scrollTo("grid.start", anchor: .top) }
+                        .contentMargins(.top, Space.s8, for: .scrollContent)
+                        .task(id: target) {
+                            if let hour = target?.hour { day.scrollTo(hour, anchor: .center) }
+                        }
                     }
                 }
-                // Behind the header, the all-day lane and the hours alike, so the day lines and
-                // today's tint run the columns' full height.
                 .background(alignment: .top) { columnBackdrop.padding(.top, 1) }
-                .frame(width: width, height: proxy.size.height)
+                .frame(width: width)
             }
             .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .task(id: target) {
+                if showsHeader, let day = target?.day { week.scrollTo(day, anchor: .center) }
+            }
+        }
+    }
+
+    private func timeRows(hours: ClosedRange<Int>, hourHeight: CGFloat) -> some View {
+        HStack(alignment: .top, spacing: 0) {
+            hourLabels(hours: hours, hourHeight: hourHeight)
+            ForEach(days) { day in
+                DayColumn(day: day, hours: hours, hourHeight: hourHeight, usesSharedHourLabels: days.count > 1)
+            }
+            Color.clear.frame(width: edge, height: 1)
         }
     }
 
@@ -527,12 +436,13 @@ private struct WeekGrid: View {
             Color.clear.frame(width: gutter, height: 1)
             ForEach(days) { day in
                 let isToday = Calendar.current.isDateInToday(day.date)
+                let labels = ScheduleWeek.dayLabels(day)
                 HStack(spacing: Space.s4) {
-                    Text(day.date.formatted(.dateTime.weekday(.abbreviated)))
+                    Text(labels.weekday)
                         .font(Type.t12)
                         .foregroundStyle(Color.textMuted)
                         .lineLimit(1)
-                    Text(day.date.formatted(.dateTime.day()))
+                    Text(labels.number)
                         .font(isToday ? Type.t13.weight(.semibold) : Type.t13)
                         .foregroundStyle(isToday ? Color.onAccent : Color.text)
                         .monospacedDigit()
@@ -544,42 +454,14 @@ private struct WeekGrid: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityIdentifier("calendar.day.\(Int(day.date.timeIntervalSince1970))")
+                .id(day.date)
             }
             Color.clear.frame(width: edge, height: 1)
         }
     }
 
-    /// One chip per all-day event, spanning every visible day it covers; rows keep overlapping chips apart.
-    private struct AllDaySpan: Identifiable {
-        var block: ScheduleBlock
-        var first: Int
-        var last: Int
-        var row = 0
-        var id: String { "\(block.event.eventId)-\(first)" }
-    }
-
-    private var allDaySpans: [AllDaySpan] {
-        var spans: [AllDaySpan] = []
-        for (index, day) in days.enumerated() {
-            for block in day.blocks.filter(isAllDay) {
-                if let k = spans.firstIndex(where: { $0.block.event.eventId == block.event.eventId && $0.last == index - 1 }) {
-                    spans[k].last = index
-                } else {
-                    spans.append(AllDaySpan(block: block, first: index, last: index))
-                }
-            }
-        }
-        var rowEnds: [Int] = []
-        for k in spans.indices {
-            let row = rowEnds.firstIndex { $0 < spans[k].first } ?? rowEnds.count
-            if row == rowEnds.count { rowEnds.append(spans[k].last) } else { rowEnds[row] = spans[k].last }
-            spans[k].row = row
-        }
-        return spans
-    }
-
     private struct AllDayLayout {
-        var spans: [AllDaySpan]
+        var spans: [ScheduleWeek.AllDaySpan]
         var rows: Int
         var rowHeight: CGFloat
         /// The lane's height, with its bottom gap; zero when no all-day event is on.
@@ -587,7 +469,7 @@ private struct WeekGrid: View {
     }
 
     private func allDayLayout(width: CGFloat) -> AllDayLayout {
-        let spans = allDaySpans
+        let spans = ScheduleWeek.allDaySpans(in: days)
         let rows = (spans.map(\.row).max() ?? 0) + 1
         let column = max(width - gutter - edge, 1) / CGFloat(max(days.count, 1))
         // 30pt rows; 40pt when some title is too long for one line of its chip.
@@ -625,10 +507,11 @@ private struct WeekGrid: View {
         .padding(.bottom, Space.s2)
     }
 
-    private func hourLabels(hourHeight: CGFloat) -> some View {
-        VStack(spacing: 0) {
+    private func hourLabels(hours: ClosedRange<Int>, hourHeight: CGFloat) -> some View {
+        let singleDay = days.count == 1 ? days.first?.date : nil
+        return VStack(spacing: 0) {
             ForEach(Array(hours.dropLast()), id: \.self) { hour in
-                Text(Self.hourText(hour))
+                Text(ScheduleWeek.hourText(hour, on: singleDay))
                     .font(Type.t11)
                     .foregroundStyle(Color.textMuted)
                     .monospacedDigit()
@@ -640,36 +523,45 @@ private struct WeekGrid: View {
         .frame(width: gutter)
         .accessibilityHidden(true)
     }
-
-    private static func hourText(_ hour: Int) -> String {
-        let date = Calendar.current.date(bySettingHour: hour % 24, minute: 0, second: 0, of: Date()) ?? Date()
-        return date.formatted(.dateTime.hour())
-    }
-
-    private func isAllDay(_ block: ScheduleBlock) -> Bool {
-        block.end.timeIntervalSince(block.start) >= 23 * 3600
-    }
 }
 
 private struct DayColumn: View {
     let day: ScheduleDay
     let hours: ClosedRange<Int>
     let hourHeight: CGFloat
-    let isAllDay: (ScheduleBlock) -> Bool
+    let usesSharedHourLabels: Bool
 
     var body: some View {
-        let timed = day.blocks.filter { !isAllDay($0) }
-        let lanes = Self.lanes(timed)
+        let timed = day.blocks.filter { !$0.isAllDay }
+        let lanes = ScheduleWeek.lanes(timed)
         let height = CGFloat(hours.count - 1) * hourHeight
+        let calendar = Calendar.current
+        let dayEnd = calendar.dateInterval(of: .day, for: day.date)?.end
         ZStack(alignment: .topLeading) {
             VStack(spacing: 0) {
                 ForEach(Array(hours.dropLast()), id: \.self) { hour in
-                    // The divider under the header already draws the top edge.
-                    Rectangle().fill(hour == hours.lowerBound ? Color.clear : Color.border).frame(height: 1)
-                    Spacer(minLength: 0)
+                    let time = day.date.addingTimeInterval(Double(hour) * 3600)
+                    let isInDay = dayEnd.map { time < $0 } ?? false
+                    ZStack(alignment: .topTrailing) {
+                        // The divider under the header already draws the top edge.
+                        if isInDay && hour > hours.lowerBound {
+                            Rectangle().fill(Color.border).frame(height: 1)
+                        }
+                        // A clock change can make this day's time differ from the shared gutter.
+                        if isInDay && usesSharedHourLabels && ScheduleWeek.timeNeedsLabel(time, hour: hour, calendar: calendar) {
+                            Text(StudyDates.time(time))
+                                .font(Type.t11)
+                                .foregroundStyle(Color.textMuted)
+                                .monospacedDigit()
+                                .padding(.trailing, Space.s6)
+                                .padding(.top, Space.s2)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: hourHeight, maxHeight: hourHeight, alignment: .topTrailing)
                 }
             }
             .frame(height: height)
+            .accessibilityHidden(true)
             if Calendar.current.isDateInToday(day.date) {
                 TimelineView(.periodic(from: .now, by: 60)) { context in
                     ZStack(alignment: .leading) {
@@ -707,124 +599,135 @@ private struct DayColumn: View {
     }
 
     private func offset(_ date: Date) -> CGFloat {
-        let calendar = Calendar.current
-        let minutes = date.timeIntervalSince(calendar.startOfDay(for: day.date)) / 60
-        return CGFloat(minutes / 60 - Double(hours.lowerBound)) * hourHeight
+        let hour = WeekSchedule.hour(of: date, on: day.date)
+        return CGFloat(hour - Double(hours.lowerBound)) * hourHeight
     }
 
     static let cascadeStep: CGFloat = 18
+}
 
-    /// Lanes for overlapping events.
-    private static func lanes(_ blocks: [ScheduleBlock]) -> [String: (index: Int, count: Int)] {
-        var result: [String: (Int, Int)] = [:]
-        var cluster: [(ScheduleBlock, Int)] = []
-        var laneEnds: [Date] = []
-        var clusterEnd = Date.distantPast
-        func flush() {
-            for (block, lane) in cluster { result[block.id] = (lane, laneEnds.count) }
-            cluster = []
-            laneEnds = []
+struct EventBlock: View {
+    @Environment(AppModel.self) private var model
+    @Environment(Navigation.self) private var navigation
+    @State private var isShowingDetails = false
+    let block: ScheduleBlock
+    var compact = false
+    var height: CGFloat?
+    var timeLabel: String?
+    var showsPlan = false
+
+    var body: some View {
+        let event = block.event
+        let text = ScheduledEventText(event: event, courses: model.courses)
+        let time = timeLabel ?? ScheduleWeek.timeLabel(for: block, as: .calendar)
+        let planName = showsPlan ? model.plan(for: event, courseId: text.courseId)?.name?.nonEmpty : nil
+        let availableHeight = height ?? .infinity
+        let selected = model.selection == .calendar && navigation.searchTarget?.destination == .event(event.eventId)
+        Button {
+            navigation.selectScheduledEvent(event) { isShowingDetails = true }
+        } label: {
+            EventBlockText(
+                title: text.heading,
+                time: compact ? nil : time,
+                room: compact || availableHeight < 46 ? nil : text.room,
+                note: compact || availableHeight < 56 ? nil : text.title,
+                plan: planName == text.title || planName == text.heading ? nil : planName,
+                titleLines: !compact && availableHeight < 80 ? 1 : 2,
+                noteLines: availableHeight < 80 ? 1 : 2
+            )
+            .frame(maxWidth: .infinity, maxHeight: height == nil ? nil : .infinity, alignment: .topLeading)
         }
-        for block in blocks.sorted(by: { $0.start < $1.start }) {
-            if block.start >= clusterEnd { flush() }
-            let lane = laneEnds.firstIndex { $0 <= block.start } ?? laneEnds.count
-            if lane == laneEnds.count { laneEnds.append(block.end) } else { laneEnds[lane] = block.end }
-            cluster.append((block, lane))
-            clusterEnd = max(clusterEnd, block.end)
+        .buttonStyle(EventBlockStyle(tint: text.courseId.map(Color.course), isPast: block.end < Date(), isOpen: isShowingDetails || selected))
+        .focusEffectDisabled()
+        .clipped()
+        .help([text.heading, text.title, text.room].compactMap { $0 }.joined(separator: "\n"))
+        .contextMenu {
+            Button("Show details") { isShowingDetails = true }
         }
-        flush()
-        return result
+        .popover(isPresented: $isShowingDetails, arrowEdge: .bottom) {
+            EventDetails(event: event)
+        }
+        .accessibilityLabel([text.heading, text.title, text.room, block.start.formatted(.dateTime.weekday(.wide).day().month()), time]
+            .compactMap { $0 }.joined(separator: ", "))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityHint(text.courseId == nil ? "Shows details" : "Opens plan")
+        .accessibilityIdentifier("calendar.event.\(event.eventId)")
     }
 }
 
-private struct EventBlock: View {
-    @Environment(AppModel.self) private var model
-    let block: ScheduleBlock
-    let compact: Bool
-    var height: CGFloat = 0
+/// A calendar block's words, in one order wherever a block shows (Calendar and Home): the title,
+/// then the time, then the room, then a note such as the plan it covers.
+struct EventBlockText: View {
+    let title: String
+    var time: String?
+    var room: String?
+    var note: String?
+    var plan: String?
+    var titleLines = 2
+    var noteLines = 2
 
-    /// The course's short name leads; the event's own title follows when it says something else.
-    private var courseName: String? {
-        if let id = block.event.courseId, let course = model.courses.first(where: { $0.courseId == id }) {
-            return course.shortTitle
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(title)
+                .font(Type.t12.weight(.semibold))
+                .foregroundStyle(Color.text)
+                .lineLimit(titleLines)
+                .truncationMode(.tail)
+                .multilineTextAlignment(.leading)
+            if let time {
+                Text(time)
+                    .font(Type.t11)
+                    .foregroundStyle(Color.textMuted)
+                    .monospacedDigit()
+                    .lineLimit(1)
+            }
+            if let room {
+                Text(room)
+                    .font(Type.t11)
+                    .foregroundStyle(Color.textMuted)
+                    .lineLimit(1)
+            }
+            ForEach([note, plan].compactMap { $0 }, id: \.self) { detail in
+                Text(detail)
+                    .font(Type.t11)
+                    .foregroundStyle(Color.textMuted)
+                    .lineLimit(noteLines)
+            }
         }
-        return block.event.displayLocation.map(Course.shortName).flatMap { $0.isEmpty ? nil : $0 }
     }
+}
 
-    private var title: String? {
-        block.event.title.map(Course.shortName).flatMap { $0.isEmpty ? nil : $0 }
+/// A calendar block's chrome, the same in Calendar and on Home: the course's bar and wash, faded
+/// once the event is over (its words keep full contrast), `hover` and `pressed` fills, and the
+/// accent ring inside its edge under keyboard focus. `isOpen` edges it while its details show.
+struct EventBlockStyle: ButtonStyle {
+    let tint: Color?
+    let isPast: Bool
+    var isOpen = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        EventBlockChrome(tint: tint, isPast: isPast, isOpen: isOpen, configuration: configuration)
     }
+}
 
-    private var heading: String { courseName ?? title ?? "Untitled event" }
-
-    /// The course's hue, or nil for events with no course.
-    private var tint: Color? { courseId.map(Color.course) }
-
-    /// The event's course id, or that of the course its title or room names.
-    private var courseId: Int? {
-        if let id = block.event.courseId { return id }
-        let names = [block.event.title, block.event.displayLocation].compactMap { $0 }.map(Course.shortName)
-        return model.courses.first { names.contains($0.shortTitle) }?.courseId
-    }
-
-    private var detail: String? {
-        guard courseName != nil, let title, title != courseName else { return nil }
-        return title
-    }
+private struct EventBlockChrome: View {
+    private static let barInset = Space.s2
     @Environment(\.colorScheme) private var scheme
-    @State private var isShowingDetails = false
+    @Environment(\.isFocused) private var isFocused
     @State private var isHovering = false
-
-    /// The course colour, darkened in light mode so its words keep contrast on the pale fill.
-    private var titleStyle: Color {
-        guard let tint else { return Color.text }
-        return tint
-    }
-
-    /// "8.00–9.30 AM", then the room when the event has one.
-    private var timeLine: String {
-        var text = block.end > block.start
-            ? StudyDates.timeRange(block.start, block.end)
-            : StudyDates.time(block.start)
-        if let room = block.event.displayLocation, !room.isEmpty, Course.shortName(room) != courseName {
-            text += " · " + room
-        }
-        return text
-    }
-
-    private var titleDarken: Double { scheme == .light && tint != nil ? -0.25 : 0 }
+    let tint: Color?
+    let isPast: Bool
+    let isOpen: Bool
+    let configuration: ButtonStyleConfiguration
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Radius.s, style: .continuous)
-        // Past events fade their colour only, so their words keep full contrast.
-        let fade = block.end < Date() ? 0.65 : 1
-        Button { isShowingDetails = true } label: {
-            VStack(alignment: .leading, spacing: 0) {
-                Text(heading)
-                    .font(Type.t12.weight(.semibold))
-                    .foregroundStyle(titleStyle)
-                    .brightness(titleDarken)
-                    .lineLimit(compact || height >= 52 ? 2 : 1)
-                    .truncationMode(.tail)
-                if !compact {
-                    Text(timeLine)
-                        .font(Type.t11)
-                        .foregroundStyle(Color.textMuted)
-                        .monospacedDigit()
-                        .lineLimit(1)
-                    if let detail, height >= 76 {
-                        Text(detail)
-                            .font(Type.t11)
-                            .foregroundStyle(Color.textMuted)
-                            .lineLimit(2)
-                    }
-                }
-            }
+        let fade = isPast ? 0.65 : 1
+        configuration.label
             .padding(.leading, Space.s4 + (tint == nil ? 0 : Self.barInset + 3))
             .padding(.trailing, Space.s4)
             .padding(.vertical, Space.s2)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            // A thin bar inside the block, as in Calendar, rather than an edge that bends round the corner.
+            .frame(maxWidth: .infinity, alignment: .topLeading)
             .background(alignment: .leading) {
                 if let tint {
                     RoundedRectangle(cornerRadius: 1.5, style: .continuous)
@@ -836,34 +739,19 @@ private struct EventBlock: View {
             }
             // Opaque, with an edge in the column's colour, so a block on top of another reads as its own.
             .background(shape.fill(tint.map { $0.opacity((scheme == .light ? 0.16 : 0.22) * fade) } ?? Color.accentTint.opacity(fade)))
-            .background(shape.fill(isHovering ? Color.hover : Color.clear))
+            .background(shape.fill(configuration.isPressed ? Color.pressed : isHovering ? Color.hover : Color.clear))
             .background(shape.fill(Color.stage))
             .clipShape(shape)
             .overlay(shape.strokeBorder(Color.stage, lineWidth: 1))
-            .overlay { if isShowingDetails { shape.strokeBorder(tint ?? Color.accent, lineWidth: 2) } }
+            .overlay { if isOpen { shape.strokeBorder(tint ?? Color.accent, lineWidth: 2) } }
+            .overlay { if isFocused { shape.strokeBorder(Color.accent, lineWidth: 2).allowsHitTesting(false) } }
             .contentShape(shape)
-        }
-        .buttonStyle(FocusRingButtonStyle(cornerRadius: Radius.s))
-        .focusEffectDisabled()
-        .onHover { isHovering = $0 }
-        .clipped()
-        .help([courseName, block.event.title].compactMap { $0 }.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }.joined(separator: "\n"))
-        .popover(isPresented: $isShowingDetails, arrowEdge: .trailing) {
-            EventDetails(event: block.event)
-        }
-        .accessibilityLabel([heading, detail, block.start.formatted(.dateTime.weekday(.wide).day().month()),
-                             block.end > block.start ? StudyDates.timeRange(block.start, block.end) : StudyDates.time(block.start)]
-            .compactMap { $0 }.joined(separator: ", "))
-        .accessibilityHint("Shows details")
+            .highlightOnHover { isHovering = $0 }
     }
-
-    /// Space between the bar and the block's edges.
-    private static let barInset: CGFloat = 2
 }
 
-private struct EventDetails: View {
+struct EventDetails: View {
     @Environment(AppModel.self) private var model
-    @Environment(Navigation.self) private var navigation
     let event: CalendarEvent
 
     /// "Tuesday 18 November, 8:00–9:30 AM", with both days when the event spans two.
@@ -898,22 +786,18 @@ private struct EventDetails: View {
             }
             if let id = event.courseId, let course = model.courses.first(where: { $0.courseId == id }),
                !repeats(course) {
-                Text(course.title).font(Type.t12).foregroundStyle(Color.textMuted)
+                HStack(spacing: Space.s6) {
+                    CourseDot(courseId: course.courseId)
+                    Text(course.shortTitle).font(Type.t12).foregroundStyle(Color.textMuted).lineLimit(1)
+                }
+                .help(course.title)
+                .accessibilityElement(children: .combine)
             }
             if let text = event.eventDescription, !text.isEmpty {
                 RichTextView(html: text)
             }
-            if let course = event.courseId {
-                // The lesson's own plan when one covers this time, otherwise the course.
-                if let plan = model.plan(for: event, courseId: course) {
-                    TextButton("Open plan") { navigation.open(plan, courseId: course) }
-                } else {
-                    TextButton("Open course") { model.selection = .course(course) }
-                }
-            }
         }
         .padding(Space.s12)
         .frame(width: 280, alignment: .leading)
-        .task(id: event.id) { await model.loadPlansIfNeeded(for: event) }
     }
 }

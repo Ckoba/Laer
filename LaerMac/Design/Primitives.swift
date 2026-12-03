@@ -30,28 +30,40 @@ struct Spinner: View {
 
 // MARK: - Buttons
 
-/// An icon alone, for common actions with a known shape. Always labelled and tooltipped: the
+/// An icon for common actions with a known shape, optionally with a count. The
 /// tooltip is `help` when given (a longer or fuller phrase), else the label.
 struct IconButton: View {
     private let symbol: String
     private let label: String
     private let help: String?
     private let symbolSize: CGFloat
+    private let count: Int
     private let action: () -> Void
 
-    init(_ symbol: String, label: String, help: String? = nil, symbolSize: CGFloat = 13, action: @escaping () -> Void) {
+    init(
+        _ symbol: String, label: String, help: String? = nil, symbolSize: CGFloat = 13,
+        count: Int = 0, action: @escaping () -> Void
+    ) {
         self.symbol = symbol
         self.label = label
         self.help = help
         self.symbolSize = symbolSize
+        self.count = count
         self.action = action
     }
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: symbolSize, weight: .regular))
-                .frame(width: max(Size.icon, symbolSize + 6), height: max(Size.icon, symbolSize + 2))
+            HStack(spacing: Space.s2) {
+                Image(systemName: symbol)
+                    .font(.system(size: symbolSize, weight: .regular))
+                    .frame(width: max(Size.icon, symbolSize + 6), height: max(Size.icon, symbolSize + 2))
+                if count > 0 {
+                    CountLabel(count: count)
+                        .accessibilityHidden(true)
+                        .padding(.trailing, Space.s4)
+                }
+            }
         }
         .buttonStyle(IconButtonStyle())
         .focusEffectDisabled()
@@ -62,7 +74,7 @@ struct IconButton: View {
 
 private struct IconButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
-        ControlChrome(isPressed: configuration.isPressed, idle: .clear, foreground: nil, mutedAtRest: true) {
+        ControlChrome(isPressed: configuration.isPressed, idle: .clear, foreground: nil) {
             configuration.label
                 .frame(minWidth: Size.controlSmall, minHeight: Size.controlSmall)
         }
@@ -88,7 +100,6 @@ struct IconLinkButton: View {
 struct InlineLink: View {
     private let title: String
     private let action: () -> Void
-    @State private var isHovering = false
 
     init(_ title: String, action: @escaping () -> Void) {
         self.title = title
@@ -111,28 +122,18 @@ struct InlineLink: View {
                     .font(.system(size: 9, weight: .semibold))
                     .accessibilityHidden(true)
             }
-            .foregroundStyle(Color.accent)
-            .opacity(isHovering ? 0.75 : 1)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        // The fill reaches past the words, so the words keep their place on the text edge.
+        .buttonStyle(QuietButtonStyle(foreground: .accent, outset: Space.s4))
         .focusEffectDisabled()
-        .onHover { hovering in
-            if hovering {
-                isHovering = true
-            } else {
-                hoverEnded { isHovering = false }
-            }
-        }
     }
 }
 
-/// A quiet button for leaving Laer for the website ("Open in itslearning", "School links"): the
+/// A quiet button for leaving Laer for the website ("Open on the website", "School links"): the
 /// arrow-out icon and the words, in the secondary colour. In-app navigation uses `InlineLink`.
 struct WebsiteLink: View {
     private let title: String
     private let action: () -> Void
-    @State private var isHovering = false
 
     init(title: String, action: @escaping () -> Void) {
         self.title = title
@@ -155,18 +156,9 @@ struct WebsiteLink: View {
                     .font(Type.t13)
                     .lineLimit(1)
             }
-            .foregroundStyle(isHovering ? Color.text : Color.textMuted)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(QuietButtonStyle(outset: Space.s4))
         .focusEffectDisabled()
-        .onHover { hovering in
-            if hovering {
-                isHovering = true
-            } else {
-                hoverEnded { isHovering = false }
-            }
-        }
         .help(title)
     }
 }
@@ -206,8 +198,7 @@ private struct TextButtonStyle: ButtonStyle {
             idle: role == .primary ? .accentFill : .raised,
             foreground: foreground,
             edged: role != .primary,
-            isPrimary: role == .primary,
-            mutedAtRest: false
+            isPrimary: role == .primary
         ) {
             configuration.label
                 .padding(.horizontal, Space.s12)
@@ -239,40 +230,41 @@ private struct ControlChrome<Label: View>: View {
     /// A disabled primary button takes the native disabled look: a quaternary grey fill with a
     /// tertiary label, never pale accent.
     var isPrimary = false
-    let mutedAtRest: Bool
+    var isSelected = false
+    var outset: CGFloat = 0
+    var cornerRadius: CGFloat = Radius.m
     @ViewBuilder let label: () -> Label
 
     private var isDisabledPrimary: Bool { isPrimary && !isEnabled }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Radius.m, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         label()
-            .foregroundStyle(isDisabledPrimary ? Color.disabledLabel : foreground ?? (isHovering || isPressed ? Color.text : Color.textMuted))
+            .foregroundStyle(isDisabledPrimary ? Color.disabledLabel : foreground ?? (isSelected || isHovering || isPressed ? Color.text : Color.textMuted))
+            .padding(.horizontal, outset)
+            .padding(.vertical, outset / 2)
             .background(ZStack { shape.fill(isDisabledPrimary ? Color.disabledFill : idle); shape.fill(overlay) })
             .overlay(edged ? shape.strokeBorder(Color.border, lineWidth: 1) : nil)
             .overlay(
                 isFocused
-                    ? RoundedRectangle(cornerRadius: Radius.m + 2, style: .continuous)
+                    ? RoundedRectangle(cornerRadius: cornerRadius + 2, style: .continuous)
                         .strokeBorder(Color.accent, lineWidth: 2)
                         .padding(-4)
+                        .allowsHitTesting(false)
                     : nil
             )
             .contentShape(shape)
+            .highlightOnHover { isHovering = $0 }
+            // Keep the label's layout edges when the chrome extends past them.
+            .padding(.horizontal, -outset)
+            .padding(.vertical, -outset / 2)
             .opacity(isEnabled || isDisabledPrimary ? 1 : 0.4)
-            .onHover { hovering in
-                // In at once, out over `fast`.
-                if hovering {
-                    isHovering = true
-                } else {
-                    hoverEnded { isHovering = false }
-                }
-            }
     }
 
     private var overlay: Color {
-        guard isEnabled else { return .clear }
-        if isPressed { return .pressed }
-        return isHovering ? .hover : .clear
+        if isEnabled, isPressed { return .pressed }
+        if isSelected { return .selected }
+        return isEnabled && isHovering ? .hover : .clear
     }
 }
 
@@ -311,26 +303,24 @@ struct EmptyLine: View {
 
 // MARK: - Section tabs
 
-/// The course tabs, drawn like a native segmented control: a neutral track and a lifted neutral
-/// pill for the chosen segment, never an accent fill. Icon and short label. Each segment's
-/// accessibility identifier is `tab.<title>` unless `identifier` gives another, so a tab can be
-/// renamed on screen without changing its identifier: `identifier: { "tab.\($0.rawName)" }`.
+/// Icon and label section switches, with an icon-only fallback in narrow layouts.
 struct SectionTabs<T: Hashable>: View {
     @Binding private var selection: T
-    private let items: [(T, String, String?)]
+    private let items: [(T, String, String)]
     private let identifier: ((T) -> String)?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private let onReselect: ((T) -> Void)?
+    @Namespace private var selectionFill
 
-    init(selection: Binding<T>, items: [(T, String)], identifier: ((T) -> String)? = nil) {
-        _selection = selection
-        self.items = items.map { ($0.0, $0.1, nil) }
-        self.identifier = identifier
-    }
-
-    init(selection: Binding<T>, items: [(T, String, String?)], identifier: ((T) -> String)? = nil) {
+    init(
+        selection: Binding<T>,
+        items: [(T, String, String)],
+        identifier: ((T) -> String)? = nil,
+        onReselect: ((T) -> Void)? = nil
+    ) {
         _selection = selection
         self.items = items
         self.identifier = identifier
+        self.onReselect = onReselect
     }
 
     var body: some View {
@@ -343,67 +333,58 @@ struct SectionTabs<T: Hashable>: View {
     }
 
     private func row(showsLabels: Bool) -> some View {
-        HStack(spacing: Space.s2) {
+        HStack(spacing: Space.s16) {
             ForEach(items, id: \.0) { item in
                 SectionTab(
-                    title: item.1, symbol: item.2, showsLabel: showsLabels || item.2 == nil,
-                    isSelected: item.0 == selection, identifier: identifier?(item.0) ?? "tab.\(item.1)"
+                    title: item.1, symbol: item.2, showsLabel: showsLabels,
+                    isSelected: item.0 == selection, identifier: identifier?(item.0) ?? "tab.\(item.1)",
+                    selectionFill: selectionFill, fillID: showsLabels ? "labels" : "icons"
                 ) {
-                    withMotion(Motion.fast, reduceMotion: reduceMotion) { selection = item.0 }
+                    if selection == item.0 {
+                        onReselect?(item.0)
+                    } else {
+                        selection = item.0
+                    }
                 }
             }
         }
-        .padding(Space.s2)
-        .background(RoundedRectangle(cornerRadius: Radius.m + Space.s2, style: .continuous).fill(Color.accentTint))
         .fixedSize(horizontal: true, vertical: false)
     }
 }
 
 private struct SectionTab: View {
     let title: String
-    let symbol: String?
+    let symbol: String
     var showsLabel = true
     let isSelected: Bool
     let identifier: String
+    let selectionFill: Namespace.ID
+    let fillID: String
     let action: () -> Void
-    @State private var isHovering = false
-    @Environment(\.isFocused) private var isFocused
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Radius.m, style: .continuous)
         Button(action: action) {
             HStack(spacing: Space.s6) {
-                if let symbol {
-                    Image(systemName: symbol)
-                        .font(.system(size: 12, weight: .regular))
-                        .accessibilityHidden(true)
-                }
+                Image(systemName: symbol)
+                    .font(.system(size: 12, weight: .regular))
+                    .accessibilityHidden(true)
                 if showsLabel {
                     Text(title)
                         .font(Type.t13)
                         .lineLimit(1)
                 }
             }
-            .foregroundStyle(isSelected || isHovering ? Color.text : Color.textMuted)
             .padding(.horizontal, Space.s12)
             .frame(height: Size.controlSmall)
-            .background {
-                if isSelected {
-                    shape.fill(Color.segmentSelected).shadow(color: Color.shadowPopup, radius: 1, y: 0.5)
-                } else if isHovering {
-                    shape.fill(Color.hover)
-                }
-            }
             .contentShape(shape)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(QuietButtonStyle(foreground: isSelected ? Color.text : nil))
         .focusEffectDisabled()
-        .overlay(isFocused ? shape.strokeBorder(Color.accent, lineWidth: 2).padding(-Space.s2) : nil)
-        .onHover { hovering in
-            if hovering {
-                isHovering = true
-            } else {
-                hoverEnded { isHovering = false }
+        .background {
+            if isSelected {
+                shape.fill(Color.selected)
+                    .matchedGeometryEffect(id: fillID, in: selectionFill)
             }
         }
         .help(showsLabel ? "" : title)
@@ -423,13 +404,7 @@ struct RowBackground: ViewModifier {
 
     func body(content: Content) -> some View {
         RowSurface(fill: selected ? .selected : isHovering ? .hover : nil, isFocused: false) { content }
-            .onHover { hovering in
-                if hovering {
-                    isHovering = true
-                } else {
-                    hoverEnded { isHovering = false }
-                }
-            }
+            .highlightOnHover { isHovering = $0 }
     }
 }
 
@@ -472,13 +447,7 @@ private struct RowChrome<Label: View>: View {
 
     var body: some View {
         RowSurface(fill: fill, isFocused: isFocused, label: label)
-            .onHover { hovering in
-                if hovering {
-                    isHovering = true
-                } else {
-                    hoverEnded { isHovering = false }
-                }
-            }
+            .highlightOnHover { isHovering = $0 }
     }
 
     private var fill: Color? {
@@ -497,9 +466,13 @@ private struct RowSurface<Label: View>: View {
     @Environment(\.rowsCompact) private var compact
     @Environment(\.rowIsListRow) private var isListRow
     @Environment(\.rowVerticalPadding) private var verticalPadding
+    @Environment(\.listGroupActive) private var inListGroup
     let fill: Color?
     let isFocused: Bool
     @ViewBuilder let label: () -> Label
+
+    /// A `ListRow` in a `ListGroup` has a hairline under it too, drawn by the row itself.
+    private var hasLines: Bool { divided || (isListRow && inListGroup) }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Radius.m, style: .continuous)
@@ -512,7 +485,7 @@ private struct RowSurface<Label: View>: View {
                 if let fill {
                     // Opaque, so the lines it covers don't show through.
                     ZStack { shape.fill(surface); shape.fill(fill) }
-                        .padding(.top, divided ? -1 : 0)
+                        .padding(.top, hasLines ? -1 : 0)
                 }
             }
             .background(alignment: .bottom) {
@@ -692,6 +665,29 @@ struct RowTrailing: View {
     nonisolated static let baselineBelowCenter: CGFloat = 4.5
 }
 
+/// The trailing mark of a file with a copy on disk.
+struct SavedMark: View {
+    var body: some View {
+        Image(systemName: Symbol.saved)
+            .font(.system(size: 12, weight: .regular))
+            .foregroundStyle(Color.textMuted)
+            .frame(width: Size.icon)
+            .help("Saved")
+            .accessibilityLabel("Saved")
+    }
+}
+
+struct CountLabel: View {
+    let count: Int
+
+    var body: some View {
+        Text(count.formatted())
+            .font(Type.t11)
+            .monospacedDigit()
+            .foregroundStyle(Color.textMuted)
+    }
+}
+
 /// The trailing mark of a row that opens on the website, where other rows have the chevron.
 struct WebsiteMark: View {
     var body: some View {
@@ -759,7 +755,8 @@ struct ListRow<Leading: View, Meta: View>: View {
             }
         }
         .environment(\.rowIsListRow, true)
-        .overlay(alignment: .bottom) {
+        // Under the row, so its own fill covers it (and the line above, see `RowSurface`).
+        .background(alignment: .bottom) {
             if inGroup {
                 Rectangle()
                     .fill(Color.border)
@@ -974,46 +971,6 @@ extension EnvironmentValues {
     }
 }
 
-// MARK: - Chip
-
-/// A small toggle for a filter: radius m, never a pill. Selected sits on `selected` in `text`.
-struct Chip: View {
-    private let title: String
-    private let isSelected: Bool
-    private let action: () -> Void
-    @State private var isHovering = false
-
-    init(_ title: String, isSelected: Bool, action: @escaping () -> Void) {
-        self.title = title
-        self.isSelected = isSelected
-        self.action = action
-    }
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Radius.m, style: .continuous)
-        Button(action: action) {
-            Text(title)
-                .font(Type.t11)
-                .foregroundStyle(isSelected || isHovering ? Color.text : Color.textMuted)
-                .lineLimit(1)
-                .padding(.horizontal, Space.s8)
-                .frame(height: Size.controlSmall - Space.s4)
-                .background(shape.fill(isSelected ? Color.selected : isHovering ? Color.hover : Color.clear))
-                .contentShape(shape)
-        }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .onHover { hovering in
-            if hovering {
-                isHovering = true
-            } else {
-                hoverEnded { isHovering = false }
-            }
-        }
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-    }
-}
-
 /// The box behind a plain text field: `stage` with a hairline, and the accent edge while it has focus,
 /// since the plain style drops the system focus ring.
 private struct FieldChrome: ViewModifier {
@@ -1029,6 +986,22 @@ private struct FieldChrome: ViewModifier {
 
 extension View {
     func fieldChrome(focused: Bool) -> some View { modifier(FieldChrome(isFocused: focused)) }
+}
+
+/// No fill at rest. Use `outset` for controls whose labels align with a text edge.
+/// Pair with `.focusEffectDisabled()` so the system ring never shows.
+struct QuietButtonStyle: ButtonStyle {
+    var isSelected = false
+    var foreground: Color? = nil
+    var outset: CGFloat = 0
+    var cornerRadius: CGFloat = Radius.m
+
+    func makeBody(configuration: Configuration) -> some View {
+        ControlChrome(
+            isPressed: configuration.isPressed, idle: .clear, foreground: foreground, isSelected: isSelected,
+            outset: outset, cornerRadius: cornerRadius
+        ) { configuration.label }
+    }
 }
 
 /// A plain button that draws the accent ring when it has keyboard focus, for custom shapes that

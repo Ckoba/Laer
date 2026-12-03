@@ -184,10 +184,10 @@ func withMotion(_ animation: Animation, reduceMotion: Bool, _ body: () -> Void) 
     }
 }
 
-/// A hover ending: out over `Motion.fast`, or at once under Reduce Motion.
+/// `withMotion` for code outside a view, which reads Reduce Motion from the system.
 @MainActor
-func hoverEnded(_ body: () -> Void) {
-    withMotion(Motion.fast, reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, body)
+func withSystemMotion(_ animation: Animation, _ body: () -> Void) {
+    withMotion(animation, reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, body)
 }
 
 private struct MotionModifier<Value: Equatable>: ViewModifier {
@@ -201,6 +201,17 @@ private struct MotionModifier<Value: Equatable>: ViewModifier {
 }
 
 extension View {
+    /// Shows hover feedback immediately and fades it out, respecting Reduce Motion.
+    func highlightOnHover(_ update: @escaping (Bool) -> Void) -> some View {
+        onHover { hovering in
+            if hovering {
+                update(true)
+            } else {
+                withSystemMotion(Motion.fast) { update(false) }
+            }
+        }
+    }
+
     /// `.animation(_:value:)` that turns off under Reduce Motion.
     func motion<Value: Equatable>(_ animation: Animation, value: Value) -> some View {
         modifier(MotionModifier(animation: animation, value: value))

@@ -47,7 +47,7 @@ jobs:
           set -o pipefail
           xcodebuild -project Laer.xcodeproj -scheme Laer -configuration Debug \
             -destination 'platform=macOS,arch=arm64' -derivedDataPath "$RUNNER_TEMP/Laer" \
-            -onlyUsePackageVersionsFromResolvedFile -skip-testing:LaerMacUITests \
+            -onlyUsePackageVersionsFromResolvedFile -only-testing:LaerMacTests \
             COMPILER_INDEX_STORE_ENABLE=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= \
-            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES LAER_BUNDLE_SUFFIX=.tests \
             test | xcbeautify --renderer github-actions

@@ -8,9 +8,7 @@ struct ParticipantsView: View {
 
     init(course: Course) {
         let courseId = course.courseId
-        _loader = State(initialValue: CollectionLoader(key: "participants-\(courseId)") { client in
-            try await client.participants(courseId: courseId)
-        })
+        _loader = State(initialValue: CollectionLoader(.participants(courseId: courseId)))
     }
 
     var body: some View {
@@ -35,7 +33,7 @@ struct ParticipantsView: View {
             }
         }
         .task { await loader.load(using: model) }
-        .focusedSceneValue(\.refreshCurrent, RefreshAction { await loader.refresh(using: model) })
+        .courseRefresh { await loader.refresh(using: model) }
     }
 
     private var groups: [(role: String, people: [Participant])] {
@@ -52,55 +50,113 @@ struct PageReaderView: View {
     let resource: Resource
     let onClose: () -> Void
     @State private var loader: CollectionLoader<PageContent>
+    @State private var activity: ActivityRead?
+    @State private var triedActivity = false
+    @State private var showSite = false
 
     init(resource: Resource, onClose: @escaping () -> Void) {
         self.resource = resource
         self.onClose = onClose
-        let elementId = resource.elementId
-        _loader = State(initialValue: CollectionLoader(key: "page-\(elementId)") { client in
-            PagedResult(items: [try await client.page(elementId: elementId)], isComplete: true)
-        })
+        _loader = State(initialValue: CollectionLoader(.page(for: resource)))
     }
 
+    /// Natively, in the Site view or on the website: decided by `ReaderRoute`.
+    private var route: ReaderRoute { ReaderRoute(resource: resource, site: model.site?.baseURL) }
+
     var body: some View {
+        let route = self.route
+        let progress = ReaderRoute.Progress(
+            siteViewRequested: showSite, hasActivity: activity != nil, triedActivity: triedActivity,
+            hasPage: !loader.records.isEmpty, pageError: loader.lastError as? APIError
+        )
+        let openSiteViewer = route.siteView.map { _ in { showSite = true } }
         PageScroll {
-            // Back is the top bar's, and Escape's.
+            // Above the title, as on an assignment, so the title and body keep one leading edge.
+            IconButton(Symbol.back, label: "Back", action: onClose)
+                // The chevron itself, not its hover square, starts on the page's edge.
+                .padding(.leading, -Space.s6)
+                .padding(.bottom, Space.s4)
             PageHeader(title: loader.records.first?.title ?? resource.title) {
-                if let url = model.absoluteURL(resource.url) {
-                    IconButton(Symbol.open, label: "Open on the website") { NSWorkspace.shared.open(url) }
+                if let website = route.website {
+                    IconButton(Symbol.open, label: "Open on the website") { NSWorkspace.shared.open(website) }
                 }
             }
-            FreshnessLine(state: loader.state)
-            if let page = loader.records.first {
-                let blocks = page.orderedBlocks
-                if blocks.isEmpty {
-                    EmptyLine("This page is empty")
+            .accessibilityIdentifier("material.page.header")
+            switch route.content(progress) {
+            case .siteView(let target):
+                SiteMaterialViewer(target: target, resourceID: resource.id)
+            case .activity:
+                if let activity {
+                    RichTextView(html: activity.html, mediaBase: activity.url, mediaWebsite: route.website,
+                                 openSiteViewer: openSiteViewer)
+                        .frame(maxWidth: Size.readingMax, alignment: .leading)
                 }
-                ForEach(blocks) { block in
-                    ContentBlockView(block: block)
+            case .page:
+                if let page = loader.records.first {
+                    FreshnessLine(state: loader.state)
+                    let blocks = page.orderedBlocks
+                    if blocks.isEmpty {
+                        EmptyLine("This page is empty")
+                    }
+                    ForEach(blocks) { block in
+                        ContentBlockView(block: block, page: resource, pageURL: route.website, openSiteViewer: openSiteViewer)
+                    }
                 }
-            } else if isWebsiteOnlyFallback, let url = model.absoluteURL(resource.url) {
+            case .loading:
+                Spinner()
+            case .website(let website):
                 VStack(alignment: .leading, spacing: Space.s8) {
-                    EmptyLine("This item opens on the website.")
-                    TextButton("Open on the website", role: .primary) { NSWorkspace.shared.open(url) }
+                    EmptyLine("This item needs an external website to open.")
+                    TextButton("Open on the website", role: .primary) { NSWorkspace.shared.open(website) }
                 }
                 .padding(.vertical, Space.s8)
-            } else {
+            case .status:
                 EmptyState(state: loader.state, empty: "This page is empty")
             }
         }
-        .task { await loader.load(using: model) }
-        .focusedSceneValue(\.refreshCurrent, RefreshAction { await loader.refresh(using: model) })
+        .task(id: resource) { await load() }
+        .courseRefresh { await load(refresh: true) }
+        .onExitCommand(perform: onClose)
     }
 
-    /// Non-page tasks (such as CustomActivity reading items) often return 403, 404 or 500 on `pages/{id}/v1`.
-    private var isWebsiteOnlyFallback: Bool {
-        guard let error = loader.lastError else { return false }
-        switch error {
-        case APIError.forbidden, APIError.notFound, APIError.server:
-            return true
-        default:
-            return false
+    private func load(refresh: Bool = false) async {
+        let route = self.route
+        if route.readsActivity {
+            let account = CollectionSession(model)
+            let result = await ActivityRead.load(resource, using: model)
+            guard account.isCurrent(model) else { return }
+            if let result {
+                activity = result
+                if route.opensSiteViewFirst(activityHTML: result.html, base: result.url) {
+                    showSite = true
+                }
+            }
+            #if DEBUG
+            if UserDefaults.standard.bool(forKey: "LaerProbeCustomActivity"), let session = model.webSession {
+                await RouteProbe(session: session).runCustomActivity(resource, using: model)
+            }
+            #endif
+            guard account.isCurrent(model) else { return }
+            if activity == nil { await loadPage(refresh: refresh) }
+            triedActivity = true
+        } else {
+            await loadPage(refresh: refresh)
+        }
+    }
+
+    private func loadPage(refresh: Bool) async {
+        if refresh {
+            await loader.refresh(using: model)
+        } else {
+            // A saved copy can reopen downloads immediately. A fresh read supplies expiring links
+            // for files that still need to be fetched.
+            await loader.load(using: model) { pages in
+                pages.contains { page in
+                    page.contentBlocks?.contains {
+                        $0.needsFreshHTML || $0.files?.contains(where: \.needsFreshURL) == true
+                    } == true
+                }
+            }
         }
     }
 }
@@ -108,6 +164,10 @@ struct PageReaderView: View {
 private struct ContentBlockView: View {
     @Environment(AppModel.self) private var model
     let block: ContentBlock
+    let page: Resource
+    /// Where the page lives, for a file Laer can't fetch itself.
+    let pageURL: URL?
+    let openSiteViewer: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s8) {
@@ -118,32 +178,72 @@ private struct ContentBlockView: View {
                     .accessibilityAddTraits(.isHeader)
             }
             if let html = block.html, !html.isEmpty {
-                RichTextView(html: html)
+                RichTextView(html: html, mediaBase: pageURL, mediaWebsite: pageURL, openSiteViewer: openSiteViewer,
+                             refreshSignedLink: { link in
+                                 await model.freshPageLink(link, resource: page, blockId: block.id,
+                                                           base: pageURL ?? model.site?.baseURL)
+                             })
                     .frame(maxWidth: Size.readingMax, alignment: .leading)
             }
             ForEach(Array((block.files ?? []).enumerated()), id: \.offset) { _, file in
-                HStack(spacing: Space.s6) {
-                    Image(systemName: Symbol.material)
-                        .font(.system(size: 12, weight: .regular))
-                        .foregroundStyle(Color.textMuted)
-                        .accessibilityHidden(true)
+                if let site = model.site?.baseURL, let source = file.url,
+                   let kind = CourseMedia.fileKind(extension: (file.name as NSString?)?.pathExtension ?? "", mimeType: file.mimeType) {
+                    CourseMediaView(media: CourseMedia.direct(sources: [source], kind: kind, base: pageURL ?? site, site: site),
+                                    website: pageURL, title: file.name, openSiteViewer: openSiteViewer)
+                        .id(file)
+                } else {
+                    fileRow(file)
+                }
+            }
+        }
+        .padding(.vertical, Space.s8)
+    }
+
+    /// A file opens in the reader; one Laer can't fetch opens on the website, with the arrow that says so.
+    private func fileRow(_ file: ContentFile) -> some View {
+        let key = AppModel.contentFileKey(file, blockId: block.id)
+        let state = model.downloadStates[key]
+        let inLaer = model.canOpenContentFile(file, blockId: block.id) && state != .websiteOnly
+        let website = model.absoluteURL(file.url) ?? pageURL
+        return RowButton(action: {
+            if inLaer {
+                Task { await model.openContentFile(file, blockId: block.id) }
+            } else if let website {
+                NSWorkspace.shared.open(website)
+            }
+        }) {
+            HStack(spacing: Space.s8) {
+                Image(systemName: Symbol.file(extension: ((file.name ?? "") as NSString).pathExtension))
+                    .font(.system(size: 13, weight: .regular))
+                    .frame(width: Size.icon)
+                    .foregroundStyle(Color.textMuted)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: Space.s2) {
                     Text(file.name ?? "File")
                         .font(Type.t13)
                         .foregroundStyle(Color.text)
                         .lineLimit(1)
-                    if let size = file.size {
-                        Text(size.formatted(.byteCount(style: .file)))
-                            .font(Type.t11)
-                            .foregroundStyle(Color.textMuted)
-                    }
-                    Spacer(minLength: Space.s8)
-                    if let url = model.absoluteURL(file.url) {
-                        IconButton(Symbol.open, label: "Open on the website") { NSWorkspace.shared.open(url) }
+                    if case .failed(let message) = state {
+                        ErrorLine(message)
                     }
                 }
-                .plainRow()
+                if let size = file.size {
+                    Text(size.formatted(.byteCount(style: .file)))
+                        .font(Type.t11)
+                        .foregroundStyle(Color.textMuted)
+                        .monospacedDigit()
+                }
+                Spacer(minLength: Space.s8)
+                if state == .downloading {
+                    Spinner()
+                } else if !inLaer, website != nil {
+                    WebsiteMark()
+                }
             }
+            .contentShape(Rectangle())
         }
-        .padding(.vertical, Space.s8)
+        .disabled(!inLaer && website == nil)
+        // The row's own inset is cancelled, so the file starts on the title's and body's edge.
+        .padding(.horizontal, -Space.s8)
     }
 }

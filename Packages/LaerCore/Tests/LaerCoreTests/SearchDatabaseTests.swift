@@ -39,6 +39,40 @@ import Testing
         #expect(try await db.count() == 1)
     }
 
+    @Test func anUpdatesAuthorIsSearchableAndKeptApartFromItsText() async throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try await SnapshotStore(rootDirectory: root, accountKey: "a").searchDatabase()
+        var hit = SearchHit(id: "announcement-12-1", kind: .announcement, title: "Field trip", detail: "Field trip on Friday", courseId: 12)
+        hit.author = "Robin Teacher"
+        try await db.update(group: "bulletins-12", hits: [hit], complete: true)
+
+        let found = try await db.search("robin", scope: .everywhere, activeCourseIds: [])
+        #expect(found.map(\.id) == [hit.id])
+        #expect(found.first?.author == "Robin Teacher")
+        #expect(found.first?.detail == "Field trip on Friday")
+    }
+
+    @Test func anUpdateSavedWithTheJoinedAuthorKeepsItsAuthor() async throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try await SnapshotStore(rootDirectory: root, accountKey: "a").searchDatabase()
+        // Saved before updates had a typed author: the author led the detail, joined by " · ".
+        let legacy = SearchHit(id: "announcement-12-1", kind: .announcement, title: "Field trip",
+                               detail: "Robin Teacher · Field trip · bring lunch", courseId: 12)
+        var unknown = SearchHit(id: "announcement-12-2", kind: .announcement, title: "Exam",
+                                detail: "Room 4 · Exam at nine", courseId: 12)
+        unknown.author = ""
+        try await db.update(group: "bulletins-12", hits: [legacy, unknown], complete: true)
+
+        let found = try await db.search("field", scope: .everywhere, activeCourseIds: [])
+        #expect(found.first?.author == "Robin Teacher")
+        #expect(found.first?.detail == "Field trip · bring lunch")
+        let current = try await db.search("exam", scope: .everywhere, activeCourseIds: [])
+        #expect(current.first?.author == "")
+        #expect(current.first?.detail == "Room 4 · Exam at nine")
+    }
+
     @Test func phrasesMatchWholeWordsAndOperatorInputIsLiteral() async throws {
         let root = temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }

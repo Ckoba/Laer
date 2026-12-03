@@ -22,7 +22,7 @@ struct ParsedRichText: Sendable {
             case .table(let rows): runs = rows.flatMap { $0.flatMap { $0.runs + [RichRun(text: " ")] } }
             case .code(let text): runs = [RichRun(text: text)]
             case .image(_, let alt): runs = alt.map { [RichRun(text: $0)] } ?? []
-            case .embed, .rule: runs = []
+            case .embed, .media, .rule: runs = []
             }
             guard !runs.isEmpty else { continue }
             if !result.characters.isEmpty { result += AttributedString("\n") }
@@ -48,6 +48,12 @@ enum RichTextTone: Hashable {
     case page
     /// The accent fill of a message the signed-in person sent.
     case onAccent
+}
+
+enum RichImagePresentation: Equatable {
+    case loading
+    case inline(NSImage)
+    case link
 }
 
 /// Course text as one attributed string, so a single text view holds the whole body and selection,
@@ -92,7 +98,7 @@ enum RichTextLayout {
         return luminance > 0.3
     }
 
-    static func attributed(_ blocks: [RichBlock], tone: RichTextTone) -> NSAttributedString {
+    static func attributed(_ blocks: [RichBlock], tone: RichTextTone, images: [String: RichImagePresentation] = [:]) -> NSAttributedString {
         let colors = Colors(tone)
         let output = NSMutableAttributedString()
         var quoteBlock: NSTextBlock?
@@ -105,9 +111,9 @@ enum RichTextLayout {
                 let size: CGFloat = level <= 2 ? 15 : bodySize
                 let style = paragraph(after: block, next: next)
                 if index > 0 { style.paragraphSpacingBefore = Space.s4 }
-                output.append(text(runs, base: .systemFont(ofSize: size, weight: .semibold), color: colors.text, style: style))
+                output.append(text(runs, base: .systemFont(ofSize: size, weight: .semibold), colors: colors, style: style))
             case .paragraph(let runs):
-                output.append(text(runs, base: body, color: colors.text, style: paragraph(after: block, next: next)))
+                output.append(text(runs, base: body, colors: colors, style: paragraph(after: block, next: next), images: images))
             case .listItem(let ordered, let number, let depth, let runs):
                 let style = paragraph(after: block, next: next)
                 let indent = CGFloat(depth) * listIndent
@@ -120,7 +126,7 @@ enum RichTextLayout {
                     .foregroundColor: colors.muted,
                     .paragraphStyle: style,
                 ])
-                line.append(text(runs, base: body, color: colors.text, style: style))
+                line.append(text(runs, base: body, colors: colors, style: style))
                 output.append(line)
             case .quote(let runs):
                 // Consecutive quote paragraphs share one block, so the bar runs down all of them.
@@ -136,7 +142,7 @@ enum RichTextLayout {
                 style.textBlocks = [block]
                 if case .quote = next {} else if !isLast { block.setWidth(Space.s8, type: .absoluteValueType, for: .margin, edge: .maxY) }
                 style.paragraphSpacing = { if case .quote = next { return Space.s8 } else { return 0 } }()
-                output.append(text(runs, base: body, color: colors.muted, style: style))
+                output.append(text(runs, base: body, colors: colors, style: style, muted: true))
             case .code(let code):
                 let block = fullWidthBlock()
                 block.backgroundColor = colors.fill
@@ -150,14 +156,15 @@ enum RichTextLayout {
                     .paragraphStyle: style,
                 ]))
             case .image(let source, let alt):
-                // Images need the website's session, so they open there instead of loading here.
-                let title = alt.flatMap { $0.isEmpty ? nil : $0 } ?? String(localized: "Image")
-                output.append(linkLine(title: title, source: source, symbol: "photo", colors: colors, style: paragraph(after: block, next: next)))
+                output.append(imageLine(source, alt: alt, presentation: images[source, default: .link], colors: colors,
+                                        style: paragraph(after: block, next: next)))
             case .embed(let source):
                 output.append(linkLine(title: String(localized: "Embedded content"), source: source, symbol: Symbol.link,
                                        colors: colors, style: paragraph(after: block, next: next)))
+            case .media:
+                break
             case .table(let rows):
-                output.append(table(rows, colors: colors, isLast: isLast))
+                output.append(table(rows, colors: colors, images: images, isLast: isLast))
                 continue
             case .rule:
                 let block = fullWidthBlock()
@@ -206,14 +213,21 @@ enum RichTextLayout {
         return style
     }
 
-    private static func text(_ runs: [RichRun], base: NSFont, color: NSColor, style: NSParagraphStyle) -> NSAttributedString {
+    private static func text(
+        _ runs: [RichRun], base: NSFont, colors: Colors, style: NSParagraphStyle,
+        images: [String: RichImagePresentation] = [:], muted: Bool = false
+    ) -> NSAttributedString {
         let output = NSMutableAttributedString()
         for run in runs {
+            if let source = run.imageSource {
+                output.append(imageLine(source, alt: run.text, presentation: images[source, default: .link], colors: colors, style: style))
+                continue
+            }
             // A line break inside a block stays inside its paragraph, so it gets no paragraph spacing.
             let string = run.text.replacingOccurrences(of: "\n", with: "\u{2028}")
             var attributes: [NSAttributedString.Key: Any] = [
                 .font: font(for: run, base: base),
-                .foregroundColor: color,
+                .foregroundColor: muted ? colors.muted : colors.text,
                 .paragraphStyle: style,
             ]
             if run.underline { attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue }
@@ -257,7 +271,30 @@ enum RichTextLayout {
         return line
     }
 
-    private static func table(_ rows: [[RichTableCell]], colors: Colors, isLast: Bool) -> NSAttributedString {
+    private static func imageLine(
+        _ source: String, alt: String?, presentation: RichImagePresentation, colors: Colors, style: NSParagraphStyle
+    ) -> NSAttributedString {
+        let title = alt.flatMap { $0.isEmpty ? nil : $0 } ?? String(localized: "Image")
+        let image: NSImage
+        switch presentation {
+        case .link:
+            return linkLine(title: title, source: source, symbol: Symbol.photo, colors: colors, style: style)
+        case .loading:
+            guard let placeholder = NSImage(systemSymbolName: Symbol.photo, accessibilityDescription: title)?
+                .withSymbolConfiguration(.init(pointSize: bodySize, weight: .regular))?
+                .withSymbolConfiguration(.init(paletteColors: [colors.muted])) else { return NSAttributedString() }
+            image = placeholder
+        case .inline(let picture):
+            image = picture
+        }
+        let attachment = NSTextAttachment()
+        attachment.attachmentCell = RichImageAttachmentCell(image, label: title)
+        let line = NSMutableAttributedString(attachment: attachment)
+        line.addAttributes([.paragraphStyle: style, .font: body, .toolTip: title], range: NSRange(location: 0, length: line.length))
+        return line
+    }
+
+    private static func table(_ rows: [[RichTableCell]], colors: Colors, images: [String: RichImagePresentation], isLast: Bool) -> NSAttributedString {
         let columns = rows.map(\.count).max() ?? 1
         let table = NSTextTable()
         table.numberOfColumns = columns
@@ -278,12 +315,41 @@ enum RichTextLayout {
                 style.lineSpacing = Type.bodyLineSpacing
                 style.textBlocks = [block]
                 let base: NSFont = cell.isHeader ? .systemFont(ofSize: bodySize, weight: .semibold) : body
-                output.append(text(cell.runs, base: base, color: colors.text, style: style))
+                output.append(text(cell.runs, base: base, colors: colors, style: style, images: images))
                 // Every cell is its own paragraph.
                 output.append(NSAttributedString(string: "\n", attributes: [.font: base, .paragraphStyle: style]))
             }
         }
         return output
+    }
+}
+
+/// One attachment can be measured in both TextKit containers without mutating its intrinsic size.
+final class RichImageAttachmentCell: NSTextAttachmentCell {
+    private let intrinsicSize: CGSize
+    private let label: String
+
+    init(_ image: NSImage, label: String) {
+        intrinsicSize = image.size
+        self.label = label
+        super.init(imageCell: image)
+    }
+
+    required init(coder: NSCoder) { fatalError("Use init(_:) for course images") }
+
+    override func accessibilityRole() -> NSAccessibility.Role? { .image }
+    override func accessibilityLabel() -> String? { label }
+
+    override func cellFrame(
+        for textContainer: NSTextContainer, proposedLineFragment lineFragment: NSRect,
+        glyphPosition position: NSPoint, characterIndex: Int
+    ) -> NSRect {
+        let width = max(0, min(intrinsicSize.width, lineFragment.width, Size.readingColumn))
+        return NSRect(x: 0, y: 0, width: width, height: intrinsicSize.height * (width / intrinsicSize.width))
+    }
+
+    override func draw(withFrame frame: NSRect, in controlView: NSView?) {
+        image?.draw(in: frame, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
     }
 }
 
@@ -329,11 +395,166 @@ final class RichNSTextView: NSTextView {
 }
 
 /// One `RichNSTextView` sized to its text for the width SwiftUI offers.
+struct CourseRichTextBody: View {
+    @Environment(AppModel.self) private var model
+    @State private var loaded: [URL: RichImagePresentation] = [:]
+    @State private var loadedRequest: ImageRequest?
+    @State private var contentMemo = Memo<ContentKey, (sources: [String: URL], parts: [Part])>()
+    let blocks: [RichBlock]
+    let tone: RichTextTone
+    let hugsWidth: Bool
+    let site: URL?
+    let mediaBase: URL?
+    let mediaWebsite: URL?
+    let openSiteViewer: (() -> Void)?
+    var refreshSignedLink: ((String) async -> String?)? = nil
+    let open: (String) -> Void
+
+    private enum Part {
+        case text([RichBlock])
+        case media(CourseMedia, website: URL?, title: String?)
+    }
+
+    private struct ContentKey: Equatable {
+        let blocks: [RichBlock]
+        let site: URL?
+        let mediaBase: URL?
+        let mediaWebsite: URL?
+    }
+
+    private struct ImageRequest: Equatable {
+        let account: String
+        let generation: Int
+        let urls: Set<URL>
+    }
+
+    var body: some View {
+        let key = ContentKey(blocks: blocks, site: site, mediaBase: mediaBase, mediaWebsite: mediaWebsite)
+        let (sources, parts) = contentMemo.value(for: key) { (imageSources(), self.parts()) }
+        if !sources.isEmpty, let account = CourseImageLoader.accountKey(model) {
+            let request = ImageRequest(account: account, generation: model.authGeneration, urls: Set(sources.values))
+            content(parts, images: presentations(sources, request: request))
+                .task(id: request) { await loadImages(request) }
+        } else {
+            content(parts, images: [:])
+        }
+    }
+
+    @ViewBuilder
+    private func content(_ parts: [Part], images: [String: RichImagePresentation]) -> some View {
+        if parts.count == 1, case .text(let text) = parts[0] {
+            RichTextBody(blocks: text, tone: tone, hugsWidth: hugsWidth, images: images, open: open)
+        } else {
+            VStack(alignment: .leading, spacing: Space.s12) {
+                ForEach(Array(parts.enumerated()), id: \.offset) { _, part in
+                    switch part {
+                    case .text(let text): RichTextBody(blocks: text, tone: tone, hugsWidth: hugsWidth, images: images, open: open)
+                    case .media(let media, let website, let title):
+                        CourseMediaView(media: media, website: website, title: title, openSiteViewer: openSiteViewer,
+                                        refreshSignedLink: refreshSignedLink)
+                            .id(media)
+                    }
+                }
+            }
+        }
+    }
+
+    private func imageSources() -> [String: URL] {
+        guard let site else { return [:] }
+        var sources: [String: URL] = [:]
+        for block in blocks {
+            let addresses: [String]
+            switch block {
+            case .image(let source, _): addresses = [source]
+            case .paragraph(let runs): addresses = runs.compactMap(\.imageSource)
+            case .table(let rows): addresses = rows.flatMap { $0.flatMap { $0.runs.compactMap(\.imageSource) } }
+            default: continue
+            }
+            for source in addresses where !ContentBlock.isRedactedLink(source) {
+                sources[source] = CourseImageSource.inlineURL(source, base: mediaBase ?? site, site: site)
+            }
+        }
+        return sources
+    }
+
+    private func presentations(_ sources: [String: URL], request: ImageRequest) -> [String: RichImagePresentation] {
+        return sources.mapValues { url in
+            if loadedRequest == request, let result = loaded[url] { return result }
+            if let image = CourseImageLoader.shared.cachedImage(url, account: request.account) { return .inline(image) }
+            return .loading
+        }
+    }
+
+    private func loadImages(_ request: ImageRequest) async {
+        loaded = [:]
+        loadedRequest = request
+        await withTaskGroup(of: (URL, NSImage?).self) { group in
+            let model = self.model
+            for url in request.urls {
+                group.addTask { (url, await CourseImageLoader.shared.image(url, account: request.account, model: model)) }
+            }
+            for await (url, image) in group {
+                guard !Task.isCancelled else { return }
+                loaded[url] = image.map(RichImagePresentation.inline) ?? .link
+            }
+        }
+    }
+
+    private func parts() -> [Part] {
+        guard let site else { return [.text(blocks)] }
+        let base = mediaBase ?? site
+        var parts: [Part] = []
+        var text: [RichBlock] = []
+        for block in blocks {
+            let found: (CourseMedia, String?)?
+            var title: String?
+            switch block {
+            case .embed(let source):
+                found = (CourseMedia.embedded(source, base: base, site: site), source)
+            case .media(let sources, let kind):
+                found = (CourseMedia.direct(sources: sources, kind: kind, base: base, site: site), sources.first)
+            case .paragraph(let runs) where runs.count == 1:
+                // A standalone link to an attached media file is also playable.
+                if let run = runs.first, let source = run.link {
+                    let link = CourseMedia.embedded(source, base: base, site: site)
+                    if case .file = link {
+                        found = (link, source)
+                        title = run.text
+                    } else if let kind = CourseMedia.fileKind(extension: (run.text as NSString).pathExtension) {
+                        let direct = CourseMedia.direct(sources: [source], kind: kind, base: base, site: site)
+                        if case .file = direct {
+                            found = (direct, source)
+                            title = run.text
+                        } else { found = nil }
+                    } else { found = nil }
+                } else { found = nil }
+            default:
+                found = nil
+            }
+            guard let (media, source) = found else {
+                text.append(block)
+                continue
+            }
+            if !text.isEmpty { parts.append(.text(text)); text = [] }
+            let link = source.flatMap { source -> URL? in
+                guard !source.isEmpty, !ContentBlock.isRedactedLink(source),
+                      let url = URL(string: source, relativeTo: base)?.absoluteURL,
+                      ["http", "https"].contains(url.scheme) else { return nil }
+                return url
+            }
+            parts.append(.media(media, website: mediaWebsite ?? link, title: title))
+        }
+        if !text.isEmpty || parts.isEmpty { parts.append(.text(text)) }
+        return parts
+    }
+}
+
 struct RichTextBody: NSViewRepresentable {
     let blocks: [RichBlock]
     let tone: RichTextTone
     /// True to take only as much width as the longest line, as a message bubble does.
     let hugsWidth: Bool
+    var images: [String: RichImagePresentation] = [:]
     let open: (String) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -361,11 +582,13 @@ struct RichTextBody: NSViewRepresentable {
     func updateNSView(_ view: RichNSTextView, context: Context) {
         let coordinator = context.coordinator
         coordinator.open = open
-        let key = Coordinator.Key(blocks: blocks, tone: tone, darkInk: tone == .onAccent && RichTextLayout.accentInkIsDark)
+        let key = Coordinator.Key(blocks: blocks, images: images, tone: tone, darkInk: tone == .onAccent && RichTextLayout.accentInkIsDark)
         guard coordinator.key != key else { return }
         coordinator.key = key
-        let text = RichTextLayout.attributed(blocks, tone: tone)
+        let text = RichTextLayout.attributed(blocks, tone: tone, images: images)
+        let selection = view.string == text.string ? view.selectedRanges : []
         view.textStorage?.setAttributedString(text)
+        if !selection.isEmpty { view.selectedRanges = selection }
         coordinator.measure.setAttributedString(text)
         coordinator.heights = [:]
         let colors = RichTextLayout.Colors(tone)
@@ -393,6 +616,7 @@ struct RichTextBody: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         struct Key: Equatable {
             var blocks: [RichBlock]
+            var images: [String: RichImagePresentation]
             var tone: RichTextTone
             var darkInk: Bool
         }

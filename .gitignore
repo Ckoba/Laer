@@ -33,3 +33,9 @@ devkit.config.json
 **/obj/
 /artifacts/
 .vs/
+
+# Local-only helpers that read real account data
+tools/local/
+
+# Local-only live checks against the real account
+LaerMacUITests/Local/

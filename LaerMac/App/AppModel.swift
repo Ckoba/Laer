@@ -18,11 +18,50 @@ struct CollectionState: Equatable {
     var isIncomplete = false
 }
 
+extension CollectionState {
+    /// A collection's state once `snapshot` is on screen.
+    init<Record>(_ snapshot: CollectionSnapshot<Record>) {
+        self.init(lastSuccess: snapshot.lastSuccess, isIncomplete: snapshot.isIncomplete)
+    }
+}
+
+/// Rows observe one entry. The few consumers that enumerate files observe the whole collection.
+@MainActor
+@Observable
+final class FileValues<Value: Equatable> {
+    @Observable
+    fileprivate final class Entry {
+        var value: Value?
+    }
+
+    @ObservationIgnored private var entries: [String: Entry] = [:]
+    private var stored: [String: Value] = [:]
+
+    var values: Dictionary<String, Value>.Values { stored.values }
+
+    subscript(key: String) -> Value? {
+        get { entry(for: key).value }
+        set {
+            let entry = entry(for: key)
+            guard entry.value != newValue else { return }
+            entry.value = newValue
+            stored[key] = newValue
+        }
+    }
+
+    private func entry(for key: String) -> Entry {
+        if let entry = entries[key] { return entry }
+        let entry = Entry()
+        entries[key] = entry
+        return entry
+    }
+}
+
 private struct AccountStorage: Sendable {
     struct Cache: Sendable {
-        let courses: Snapshot<Course>?
-        let tasks: Snapshot<StudyTask>?
-        let starred: Snapshot<StoredId>?
+        let courses: CollectionSnapshot<Course>?
+        let tasks: CollectionSnapshot<StudyTask>?
+        let starred: CollectionSnapshot<StoredId>?
         let assets: [LocalAsset]
     }
 
@@ -36,9 +75,9 @@ private struct AccountStorage: Sendable {
 
     func loadCache() async -> Cache {
         async let assets = downloads.allAssets()
-        let courses = await snapshots.load(Course.self, collection: "courses")
-        let tasks = await snapshots.load(StudyTask.self, collection: "tasks")
-        let starred = await snapshots.load(StoredId.self, collection: "starred")
+        let courses = await snapshots.saved(.courses)
+        let tasks = await snapshots.saved(.tasks)
+        let starred = await snapshots.saved(.starred)
         return await Cache(courses: courses, tasks: tasks, starred: starred, assets: assets)
     }
 }
@@ -80,6 +119,8 @@ final class AppModel {
     private(set) var authState: AuthState = .choosingSite
     private(set) var site: Site?
     private(set) var webSession: WebSession?
+    /// The sessions hosted-file fetches use; tests answer them with synthetic data.
+    let hostedNetwork: HostedNetwork
     var siteError: String?
     var isResolvingSite = false
     /// The public institution list, read once when the picker shows, for suggestions as the person types.
@@ -89,12 +130,15 @@ final class AppModel {
     /// The sign-in page couldn't load, usually because there's no connection.
     private(set) var signInLoadFailed = false
     private(set) var usesWebsiteSignIn = false
+    private(set) var offersWebsiteSignIn = false
     private(set) var isSigningIn = false
     private(set) var isEndingSession = false
     private(set) var signInStatus: String?
     var confirmsRemovingLocalData = false
 
-    var selection: Selection? = .home
+    /// Shared by the main window and the menu bar, including when the window is closed.
+    @ObservationIgnored private(set) lazy var navigation = Navigation(model: self)
+    var selection: Selection? { navigation.selection }
     /// The file showing in the right panel. Setting one adds its tab.
     var viewerItem: ViewerItem? {
         didSet {
@@ -112,6 +156,66 @@ final class AppModel {
         }
     }
     private(set) var viewerTabs: [ViewerItem] = []
+    private struct PendingFileOpen {
+        var count: Int
+        var previousViewerID: String?
+        var replacedNewTab: ViewerItem?
+    }
+    @ObservationIgnored private var pendingFileOpens: [UUID: PendingFileOpen] = [:]
+
+    func beginPendingFileOpen(_ id: UUID, replacingNewTab: Bool) {
+        if pendingFileOpens[id] == nil {
+            pendingFileOpens[id] = PendingFileOpen(
+                count: 1,
+                previousViewerID: viewerItem?.id,
+                replacedNewTab: replacingNewTab && viewerItem?.isNewTab == true ? viewerItem : nil
+            )
+        } else {
+            pendingFileOpens[id]?.count += 1
+        }
+    }
+
+    /// Removes a pending tab that never loaded bytes, restoring the viewer state that was on screen before it opened.
+    func dismissPendingFileTab(_ tab: ViewerItem, openingID: UUID) {
+        guard let index = viewerTabs.firstIndex(where: { $0.id == tab.id }) else { return }
+        guard viewerItem?.id == tab.id else {
+            viewerTabs.remove(at: index)
+            return
+        }
+        let pending = pendingFileOpens[openingID]
+        if let replacedNewTab = pending?.replacedNewTab, !viewerTabs.contains(where: \.isNewTab) {
+            viewerTabs[index] = replacedNewTab
+            viewerItem = replacedNewTab
+            return
+        }
+        viewerTabs.remove(at: index)
+        guard let pending else {
+            if viewerTabs.isEmpty { closeViewer() } else { viewerItem = viewerTabs[min(index, viewerTabs.count - 1)] }
+            return
+        }
+        if pending.previousViewerID == nil {
+            viewerItem = nil
+            viewerIsFull = false
+        } else if let previous = viewerTabs.first(where: { $0.id == pending.previousViewerID }) {
+            viewerItem = previous
+        } else if viewerTabs.isEmpty {
+            closeViewer()
+        } else {
+            viewerItem = viewerTabs[min(index, viewerTabs.count - 1)]
+        }
+    }
+
+    func finishPendingFileOpen(_ id: UUID, cancelled: Bool) {
+        guard let pending = pendingFileOpens[id] else { return }
+        if pending.count > 1 {
+            pendingFileOpens[id]?.count = pending.count - 1
+            return
+        }
+        if cancelled, let tab = viewerTabs.first(where: { $0.openingID == id && $0.fileURL == nil }) {
+            dismissPendingFileTab(tab, openingID: id)
+        }
+        pendingFileOpens[id] = nil
+    }
 
     func showFirstPDFPage(_ page: Data, openingID: UUID) {
         guard let index = viewerTabs.firstIndex(where: { $0.openingID == openingID && $0.fileURL == nil }) else { return }
@@ -124,14 +228,24 @@ final class AppModel {
         }
     }
 
+    private func updateViewerAfterSaving(_ asset: LocalAsset, in store: DownloadStore) {
+        guard let index = viewerTabs.firstIndex(where: { $0.id == asset.id }),
+              let previousURL = viewerTabs[index].fileURL,
+              let url = store.fileURLIfPresent(for: asset), url != previousURL else { return }
+        var tab = viewerTabs[index]
+        tab.fileURL = url
+        // The replacement needs its own PDF view and must discard any preview of the old file.
+        tab.openingID = nil
+        tab.firstPDFPage = nil
+        if viewerItem?.id == tab.id {
+            viewerItem = tab
+        } else {
+            viewerTabs[index] = tab
+        }
+    }
+
     var viewerWidth: CGFloat?
-    /// A course whose Plans tab should come forward, set when a file opens from the menu bar.
-    var plansTabRequest: Int?
-    var siteLinkRequest: SiteLinkRequest?
     @ObservationIgnored var readingPrefetch: Task<Void, Never>?
-    /// Saved files whose conversion ahead of opening failed, so later refreshes don't retry them.
-    /// Cleared when the file is saved again or removed.
-    @ObservationIgnored var failedConversions: Set<String> = []
     /// The file row under the pointer and the one link lookup in flight. See `pointer(_:isOver:)`.
     @ObservationIgnored private var pointedResource: Resource?
     @ObservationIgnored private var pointerDwell: Task<Void, Never>?
@@ -149,10 +263,7 @@ final class AppModel {
     var shouldPromptOptionalFeatures: Bool {
         guard case .ready = authState, !hasSeenOptionalFeaturesPrompt else { return false }
         if ProcessInfo.processInfo.arguments.contains("-LaerUITestReset") { return false }
-        #if DEBUG
-        if fixtureRoot != nil || UserDefaults.standard.bool(forKey: "LaerFixtureMode") { return false }
-        #endif
-        return true
+        return !usesIsolatedStorage
     }
 
     func setFetchesAhead(_ enabled: Bool) {
@@ -179,9 +290,8 @@ final class AppModel {
     @ObservationIgnored var examPlanTask: Task<Void, Never>?
     @ObservationIgnored var examPlanGeneration = 0
     var viewerIsFull = false
-    var convertedFiles: [String: URL] = [:]
-    /// Office files the person switched to their original view.
-    var officeFilesShownAsOriginal: Set<String> = []
+    /// Office-to-PDF conversion for the viewer, look-ahead and Lecture briefs.
+    let office = OfficeConversions()
     /// Files opened in the viewer, newest first, for the New tab page. See `AppModel+NewTab`.
     var recentFiles: [RecentFile] = []
     var recentFilesPersonId: Int?
@@ -204,22 +314,36 @@ final class AppModel {
     private(set) var updatesState: [Int: CollectionState] = [:]
     private(set) var plans: [Int: [PlanPreview]] = [:]
     private(set) var plansState: [Int: CollectionState] = [:]
+    static let activePlanLoadLimit = 16
+    @ObservationIgnored private var activePlansLoad: (courseIds: Set<Int>, task: Task<Void, Never>)?
     /// A course's topics in the order itslearning lists them. Plans group under these on the Plans tab.
     private(set) var topics: [Int: [Topic]] = [:]
     private var topicsRefreshedAt: [Int: Date] = [:]
     /// Briefs made on this Mac from saved readings. See `AppModel+Briefs`.
     let briefs = LectureBriefs()
     private(set) var unreadThreadCount: Int?
+    /// Counts each refresh of everything, so screens holding their own data, such as the bell, refresh with it.
+    private(set) var refreshAllCount = 0
     private(set) var tasks: [StudyTask] = []
     private(set) var tasksState = CollectionState()
+    let scheduleWeeks = ScheduleWeeks()
     private(set) var resources: [String: [Resource]] = [:]
     private(set) var resourcesState: [String: CollectionState] = [:]
-    private(set) var downloadStates: [String: DownloadState] = [:]
-    private(set) var savedAssets: [String: LocalAsset] = [:]
-    @ObservationIgnored private var downloadTasks: [String: Task<Void, Never>] = [:]
+    private(set) var downloadStates = FileValues<DownloadState>()
+    private(set) var submittingAssignments: Set<Int> = []
+    private(set) var savedAssets = FileValues<LocalAsset>()
+    private struct PendingDownload {
+        let task: Task<Void, Never>
+        var waiters: [UUID: CheckedContinuation<Void, Never>]
+    }
+
+    @ObservationIgnored private var pendingDownloads: [String: PendingDownload] = [:]
     @ObservationIgnored private var downloadsToKeep: Set<String> = []
 
-    private(set) var snapshots: SnapshotStore?
+    /// Each account has its own store, so a new one means another account: navigation starts again at Home.
+    private(set) var snapshots: SnapshotStore? {
+        didSet { if snapshots !== oldValue { navigation.resetForAccount() } }
+    }
     private(set) var downloads: DownloadStore?
     private let coordinator = RefreshCoordinator()
     private var recovery: SessionRecovery?
@@ -236,36 +360,29 @@ final class AppModel {
     @ObservationIgnored private var refreshAllTask: Task<Void, Never>?
     private var bearer: BearerTransport?
     private var tokenBox: TokenBox?
-    #if DEBUG
-    private var fixtureFlag: FixtureFlag?
-    private var fixtureTransport: (any ReadTransport)?
-    private var fixtureRoot: URL?
-    #endif
+    private let courseFileFetch: FileOpen.Fetch?
+    private let injectedTransport: (any ReadTransport)?
+    private let isolatedStorageRoot: URL?
+    private let restoreInjectedSession: (@MainActor () -> Void)?
     private var websiteSessionVerified = false
     private var pollTask: Task<Void, Never>?
     private var startupSearchTask: Task<Void, Never>?
     private var backgroundRefreshTask: Task<Void, Never>?
 
-    /// Tunable defaults, not documented service limits.
-    private let freshnessThreshold: TimeInterval = 5 * 60
+    /// A tunable default, not a documented service limit. Staleness is `SnapshotFreshness`.
     private let pollInterval: Duration = .seconds(5 * 60)
 
     private static let siteKey = "selectedSite"
     private static let personKey = "lastPerson"
 
-    #if DEBUG
-    private init(forTesting: ()) {}
-    #endif
-
     init() {
+        hostedNetwork = .live
+        courseFileFetch = nil
+        injectedTransport = nil
+        isolatedStorageRoot = nil
+        restoreInjectedSession = nil
         Perf.begin()
         let defaults = UserDefaults.standard
-        #if DEBUG
-        if defaults.bool(forKey: "LaerFixtureMode") {
-            Task { await startFixtureMode(signedOut: defaults.bool(forKey: "LaerFixtureSignedOut")) }
-            return
-        }
-        #endif
         _ = Self.sweepTemporarySessionFolders()
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
@@ -412,7 +529,7 @@ final class AppModel {
         let state = UUID().uuidString
         guard let pkce = try? OAuthPKCE(), let url = OAuthClient.authorizeURL(site: site, state: state, pkce: pkce) else {
             isSigningIn = false
-            signInStatus = "Couldn’t start sign-in. Try again."
+            offerWebsiteSignIn(status: "Couldn’t start sign-in. Try again.")
             return
         }
         let session = ASWebAuthenticationSession(
@@ -426,7 +543,7 @@ final class AppModel {
                     }
                 }
                 guard let redirect else {
-                    if !didCancel { self.signInStatus = "Couldn’t open sign-in. Try again." }
+                    self.offerWebsiteSignIn(status: didCancel ? nil : "Couldn’t open sign-in. Try again.")
                     return
                 }
                 await self.finishOAuth(redirect: redirect, site: site, state: state, pkce: pkce, attempt: attempt)
@@ -438,8 +555,13 @@ final class AppModel {
         if !session.start() {
             oauthSession = nil
             isSigningIn = false
-            signInStatus = "Couldn’t open sign-in. Try again."
+            offerWebsiteSignIn(status: "Couldn’t open sign-in. Try again.")
         }
+    }
+
+    private func offerWebsiteSignIn(status: String?) {
+        offersWebsiteSignIn = true
+        signInStatus = status
     }
 
     /// The browser sign-in's completion handler. AuthenticationServices may call it on a background
@@ -466,14 +588,14 @@ final class AppModel {
             let tokens = try await exchange(code, pkce.verifier)
             guard isCurrentAuth(attempt) else { return }
             if !save(tokens) {
-                signInStatus = "Laer couldn’t save your sign-in to the Keychain."
+                offerWebsiteSignIn(status: "Laer couldn’t save your sign-in to the Keychain.")
                 return
             }
             useOAuth(tokens, site: site)
             await verifyOAuthSession(site: site, attempt: attempt)
         } catch {
             guard isCurrentAuth(attempt) else { return }
-            signInStatus = "Sign-in couldn’t be completed. Try again."
+            offerWebsiteSignIn(status: "Sign-in couldn’t be completed. Try again.")
         }
     }
 
@@ -558,6 +680,7 @@ final class AppModel {
             } else {
                 authState = .signingIn
                 signInStatus = notice
+                offersWebsiteSignIn = isSigningIn
             }
         } catch {
             guard isCurrentAuth(attempt) else { return }
@@ -567,6 +690,7 @@ final class AppModel {
             } else {
                 authState = .signingIn
                 signInStatus = "Laer couldn’t verify your sign-in. Try again."
+                offersWebsiteSignIn = isSigningIn
             }
         }
     }
@@ -686,16 +810,14 @@ final class AppModel {
         if person.personId == 0 {
             root = FileManager.default.temporaryDirectory.appending(path: "LaerEphemeral-\(UUID().uuidString)")
             ephemeralRoot = root
-            if localDataRoot == Self.storageRoot() { UserDefaults.standard.removeObject(forKey: Self.personKey) }
+            if !usesIsolatedStorage { UserDefaults.standard.removeObject(forKey: Self.personKey) }
         } else {
             root = localDataRoot
-            #if DEBUG
-            if fixtureRoot == nil { loadRecentFiles(personId: person.personId) }
-            #else
-            loadRecentFiles(personId: person.personId)
-            #endif
-            if root == Self.storageRoot(), let data = try? JSONEncoder().encode(person) {
-                UserDefaults.standard.set(data, forKey: Self.personKey)
+            if !usesIsolatedStorage {
+                loadRecentFiles(personId: person.personId)
+                if let data = try? JSONEncoder().encode(person) {
+                    UserDefaults.standard.set(data, forKey: Self.personKey)
+                }
             }
         }
         let accountKey = "\(site.customerId)-\(person.personId)"
@@ -747,15 +869,13 @@ final class AppModel {
 
     func beginSignIn() {
         guard !isEndingSession else { return }
-        #if DEBUG
-        if let fixtureFlag {
+        if let restoreInjectedSession {
             authGeneration += 1
             sessionNotice = nil
-            fixtureFlag.isSignedOut = false
+            restoreInjectedSession()
             Task { await refreshAll() }
             return
         }
-        #endif
         guard let site else { return }
         let attempt = startSignInAttempt(website: false)
         let previousRecovery = recovery
@@ -777,6 +897,7 @@ final class AppModel {
         sessionNotice = nil
         signInStatus = nil
         signInLoadFailed = false
+        offersWebsiteSignIn = false
         isVerifyingStartup = false
         websiteSessionVerified = false
         isSwitchingAccount = false
@@ -801,6 +922,7 @@ final class AppModel {
         startupTask?.cancel()
         isSigningIn = false
         usesWebsiteSignIn = false
+        offersWebsiteSignIn = false
         confirmsRemovingLocalData = false
         isVerifyingStartup = false
         websiteSessionVerified = false
@@ -817,33 +939,31 @@ final class AppModel {
         webSession = nil
         bearer = nil
         tokenBox = nil
-        let testSession: Bool
-        #if DEBUG
-        testSession = fixtureRoot != nil
-        #else
-        testSession = false
-        #endif
-        if !testSession { forgetRecentFiles() }
+        if !usesIsolatedStorage { forgetRecentFiles() }
         resetAccountState()
         await oldRecovery?.invalidateAll()
         generation = await coordinator.invalidateAll()
 
         var removedCredentials = true
-        if !testSession {
+        if !usesIsolatedStorage {
             UserDefaults.standard.removeObject(forKey: Self.personKey)
             if let site {
                 let clearedSession = SessionVault(site: site).clear()
                 let clearedToken = TokenVault(site: site).clear()
                 removedCredentials = clearedSession && clearedToken
             }
+            office.removeCachedFiles()
             ViewerFiles.removeDerivedFiles()
             await oldSession?.clearWebsiteData()
             await WebSession.clearLegacyWebsiteData()
         }
 
         var removedFiles = true
+        if !usesIsolatedStorage {
+            do { try await CourseImageDiskCache.shared.clear() } catch { removedFiles = false }
+        }
         if removeLocalData || temporary != nil {
-            removedFiles = await wipeAccount(snapshots: oldSnapshots, downloads: oldDownloads, briefs: oldBriefs)
+            if !(await wipeAccount(snapshots: oldSnapshots, downloads: oldDownloads, briefs: oldBriefs)) { removedFiles = false }
         } else {
             do { try await oldSnapshots?.retire() } catch { removedFiles = false }
         }
@@ -854,7 +974,7 @@ final class AppModel {
             do { try Self.removeIfPresent(localDataRoot.appending(path: "Accounts")) } catch { removedFiles = false }
             do { try Self.removeIfPresent(localDataRoot.appending(path: "ExamPlan.pdf")) } catch { removedFiles = false }
             if !Self.sweepTemporarySessionFolders() { removedFiles = false }
-            if !testSession {
+            if !usesIsolatedStorage {
                 URLCache.shared.removeAllCachedResponses()
                 for key in UserDefaults.standard.dictionaryRepresentation().keys where key.hasPrefix("recentFiles-") {
                     UserDefaults.standard.removeObject(forKey: key)
@@ -916,23 +1036,23 @@ final class AppModel {
         var removedAll = true
         for entry in entries {
             let name = entry.lastPathComponent
-            if name.hasPrefix("LaerEphemeral-") || name.hasPrefix("LaerOffice-") {
+            if name.hasPrefix("LaerEphemeral-") || name.hasPrefix("LaerOffice-") || name == FileAcquirer.playbackStagingDirectoryName {
                 do { try FileManager.default.removeItem(at: entry) } catch { removedAll = false }
             }
         }
         return removedAll
     }
 
-    var localDataRoot: URL {
-        #if DEBUG
-        if let fixtureRoot { return fixtureRoot }
-        #endif
-        return Self.storageRoot()
-    }
+    var localDataRoot: URL { isolatedStorageRoot ?? Self.storageRoot() }
+
+    var usesIsolatedStorage: Bool { isolatedStorageRoot != nil }
 
     var examPlanRoot: URL { ephemeralRoot ?? localDataRoot }
 
     private func cancelAccountWork() {
+        activePlansLoad?.task.cancel()
+        activePlansLoad = nil
+        CourseImageLoader.shared.reset()
         fileSessionTask?.cancel()
         fileSessionTask = nil
         pollTask?.cancel()
@@ -942,14 +1062,14 @@ final class AppModel {
         stopFetchingAhead()
         cancelExamPlan()
         pointedResource = nil
-        OfficePDFConverter.cancelConversions()
+        office.cancelAll()
         backgroundRefreshTask?.cancel()
         backgroundRefreshTask = nil
         startupSearchTask?.cancel()
         startupSearchTask = nil
         searchDocumentWorker?.cancel()
         searchOCRBatch?.cancel()
-        for task in downloadTasks.values { task.cancel() }
+        for download in pendingDownloads.values { download.task.cancel() }
     }
 
     private func resetAccountState() {
@@ -968,17 +1088,19 @@ final class AppModel {
         unreadThreadCount = nil
         tasks = []
         tasksState = CollectionState()
+        scheduleWeeks.reset()
         resources = [:]
         resourcesState = [:]
-        downloadTasks = [:]
+        for download in pendingDownloads.values {
+            for waiter in download.waiters.values { waiter.resume() }
+        }
+        pendingDownloads = [:]
         downloadsToKeep = []
-        downloadStates = [:]
-        savedAssets = [:]
-        selection = .home
+        downloadStates = FileValues()
+        submittingAssignments = []
+        savedAssets = FileValues()
         closeViewer()
-        convertedFiles = [:]
-        failedConversions = []
-        officeFilesShownAsOriginal = []
+        office.reset()
         recentFiles = []
         recentFilesPersonId = nil
         starredIds = []
@@ -1004,32 +1126,69 @@ final class AppModel {
         return support.appending(path: "Laer", directoryHint: .isDirectory)
     }
 
+    /// The zone set in the person's profile, which some routes write their times in. Nil when
+    /// website sessions can't read the profile or Laer doesn't know the zone ID.
+    var profileTimeZone: TimeZone? {
+        guard case .ready(let person) = authState else { return nil }
+        return person.timeZone
+    }
+
     private func makeClient() -> ItslearningClient? {
-        #if DEBUG
-        if let fixtureTransport { return ItslearningClient(transport: fixtureTransport) }
-        if let fixtureFlag {
-            return ItslearningClient(transport: FixtureTransport(isSignedOut: { fixtureFlag.isSignedOut }))
-        }
-        #endif
-        if let bearer { return ItslearningClient(transport: bearer) }
+        let zone = profileTimeZone
+        return makeTransport().map { ItslearningClient(transport: $0, profileTimeZone: zone) }
+    }
+
+    /// The transport behind every client. The debug route probe also reads through it directly.
+    func makeTransport() -> (any ReadTransport)? {
+        if let injectedTransport { return injectedTransport }
+        if let bearer { return bearer }
         guard usesWebsiteSignIn, let session = webSession else { return nil }
-        return ItslearningClient(transport: WebKitTransport(session: session))
+        return WebKitTransport(session: session)
+    }
+
+    /// The transport for the institution's own pages, such as an activity's overview. Only the website
+    /// session reads them, whichever way the account signed in; the OAuth token never goes with them.
+    func makePageTransport() -> (any ReadTransport)? {
+        if let injectedTransport { return injectedTransport }
+        return webSession.map { WebKitTransport(session: $0) }
     }
 
     /// The Authorization header value for a picture request, only for https on the institution's own
     /// host. Any other host, or no OAuth session, gets nil. Never put it in a URL or a log.
     func avatarAuthorization(for url: URL) async -> String? {
-        guard let box = tokenBox, let origin = site?.baseURL, AvatarSession.sameOrigin(url, origin) else { return nil }
+        guard let box = tokenBox, let origin = site?.baseURL, ItslearningHosts.sameOrigin(url, origin) else { return nil }
         let tokens = await box.tokens
         guard tokenBox === box, !Task.isCancelled else { return nil }
         return "Bearer \(tokens.accessToken)"
     }
 
+    /// Hosted-file fetches for this account and website session, and `store` when given. They stop
+    /// with `CancellationError` once any of those changes.
+    func hostedFiles(store: DownloadStore? = nil) -> HostedFiles? {
+        guard let origin = site?.baseURL else { return nil }
+        let account = CollectionSession(self)
+        let session = webSession
+        var cookies: (@MainActor () async -> [HTTPCookie])?
+        if let session { cookies = { await session.allCookies() } }
+        let isCurrent: @MainActor () -> Bool = { [weak self] in
+            guard let self, account.isCurrent(self), session === self.webSession else { return false }
+            guard let store else { return true }
+            return store === self.downloads
+        }
+        let signIn: @MainActor (String, URL) async throws -> URL = { [weak self] key, url in
+            guard let self else { throw CancellationError() }
+            return try await self.fetch(key: key) { try await $0.ssoURL(for: url) }
+        }
+        return HostedFiles(site: origin, network: hostedNetwork, cookies: cookies, isCurrent: isCurrent, signIn: signIn)
+    }
+
+    func waitForFileSession() async {
+        await fileSessionTask?.value
+    }
+
     func absoluteURL(_ string: String?) -> URL? {
-        guard let string, !string.isEmpty, let site else { return nil }
-        guard let url = URL(string: string, relativeTo: site.baseURL)?.absoluteURL,
-              url.scheme == "https" || url.scheme == "http" else { return nil }
-        return url
+        guard let site else { return nil }
+        return ReaderRoute.websiteURL(string, site: site.baseURL)
     }
 
     // MARK: - Refresh
@@ -1057,6 +1216,7 @@ final class AppModel {
             return
         }
         let session = CollectionSession(self)
+        refreshAllCount += 1
         let task = Task { await runRefreshAll(session: session) }
         refreshAllTask = task
         await task.value
@@ -1103,8 +1263,7 @@ final class AppModel {
     }
 
     private func isStale(_ state: CollectionState) -> Bool {
-        guard let last = state.lastSuccess else { return true }
-        return Date().timeIntervalSince(last) > freshnessThreshold
+        SnapshotFreshness.isDue(lastSuccess: state.lastSuccess)
     }
 
     private func startPolling() {
@@ -1121,35 +1280,72 @@ final class AppModel {
     }
 
     /// Runs one read through coalescing, retry and session recovery, committing only on full success.
-    func fetch<T: Sendable>(key: String, _ work: @escaping @Sendable (ItslearningClient) async throws -> T) async throws -> T {
+    func fetch<T: Sendable>(
+        key: String, usesProfileTimeZone: Bool = false,
+        _ work: @escaping @Sendable (ItslearningClient) async throws -> T
+    ) async throws -> T {
         let session = CollectionSession(self)
         if isVerifyingStartup { await startupTask?.value }
-        guard session.isCurrent(self), !isEndingSession, !isSwitchingAccount, !isVerifyingStartup else { throw CancellationError() }
-        guard case .ready = authState, let client = makeClient(), let recovery else { throw APIError.signedOut }
-        let box = tokenBox
-        let result = try await coordinator.run(key: key, generation: generation) {
-            if let box {
-                do {
-                    try await recovery.renewIfNeeded { await box.tokens.expiresAt < Date().addingTimeInterval(15) }
-                } catch {
-                    try Task.checkCancellation()
-                }
+        while true {
+            guard session.isCurrent(self), !isEndingSession, !isSwitchingAccount, !isVerifyingStartup else {
+                throw CancellationError()
             }
-            return try await recovery.withRecovery { try await work(client) }
+            guard case .ready = authState, let client = makeClient(), let recovery else { throw APIError.signedOut }
+            let zone = client.profileTimeZone
+            let flightKey = usesProfileTimeZone ? "\(key)@\(zone?.identifier ?? "")" : key
+            let box = tokenBox
+            let result = try await coordinator.run(key: flightKey, generation: generation) {
+                if let box {
+                    do {
+                        try await recovery.renewIfNeeded { await box.tokens.expiresAt < Date().addingTimeInterval(15) }
+                    } catch {
+                        try Task.checkCancellation()
+                    }
+                }
+                return try await recovery.withRecovery { try await work(client) }
+            }
+            guard session.isCurrent(self) else { throw CancellationError() }
+            if !usesProfileTimeZone || profileTimeZone == zone { return result }
         }
-        guard session.isCurrent(self) else { throw CancellationError() }
-        return result
+    }
+
+    func fetch<Record>(_ collection: SnapshotCollection<Record>) async throws -> PagedResult<Record> {
+        try await fetch(key: collection.readKey, usesProfileTimeZone: collection.usesProfileTimeZone) {
+            try await collection.read($0)
+        }
     }
 
     /// One user action, one attempt. Writes skip coalescing, retry and replay, and need the OAuth route.
     func write<T: Sendable>(_ work: @escaping @Sendable (ItslearningWriter) async throws -> T) async throws -> T {
-        #if DEBUG
-        if let fixtureFlag {
-            return try await work(ItslearningWriter(transport: FixtureTransport(isSignedOut: { fixtureFlag.isSignedOut })))
+        guard let transport = makeTransport() as? any WriteTransport else { throw WriteError.unavailable }
+        return try await work(ItslearningWriter(transport: transport))
+    }
+
+    /// Checks current availability before starting any upload for this answer.
+    func submitAssignment(elementId: Int, text: String, attachments: [UploadPart]) async throws -> Int {
+        let session = CollectionSession(self)
+        guard submittingAssignments.insert(elementId).inserted else {
+            throw WriteError.assignmentUnavailable("A submission for this assignment is already in progress")
         }
-        #endif
-        guard let bearer else { throw WriteError.unavailable }
-        return try await work(ItslearningWriter(transport: bearer))
+        defer { if session.matches(self) { submittingAssignments.remove(elementId) } }
+        let assignment: Assignment
+        do {
+            // Use a separate read from the screen's refresh, which may have started before Submit.
+            assignment = try await fetch(key: "assignment-submit-\(elementId)", usesProfileTimeZone: true) {
+                try await $0.assignment(elementId: elementId)
+            }
+        } catch APIError.signedOut {
+            throw APIError.signedOut
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw WriteError.assignmentUnavailable("Laer couldn't check whether this assignment is open for submissions")
+        }
+        guard session.isCurrent(self) else { throw CancellationError() }
+        guard assignment.elementId == elementId else {
+            throw WriteError.assignmentUnavailable("Laer couldn't verify the assignment")
+        }
+        return try await write { try await $0.submitAssignment(for: assignment, text: text, attachments: attachments) }
     }
 
     /// A list's error once the session has ended. The banner over the window already says it,
@@ -1177,17 +1373,16 @@ final class AppModel {
         guard case .ready = authState, coursesState.phase != .loading, !Task.isCancelled else { return }
         coursesState.phase = .loading
         defer { if session.matches(self), coursesState.phase == .loading { coursesState.phase = .idle } }
-        do {
-            let result = try await fetch(key: "courses") { try await $0.allCourses() }
-            guard let state = await savePage(result, key: "courses", session: session) else { return }
-            courses = result.items
-            coursesState = state
-            await indexSearchGroup("courses", hits: result.items.map(Self.courseSearchHit), complete: result.isComplete, store: session.store)
-            if result.isComplete, session.isCurrent(self) {
-                await retainSearchCourses(Set(result.items.map(\.courseId)), store: session.store)
+        switch await read(.courses, session: session) {
+        case .loaded(let saved):
+            courses = saved.records
+            coursesState = CollectionState(saved)
+            await indexSearchGroup("courses", hits: saved.records.map(Self.courseSearchHit), complete: !saved.isIncomplete, store: session.store)
+            if !saved.isIncomplete, session.isCurrent(self) {
+                await retainSearchCourses(Set(saved.records.map(\.courseId)), store: session.store)
             }
-        } catch {
-            if let message = refreshFailure(error, session: session) { coursesState.phase = .failed(message) }
+        case .failed(let message): coursesState.phase = .failed(message)
+        case .unchanged: break
         }
     }
 
@@ -1196,31 +1391,61 @@ final class AppModel {
         guard case .ready = authState, tasksState.phase != .loading, !Task.isCancelled else { return }
         tasksState.phase = .loading
         defer { if session.matches(self), tasksState.phase == .loading { tasksState.phase = .idle } }
-        do {
-            let result = try await fetch(key: "tasks") { try await $0.tasks() }
-            guard let state = await savePage(result, key: "tasks", session: session) else { return }
-            tasks = result.items
-            tasksState = state
-            await indexSearchGroup("tasks", hits: result.items.map(Self.taskSearchHit), complete: result.isComplete, store: session.store)
-        } catch {
-            if let message = refreshFailure(error, session: session) { tasksState.phase = .failed(message) }
+        switch await read(.tasks, session: session) {
+        case .loaded(let saved):
+            tasks = saved.records
+            tasksState = CollectionState(saved)
+            await indexSearchGroup("tasks", hits: saved.records.map(Self.taskSearchHit), complete: !saved.isIncomplete, store: session.store)
+        case .failed(let message): tasksState.phase = .failed(message)
+        case .unchanged: break
         }
     }
 
-    private func savePage<Record: Codable & Sendable>(
-        _ result: PagedResult<Record>, key: String, session: CollectionSession
-    ) async -> CollectionState? {
-        guard session.isCurrent(self), let store = session.store else { return nil }
-        let now = Date()
-        let saved = try? await store.savePage(result, collection: key, at: now)
-        guard session.isCurrent(self), saved != false else { return nil }
-        return CollectionState(phase: .idle, lastSuccess: now, isIncomplete: !result.isComplete)
+    /// What one read of a collection leaves on screen.
+    private enum CollectionRead<Record: Sendable>: Sendable {
+        /// The read is saved: show these records.
+        case loaded(CollectionSnapshot<Record>)
+        case failed(String)
+        /// Keep what shows: the account changed, the read was cancelled, or it was partial and a complete copy is saved.
+        case unchanged
     }
 
-    private func refreshFailure(_ error: Error, session: CollectionSession) -> String? {
-        guard session.isCurrent(self), !(error is CancellationError),
-              (error as? RefreshError) != .staleGeneration else { return nil }
-        return message(for: error)
+    /// Reads once through the coordinator and applies the collection's snapshot rules for the same account.
+    /// Search can index partial rows while saving only complete source reads.
+    func readAndCommit<Record>(
+        _ collection: SnapshotCollection<Record>, session: CollectionSession, savePartial: Bool = true,
+        shown: () -> [Record] = { [] }
+    ) async throws -> (result: PagedResult<Record>, snapshot: CollectionSnapshot<Record>?) {
+        while true {
+            guard session.isCurrent(self) else { throw RefreshError.staleGeneration }
+            let result = try await fetch(collection)
+            guard session.isCurrent(self) else { throw RefreshError.staleGeneration }
+            let zone = profileTimeZone
+            guard savePartial || result.isComplete else { return (result, nil) }
+            let saved = await session.store?.commit(result, to: collection, at: Date(), shown: shown())
+            guard session.matches(self) else { throw RefreshError.staleGeneration }
+            if collection.usesProfileTimeZone, profileTimeZone != zone {
+                await session.store?.markDue(collection)
+                continue
+            }
+            return (result, saved)
+        }
+    }
+
+    /// Reads a collection and saves it to the account it was asked for. `shown` returns what the
+    /// screen shows once the read is back, which a recent window keeps.
+    private func read<Record>(
+        _ collection: SnapshotCollection<Record>, session: CollectionSession, shown: () -> [Record] = { [] }
+    ) async -> CollectionRead<Record> {
+        do {
+            let (_, snapshot) = try await readAndCommit(collection, session: session, shown: shown)
+            guard let saved = snapshot else { return .unchanged }
+            return .loaded(saved)
+        } catch {
+            guard session.isCurrent(self), !(error is CancellationError),
+                  (error as? RefreshError) != .staleGeneration else { return .unchanged }
+            return .failed(message(for: error))
+        }
     }
 
     func refreshUnreadThreadCount() async {
@@ -1239,7 +1464,7 @@ final class AppModel {
     func loadUpdates(courseId: Int) async {
         let session = CollectionSession(self)
         if updates[courseId] == nil,
-           let snapshot = await session.store?.load(CourseUpdate.self, collection: "updates-\(courseId)") {
+           let snapshot = await session.store?.saved(.updates(courseId: courseId)) {
             guard session.isCurrent(self) else { return }
             if updates[courseId] == nil {
                 updates[courseId] = snapshot.records
@@ -1257,137 +1482,199 @@ final class AppModel {
         defer {
             if session.matches(self), updatesState[courseId]?.phase == .loading { updatesState[courseId]?.phase = .idle }
         }
-        let key = "updates-\(courseId)"
-        do {
-            let result = try await fetch(key: key) { try await $0.updates(courseId: courseId) }
-            guard session.isCurrent(self) else { return }
-            let now = Date()
-            // A recent window: merge by source ID and never treat absence as deletion.
-            var merged = Dictionary((updates[courseId] ?? []).map { ($0.notificationId, $0) }) { first, _ in first }
-            result.forEach { merged[$0.notificationId] = $0 }
-            let sorted = merged.values.sorted { ($0.published ?? .distantPast) > ($1.published ?? .distantPast) }
-            try? await session.store?.save(sorted, collection: key, coverage: .recentWindow, checkpoint: nil, at: now)
-            guard session.isCurrent(self) else { return }
-            updates[courseId] = sorted
-            updatesState[courseId] = CollectionState(phase: .idle, lastSuccess: now)
-        } catch {
-            if let message = refreshFailure(error, session: session) { updatesState[courseId]?.phase = .failed(message) }
+        switch await read(.updates(courseId: courseId), session: session, shown: { updates[courseId] ?? [] }) {
+        case .loaded(let saved):
+            updates[courseId] = saved.records
+            updatesState[courseId] = CollectionState(saved)
+        case .failed(let message): updatesState[courseId]?.phase = .failed(message)
+        case .unchanged: break
         }
     }
 
-    func loadPlans(courseId: Int) async {
+    /// `force` reads the website even when the saved plans are fresh, for Refresh.
+    func loadPlans(courseId: Int, force: Bool = false) async {
         let session = CollectionSession(self)
-        let key = "plans-\(courseId)"
+        await loadPlans(courseIds: [courseId], force: force)
+        // A link can need this result while the shared batch still owns the course's read.
+        if session.isCurrent(self), plansState[courseId]?.phase == .loading,
+           let activePlansLoad, activePlansLoad.courseIds.contains(courseId) {
+            await activePlansLoad.task.value
+        }
+    }
+
+    /// Home, startup and the menu bar share the same first batch of active courses.
+    func loadActivePlans() async {
+        guard !Task.isCancelled else { return }
+        if let activePlansLoad { return await activePlansLoad.task.value }
+        let ids = Set(activeCourses.prefix(Self.activePlanLoadLimit).map(\.courseId))
+        let task = Task { await loadPlans(courseIds: ids) }
+        activePlansLoad = (ids, task)
+        await task.value
+        if activePlansLoad?.task == task { activePlansLoad = nil }
+    }
+
+    /// Publish cached plans and refreshed plans in batches so Home sees a coherent collection.
+    private func loadPlans(courseIds: Set<Int>, force: Bool = false) async {
+        let session = CollectionSession(self)
         Perf.mark("plans requested")
         defer { Perf.mark("plans ready") }
-        if plans[courseId] == nil, let snapshot = await session.store?.load(PlanPreview.self, collection: key) {
+
+        let missing = courseIds.filter { plans[$0] == nil && plansState[$0]?.phase != .loading }
+        if let store = session.store, !missing.isEmpty {
+            let cached = await withTaskGroup(of: (Int, CollectionSnapshot<PlanPreview>?).self) { group in
+                for id in missing {
+                    group.addTask { (id, await store.saved(.plans(courseId: id))) }
+                }
+                var saved: [Int: CollectionSnapshot<PlanPreview>] = [:]
+                for await (id, plans) in group { saved[id] = plans }
+                return saved
+            }
             guard session.isCurrent(self) else { return }
-            if plans[courseId] == nil, plansState[courseId]?.phase != .loading {
-                plans[courseId] = snapshot.records
-                plansState[courseId] = CollectionState(lastSuccess: snapshot.lastSuccess, isIncomplete: snapshot.coverage == .incomplete)
+            let newSnapshots = cached.filter { plans[$0.key] == nil && plansState[$0.key]?.phase != .loading }
+            if !newSnapshots.isEmpty {
+                plans.merge(newSnapshots.mapValues(\.records)) { current, _ in current }
+                // Plans saved in an older format still show, but count as never refreshed until a read replaces them.
+                plansState.merge(newSnapshots.mapValues(CollectionState.init)) { _, saved in saved }
             }
         }
-        guard session.isCurrent(self), case .ready = authState, plansState[courseId]?.phase != .loading,
-              isStale(plansState[courseId] ?? CollectionState()) else { return }
-        plansState[courseId, default: CollectionState()].phase = .loading
-        defer {
-            if session.matches(self), plansState[courseId]?.phase == .loading { plansState[courseId]?.phase = .idle }
+
+        guard session.isCurrent(self), case .ready = authState else { return }
+        let pending = courseIds.filter {
+            plansState[$0]?.phase != .loading && (force || isStale(plansState[$0] ?? CollectionState()))
         }
-        do {
-            let result = try await fetch(key: key) { try await $0.plans(courseId: courseId) }
-            guard let state = await savePage(result, key: key, session: session) else { return }
-            plans[courseId] = result.items
-            plansState[courseId] = state
-            await indexPlans(result, courseId: courseId, store: session.store)
-        } catch {
-            if let message = refreshFailure(error, session: session) { plansState[courseId]?.phase = .failed(message) }
+        guard !pending.isEmpty else { return }
+        var loading = plansState
+        for id in pending { loading[id, default: CollectionState()].phase = .loading }
+        plansState = loading
+        let reads = await withTaskGroup(of: (Int, CollectionRead<PlanPreview>).self) { group in
+            for id in pending {
+                group.addTask { (id, await self.read(.plans(courseId: id), session: session)) }
+            }
+            var reads: [Int: CollectionRead<PlanPreview>] = [:]
+            for await (id, read) in group { reads[id] = read }
+            return reads
+        }
+        guard session.matches(self) else { return }
+        var states = plansState
+        var loaded: [Int: CollectionSnapshot<PlanPreview>] = [:]
+        for (id, read) in reads {
+            switch read {
+            case let .loaded(saved):
+                loaded[id] = saved
+                states[id] = CollectionState(saved)
+            case let .failed(message) where !Task.isCancelled:
+                states[id]?.phase = .failed(message)
+            case .failed, .unchanged:
+                states[id]?.phase = .idle
+            }
+        }
+        if !loaded.isEmpty { plans.merge(loaded.mapValues(\.records)) { _, fresh in fresh } }
+        plansState = states
+        for (id, saved) in loaded {
+            await indexFreshRead(session: session) {
+                await self.indexPlans(PagedResult(items: saved.records, isComplete: !saved.isIncomplete), courseId: id, store: session.store)
+            }
         }
     }
 
     /// A course's topic list. A failure leaves the plans' own topic names and order to group by, so
     /// it is silent; the Plans tab reports its own state.
-    func loadTopics(courseId: Int) async {
+    func loadTopics(courseId: Int, force: Bool = false) async {
         guard case .ready = authState else { return }
         let session = CollectionSession(self)
-        let store = session.store
-        let key = "topics-\(courseId)"
-        func isCurrent() -> Bool { session.isCurrent(self) }
+        let collection = SnapshotCollection.topics(courseId: courseId)
 
-        if topics[courseId] == nil, let saved = await store?.load(Topic.self, collection: key) {
-            guard isCurrent() else { return }
+        if topics[courseId] == nil, let saved = await session.store?.saved(collection) {
+            guard session.isCurrent(self) else { return }
             if topics[courseId] == nil {
                 topics[courseId] = saved.records
                 topicsRefreshedAt[courseId] = saved.lastSuccess
             }
         }
-        guard isCurrent(),
-              topicsRefreshedAt[courseId].map({ Date().timeIntervalSince($0) > freshnessThreshold }) ?? true,
-              let result = try? await fetch(key: key, { try await $0.topics(courseId: courseId) }),
-              isCurrent() else { return }
+        guard session.isCurrent(self),
+              force || SnapshotFreshness.isDue(lastSuccess: topicsRefreshedAt[courseId]),
+              let read = try? await readAndCommit(collection, session: session), let saved = read.snapshot,
+              session.isCurrent(self) else { return }
 
-        let now = Date()
-        topics[courseId] = result.items
-        topicsRefreshedAt[courseId] = now
-        try? await store?.save(
-            result.items, collection: key, coverage: result.isComplete ? .complete : .incomplete, checkpoint: nil, at: now
-        )
+        topics[courseId] = saved.records
+        topicsRefreshedAt[courseId] = saved.lastSuccess
     }
 
     // MARK: - Materials
 
-    static func folderKeyPrefix(courseId: Int) -> String { "resources-\(courseId)-" }
+    static func folderKeyPrefix(courseId: Int) -> String { SnapshotCollection.folderKeyPrefix(courseId: courseId) }
 
     static func folderKey(courseId: Int, folderId: Int?) -> String {
-        folderKeyPrefix(courseId: courseId) + (folderId.map(String.init) ?? "root")
+        SnapshotCollection.folder(courseId: courseId, folderId: folderId).key
     }
 
     func loadFolder(courseId: Int, folderId: Int?) async {
         let session = CollectionSession(self)
-        let key = Self.folderKey(courseId: courseId, folderId: folderId)
-        await restoreFolder(key: key, session: session)
-        guard session.isCurrent(self), isStale(resourcesState[key] ?? CollectionState()) else { return }
+        let folder = SnapshotCollection.folder(courseId: courseId, folderId: folderId)
+        await restoreFolder(folder, session: session)
+        guard session.isCurrent(self), isStale(resourcesState[folder.key] ?? CollectionState()) else { return }
         await refreshFolder(courseId: courseId, folderId: folderId)
     }
 
-    private func restoreFolder(key: String, session: CollectionSession) async {
-        if resources[key] == nil, let snapshot = await session.store?.load(Resource.self, collection: key) {
+    private func restoreFolder(_ folder: SnapshotCollection<Resource>, session: CollectionSession) async {
+        let key = folder.key
+        if resources[key] == nil, let snapshot = await session.store?.saved(folder) {
             guard session.isCurrent(self), resources[key] == nil, resourcesState[key]?.phase != .loading else { return }
             resources[key] = snapshot.records
-            resourcesState[key] = CollectionState(lastSuccess: snapshot.lastSuccess, isIncomplete: snapshot.coverage == .incomplete)
+            resourcesState[key] = CollectionState(snapshot)
         }
     }
 
     func refreshFolder(courseId: Int, folderId: Int?) async {
         let session = CollectionSession(self)
-        let key = Self.folderKey(courseId: courseId, folderId: folderId)
-        await restoreFolder(key: key, session: session)
+        let folder = SnapshotCollection.folder(courseId: courseId, folderId: folderId)
+        let key = folder.key
+        await restoreFolder(folder, session: session)
         guard session.isCurrent(self), case .ready = authState, resourcesState[key]?.phase != .loading else { return }
         resourcesState[key, default: CollectionState()].phase = .loading
         defer {
             if session.matches(self), resourcesState[key]?.phase == .loading { resourcesState[key]?.phase = .idle }
         }
-        do {
-            let result = try await fetch(key: key) { client in
-                if let folderId {
-                    try await client.folderResources(courseId: courseId, folderId: folderId)
-                } else {
-                    try await client.rootResources(courseId: courseId)
-                }
+        switch await read(folder, session: session) {
+        case .loaded(let saved):
+            resources[key] = saved.records
+            resourcesState[key] = CollectionState(saved)
+            await indexFreshRead(session: session) {
+                await self.indexFolder(PagedResult(items: saved.records, isComplete: !saved.isIncomplete),
+                                       courseId: courseId, folderId: folderId, context: nil, store: session.store)
             }
-            guard let state = await savePage(result, key: key, session: session) else { return }
-            resources[key] = result.items
-            resourcesState[key] = state
-            await indexFolder(result, courseId: courseId, folderId: folderId, context: nil, store: session.store)
-        } catch {
-            if let message = refreshFailure(error, session: session) { resourcesState[key]?.phase = .failed(message) }
+        case .failed(let message): resourcesState[key]?.phase = .failed(message)
+        case .unchanged: break
         }
+    }
+
+    /// Indexes a committed screen read even if the screen's task was cancelled, stopping only when the account changes.
+    private func indexFreshRead(session: CollectionSession, _ work: @escaping @MainActor () async -> Bool) async {
+        guard session.matches(self), searchIndex != nil else { return }
+        if !Task.isCancelled {
+            if await work() || !Task.isCancelled { return }
+            guard session.matches(self), searchIndex != nil else { return }
+        }
+        let task = Task { @MainActor in
+            guard session.matches(self) else { return }
+            _ = await work()
+        }
+        await task.value
     }
 
     func savedFileURL(for resource: Resource, keep: Bool = false) async -> URL? {
         guard let downloads else { return nil }
         if keep { await keepSavedAsset(resource.id, store: downloads) }
-        guard let asset = await downloads.asset(for: resource.id), downloads === self.downloads else { return nil }
-        return downloads.fileURLIfPresent(for: asset)
+        let asset = await downloads.asset(for: resource.id)
+        guard downloads === self.downloads else { return nil }
+        if let asset, let url = downloads.fileURLIfPresent(for: asset) { return url }
+        forgetMissingSavedAsset(resource.id, in: downloads)
+        return nil
+    }
+
+    private func forgetMissingSavedAsset(_ key: String, in store: DownloadStore) {
+        guard let asset = savedAssets[key], store.fileURLIfPresent(for: asset) == nil else { return }
+        savedAssets[key] = nil
     }
 
     func keepSavedAsset(_ key: String, store: DownloadStore) async {
@@ -1414,7 +1701,7 @@ final class AppModel {
         let key = Self.messageAttachmentKey(messageId)
         guard downloadStates[key] != .downloading, case .ready = authState,
               let downloads, let origin = site?.baseURL, let url = absoluteURL(message.attachmentUrl),
-              FileAcquirer.canAcquireAttachment(at: url, origin: origin) else { return }
+              ItslearningHosts.isHostedFile(url, site: origin) else { return }
 
         let name = message.attachmentName.flatMap { $0.isBlank ? nil : $0 }
         Perf.mark("message attachment requested")
@@ -1465,43 +1752,119 @@ final class AppModel {
     private func stageMessageAttachment(
         at url: URL, origin: URL, threadId: Int, messageId: Int64, store: DownloadStore
     ) async throws -> FileAcquirer.Staged {
-        #if DEBUG
-        if fixtureFlag != nil {
-            guard url.path == "/file/11" else { throw FileAcquirerError.websiteOnly }
-            let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-            try FixtureFiles.pdf(title: "Outline").write(to: file)
-            return FileAcquirer.Staged(file: file, suggestedName: "outline.pdf", contentType: "application/pdf")
-        }
-        #endif
-        let session = webSession
-        func ensureCurrent() throws {
-            try Task.checkCancellation()
-            guard store === downloads, session === webSession else { throw CancellationError() }
-        }
-        if let staged = try await FileAcquirer.acquireAttachment(at: url, origin: origin, session: session) {
-            return staged
-        }
-        try ensureCurrent()
-        // Only exchange a URL on the institution's own origin for a signed-in link.
-        if AvatarSession.sameOrigin(url, origin) {
-            let signed = try await fetch(key: Self.messageAttachmentKey(messageId)) { try await $0.ssoURL(for: url) }
-            try ensureCurrent()
-            if let staged = try await FileAcquirer.acquireAttachment(at: signed, origin: origin, session: session) {
-                return staged
-            }
-        } else if messageId < Int64.max {
+        guard let files = hostedFiles(store: store) else { throw CancellationError() }
+        if let staged = try await files.stage(url) { return staged }
+        try files.ensureCurrent()
+        if !ItslearningHosts.sameOrigin(url, origin), messageId < Int64.max {
             // A download URL in a cached message may have expired. Refresh just this message and retry once.
             let page = try await fetch(key: "message-attachment-refresh:\(messageId)") {
                 try await $0.messages(threadId: threadId, before: messageId + 1, pageSize: 2)
             }
-            try ensureCurrent()
+            try files.ensureCurrent()
             if let message = page.messages.first(where: { $0.messageId == messageId && $0.isDeleted != true }),
                let fresh = absoluteURL(message.attachmentUrl), fresh != url,
-               let staged = try await FileAcquirer.acquireAttachment(at: fresh, origin: origin, session: session) {
+               let staged = try await files.fetch(fresh) {
                 return staged
             }
         }
         throw FileAcquirerError.websiteOnly
+    }
+
+    func freshPageLink(_ link: String, resource: Resource, blockId: Int, base: URL? = nil) async -> String? {
+        let session = CollectionSession(self)
+        let collection = SnapshotCollection.page(for: resource)
+        guard let result = try? await fetch(collection), session.isCurrent(self),
+              let page = result.items.first, page.elementId == resource.elementId else { return nil }
+        let matchingBlocks = page.contentBlocks?.filter { $0.id == blockId }
+        guard matchingBlocks?.count == 1 else { return nil }
+        return matchingBlocks?.first?.freshLink(matching: link, relativeTo: base)
+    }
+
+    /// The key a file on a page's content block is saved under.
+    static func contentFileKey(_ file: ContentFile, blockId: Int) -> String {
+        "content-file:\(blockId):\(file.downloadIdentifier)"
+    }
+
+    private static func previousContentFileKeys(_ file: ContentFile, blockId: Int) -> [String] {
+        file.previousDownloadIdentifiers.map { "content-file:\(blockId):\($0)" }
+    }
+
+    private func contentFileURL(_ file: ContentFile) -> URL? {
+        guard let origin = site?.baseURL, let url = absoluteURL(file.url),
+              ItslearningHosts.isHostedFile(url, site: origin) else { return nil }
+        return url
+    }
+
+    /// A saved attachment can open offline even when its signed URL is absent.
+    func canOpenContentFile(_ file: ContentFile, blockId: Int) -> Bool {
+        if contentFileURL(file) != nil { return true }
+        if savedAssets[Self.contentFileKey(file, blockId: blockId)] != nil { return true }
+        return Self.previousContentFileKeys(file, blockId: blockId).contains { savedAssets[$0] != nil }
+    }
+
+    private func savedContentFile(
+        _ file: ContentFile, blockId: Int, key: String, store: DownloadStore
+    ) async -> LocalAsset? {
+        if let saved = await store.asset(for: key) { return saved }
+        for previous in Self.previousContentFileKeys(file, blockId: blockId) {
+            guard let saved = await store.asset(for: previous) else { continue }
+            if let renamed = try? await store.rekey(saved, to: key) {
+                if store === downloads, renamed.relativePath == saved.relativePath { savedAssets[saved.id] = nil }
+                return renamed
+            }
+            return saved
+        }
+        return nil
+    }
+
+    /// A file on a page, fetched the way a message attachment is and shown in the reader.
+    func openContentFile(_ file: ContentFile, blockId: Int) async {
+        let key = Self.contentFileKey(file, blockId: blockId)
+        guard downloadStates[key] != .downloading, case .ready = authState,
+              let downloads else { return }
+        let name = file.name.flatMap { $0.isBlank ? nil : $0 }
+        let account = CollectionSession(self)
+        let place = selection
+        downloadStates[key] = .downloading
+        defer {
+            if downloads === self.downloads, downloadStates[key] == .downloading {
+                downloadStates[key] = .idle
+            }
+        }
+        do {
+            let asset: LocalAsset
+            if let saved = await savedContentFile(file, blockId: blockId, key: key, store: downloads) {
+                asset = saved
+            } else {
+                try Task.checkCancellation()
+                guard account.isCurrent(self), downloads === self.downloads else { return }
+                guard let url = contentFileURL(file), let files = hostedFiles(store: downloads),
+                      let staged = try await files.stage(url) else { throw FileAcquirerError.websiteOnly }
+                defer { try? FileManager.default.removeItem(at: staged.file) }
+                try Task.checkCancellation()
+                guard downloads === self.downloads else { return }
+                asset = try await downloads.commit(
+                    stagedFile: staged.file, resourceKey: key,
+                    suggestedName: name ?? staged.suggestedName ?? String(localized: "File"),
+                    contentType: staged.contentType, at: Date()
+                )
+            }
+            try Task.checkCancellation()
+            guard downloads === self.downloads, account.isCurrent(self) else { return }
+            savedAssets[asset.id] = asset
+            // A slow read doesn't pull the reader open after the person has moved on.
+            guard selection == place, let shown = downloads.fileURLIfPresent(for: asset) else { return }
+            viewerItem = ViewerItem(id: key, title: asset.displayName, fileURL: shown)
+        } catch {
+            guard downloads === self.downloads else { return }
+            switch error {
+            case is CancellationError: break
+            case FileAcquirerError.websiteOnly, DownloadError.notADocument:
+                downloadStates[key] = .websiteOnly
+            default:
+                downloadStates[key] = .failed("The file couldn’t be opened.")
+            }
+        }
     }
 
     /// The pointer rests on a file row that isn't saved. After a short pause its download link is
@@ -1560,9 +1923,8 @@ final class AppModel {
 
     private func needsLinkLookup(_ resource: Resource) -> Bool {
         guard fetchesAhead, case .ready = authState, savedAssets[resource.id] == nil,
-              downloadStates[resource.id] == nil, FileAcquirer.canAttempt(resource),
-              let session = webSession, session.hasFileSession else { return false }
-        return session.resolvedLink(for: resource.id) == nil
+              downloadStates[resource.id] == nil, let session = webSession else { return false }
+        return FileAcquirer.canResolveAhead(resource, in: session)
     }
 
     private func lookUpLinkAhead(_ resource: Resource, byPointer: Bool) {
@@ -1595,33 +1957,47 @@ final class AppModel {
     ) async {
         guard case .ready = authState, let downloads, !Task.isCancelled else { return }
         let key = resource.id
-        if let task = downloadTasks[key] {
-            if !isAutoPrefetched { downloadsToKeep.insert(key) }
-            await task.value
-            if !isAutoPrefetched { await keepSavedAsset(key, store: downloads) }
-            return
+        // Let a cancelled transfer finish unwinding before starting another for the same file.
+        while let pending = pendingDownloads[key], pending.task.isCancelled {
+            await pending.task.value
+            guard case .ready = authState, downloads === self.downloads, !Task.isCancelled else { return }
         }
-        if !replaceExisting, let asset = savedAssets[key], downloads.fileURLIfPresent(for: asset) != nil {
-            if !isAutoPrefetched { await keepSavedAsset(key, store: downloads) }
-            return
-        }
-        let task = Task {
-            await acquireDownload(resource, store: downloads, onPDFPage: onPDFPage, isAutoPrefetched: isAutoPrefetched)
-            if downloadsToKeep.contains(key) { await keepSavedAsset(key, store: downloads) }
-        }
-        downloadTasks[key] = task
-        await withTaskCancellationHandler { await task.value } onCancel: {
-            if isAutoPrefetched {
-                Task { @MainActor [weak self] in
-                    if self?.downloadsToKeep.contains(key) != true { task.cancel() }
-                }
-            } else {
-                task.cancel()
+        if pendingDownloads[key] == nil {
+            forgetMissingSavedAsset(key, in: downloads)
+            if !replaceExisting, savedAssets[key] != nil {
+                if !isAutoPrefetched { await keepSavedAsset(key, store: downloads) }
+                return
             }
         }
-        if downloadTasks[key] == task {
-            downloadTasks[key] = nil
-            downloadsToKeep.remove(key)
+        let caller = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else {
+                    continuation.resume()
+                    return
+                }
+                if pendingDownloads[key] != nil {
+                    if !isAutoPrefetched { downloadsToKeep.insert(key) }
+                    pendingDownloads[key]?.waiters[caller] = continuation
+                    return
+                }
+                let task = Task {
+                    await acquireDownload(resource, store: downloads, onPDFPage: onPDFPage, isAutoPrefetched: isAutoPrefetched)
+                    if downloadsToKeep.contains(key) { await keepSavedAsset(key, store: downloads) }
+                    guard downloads === self.downloads else { return }
+                    downloadsToKeep.remove(key)
+                    if let finished = pendingDownloads.removeValue(forKey: key) {
+                        for waiter in finished.waiters.values { waiter.resume() }
+                    }
+                }
+                pendingDownloads[key] = PendingDownload(task: task, waiters: [caller: continuation])
+            }
+        } onCancel: {
+            Task { @MainActor in
+                guard let waiter = self.pendingDownloads[key]?.waiters.removeValue(forKey: caller) else { return }
+                if let pending = self.pendingDownloads[key], pending.waiters.isEmpty { pending.task.cancel() }
+                waiter.resume()
+            }
         }
     }
 
@@ -1630,63 +2006,53 @@ final class AppModel {
         isAutoPrefetched: Bool
     ) async {
         let key = resource.id
-        #if DEBUG
-        if fixtureFlag != nil {
-            await saveFixtureFile(resource, isAutoPrefetched: isAutoPrefetched && !downloadsToKeep.contains(key))
-            return
-        }
-        #endif
-        guard let session = webSession, let client = makeClient() else { return }
-        downloadStates[resource.id] = .downloading
+        let session = webSession
+        guard let fetch = courseFileFetch ?? fileFetcher(for: session) else { return }
+        downloadStates[key] = .downloading
         defer {
-            if downloads === self.downloads, downloadStates[resource.id] == .downloading {
-                downloadStates[resource.id] = .idle
+            if downloads === self.downloads, downloadStates[key] == .downloading {
+                downloadStates[key] = .idle
             }
         }
         do {
-            Perf.mark("file requested")
-            // A lookup for this row may already be under way; its link is quicker than starting over.
-            // If it ran to the end without a link, repeating the same chain would only delay signing in.
-            var tryExistingSession = true
-            if let lookup = linkLookup, lookup.resource.id == resource.id {
-                let revision = session.fileSessionRevision
-                let finished = await lookup.task.value
-                tryExistingSession = !finished || session.resolvedLink(for: resource.id) != nil
-                    || session.fileSessionRevision != revision
+            let asset: LocalAsset
+            do {
+                Perf.mark("file requested")
+                let staged = try await fetch(resource, onPDFPage)
+                Perf.mark("file acquired")
+                defer { try? FileManager.default.removeItem(at: staged.file) }
+                try Task.checkCancellation()
+                guard downloads === self.downloads, session === webSession else { return }
+                asset = try await downloads.commit(
+                    stagedFile: staged.file, resourceKey: key, suggestedName: staged.suggestedName ?? resource.title,
+                    contentType: staged.contentType, at: Date(), isAutoPrefetched: isAutoPrefetched && !downloadsToKeep.contains(key)
+                )
             }
-            let staged = try await FileAcquirer(session: session, client: client, onPDFPage: onPDFPage)
-                .acquire(resource, tryExistingSession: tryExistingSession)
-            Perf.mark("file acquired")
-            defer { try? FileManager.default.removeItem(at: staged.file) }
-            guard !Task.isCancelled, downloads === self.downloads, session === webSession else { return }
-            let asset = try await downloads.commit(
-                stagedFile: staged.file,
-                resourceKey: resource.id,
-                suggestedName: staged.suggestedName ?? resource.title,
-                contentType: staged.contentType,
-                at: Date(),
-                isAutoPrefetched: isAutoPrefetched && !downloadsToKeep.contains(key)
-            )
-            guard !Task.isCancelled, downloads === self.downloads else { return }
-            savedAssets[resource.id] = asset
-            downloadStates[resource.id] = .idle
+            guard downloads === self.downloads else { return }
+            savedAssets[key] = asset
+            downloadStates[key] = .idle
             // Replacing an original invalidates its converted PDF.
-            OfficePDFConverter.removeCached(for: resource.id)
-            convertedFiles[resource.id] = nil
-            failedConversions.remove(resource.id)
+            office.invalidate(key)
+            updateViewerAfterSaving(asset, in: downloads)
             queueDocumentSearch(asset, resource: resource)
             scheduleBrief(forReading: resource)
         } catch is CancellationError {
             return
-        } catch DownloadError.notADocument {
+        } catch DownloadError.notADocument, FileAcquirerError.websiteOnly {
             guard downloads === self.downloads else { return }
-            downloadStates[resource.id] = .websiteOnly
-        } catch FileAcquirerError.websiteOnly {
-            guard downloads === self.downloads else { return }
-            downloadStates[resource.id] = .websiteOnly
+            downloadStates[key] = .websiteOnly
         } catch {
             guard downloads === self.downloads else { return }
-            downloadStates[resource.id] = .failed("The download failed.")
+            downloadStates[key] = .failed("The download failed.")
+        }
+    }
+
+    private func fileFetcher(for session: WebSession?) -> FileOpen.Fetch? {
+        guard let session, let client = makeClient() else { return nil }
+        return { resource, onPDFPage in
+            let lookup = self.linkLookup.flatMap { $0.resource.id == resource.id ? $0.task : nil }
+            return try await FileAcquirer(session: session, client: client, onPDFPage: onPDFPage)
+                .acquire(resource, after: lookup)
         }
     }
 
@@ -1699,9 +2065,7 @@ final class AppModel {
                 guard let asset = savedAssets[key], asset.isAutoPrefetched, store.fileURLIfPresent(for: asset) == nil else { continue }
                 savedAssets[key] = nil
                 searchDocumentQueue[key] = nil
-                OfficePDFConverter.removeCached(for: key)
-                convertedFiles[key] = nil
-                failedConversions.remove(key)
+                office.invalidate(key)
                 let index = searchIndex
                 try? await index?.removeDocument(resourceKey: key)
                 guard store === downloads else { return }
@@ -1710,10 +2074,6 @@ final class AppModel {
         } catch {
             Logger(subsystem: "app.laer.Laer", category: "downloads").error("prefetch quota cleanup failed")
         }
-    }
-
-    func clearDownloadState(_ resource: Resource) {
-        downloadStates[resource.id] = nil
     }
 
     /// Deletes a saved file. Only ever called from an explicit user action.
@@ -1731,32 +2091,35 @@ final class AppModel {
             if index === searchIndex { searchIndexFailed = true }
         }
         guard downloads === self.downloads else { return }
-        OfficePDFConverter.removeCached(for: resource.id)
-        convertedFiles[resource.id] = nil
-        failedConversions.remove(resource.id)
+        office.invalidate(resource.id)
         // Its tab would otherwise show a file that no longer exists.
         if let tab = viewerTabs.first(where: { $0.id == resource.id }) { closeTab(tab) }
     }
 
-    // MARK: - Fixture mode for UI tests
+    // MARK: - Isolated sessions and hosted test support
 
     #if DEBUG
-    private final class FixtureFlag: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value: Bool
-        init(_ value: Bool) { self.value = value }
-        var isSignedOut: Bool {
-            get { lock.withLock { value } }
-            set { lock.withLock { value = newValue } }
-        }
+    init(
+        site: Site, transport: any ReadTransport, storageRoot: URL,
+        hostedNetwork: HostedNetwork, courseFileFetch: @escaping FileOpen.Fetch,
+        restoreInjectedSession: @escaping @MainActor () -> Void
+    ) {
+        self.site = site
+        injectedTransport = transport
+        isolatedStorageRoot = storageRoot
+        self.hostedNetwork = hostedNetwork
+        self.courseFileFetch = courseFileFetch
+        self.restoreInjectedSession = restoreInjectedSession
+        recovery = SessionRecovery { throw APIError.signedOut }
     }
 
-    static func forTesting(signedOut: Bool = false, transport: (any ReadTransport)? = nil) async -> AppModel {
-        FixtureWrites.shared.reset()
-        let model = AppModel(forTesting: ())
-        model.fixtureTransport = transport
-        await model.startFixtureMode(signedOut: signedOut)
-        return model
+    func startIsolatedSession(person: Person?) async {
+        guard let site else { return }
+        guard let person else {
+            authState = .signingIn
+            return
+        }
+        await enter(person: person, site: site)
     }
 
     func finishOAuthForTesting(
@@ -1809,49 +2172,11 @@ final class AppModel {
         searchDocumentWorker = nil
         searchOCRBatch?.cancel()
         searchOCRBatch = nil
-        let dir = fixtureRoot
         let ephemeral = ephemeralRoot
-        fixtureRoot = nil
         ephemeralRoot = nil
         resetAccountState()
         if let ephemeral { try? Self.removeIfPresent(ephemeral) }
-        FixtureWrites.shared.reset()
-        if let dir { try? FileManager.default.removeItem(at: dir) }
-    }
-
-    private func startFixtureMode(signedOut: Bool) async {
-        fixtureFlag = FixtureFlag(signedOut)
-        fixtureRoot = FileManager.default.temporaryDirectory.appending(path: "LaerFixture-\(UUID().uuidString)")
-        site = FixtureTransport.site
-        recovery = SessionRecovery { throw APIError.signedOut }
-        await enter(person: Person(personId: 1001), site: FixtureTransport.site)
-        await refreshAll()
-    }
-
-    private func saveFixtureFile(_ resource: Resource, isAutoPrefetched: Bool) async {
-        guard [702, 704].contains(resource.elementId), let downloads else {
-            downloadStates[resource.id] = .websiteOnly
-            return
-        }
-        let staged = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: staged) }
-        do {
-            let scannedPage = UserDefaults.standard.bool(forKey: "LaerFixtureScannedPDF") ? 2 : nil
-            try FixtureFiles.pdf(title: resource.title, scannedPage: scannedPage).write(to: staged)
-            guard downloads === self.downloads, !Task.isCancelled else { return }
-            let asset = try await downloads.commit(
-                stagedFile: staged, resourceKey: resource.id, suggestedName: "\(resource.title).pdf",
-                contentType: "application/pdf", at: Date(), isAutoPrefetched: isAutoPrefetched
-            )
-            guard downloads === self.downloads else { return }
-            savedAssets[resource.id] = asset
-            downloadStates[resource.id] = .idle
-            queueDocumentSearch(asset, resource: resource)
-            scheduleBrief(forReading: resource)
-        } catch {
-            guard downloads === self.downloads else { return }
-            downloadStates[resource.id] = .failed("The download failed.")
-        }
+        if let isolatedStorageRoot { try? Self.removeIfPresent(isolatedStorageRoot) }
     }
     #endif
 }

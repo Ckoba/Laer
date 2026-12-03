@@ -15,6 +15,8 @@ public struct SearchHit: Codable, Sendable, Hashable, Identifiable {
     public var kind: SearchKind
     public var title: String
     public var detail: String?
+    /// Who wrote it, for updates. Searchable and shown on its own.
+    public var author: String?
     public var courseId: Int?
     public var fileExtension: String?
     public var resource: Resource?
@@ -22,6 +24,7 @@ public struct SearchHit: Codable, Sendable, Hashable, Identifiable {
     public var url: String?
     public var contexts: [String]?
     public var destination: SearchDestination?
+    public var calendarEvent: CalendarEvent?
     public var document: SearchDocumentPosition?
     public var excerpt: String?
     public var matchedText: String?
@@ -46,6 +49,21 @@ public struct SearchHit: Codable, Sendable, Hashable, Identifiable {
             detail: context, courseId: courseId, resource: resource, url: resource.url ?? resource.contentUrl,
             contexts: context.map { [$0] }, destination: destination
         )
+    }
+
+    /// Updates indexed before `author` existed carried it at the front of `detail`, joined by " · ".
+    /// Updates indexed now always set `author`, empty when unknown, so a missing one marks the old form.
+    public func upgradingLegacyAuthor() -> SearchHit {
+        guard kind == .announcement, author == nil, let detail, let separator = detail.range(of: " · ") else { return self }
+        var hit = self
+        hit.author = String(detail[..<separator.lowerBound])
+        hit.detail = String(detail[separator.upperBound...])
+        return hit
+    }
+
+    /// Everything besides the title that a search matches: the author, the detail and the contexts.
+    public var searchableDetail: String {
+        ([author ?? "", detail ?? ""] + (contexts ?? [])).joined(separator: " ")
     }
 
     /// Keeps the input's rank order and retains the contexts of duplicate objects.
@@ -126,7 +144,7 @@ public struct SearchIndex: Sendable {
     }
 
     public mutating func replace(group: String, with hits: [SearchHit]) {
-        groups[group] = hits.map { Entry(hit: $0, title: Self.normalize($0.title), detail: Self.normalize($0.detail ?? "")) }
+        groups[group] = hits.map { Entry(hit: $0, title: Self.normalize($0.title), detail: Self.normalize($0.searchableDetail)) }
     }
 
     public mutating func update(group: String, with hits: [SearchHit], complete: Bool) {

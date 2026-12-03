@@ -7,39 +7,40 @@ struct NotificationsButton: View {
     @Environment(AppModel.self) private var model
     @Environment(Navigation.self) private var navigation
     @State private var isOpen = false
-    @State private var loader = CollectionLoader<ParityNotification>(key: "notifications", coverage: .recentWindow) { client in
-        PagedResult(items: try await client.notifications(), isComplete: true)
-    }
+    @State private var loader = CollectionLoader(.notifications)
+    @State private var hasStartedLoading = false
 
     private var unread: Int { loader.records.filter { $0.isRead == false }.count }
 
     var body: some View {
-        IconButton(Symbol.update, label: unread > 0 ? "Notifications, \(unread) unread" : "Notifications") {
+        IconButton(
+            Symbol.update, label: unread > 0 ? "Notifications, \(unread) unread" : "Notifications",
+            help: "Notifications", count: unread
+        ) {
             isOpen.toggle()
         }
-        .help("Notifications")
-        // A small accent capsule on the bell's top corner.
-        .overlay(alignment: .topTrailing) {
-            if unread > 0 {
-                Text(unread > 99 ? "99+" : unread.formatted())
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(Color.onAccent)
-                    .monospacedDigit()
-                    .padding(.horizontal, 4)
-                    .frame(minWidth: 14, minHeight: 14)
-                    .background(Capsule().fill(Color.accentFill))
-                    .offset(x: 0, y: 3)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
-        }
+        .accessibilityIdentifier("topbar.notifications")
         .popover(isPresented: $isOpen, arrowEdge: .bottom) {
             NotificationList(loader: loader) { item in
                 isOpen = false
                 if let url = navigation.openNotification(item) { NSWorkspace.shared.open(url) }
             }
         }
-        .task { await loader.load(using: model) }
+        // The first look shows what is saved and reads the website only when stale; each refresh of
+        // everything after that reads it again.
+        .task(id: model.refreshAllCount) {
+            if hasStartedLoading {
+                // A refresh that cut the first look short still shows the saved rows if the read fails.
+                await loader.restore(using: model)
+                await loader.refresh(using: model)
+            } else {
+                hasStartedLoading = true
+                await loader.load(using: model)
+            }
+        }
+        .onChange(of: isOpen) { _, open in
+            if open, loader.state.phase != .loading { Task { await loader.load(using: model) } }
+        }
     }
 }
 
@@ -150,6 +151,7 @@ private struct NotificationRow: View {
             }
         }
         .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("notification.\(item.notificationId)")
         .accessibilityValue(item.isRead == false ? "Unread" : "")
     }
 
@@ -208,9 +210,7 @@ private struct QuietButton: View {
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
-        .onHover { hovering in
-            if hovering { isHovering = true } else { hoverEnded { isHovering = false } }
-        }
+        .highlightOnHover { isHovering = $0 }
     }
 }
 
@@ -225,21 +225,19 @@ struct BulletinsView: View {
     init(course: Course) {
         let courseId = course.courseId
         self.courseId = courseId
-        _loader = State(initialValue: CollectionLoader(key: "bulletins-\(courseId)", coverage: .recentWindow) { client in
-            try await client.bulletins(courseId: courseId)
-        })
+        _loader = State(initialValue: CollectionLoader(.bulletins(courseId: courseId)))
     }
 
     var body: some View {
         PageScroll(spacing: 0, lazy: true) {
             FreshnessLine(state: loader.state)
             if case .announcement(let course, let id) = navigation.searchTarget?.destination, course == courseId {
-                Button("All announcements", systemImage: Symbol.back) { navigation.searchTarget = nil }
+                InlineLink("All updates") { navigation.clearSearchTarget() }
                     .padding(.bottom, Space.s8)
                 if let bulletin = loader.records.first(where: { $0.bulletinId == id }) {
                     bulletinRow(bulletin, isLast: true, expanded: true).id(id)
                 } else {
-                    EmptyState(state: loader.state, empty: "This announcement is unavailable")
+                    EmptyState(state: loader.state, empty: "This update is unavailable")
                 }
             } else if loader.records.isEmpty {
                 EmptyState(state: loader.state, empty: "No recent updates")
@@ -250,16 +248,17 @@ struct BulletinsView: View {
             }
         }
         .dividedRows()
+        .accessibilityIdentifier("course.updates")
         .task {
             let store = model.snapshots
             await loader.load(using: model)
             await model.indexBulletins(loader.records, courseId: courseId, store: store)
         }
-        .focusedSceneValue(\.refreshCurrent, RefreshAction {
+        .courseRefresh {
             let store = model.snapshots
             await loader.refresh(using: model)
             await model.indexBulletins(loader.records, courseId: courseId, store: store)
-        })
+        }
     }
 
     private func bulletinRow(_ bulletin: Bulletin, isLast: Bool, expanded: Bool) -> some View {
@@ -383,12 +382,8 @@ struct GradesView: View {
 
     init(course: Course) {
         let courseId = course.courseId
-        _record = State(initialValue: CollectionLoader(key: "grades-\(courseId)") { client in
-            PagedResult(items: [try await client.assessmentRecord(courseId: courseId)], isComplete: true)
-        })
-        _results = State(initialValue: CollectionLoader(key: "grade-results-\(courseId)") { client in
-            try await client.personAssessments(courseId: courseId)
-        })
+        _record = State(initialValue: CollectionLoader(.grades(courseId: courseId)))
+        _results = State(initialValue: CollectionLoader(.gradeResults(courseId: courseId)))
     }
 
     var body: some View {
@@ -426,10 +421,10 @@ struct GradesView: View {
             await record.load(using: model)
             await results.load(using: model)
         }
-        .focusedSceneValue(\.refreshCurrent, RefreshAction {
+        .courseRefresh {
             await record.refresh(using: model)
             await results.refresh(using: model)
-        })
+        }
     }
 
     /// A score, a scale value, exempt, or "Not graded". Unknown is never shown as zero.

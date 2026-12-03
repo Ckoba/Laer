@@ -40,21 +40,9 @@ final class WebSession: NSObject {
     let dataStore = WKWebsiteDataStore.nonPersistent()
     private(set) var currentHost: String?
     private var navigationWaiters: [CheckedContinuation<Void, Never>] = []
-    var standbyFileResolver: Task<WKWebView, Never>?
+    @ObservationIgnored let fileLookup = FileAcquirer.Lookup()
     private(set) var hasFileSession = false
     private(set) var fileSessionRevision = 0
-    /// Download links found before a click, by resource key. Memory only, and only for this session.
-    private var resolvedLinks: [String: (link: ResolvedLink, revision: Int, foundAt: ContinuousClock.Instant)] = [:]
-    private static let resolvedLinkLifetime: Duration = .seconds(600)
-    private var linkClient: NativeFileLink.Client?
-
-    /// Plain-HTTP file lookups for this website session.
-    var fileLinkClient: NativeFileLink.Client {
-        if let linkClient { return linkClient }
-        let client = NativeFileLink.Client(origin: site.baseURL)
-        linkClient = client
-        return client
-    }
 
     /// Called after each finished navigation, so sign-in can notice the return to the site.
     var onNavigationFinished: (() -> Void)?
@@ -66,7 +54,7 @@ final class WebSession: NSObject {
     }
 
     var isOnSiteOrigin: Bool {
-        webView.url.map { AvatarSession.sameOrigin($0, site.baseURL) } ?? false
+        webView.url.map { ItslearningHosts.sameOrigin($0, site.baseURL) } ?? false
     }
 
     func loadSite() {
@@ -102,26 +90,88 @@ final class WebSession: NSObject {
 
     var cookieStore: WKHTTPCookieStore { dataStore.httpCookieStore }
 
-    /// Runs one fixed same-origin GET. The path is passed as an argument, never interpolated into script.
+    /// How one in-page GET is made. Each read keeps its own headers, redirect, timeout and size rules.
+    struct PageFetch {
+        var accept: String
+        /// The Fetch API's request mode; nil keeps the browser's default.
+        var mode: String?
+        var redirect: String
+        var timeoutMilliseconds: Int?
+        /// The body is kept only for a 2xx `text/html` answer, at most `maxBytes` when one is given.
+        var htmlOnly: Bool
+        var maxBytes: Int?
+
+        static let json = PageFetch(accept: "application/json", mode: "same-origin", redirect: "follow", timeoutMilliseconds: nil,
+                                    htmlOnly: false, maxBytes: nil)
+        /// One of the site's own pages, as a string, without loading it or its frames.
+        static let page = PageFetch(accept: "text/html", mode: "same-origin", redirect: "follow", timeoutMilliseconds: 8000,
+                                    htmlOnly: true, maxBytes: 4_194_304)
+        /// An element's page, for the signed viewer frame it often names. Redirects are not followed, and a
+        /// slow page is left for the resolver.
+        static let viewerLaunch = PageFetch(accept: "text/html", mode: nil, redirect: "manual", timeoutMilliseconds: 1500,
+                                            htmlOnly: true, maxBytes: nil)
+    }
+
+    /// The one in-page fetch. The address and options are passed as arguments, never interpolated into script.
+    private static let pageFetchScript = """
+    const readBody = async (response) => {
+        if (maxBytes <= 0 || !response.body) { return response.text(); }
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let bytes = 0;
+        let text = '';
+        while (true) {
+            const {value, done} = await reader.read();
+            if (done) { return text + decoder.decode(); }
+            bytes += value.byteLength;
+            if (bytes > maxBytes) {
+                await reader.cancel();
+                return '';
+            }
+            text += decoder.decode(value, {stream: true});
+        }
+    };
+    const init = {credentials: 'same-origin', redirect: redirect, headers: {'Accept': accept}};
+    if (mode) { init.mode = mode; }
+    if (timeout > 0) { init.signal = AbortSignal.timeout(timeout); }
+    const response = await fetch(path, init);
+    const contentType = response.headers.get('Content-Type') || '';
+    let body = '';
+    if (!htmlOnly) {
+        body = await response.text();
+    } else {
+        const length = Number(response.headers.get('Content-Length'));
+        if (response.ok && contentType.toLowerCase().startsWith('text/html') && (maxBytes <= 0 || length <= maxBytes)) {
+            body = await readBody(response);
+        }
+    }
+    return {
+        status: response.status,
+        contentType,
+        retryAfter: response.headers.get('Retry-After') || '',
+        finalURL: response.url,
+        body
+    };
+    """
+
+    /// Runs one fixed same-origin GET. A REST route reads as JSON, a site page as HTML.
     func read(_ request: ReadRequest) async throws -> ReadResponse {
+        let fetch: PageFetch = switch request.accept {
+        case .json: .json
+        case .page: .page
+        }
+        return try await read(request.relativeURLString, fetch)
+    }
+
+    /// Runs one GET from the site's own page, so it carries only the website session's same-origin cookies.
+    func read(_ path: String, _ fetch: PageFetch) async throws -> ReadResponse {
         guard isOnSiteOrigin else { throw APIError.signedOut }
-        let script = """
-        const response = await fetch(path, {
-            credentials: 'same-origin',
-            redirect: 'follow',
-            headers: { 'Accept': 'application/json' }
-        });
-        return {
-            status: response.status,
-            contentType: response.headers.get('content-type') || '',
-            retryAfter: response.headers.get('retry-after') || '',
-            finalURL: response.url,
-            body: await response.text()
-        };
-        """
         let result = try await webView.callAsyncJavaScript(
-            script,
-            arguments: ["path": request.relativeURLString],
+            Self.pageFetchScript,
+            arguments: [
+                "path": path, "accept": fetch.accept, "mode": fetch.mode ?? "", "redirect": fetch.redirect,
+                "timeout": fetch.timeoutMilliseconds ?? 0, "htmlOnly": fetch.htmlOnly, "maxBytes": fetch.maxBytes ?? 0,
+            ],
             contentWorld: .defaultClient
         )
         guard let fields = result as? [String: Any], let status = fields["status"] as? Int else {
@@ -146,7 +196,7 @@ final class WebSession: NSObject {
         let revision = fileSessionRevision
         let page = site.baseURL.appending(path: "robots.txt")
         guard let link = try? await client.ssoURL(for: page), !Task.isCancelled,
-              AvatarSession.sameOrigin(link, site.baseURL), revision == fileSessionRevision, !hasFileSession else { return }
+              ItslearningHosts.sameOrigin(link, site.baseURL), revision == fileSessionRevision, !hasFileSession else { return }
         webView.load(URLRequest(url: link))
         await waitForNavigation(timeout: .seconds(15))
         if !Task.isCancelled, webView.url == page, revision == fileSessionRevision {
@@ -161,42 +211,11 @@ final class WebSession: NSObject {
         hasFileSession = true
     }
 
-    /// A download link and, when plain HTTP found it, the cookies that chain set for the link's host.
-    struct ResolvedLink {
-        var url: URL
-        var cookies: [HTTPCookie]?
-    }
-
-    func resolvedLink(for key: String) -> ResolvedLink? {
-        guard let entry = resolvedLinks[key] else { return nil }
-        guard entry.revision == fileSessionRevision,
-              ContinuousClock.now - entry.foundAt < Self.resolvedLinkLifetime else {
-            resolvedLinks[key] = nil
-            return nil
-        }
-        return entry.link
-    }
-
-    /// A link is used once. If it no longer works, the caller resolves again.
-    func takeResolvedLink(for key: String) -> ResolvedLink? {
-        defer { resolvedLinks[key] = nil }
-        return resolvedLink(for: key)
-    }
-
-    func storeResolvedLink(_ link: ResolvedLink, for key: String, revision: Int) {
-        guard revision == fileSessionRevision else { return }
-        resolvedLinks[key] = (link, revision, ContinuousClock.now)
-    }
-
     func invalidateFileSession(ifCurrent revision: Int? = nil) {
         guard revision == nil || revision == fileSessionRevision else { return }
         hasFileSession = false
-        resolvedLinks = [:]
-        linkClient?.invalidate()
-        linkClient = nil
         fileSessionRevision += 1
-        standbyFileResolver?.cancel()
-        standbyFileResolver = nil
+        fileLookup.invalidate()
     }
 
     /// Removes this app's website data, which ends its session. Saved files are not touched.

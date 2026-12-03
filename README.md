@@ -82,3 +82,5 @@ hdiutil detach /tmp/laer-verify
 Bug reports and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build, test and submit changes.
 
 Laer is released under the [MIT License](LICENSE). Copyright (c) 2026 Ckoba.
+
+The [third-party notices](LaerMac/ThirdPartyNotices.txt) cover the Unicode CLDR time-zone data and ship with the macOS app.

@@ -8,7 +8,7 @@ import WebKit
 /// The palette as it was when a result opened, so Back shows the same query, filters, results and row.
 struct SearchReturnState {
     var text: String
-    var scope: CommandPalette.ScopeChoice
+    var scope: SearchSession.Scope
     var kind: SearchKind?
     var fileType: String?
     var selectedID: String?
@@ -27,13 +27,14 @@ struct FolderPlace: Equatable {
 
 /// What Back and Forward compare and put back. Changing any of it, other than a file's bytes
 /// arriving, is a move worth remembering.
-struct Place: Equatable {
+private struct Place: Equatable {
     var selection: AppModel.Selection?
     var courseTabs: [Int: CourseTab]
     var folders: [Int: FolderPlace]
     var openTask: StudyTask?
     var thread: Int?
     var searchTarget: SearchHit?
+    var plan: PlanDestination?
     var file: ViewerItem?
 
     /// The screen without what was opened inside it.
@@ -46,14 +47,20 @@ struct Place: Equatable {
 
     static func == (a: Place, b: Place) -> Bool {
         a.selection == b.selection && a.courseTabs == b.courseTabs && a.folders == b.folders
-            && a.openTask == b.openTask && a.thread == b.thread && a.searchTarget?.id == b.searchTarget?.id
+            && a.openTask == b.openTask && a.thread == b.thread
+            && a.searchTarget?.id == b.searchTarget?.id && a.plan == b.plan
             // A file is the same place while its bytes arrive; only another file or page is a move.
             && a.file?.id == b.file?.id && a.file?.startPage == b.file?.startPage
     }
 }
 
+private struct PlanDestination: Equatable {
+    let courseId: Int
+    let planId: Int
+}
+
 /// One step of history: the place, plus what is put back with it but never counts as a move.
-struct HistoryEntry {
+private struct HistoryEntry {
     var place: Place
     var expandedCourses: Set<Int>
     /// Set when a search result was opened from here; going back reopens the palette as it was.
@@ -74,32 +81,51 @@ struct SwipeFeedback: Equatable {
 /// Window-level view state that several screens share: the open course tab per course, what is
 /// open inside a screen, which sidebar rows are expanded, the command palette, and Back and Forward.
 ///
-/// History is recorded by watching `place`: every change the person makes is one entry, so screens
-/// keep setting their state directly. Changes that follow on their own (a file's bytes arriving, a
-/// search result settling in) fold into the entry they belong to, and refreshes never change a
-/// place, so they never add one.
+/// Moves record history here. Changes that finish a move already underway, such as a search
+/// result's file arriving, fold into that entry.
 @MainActor
 @Observable
 final class Navigation {
-    var courseTabs: [Int: CourseTab] = [:]
+    private(set) var selection: AppModel.Selection? = .home
+    private var courseTabs: [Int: CourseTab] = [:]
     var expandedCourses: Set<Int> = []
-    var folders: [Int: FolderPlace] = [:]
+    private var folders: [Int: FolderPlace] = [:]
     /// The assignment or page open on Assignments.
-    var openTask: StudyTask?
-    var selectedThread: Int?
+    private(set) var openTask: StudyTask?
+    private(set) var selectedThread: Int?
     /// Unsent reply text per conversation, so checking another thread never loses what was typed.
     /// Kept for the window, not in history, and cleared with the account.
     var replyDrafts: [Int: String] = [:]
+    @ObservationIgnored private var assignmentDrafts: [Int: AssignmentDraft] = [:]
+
+    func assignmentDraft(for elementId: Int) -> AssignmentDraft {
+        if let draft = assignmentDrafts[elementId] { return draft }
+        let draft = AssignmentDraft()
+        assignmentDrafts[elementId] = draft
+        return draft
+    }
+
+    func discardAssignmentDraft(for elementId: Int) {
+        assignmentDrafts[elementId] = nil
+    }
+
+    var isSubmittingOpenAssignment: Bool {
+        guard let task = openTask, task.opensAssignment, let elementId = task.elementId else { return false }
+        return assignmentDrafts[elementId]?.submit.isRunning == true || model?.submittingAssignments.contains(elementId) == true
+    }
+
+    var requestsHomeUpdates = false
     var isArchiveOpen = false
-    var isPaletteOpen = false
+    private(set) var isPaletteOpen = false
     /// A kind the palette starts filtered to, such as materials from the New tab's Resources. Read once.
-    var paletteKind: SearchKind?
-    var searchTarget: SearchHit?
+    private var paletteKind: SearchKind?
+    private(set) var searchTarget: SearchHit?
+    private var openedPlan: PlanDestination?
     /// New each time a search result opens. Screens that finish opening a result themselves, such
     /// as Assignments, wait for it; history never restores it, so Back never reopens anything.
     private(set) var searchArrival: UUID?
     /// The palette state to show when the palette opens from history. Nil for a fresh search.
-    var paletteRestore: SearchReturnState?
+    private(set) var paletteRestore: SearchReturnState?
     /// New for each palette history shows, so one already open is rebuilt with the entry's state.
     private(set) var paletteID = UUID()
     /// A compose view on screen holds unsent text or files.
@@ -109,41 +135,139 @@ final class Navigation {
     /// Active two-finger trackpad swipe progress, nil at rest.
     var swipeFeedback: SwipeFeedback?
 
-    private(set) var history = NavigationHistory<HistoryEntry>(limit: 50)
+    private var history = NavigationHistory<HistoryEntry>(limit: 50)
     @ObservationIgnored private weak var model: AppModel?
     @ObservationIgnored private var current: HistoryEntry?
-    @ObservationIgnored private var account: ObjectIdentifier?
     @ObservationIgnored private var settlesUntil = Date.distantPast
     /// A search result's file may take a while to arrive; the first file to open by then is the result's.
     @ObservationIgnored private var resultFileUntil = Date.distantPast
+    @ObservationIgnored private var scheduledEventRequest: UUID?
+    @ObservationIgnored private var isArrivingFromSearch = false
+
+    init(model: AppModel? = nil) {
+        self.model = model
+        reset()
+    }
 
     var canGoBack: Bool { history.canGoBack }
     var canGoForward: Bool { history.canGoForward }
 
     func tab(for courseId: Int) -> CourseTab { courseTabs[courseId] ?? .plans }
 
+    /// The Go menu has a fixed set of shortcuts. Course screens additionally show grades when available.
+    func availableCourseTabs(for courseId: Int? = nil) -> [CourseTab] {
+        let grades = if let courseId, let model {
+            GradesAvailability.shared.isAvailable(courseId: courseId, model: model)
+        } else {
+            false
+        }
+        return CourseTab.allCases.filter { tab in
+            switch tab {
+            case .calendar: ParityGate.courseCalendar
+            case .participants: ParityGate.participants
+            case .grades: ParityGate.grades && grades
+            default: true
+            }
+        }
+    }
+
+    func probeCourseTabs(for courseId: Int) async {
+        guard let model else { return }
+        await GradesAvailability.shared.probe(courseId: courseId, using: model)
+    }
+
+    /// Shell destinations keep the reader as it is and remember each course's last tab.
+    func show(_ destination: AppModel.Selection, tab: CourseTab? = nil) {
+        if case .course(let courseId) = destination, let tab { courseTabs[courseId] = tab }
+        selection = destination
+        record()
+    }
+
+    func moveCourse(by offset: Int) {
+        guard let model else { return }
+        let active = Set(model.activeCourses.map(\.courseId))
+        let archived = Set(model.archivedCourses.map(\.courseId))
+        let visible = model.activeCourses + model.courses.filter { !active.contains($0.courseId) && !archived.contains($0.courseId) }
+        let order = AppModel.Selection.sidebarOrder(courses: visible)
+        let index = selection.flatMap { order.firstIndex(of: $0) } ?? 0
+        show(order[min(max(index + offset, 0), order.count - 1)])
+    }
+
+    func openFromNewTab(_ destination: AppModel.Selection) {
+        guard let model else { return }
+        selection = destination
+        model.closeNewTab()
+        model.viewerIsFull = false
+        record()
+    }
+
+    func selectCourseTab(_ tab: CourseTab, courseId: Int) {
+        courseTabs[courseId] = tab
+        record()
+    }
+
+    func showCourseTabRoot(_ tab: CourseTab, courseId: Int) {
+        if searchTarget?.courseId == courseId { searchTarget = nil }
+        if openedPlan?.courseId == courseId { openedPlan = nil }
+        if tab == .materials { folders[courseId] = nil }
+        record()
+    }
+
+    func openedPlanId(in courseId: Int) -> Int? {
+        openedPlan.flatMap { $0.courseId == courseId ? $0.planId : nil }
+    }
+
     /// Drops search results that came from recognized text once that text is removed, so going back to search
     /// can't reopen them.
     func forgetRecognizedText() {
         searchReturn?.localHits.removeAll { $0.document?.recognizedText == true }
-        if searchTarget?.document?.recognizedText == true { searchTarget = nil }
+        if searchTarget?.document?.recognizedText == true { clearSearchTarget() }
     }
 
     func tabBinding(for courseId: Int) -> Binding<CourseTab> {
-        Binding(get: { self.tab(for: courseId) }, set: { self.courseTabs[courseId] = $0 })
+        Binding(
+            get: { [weak self] in self?.tab(for: courseId) ?? .plans },
+            set: { [weak self] in self?.selectCourseTab($0, courseId: courseId) }
+        )
     }
 
     func folder(for courseId: Int) -> FolderPlace { folders[courseId] ?? FolderPlace() }
 
-    func place(_ model: AppModel) -> Place {
+    func showFolderLevel(_ depth: Int, courseId: Int) {
+        let path = folder(for: courseId).path
+        folders[courseId, default: FolderPlace()].path = Array(path.prefix(depth))
+        record()
+    }
+
+    func closePage(courseId: Int) {
+        folders[courseId, default: FolderPlace()].reading = nil
+        record()
+    }
+
+    func openThread(_ threadId: Int) {
+        selection = .messages
+        selectThread(threadId)
+    }
+
+    func selectThread(_ threadId: Int?) {
+        selectedThread = threadId
+        record()
+    }
+
+    func clearSearchTarget() {
+        searchTarget = nil
+        record()
+    }
+
+    private func place(_ model: AppModel) -> Place {
         Place(
-            selection: model.selection, courseTabs: courseTabs, folders: folders.filter { $0.value != FolderPlace() },
-            openTask: openTask, thread: selectedThread, searchTarget: searchTarget, file: model.viewerItem
+            selection: selection, courseTabs: courseTabs, folders: folders.filter { $0.value != FolderPlace() },
+            openTask: openTask, thread: selectedThread, searchTarget: searchTarget, plan: openedPlan, file: model.viewerItem
         )
     }
 
     /// Kept for the palette, which clears it when the results it saved stop existing: forgets every saved search.
-    var searchReturn: SearchReturnState? {
+    private var searchReturn: SearchReturnState? {
         get { current?.search }
         set {
             guard newValue == nil else { return }
@@ -154,26 +278,38 @@ final class Navigation {
 
     // MARK: Recording
 
-    /// Starts history for the window, and again whenever the account changes: nothing from
-    /// another account is kept, open or reachable with Back.
-    func start(_ model: AppModel) {
-        self.model = model
+    /// Nothing from another account stays open or reachable with Back.
+    func resetForAccount() {
+        assignmentDrafts = [:]
+        selection = .home
+        courseTabs = [:]
+        expandedCourses = []
+        resetWindow()
+    }
+
+    func resetWindow() {
         folders = [:]
         openTask = nil
         selectedThread = nil
         replyDrafts = [:]
         searchTarget = nil
+        openedPlan = nil
         searchArrival = nil
+        scheduledEventRequest = nil
+        isArchiveOpen = false
         isPaletteOpen = false
+        paletteKind = nil
+        hasDraft = false
         reset()
     }
 
-    /// Called whenever `place` changes.
-    func record() {
+    func viewerDidChange() { record() }
+
+    private func record() {
         guard let model else { return }
         let place = place(model)
-        guard var leaving = current, account == model.snapshots.map(ObjectIdentifier.init) else {
-            start(model)
+        guard var leaving = current else {
+            reset()
             return
         }
         guard place != leaving.place, Date() >= settlesUntil, !isResultFile(place, after: leaving.place) else {
@@ -190,13 +326,13 @@ final class Navigation {
     }
 
     /// For changes that finish a move already recorded, such as a search result opening its assignment.
-    func settle(_ change: () -> Void) {
+    private func settle(_ change: () -> Void) {
         change()
         if let model { current?.place = place(model) }
     }
 
     /// Opens a search result as one entry. Back from it reopens the palette in `search`.
-    func arrive(at hit: SearchHit, from search: SearchReturnState, _ change: () -> Void) {
+    private func arrive(at hit: SearchHit?, from search: SearchReturnState, _ change: () -> Void) {
         if var leaving = current {
             leaving.expandedCourses = expandedCourses
             leaving.place.file = withShownPage(leaving.place.file)
@@ -204,47 +340,366 @@ final class Navigation {
             history.push(leaving)
         }
         searchTarget = hit
+        openedPlan = nil
         searchArrival = UUID()
+        isArrivingFromSearch = true
         change()
+        isArrivingFromSearch = false
         if let model { current = HistoryEntry(place: place(model), expandedCourses: expandedCourses) }
         // The result's file opens a moment later; that belongs to this entry, not a new one.
         settlesUntil = Date().addingTimeInterval(1.5)
         resultFileUntil = Date().addingTimeInterval(10)
     }
 
-    /// Opens one plan on its course's Plans tab as one entry, the same view a plan search result opens.
+    /// Opens one plan on its course's Plans tab.
     func open(_ plan: PlanPreview, courseId: Int) {
-        guard let model else { return }
-        if var leaving = current {
-            leaving.place = place(model)
-            leaving.expandedCourses = expandedCourses
-            leaving.place.file = withShownPage(leaving.place.file)
-            history.push(leaving)
-        }
-        searchTarget = SearchHit(
-            id: "plan-\(courseId)-\(plan.planId)", kind: .plan, title: plan.name ?? "Plan",
-            courseId: courseId, date: plan.start, url: plan.url,
-            destination: .plan(courseId: courseId, planId: plan.planId)
-        )
-        searchArrival = nil
-        courseTabs[courseId] = .plans
-        model.selection = .course(courseId)
-        current = HistoryEntry(place: place(model), expandedCourses: expandedCourses)
+        visit(.course(courseId), tab: .plans, planId: plan.planId) {}
     }
 
-    /// Uses the notification's page URL first, then its embedded content URL.
-    /// Returns a browser fallback only when neither points to a native destination.
-    func openNotification(_ notification: ParityNotification) -> URL? {
-        guard let model else { return nil }
-        let urls = [notification.url, notification.contentUrl].compactMap(model.absoluteURL)
-        for url in urls {
-            if openSiteLink(url, courseId: nil, courseTab: .updates) { return nil }
+    @discardableResult
+    func selectScheduledEvent(_ event: CalendarEvent, showDetails: () -> Void) -> Task<Void, Never>? {
+        cancelScheduledEventOpening()
+        guard let model, let courseId = ScheduledEventText(event: event, courses: model.courses).courseId else {
+            showDetails()
+            return nil
         }
+        let request = UUID()
+        scheduledEventRequest = request
+        let origin = place(model)
+        return Task {
+            await openScheduledEvent(event, courseId: courseId, request: request, origin: origin)
+        }
+    }
+
+    /// A calendar control takes precedence over an event whose plan is still loading.
+    func cancelScheduledEventOpening() {
+        scheduledEventRequest = nil
+    }
+
+    /// Opens a matching plan, the course's Plans list when the match is ambiguous, or the calendar event.
+    func openScheduledEvent(_ event: CalendarEvent, courseId: Int? = nil, calendar: Calendar? = nil) async {
+        guard let model else { return }
+        let request = UUID()
+        scheduledEventRequest = request
+        await openScheduledEvent(event, courseId: courseId, request: request, origin: place(model), calendar: calendar)
+    }
+
+    private func openScheduledEvent(
+        _ event: CalendarEvent, courseId: Int?, request: UUID, origin: Place, search: SearchReturnState? = nil,
+        calendar: Calendar? = nil
+    ) async {
+        guard let model else { return }
+        let course = courseId ?? ScheduledEventText(event: event, courses: model.courses).courseId
+        let session = CollectionSession(model)
+        func isCurrent() -> Bool {
+            !Task.isCancelled && scheduledEventRequest == request && session.isCurrent(model) && place(model) == origin
+                && (search == nil || !isPaletteOpen)
+        }
+        guard isCurrent() else { return }
+        var resolution = model.planMatch(for: event, courseId: course, calendar: calendar)
+        if let course, case .none = resolution {
+            await model.loadPlans(courseId: course)
+            // A course tab may already be loading its plans independently of Home's batch.
+            while isCurrent(), model.plansState[course]?.phase == .loading {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            resolution = model.planMatch(for: event, courseId: course, calendar: calendar)
+        }
+        guard isCurrent() else { return }
+
+        let selection: AppModel.Selection
+        let tab: CourseTab?
+        let hit: SearchHit?
+        let planId: Int?
+        switch (course, resolution) {
+        case (.some(let course), .plan(let plan)):
+            selection = .course(course)
+            tab = .plans
+            hit = nil
+            planId = plan.planId
+        case (.some(let course), .ambiguous):
+            selection = .course(course)
+            tab = .plans
+            hit = nil
+            planId = nil
+        default:
+            selection = .calendar
+            tab = nil
+            planId = nil
+            var target = SearchHit(
+                id: "event-\(event.eventId)", kind: .event, title: event.title ?? "Event",
+                courseId: course, date: event.fromDate, destination: .event(event.eventId)
+            )
+            target.calendarEvent = event
+            hit = target
+        }
+        if let search {
+            arrive(at: hit, from: search) {
+                visit(selection, tab: tab, target: hit, planId: planId) {}
+            }
+        } else {
+            visit(selection, tab: tab, target: hit, planId: planId) {}
+        }
+    }
+
+    @discardableResult
+    func openSearchResult(_ hit: SearchHit, from search: SearchReturnState) -> Task<Void, Never>? {
+        guard let model else { return nil }
+        closePalette()
+        let request = UUID()
+        scheduledEventRequest = request
+        if let event = calendarEvent(from: hit) {
+            let origin = place(model)
+            let session = CollectionSession(model)
+            return Task {
+                var exact = event
+                // Older indexes already have the start and title. Use the fuller event when saved.
+                if hit.calendarEvent == nil, let date = event.fromDate,
+                   let cached = await model.cachedEvents(weekContaining: date).first(where: { $0.eventId == event.eventId }) {
+                    exact = cached
+                }
+                guard session.isCurrent(model), !isPaletteOpen else { return }
+                await openScheduledEvent(exact, courseId: hit.courseId, request: request, origin: origin, search: search)
+            }
+        }
+        var opening: Task<Void, Never>?
+        arrive(at: hit, from: search) {
+            if hit.document != nil {
+                model.openSearchDocument(hit)
+                return
+            }
+            switch hit.kind {
+            case .material:
+                if var resource = hit.resource {
+                    resource.url = hit.url ?? resource.url
+                    opening = openMaterial(resource, courseId: hit.courseId ?? resource.courseId, appendFolder: false)
+                } else if case .folder(let course, let id, let title) = hit.destination {
+                    let folder = Resource(elementId: id, elementType: "Folder", title: title, courseId: course)
+                    openMaterial(folder, courseId: course, appendFolder: false)
+                } else if let course = hit.courseId {
+                    selection = .course(course)
+                }
+            case .course, .plan, .announcement:
+                if let course = hit.courseId {
+                    if hit.kind == .plan {
+                        courseTabs[course] = .plans
+                        if case .plan(let planCourse, let planId) = hit.destination {
+                            openedPlan = PlanDestination(courseId: planCourse, planId: planId)
+                            searchTarget = nil
+                        }
+                    }
+                    if hit.kind == .announcement { courseTabs[course] = .updates }
+                    selection = .course(course)
+                }
+            case .task:
+                selection = .upcoming
+            case .message:
+                if case .thread(let id) = hit.destination { selectedThread = id }
+                selection = .messages
+            case .event:
+                selection = .calendar
+            }
+            model.viewerIsFull = false
+        }
+        return opening
+    }
+
+    var selectedCalendarEvent: CalendarEvent? {
+        searchTarget.flatMap(calendarEvent(from:))
+    }
+
+    private func calendarEvent(from hit: SearchHit) -> CalendarEvent? {
+        guard case .event(let id) = hit.destination else { return nil }
+        return hit.calendarEvent ?? CalendarEvent(eventId: id, title: hit.title, fromDate: hit.date, courseId: hit.courseId)
+    }
+
+    func openNotification(_ notification: ParityNotification) -> URL? {
+        openUpdateLinks([notification.url, notification.contentUrl], courseId: nil)
+    }
+
+    func openUpdate(_ update: CourseUpdate, courseId: Int) {
+        _ = openUpdateLinks([update.url, update.contentUrl], courseId: courseId)
+    }
+
+    private func openUpdateLinks(_ links: [String?], courseId: Int?) -> URL? {
+        guard let model else { return nil }
+        let urls = links.compactMap(model.absoluteURL)
+        let course = courseId ?? urls.lazy.compactMap { url -> Int? in
+            guard let origin = model.site?.baseURL, ItslearningHosts.sameOrigin(url, origin),
+                  let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+            let value = Self.linkValue("CourseId", in: parts)
+                ?? (Self.linkValue("LocationType", in: parts) == "1" ? Self.linkValue("LocationId", in: parts) : nil)
+            return value.flatMap(Int.init)
+        }.first { id in model.courses.contains { $0.courseId == id } }
+        for url in urls where Self.namesItem(url) {
+            if openSiteLink(url, courseId: course, courseTab: .updates) { return nil }
+        }
+        if let course, visitCourse(course, tab: .updates) { return nil }
         return urls.first
     }
 
-    func open(_ task: StudyTask) {
+    private static func linkValue(_ key: String, in parts: URLComponents) -> String? {
+        parts.queryItems?.first { $0.name.caseInsensitiveCompare(key) == .orderedSame }?.value
+    }
+
+    private static func namesItem(_ url: URL) -> Bool {
+        if url.path.lowercased().hasPrefix("/plans/") { return true }
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
+        return ["ElementId", "FolderId", "LightBulletinId", "BulletinId", "LearningToolElementId", "CustomActivityId"]
+            .contains { linkValue($0, in: parts) != nil }
+    }
+
+    enum MaterialDestination: Equatable {
+        case folder, file, reader, website(URL), unavailable
+    }
+
+    func materialDestination(
+        for resource: Resource, courseId: Int?, permitsFile: Bool = true
+    ) -> MaterialDestination {
+        guard let model else { return .unavailable }
+        if resource.isFolder, courseId != nil { return .folder }
+        if !resource.isFolder {
+            if model.savedAssets[resource.id] != nil { return .file }
+            if permitsFile, FileOpen.Classification(resource).opensAsFile, model.downloadStates[resource.id] != .websiteOnly {
+                return .file
+            }
+            if courseId != nil, ParityGate.pages { return .reader }
+        }
+        if let url = model.absoluteURL(resource.url) ?? model.absoluteURL(resource.contentUrl) { return .website(url) }
+        return .unavailable
+    }
+
+    @discardableResult
+    func openPlanElement(_ element: PlanPreview.Element, courseId: Int) -> Task<Void, Never>? {
+        guard let model else { return nil }
+        var resource = Resource(planElement: element, courseId: courseId)
+        if !resource.isFolder,
+           let match = linkedResource(element.id, type: resource.elementType.lowercased(), courseId: courseId, model: model) {
+            resource = match
+            resource.url = element.url ?? match.url
+            resource.courseId = courseId
+        }
+        return openMaterial(resource, courseId: courseId, appendFolder: false, permitsFile: element.isResource != false)
+    }
+
+    @discardableResult
+    func openMenuBarLecture(_ lecture: UpcomingLecture, reading: PlanPreview.Element? = nil) -> Task<Void, Never>? {
+        let courseId = lecture.course.courseId
+        open(lecture.plan, courseId: courseId)
+        guard let reading else { return nil }
+        return openPlanElement(reading, courseId: courseId)
+    }
+
+    func openFilesRow(_ resource: Resource, courseId: Int) {
+        guard model?.downloadStates[resource.id] != .downloading else { return }
+        openMaterial(resource, courseId: courseId, appendFolder: true)
+    }
+
+    @discardableResult
+    private func openMaterial(
+        _ item: Resource, courseId: Int?, appendFolder: Bool, permitsFile: Bool = true, followSiteLink: Bool = true
+    ) -> Task<Void, Never>? {
+        guard let model else { return nil }
+        var resource = item
+        resource.courseId = courseId
+        switch materialDestination(for: resource, courseId: courseId, permitsFile: permitsFile) {
+        case .folder:
+            guard let courseId else { return nil }
+            let path = appendFolder ? folder(for: courseId).path : []
+            visit(.course(courseId), tab: .materials) {
+                folders[courseId] = FolderPlace(path: path + [resource])
+            }
+        case .file:
+            let session = CollectionSession(model)
+            let origin = place(model)
+            let arrival = isArrivingFromSearch ? searchArrival : nil
+            return Task {
+                let outcome = await model.open(resource)
+                guard outcome == .websiteOnly, session.isCurrent(model), place(model) == origin else { return }
+                if let arrival {
+                    guard searchArrival == arrival else { return }
+                    isArrivingFromSearch = true
+                    defer { isArrivingFromSearch = false }
+                    settle {
+                        openMaterialFallback(resource, courseId: courseId, appendFolder: appendFolder,
+                                             followSiteLink: followSiteLink)
+                    }
+                } else {
+                    openMaterialFallback(resource, courseId: courseId, appendFolder: appendFolder,
+                                         followSiteLink: followSiteLink)
+                }
+            }
+        case .reader, .website:
+            openMaterialFallback(resource, courseId: courseId, appendFolder: appendFolder, followSiteLink: followSiteLink)
+        case .unavailable:
+            break
+        }
+        return nil
+    }
+
+    private func openMaterialFallback(_ resource: Resource, courseId: Int?, appendFolder: Bool, followSiteLink: Bool) {
+        guard let model else { return }
+        let urls = [resource.url, resource.contentUrl].compactMap(model.absoluteURL)
+        if followSiteLink {
+            for url in urls where Self.namesItem(url) {
+                if openSiteLink(url, courseId: courseId, courseTab: .materials, includeResource: false) { return }
+            }
+        }
+        if let courseId, !resource.isFolder, ParityGate.pages {
+            let path = appendFolder ? folder(for: courseId).path : []
+            visit(.course(courseId), tab: .materials) {
+                folders[courseId] = FolderPlace(path: path, reading: resource)
+            }
+        } else if let url = urls.first {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func open(_ task: StudyTask) {
         visit(.upcoming) { openTask = task }
+    }
+
+    enum TaskDestination {
+        case native, website(URL), unavailable
+    }
+
+    func taskDestination(for task: StudyTask) -> TaskDestination {
+        if opensTaskNatively(task) { return .native }
+        if let url = model?.absoluteURL(task.url) { return .website(url) }
+        return .unavailable
+    }
+
+    func openTask(_ task: StudyTask, fromHome: Bool = false) {
+        switch taskDestination(for: task) {
+        case .native where fromHome:
+            open(task)
+        case .native:
+            openTask = task
+            record()
+        case .website(let url):
+            if !openSiteLink(url, courseId: task.courseId) { NSWorkspace.shared.open(url) }
+        case .unavailable where fromHome:
+            show(.upcoming)
+        case .unavailable:
+            break
+        }
+    }
+
+    func closeTask() {
+        openTask = nil
+        record()
+    }
+
+    func finishOpeningSearchTask() async {
+        guard let model, searchArrival != nil, case .task(let id) = searchTarget?.destination else { return }
+        settle { openTask = nil }
+        await model.loadTasks()
+        guard !Task.isCancelled, let task = model.tasks.first(where: { $0.taskId == id }), opensTaskNatively(task) else { return }
+        settle { openTask = task }
+    }
+
+    private func opensTaskNatively(_ task: StudyTask) -> Bool {
+        task.elementId != nil && (task.opensAssignment ? ParityGate.assignments : ParityGate.pages)
     }
 
     @discardableResult
@@ -252,12 +707,12 @@ final class Navigation {
         openSiteLink(url, courseId: courseId, courseTab: .plans)
     }
 
-    private func openSiteLink(_ url: URL, courseId: Int?, courseTab: CourseTab) -> Bool {
-        guard let model, let origin = model.site?.baseURL, AvatarSession.sameOrigin(url, origin),
+    private func openSiteLink(_ url: URL, courseId: Int?, courseTab: CourseTab, includeResource: Bool = true) -> Bool {
+        guard let model, let origin = model.site?.baseURL, ItslearningHosts.sameOrigin(url, origin),
               let link = URLComponents(url: url, resolvingAgainstBaseURL: true) else { return false }
 
         func value(_ key: String) -> String? {
-            link.queryItems?.first { $0.name.caseInsensitiveCompare(key) == .orderedSame }?.value
+            Self.linkValue(key, in: link)
         }
 
         func id(_ key: String) -> Int? { value(key).flatMap(Int.init).flatMap { $0 > 0 ? $0 : nil } }
@@ -266,10 +721,7 @@ final class Navigation {
         let segments = path.split(separator: "/")
         if segments.count == 5, segments[0] == "plans", segments[1] == "courses", segments[3] == "plan",
            let course = Int(segments[2]), let plan = Int(segments[4]), plan > 0 {
-            return visitCourse(course, tab: .plans, target: SearchHit(
-                id: "plan-\(course)-\(plan)", kind: .plan, title: "Plan", courseId: course,
-                destination: .plan(courseId: course, planId: plan)
-            ))
+            return visitCourse(course, tab: .plans, planId: plan)
         }
 
         switch path {
@@ -313,12 +765,10 @@ final class Navigation {
                 open(task)
                 return true
             }
-            if let course, let resource = linkedResource(element, type: elementType, courseId: course, model: model),
-               !resource.isFolder, FileAcquirer.canAttempt(resource), model.downloadStates[resource.id] != .websiteOnly {
-                guard visitCourse(course, tab: .materials) else { return false }
-                var hit = SearchHit(resource: resource, courseId: course, context: nil)
-                hit.url = url.absoluteString
-                model.open(hit)
+            if includeResource, let course,
+               let resource = linkedResource(element, type: elementType, courseId: course, model: model),
+               visitCourse(course, tab: .materials) {
+                openMaterial(resource, courseId: course, appendFolder: false, followSiteLink: false)
                 return true
             }
             return false
@@ -334,36 +784,56 @@ final class Navigation {
         let matches = model.resources.lazy.filter { $0.key.hasPrefix(prefix) }.flatMap(\.value).filter {
             $0.elementId == id && (type == nil || $0.elementType.lowercased() == type)
         }
-        return matches.first
+        guard let first = matches.first, type != nil || matches.allSatisfy({ $0.id == first.id }) else { return nil }
+        return first
     }
 
-    private func visitCourse(_ course: Int, tab: CourseTab, target: SearchHit? = nil, _ change: () -> Void = {}) -> Bool {
+    private func visitCourse(
+        _ course: Int, tab: CourseTab, target: SearchHit? = nil, planId: Int? = nil, _ change: () -> Void = {}
+    ) -> Bool {
         guard model?.courses.contains(where: { $0.courseId == course }) == true else { return false }
-        visit(.course(course), tab: tab, target: target, change)
+        visit(.course(course), tab: tab, target: target, planId: planId, change)
         return true
     }
 
-    private func visit(_ selection: AppModel.Selection, tab: CourseTab? = nil, target: SearchHit? = nil, _ change: () -> Void) {
+    private func visit(
+        _ selection: AppModel.Selection, tab: CourseTab? = nil, target: SearchHit? = nil, planId: Int? = nil, _ change: () -> Void
+    ) {
         guard let model else { return }
         let previous = place(model)
         var leaving = current ?? HistoryEntry(place: previous, expandedCourses: expandedCourses)
         leaving.place = previous
         leaving.place.file = withShownPage(previous.file)
         leaving.expandedCourses = expandedCourses
-        if previous.screen != selection || previous.tab != tab { leave(previous) }
-        model.selection = selection
-        if case .course(let course) = selection { courseTabs[course] = tab }
+        if !isArrivingFromSearch && (previous.screen != selection || previous.tab != tab) { leave(previous) }
+        self.selection = selection
+        openedPlan = nil
+        if case .course(let course) = selection {
+            courseTabs[course] = tab
+            if let planId { openedPlan = PlanDestination(courseId: course, planId: planId) }
+        }
         searchTarget = target
-        searchArrival = nil
-        model.viewerItem = nil
+        if !isArrivingFromSearch { searchArrival = nil }
+        // A file open beside the content stays open; only a full-width reader steps aside so the new screen shows.
         model.viewerIsFull = false
         change()
         let destination = place(model)
-        guard destination != previous else { return }
+        guard !isArrivingFromSearch, destination != previous else { return }
         history.push(leaving)
         current = HistoryEntry(place: destination, expandedCourses: expandedCourses)
         settlesUntil = .distantPast
         resultFileUntil = .distantPast
+    }
+
+    func openPalette(kind: SearchKind? = nil) {
+        paletteRestore = nil
+        paletteKind = kind
+        isPaletteOpen = true
+    }
+
+    func takePaletteKind() -> SearchKind? {
+        defer { paletteKind = nil }
+        return paletteKind
     }
 
     private func isResultFile(_ place: Place, after previous: Place) -> Bool {
@@ -377,6 +847,7 @@ final class Navigation {
 
     /// Closing the palette without opening a result leaves a plain place, so Back never reopens it there.
     func closePalette() {
+        scheduledEventRequest = nil
         paletteRestore = nil
         isPaletteOpen = false
         current?.search = nil
@@ -396,25 +867,52 @@ final class Navigation {
             return
         }
         pendingMove = nil
+        scheduledEventRequest = nil
         leaving.place = place(model)
         leaving.place.file = withShownPage(leaving.place.file)
         leaving.expandedCourses = expandedCourses
         guard let target = direction == .back ? history.goBack(from: leaving) : history.goForward(from: leaving) else { return }
-        apply(target, model: model)
+        if confirmed, let task = leaving.place.openTask, task.opensAssignment, let elementId = task.elementId {
+            discardAssignmentDraft(for: elementId)
+        }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { apply(target, model: model) }
     }
 
     private func apply(_ entry: HistoryEntry, model: AppModel) {
         let place = entry.place
         searchArrival = nil
-        model.selection = place.selection
+        selection = place.selection
         courseTabs = place.courseTabs
         folders = place.folders
         openTask = place.openTask
         selectedThread = place.thread
         searchTarget = place.searchTarget
+        openedPlan = place.plan
         expandedCourses = entry.expandedCourses
-        if let file = place.file {
-            model.viewerItem = file
+        if var file = place.file {
+            // A replacement may have been saved after the tab was closed.
+            if let saved = model.savedAssets[file.id], let url = model.downloads?.fileURLIfPresent(for: saved) {
+                if url != file.fileURL {
+                    file.fileURL = url
+                    file.openingID = nil
+                    file.firstPDFPage = nil
+                }
+            } else if let loaded = model.viewerTabs.first(where: { $0.id == file.id && $0.fileURL != nil }),
+                      loaded.fileURL != file.fileURL {
+                let page = file.startPage
+                let searchMatch = file.searchMatch
+                file = loaded
+                file.startPage = page ?? loaded.startPage
+                file.searchMatch = searchMatch
+            }
+            if let url = file.fileURL, !FileManager.default.fileExists(atPath: url.path) {
+                model.viewerItem = nil
+                model.viewerIsFull = false
+            } else {
+                model.viewerItem = file
+            }
         } else if model.viewerItem != nil {
             // Hides the reader and keeps its tabs, so Forward brings the file back where it was.
             model.viewerItem = nil
@@ -431,6 +929,7 @@ final class Navigation {
     /// What a screen had open stays in its entry; the next visit starts at the top, as before history.
     private func leave(_ place: Place) {
         searchTarget = nil
+        openedPlan = nil
         searchArrival = nil
         switch place.selection {
         case .course(let id): folders[id] = nil
@@ -441,13 +940,13 @@ final class Navigation {
     }
 
     private func reset() {
+        requestsHomeUpdates = false
         history.reset()
         pendingMove = nil
         swipeFeedback = nil
         paletteRestore = nil
         settlesUntil = .distantPast
         resultFileUntil = .distantPast
-        account = model?.snapshots.map(ObjectIdentifier.init)
         current = model.map { HistoryEntry(place: place($0), expandedCourses: expandedCourses) }
     }
 
@@ -458,18 +957,6 @@ final class Navigation {
         file.startPage = page
         return file
     }
-}
-
-/// Back and Forward for the Go menu, from the focused window.
-struct HistoryActions {
-    var canGoBack: Bool
-    var canGoForward: Bool
-    let back: @MainActor () -> Void
-    let forward: @MainActor () -> Void
-}
-
-extension FocusedValues {
-    @Entry var history: HistoryActions?
 }
 
 /// True while any compose view on screen holds text or files that have not been sent.
@@ -528,7 +1015,7 @@ struct HistoryEventMonitor: NSViewRepresentable {
 
         private enum ScrollSwipeState {
             case idle
-            case deciding(dx: CGFloat, dy: CGFloat)
+            case deciding(dx: CGFloat, dy: CGFloat, origin: NSPoint)
             case tracking
             case ignored
         }
@@ -595,16 +1082,15 @@ struct HistoryEventMonitor: NSViewRepresentable {
             if event.phase == .began {
                 guard !isBlocked(in: window),
                       canGoBack || canGoForward,
-                      event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
-                      !isHorizontallyScrollableTarget(at: event.locationInWindow, in: window) else {
+                      event.modifierFlags.intersection([.command, .control, .option]).isEmpty else {
                     scrollState = .ignored
                     return event
                 }
-                scrollState = .deciding(dx: 0, dy: 0)
+                scrollState = .deciding(dx: 0, dy: 0, origin: event.locationInWindow)
             }
 
             guard event.phase == .began || event.phase == .changed,
-                  case .deciding(let accumulatedX, let accumulatedY) = scrollState else {
+                  case .deciding(let accumulatedX, let accumulatedY, let origin) = scrollState else {
                 return event
             }
 
@@ -612,7 +1098,7 @@ struct HistoryEventMonitor: NSViewRepresentable {
             let dy = accumulatedY + event.scrollingDeltaY
             let magnitude = max(abs(dx), abs(dy))
             guard magnitude >= 3 else {
-                scrollState = .deciding(dx: dx, dy: dy)
+                scrollState = .deciding(dx: dx, dy: dy, origin: origin)
                 return event
             }
 
@@ -625,7 +1111,9 @@ struct HistoryEventMonitor: NSViewRepresentable {
             // With natural scrolling off the deltas are flipped; fingers moving right always mean Back.
             let fingersRight = event.isDirectionInvertedFromDevice ? dx > 0 : dx < 0
             let direction: HistoryMove = fingersRight ? .back : .forward
-            guard direction == .back ? canGoBack : canGoForward else {
+            // Hit-testing the page can walk a long list. Do it only for a possible history swipe.
+            guard direction == .back ? canGoBack : canGoForward,
+                  !isHorizontallyScrollableTarget(at: origin, in: window) else {
                 scrollState = .ignored
                 return event
             }
@@ -759,9 +1247,9 @@ struct HistorySwipeShift: ViewModifier {
         } else {
             0
         }
-        content
-            .offset(x: shift)
-            .transaction { $0.animation = nil }
+        // Only the offset follows the fingers unanimated. A transaction modifier here would also
+        // strip the page's own animations, such as a course tab's sliding pill and page.
+        content.animation(nil) { $0.offset(x: shift) }
     }
 }
 
@@ -804,7 +1292,7 @@ struct UpdateRailButton: View {
                 .stroke(Color.accentFill, style: StrokeStyle(lineWidth: 2, lineCap: .round))
                 .rotationEffect(.degrees(-90))
                 .padding(3)
-                .animation(.linear(duration: 0.2), value: fraction)
+                .motion(Motion.base, value: fraction)
                 .allowsHitTesting(false)
         }
     }
@@ -957,6 +1445,6 @@ struct ArchiveList: View {
 
     private func open(_ course: Course) {
         navigation.isArchiveOpen = false
-        model.selection = .course(course.courseId)
+        navigation.show(.course(course.courseId))
     }
 }

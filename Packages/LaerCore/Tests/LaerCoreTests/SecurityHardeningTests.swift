@@ -90,11 +90,14 @@ final class RedirectingProtocol: URLProtocol, @unchecked Sendable {
         guard let url = request.url else { return }
         let tag = request.value(forHTTPHeaderField: "X-Test-Tag") ?? url.host() ?? ""
         Self.lock.withLock { Self.requested[tag, default: []].append(url) }
-        if url.path.hasSuffix("oauth2/token") {
-            let target = URL(string: "https://attacker.example.com/collect")!
-            let response = HTTPURLResponse(url: url, statusCode: 307, httpVersion: "HTTP/1.1", headerFields: ["Location": target.absoluteString])!
+        if url.path.hasSuffix("oauth2/token") || url.path == "/restapi/personal/notifications/v2" {
+            let target = url.path.hasSuffix("oauth2/token")
+                ? URL(string: "https://attacker.example.com/collect")!
+                : url.deletingLastPathComponent().appending(path: "redirected")
+            let status = url.path.hasSuffix("oauth2/token") ? 307 : 303
+            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Location": target.absoluteString])!
             var redirected = URLRequest(url: target)
-            redirected.httpMethod = request.httpMethod
+            redirected.httpMethod = status == 303 ? "GET" : request.httpMethod
             redirected.setValue(tag, forHTTPHeaderField: "X-Test-Tag")
             client?.urlProtocol(self, wasRedirectedTo: redirected, redirectResponse: response)
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -125,6 +128,29 @@ final class RedirectingProtocol: URLProtocol, @unchecked Sendable {
         let requested = RedirectingProtocol.requests(tag: tag)
         #expect(requested.count == 1)
         #expect(requested.allSatisfy { $0.host() == "example.itslearning.com" })
+    }
+
+    @Test func bearerWriteDoesNotFollowSameOriginRedirect() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RedirectingProtocol.self]
+        let tag = UUID().uuidString
+        configuration.httpAdditionalHeaders = ["X-Test-Tag": tag]
+        let box = TokenBox(tokens: OAuthTokens(accessToken: "fixture", refreshToken: "fixture-refresh", expiresAt: .distantFuture))
+        let transport = BearerTransport(
+            baseURL: URL(string: "https://example.itslearning.com")!, box: box, configuration: configuration)
+        let request = WriteRequest(
+            method: .post, path: "/restapi/personal/notifications/v2",
+            body: .json(Data("[]".utf8)), routeTemplate: "notifications/v2")
+        let response = try await transport.sendWrite(request)
+        #expect(response.status == 303)
+        do {
+            _ = try response.validatedWrite()
+            Issue.record("The redirect did not confirm the write.")
+        } catch {
+            #expect(ItslearningWriter.failureMessage(for: error) ==
+                "Laer couldn't confirm whether this went through. Check on the website before trying again.")
+        }
+        #expect(RedirectingProtocol.requests(tag: tag).map(\.path) == [request.path])
     }
 
     @Test func bearerRedirectsCompareSchemeHostAndPort() {
@@ -219,4 +245,78 @@ final class RedirectingProtocol: URLProtocol, @unchecked Sendable {
         _ = try await commit(store, root: root, key: "r3", at: 3, prefetched: false)
         #expect(await store.asset(for: "r3") != nil)
     }
+}
+
+@Suite struct PublicLookupPrivacyTests {
+    @Test func lookupDisablesCookiesWithAMatchingStoredCookie() async throws {
+        let host = URL(string: "https://example.itslearning.com")!
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [LookupCookieProtocol.self]
+        let cookie = try #require(HTTPCookie(properties: [
+            .name: "fixture", .value: "v", .domain: "example.itslearning.com", .path: "/", .secure: "TRUE",
+        ]))
+        let storage = try #require(configuration.httpCookieStorage)
+        storage.setCookie(cookie)
+        try #require(storage.cookies(for: host)?.contains(cookie) == true)
+
+        let session = URLSession(configuration: configuration)
+        defer { session.finishTasksAndInvalidate() }
+        let transport = PublicLookupTransport(host: host, session: session)
+        let response = try await transport.send(ReadRequest(path: "/restapi/sites/all/v1", routeTemplate: "sites/all/v1"))
+        #expect(response.status == 200)
+    }
+}
+
+private final class LookupCookieProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let hasCookies = request.httpShouldHandleCookies || request.value(forHTTPHeaderField: "Cookie") != nil
+        let response = HTTPURLResponse(url: request.url!, statusCode: hasCookies ? 400 : 200,
+                                       httpVersion: "HTTP/1.1", headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+@Suite struct SSOTicketPrivacyTests {
+    @Test func bearerTransportNeverCachesASignedLink() async throws {
+        let host = URL(string: "https://example.itslearning.com")!
+        let target = host.appending(path: "robots.txt")
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [CacheableSSOProtocol.self]
+        let cache = try #require(configuration.urlCache)
+        let tokens = OAuthTokens(accessToken: "fixture", refreshToken: "fixture", expiresAt: .distantFuture)
+        let transport = BearerTransport(baseURL: host, box: TokenBox(tokens: tokens), configuration: configuration)
+        let client = ItslearningClient(transport: transport)
+        #expect(try await client.ssoURL(for: target) == CacheableSSOProtocol.signedLink)
+
+        var endpoint = URLComponents(url: host.appending(path: "restapi/personal/sso/url/v1"), resolvingAgainstBaseURL: false)!
+        endpoint.queryItems = [URLQueryItem(name: "url", value: target.absoluteString)]
+        var request = URLRequest(url: try #require(endpoint.url))
+        request.setValue("Bearer fixture", forHTTPHeaderField: "Authorization")
+        #expect(cache.cachedResponse(for: request) == nil)
+        #expect(configuration.requestCachePolicy == .reloadIgnoringLocalCacheData)
+    }
+}
+
+private final class CacheableSSOProtocol: URLProtocol, @unchecked Sendable {
+    static let signedLink = URL(string: "https://example.itslearning.com/robots.txt?ticket=fixture")!
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+                                       headerFields: ["Content-Type": "application/json", "Cache-Control": "public, max-age=60"])!
+        let body = Data(#"{"Url":"\#(Self.signedLink.absoluteString)"}"#.utf8)
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .allowed)
+        client?.urlProtocol(self, didLoad: body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

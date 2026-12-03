@@ -17,9 +17,11 @@ enum Symbol {
     static let forward = "chevron.forward"
     static let disclosure = "chevron.forward"
     static let more = "ellipsis.circle"
+    static let actions = "ellipsis"
     static let attach = "paperclip"
     static let add = "plus"
     static let send = "arrow.up"
+    static let moveUp = "arrow.up"
     static let compose = "square.and.pencil"
     static let star = "star"
     static let comment = "text.bubble"
@@ -43,14 +45,16 @@ enum Symbol {
     static let task = "checklist"
     static let message = "message"
     static let plan = "calendar"
+    static let calendarDay = "calendar.day.timeline.left"
     static let account = "person.crop.circle"
     static let saved = "checkmark.circle"
     static let brief = "list.bullet.rectangle"
     static let appUpdate = "arrow.down.to.line.circle"
     static let rotate = "rotate.right"
     static let newTab = add
-    static let resources = "folder"
     static let announcements = "megaphone"
+    static let photo = "photo"
+    static let secure = "lock"
 
     /// One symbol per file type, so a PDF looks the same in Home, Plans, Files, Search and the viewer.
     static func file(extension ext: String?) -> String {
@@ -58,7 +62,7 @@ enum Symbol {
         case "pdf": return "doc.richtext"
         case "ppt", "pptx", "key", "odp": return "rectangle.on.rectangle"
         case "xls", "xlsx", "csv", "numbers", "ods": return "tablecells"
-        case "png", "jpg", "jpeg", "gif", "heic", "tif", "tiff", "webp", "svg": return "photo"
+        case "png", "jpg", "jpeg", "gif", "heic", "tif", "tiff", "webp", "svg": return photo
         case "doc", "docx", "txt", "rtf", "pages", "odt": return "doc.text"
         default: return material
         }
@@ -82,5 +86,21 @@ enum Symbol {
             (["library", "bibliotek"], "book.closed"),
         ]
         return rules.first { $0.0.contains { text.contains($0) } }?.1 ?? "globe"
+    }
+    /// What each of `linkChoices` is called in the icon menu, so no symbol name shows on screen.
+    static func linkChoiceName(_ symbol: String) -> String {
+        switch symbol {
+        case "globe": String(localized: "Website")
+        case "envelope": String(localized: "Mail")
+        case "graduationcap": String(localized: "Exam")
+        case "key": String(localized: "Sign in")
+        case "person.crop.circle": String(localized: "Account")
+        case "calendar": String(localized: "Calendar")
+        case "doc.text": String(localized: "Document")
+        case "book.closed": String(localized: "Library")
+        case "building.columns": String(localized: "Institution")
+        case "video": String(localized: "Video call")
+        default: String(localized: "Link")
+        }
     }
 }

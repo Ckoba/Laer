@@ -9,10 +9,7 @@ struct MessagesView: View {
     private var session: CollectionSession { CollectionSession(model) }
     private var records: [MessageThread] { loader.session == session ? loader.records : [] }
     /// In `Navigation`, so each conversation opened is a history entry.
-    private var selectedThread: Int? {
-        get { navigation.selectedThread }
-        nonmutating set { navigation.selectedThread = newValue }
-    }
+    private var selectedThread: Int? { navigation.selectedThread }
     @State private var searchThread: MessageThread?
     @State private var searchSession: CollectionSession?
     @State private var composingNew = false
@@ -27,7 +24,7 @@ struct MessagesView: View {
                     NewMessageView(onClose: { composingNew = false }) { threadId in
                         composingNew = false
                         await loader.refresh(using: model)
-                        selectedThread = threadId
+                        navigation.selectThread(threadId)
                     }
                 } else if let thread = records.first(where: { $0.threadId == selectedThread })
                             ?? (searchSession == session ? searchThread.flatMap { $0.threadId == selectedThread ? $0 : nil } : nil) {
@@ -50,13 +47,13 @@ struct MessagesView: View {
         .task(id: SearchRequest(target: navigation.searchTarget?.id, session: session)) {
             guard case .thread(let id) = navigation.searchTarget?.destination else { return }
             let session = session
-            let saved = await session.store?.load(MessageThread.self, collection: "search-recent-threads")?.records
+            let thread = await model.savedSearchThread(id: id, session: session)
             guard session.isCurrent(model), case .thread(id) = navigation.searchTarget?.destination else { return }
             composingNew = false
             searchSession = session
-            searchThread = saved?.first { $0.threadId == id }
+            searchThread = thread
         }
-        .focusedSceneValue(\.refreshCurrent, RefreshAction { await loader.refresh(using: model) })
+        .refreshAction { await loader.refresh(using: model) }
     }
 
     private struct SearchRequest: Equatable {
@@ -77,7 +74,7 @@ struct MessagesView: View {
                 if ParityGate.writes {
                     IconButton(Symbol.compose, label: "New message") {
                         composingNew = true
-                        selectedThread = nil
+                        navigation.selectThread(nil)
                     }
                     .help("New message")
                     .keyboardShortcut("n", modifiers: .command)
@@ -98,12 +95,16 @@ struct MessagesView: View {
                     ForEach(records) { thread in
                         RowButton(selected: thread.threadId == selectedThread, action: {
                             composingNew = false
-                            selectedThread = thread.threadId
+                            navigation.selectThread(thread.threadId)
                         }) {
                             ThreadRow(thread: thread, isSelected: thread.threadId == selectedThread, me: myId,
                                       draft: navigation.replyDrafts[thread.threadId])
                         }
-                        .overlay(alignment: .bottom) {
+                        // A divided row with its own line: its fill covers that line and the one above.
+                        .environment(\.rowDividerHidden, true)
+                        .environment(\.rowVerticalPadding, Space.s8)
+                        .dividedRows()
+                        .background(alignment: .bottom) {
                             // A hairline between rows only, from the text's leading edge.
                             if thread.id != records.last?.id {
                                 Rectangle().fill(Color.border).frame(height: 1)
@@ -144,14 +145,14 @@ struct MessagesView: View {
 @MainActor
 @Observable
 final class ConversationLoader {
-    private static let collection = "message-conversations"
     private(set) var session: CollectionSession?
     private(set) var records: [MessageThread] = []
     private(set) var state = CollectionState()
     private(set) var cursor: Int64?
     private(set) var pageError: String?
-    private(set) var isLoadingMore = false
-    private var requestID: UUID?
+    private var pendingPage: (id: UUID, isAppend: Bool)?
+
+    var isLoadingMore: Bool { pendingPage?.isAppend == true }
 
     private func scope(to model: AppModel) -> CollectionSession {
         let current = CollectionSession(model)
@@ -161,8 +162,7 @@ final class ConversationLoader {
             state = CollectionState()
             cursor = nil
             pageError = nil
-            requestID = nil
-            isLoadingMore = false
+            pendingPage = nil
         }
         return current
     }
@@ -170,10 +170,10 @@ final class ConversationLoader {
     func load(using model: AppModel) async {
         guard !Task.isCancelled else { return }
         let session = scope(to: model)
-        if state.lastSuccess == nil, requestID == nil {
-            let cached = await session.store?.load(MessageThread.self, collection: Self.collection)
-            let preview = cached == nil ? await session.store?.load(MessageThread.self, collection: "message-threads") : nil
-            guard session.isCurrent(model), requestID == nil else { return }
+        if state.lastSuccess == nil, pendingPage == nil {
+            let cached = await session.store?.saved(.conversations())
+            let preview = cached == nil ? await session.store?.saved(.messageThreads) : nil
+            guard session.isCurrent(model), pendingPage == nil else { return }
             if let saved = cached ?? preview, state.lastSuccess == nil {
                 records = Self.unique(saved.records)
                 state.lastSuccess = saved.lastSuccess
@@ -195,54 +195,53 @@ final class ConversationLoader {
         guard !Task.isCancelled else { return }
         let session = scope(to: model)
         if append {
-            guard requestID == nil, cursor != nil else { return }
+            guard pendingPage == nil, cursor != nil else { return }
         } else {
             guard state.phase != .loading else { return }
         }
 
         let request = UUID()
-        requestID = request
+        pendingPage = (request, append)
         let before = append ? cursor : nil
-        isLoadingMore = append
         if !append { state.phase = .loading }
         pageError = nil
         defer {
-            if requestID == request {
-                requestID = nil
-                isLoadingMore = false
+            if pendingPage?.id == request {
+                pendingPage = nil
                 if state.phase == .loading { state.phase = .idle }
             }
         }
         do {
-            let key = "message-conversations-\(before.map(String.init) ?? "first")"
-            let page = try await model.fetch(key: key) { try await $0.messageThreads(before: before) }
-            guard session.isCurrent(model), requestID == request else { return }
-            let next = page.nextConversationCursor(after: before)
+            let collection = SnapshotCollection.conversations(before: before)
+            let page = try await model.fetch(collection)
+            guard session.isCurrent(model), pendingPage?.id == request else { return }
+            let next = page.isComplete ? nil : MessageThread.nextConversationCursor(in: page.items, after: before)
             let now = Date()
+            var isComplete = page.isComplete
             if append {
-                records = Self.unique(records + page.threads)
-                cursor = next ?? (page.hasMore ? before : nil)
-            } else if next != nil, let boundary = page.threads.last,
+                records = Self.unique(records + page.items)
+                cursor = next ?? (page.isComplete ? nil : before)
+            } else if next != nil, let boundary = page.items.last,
                       let index = records.firstIndex(where: { $0.threadId == boundary.threadId }),
                       boundary.sortIndex == records[index].sortIndex, index < records.count - 1 {
                 // The new head overlaps the old one, so the previously loaded tail is still contiguous.
-                records = Self.unique(page.threads + Array(records.dropFirst(index + 1)))
+                records = Self.unique(page.items + Array(records.dropFirst(index + 1)))
+                // With no cursor left, the old tail ran to the end, so the merged list is complete.
+                isComplete = cursor == nil
             } else {
-                records = Self.unique(page.threads)
+                records = Self.unique(page.items)
                 cursor = next
             }
-            if page.hasMore && next == nil {
+            if !page.isComplete && next == nil {
                 pageError = String(localized: "Laer couldn’t find the next page of conversations.")
             }
             state = CollectionState(phase: .idle, lastSuccess: now)
-            try? await session.store?.save(records, collection: Self.collection, coverage: .recentWindow,
-                                           checkpoint: cursor.map(String.init), at: now)
-        } catch is CancellationError {
-            return
-        } catch RefreshError.staleGeneration {
+            let result = PagedResult(items: records, isComplete: isComplete)
+            _ = await session.store?.commit(result, to: collection, at: now, checkpoint: cursor.map(String.init))
+        } catch is CancellationError, RefreshError.staleGeneration {
             return
         } catch {
-            guard session.isCurrent(model), requestID == request else { return }
+            guard session.isCurrent(model), pendingPage?.id == request else { return }
             let message = model.message(for: error)
             if append { pageError = message } else { state.phase = .failed(message) }
         }
@@ -354,6 +353,15 @@ enum ThreadText {
         return count > 2 ? "\(count) participants" : nil
     }
 
+    /// "Yesterday" in the user's language, made once rather than per row.
+    private static let yesterdayWord: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .medium
+        f.timeStyle = .none
+        f.doesRelativeDateFormatting = true
+        return f
+    }()
+
     /// A list stamp: the time today, "Yesterday", the weekday within six days, else a short date.
     static func listStamp(_ date: Date, now: Date = .now) -> String {
         let calendar = Calendar.current
@@ -361,12 +369,7 @@ enum ThreadText {
         switch days {
         case ..<0: return date.formatted(.dateTime.day().month(.abbreviated))
         case 0: return StudyDates.time(date)
-        case 1:
-            let f = DateFormatter()
-            f.dateStyle = .medium
-            f.timeStyle = .none
-            f.doesRelativeDateFormatting = true
-            return f.string(from: date)
+        case 1: return yesterdayWord.string(from: date)
         case 2...6: return date.formatted(.dateTime.weekday(.wide))
         default:
             return calendar.isDate(date, equalTo: now, toGranularity: .year)
@@ -404,10 +407,14 @@ private struct ThreadView: View {
     let thread: MessageThread
     let me: Int?
     let onChange: () async -> Void
+    @State private var embedded: [InstantMessage] = []
+    @State private var placementPerson: Int?
     @State private var history: [Int64: InstantMessage] = [:]
+    @State private var placements: [MessagePlacement] = []
     @State private var hasMoreHistory = false
     @State private var historyState = CollectionState()
     @State private var visibleMessage: Int64?
+    @State private var olderCursor: Int64?
     @State private var composerHeight: CGFloat = 0
 
     private static let historyPageSize = 30
@@ -419,17 +426,11 @@ private struct ThreadView: View {
         return messages
     }
 
-    private var messages: [InstantMessage] {
-        var messages = Dictionary(embeddedMessages.map { ($0.id, $0) }, uniquingKeysWith: { _, full in full })
-        // The history request can supply a newer signed attachment URL for an embedded message.
-        messages.merge(history) { _, fetched in fetched }
-        return messages.values.sorted { $0.id < $1.id }
+    private func updatePlacements() {
+        placements = MessagePlacement.transcript(embedded: embedded, history: history, me: placementPerson)
     }
 
     var body: some View {
-        let messages = messages
-        let olderCursor = hasMoreHistory && messages.prefix(4).contains(where: { $0.id == visibleMessage })
-            ? messages.first?.id : nil
         VStack(alignment: .leading, spacing: 0) {
             // The same row height and top padding as the list's "Messages" title, so the two titles
             // share a baseline; smaller than the page title so the conversation does not compete.
@@ -459,11 +460,11 @@ private struct ThreadView: View {
                             if case .failed(let message) = historyState.phase {
                                 ErrorLine(message).padding(.bottom, Space.s8)
                             }
-                            if messages.isEmpty, loadedHistory {
+                            if placements.isEmpty, loadedHistory {
                                 EmptyLine("No messages in this conversation")
                             }
                             LazyVStack(alignment: .leading, spacing: 0) {
-                                ForEach(MessagePlacement.place(messages, me: me)) { placement in
+                                ForEach(placements) { placement in
                                     MessageRow(message: placement.message, threadId: thread.threadId,
                                                placement: placement, isGroup: isGroup,
                                                imageURL: thread.senderImageURLString(for: placement.message), onChange: onChange)
@@ -502,24 +503,35 @@ private struct ThreadView: View {
                             }
                     }
                 }
-                .onChange(of: messages.last?.id, initial: true) { _, newest in
+                .onChange(of: placements.last?.id, initial: true) { _, newest in
                     if newest != nil { proxy.scrollTo(Self.transcriptEnd, anchor: .bottom) }
                 }
             }
         }
         .background(Color.stage)
-        .onChange(of: thread) {
-            for message in embeddedMessages where history[message.id] != nil {
+        .onChange(of: thread, initial: true) {
+            embedded = embeddedMessages
+            placementPerson = me
+            for message in embedded where history[message.id] != nil {
                 history[message.id] = message
             }
+            updatePlacements()
         }
-        .task { await loadHistory(before: nil) }
+        .onChange(of: me) {
+            guard placementPerson != me else { return }
+            placementPerson = me
+            updatePlacements()
+        }
+        .onChange(of: visibleMessage) { _, visible in requestOlderMessages(near: visible) }
+        .task {
+            await loadHistory(before: nil)
+            requestOlderMessages(near: visibleMessage)
+        }
         .task(id: olderCursor) {
-            if let olderCursor {
-                await loadHistory(before: olderCursor)
-            } else if loadedHistory, historyState.phase == .loading {
-                historyState.phase = .idle
-            }
+            guard let olderCursor else { return }
+            await loadHistory(before: olderCursor)
+            self.olderCursor = nil
+            if placements.first?.id != olderCursor { requestOlderMessages(near: visibleMessage) }
         }
     }
 
@@ -527,6 +539,12 @@ private struct ThreadView: View {
 
     /// More than two people: received messages carry their sender's name and picture.
     private var isGroup: Bool { (thread.participants?.count ?? 0) > 2 }
+
+    private func requestOlderMessages(near visible: Int64?) {
+        guard !Task.isCancelled, hasMoreHistory, olderCursor == nil,
+              let visible, placements.prefix(4).contains(where: { $0.id == visible }) else { return }
+        olderCursor = placements.first?.id
+    }
 
     private func loadHistory(before cursor: Int64?) async {
         guard !Task.isCancelled else { return }
@@ -542,8 +560,9 @@ private struct ThreadView: View {
             let page = list.messages.filter { message in
                 cursor.map { message.id < $0 } ?? true
             }
-            for message in page {
-                history[message.id] = message
+            if !page.isEmpty {
+                for message in page { history[message.id] = message }
+                updatePlacements()
             }
             hasMoreHistory = list.hasMore && (cursor == nil || !page.isEmpty)
             historyState = CollectionState(phase: .idle, lastSuccess: Date())
@@ -567,6 +586,13 @@ struct MessagePlacement: Identifiable {
     var id: Int64 { message.messageId }
 
     static let groupGap: TimeInterval = 15 * 60
+
+    static func transcript(embedded: [InstantMessage], history: [Int64: InstantMessage], me: Int?) -> [Self] {
+        var messages = Dictionary(embedded.map { ($0.id, $0) }, uniquingKeysWith: { _, full in full })
+        // The history request can supply a newer signed attachment URL for an embedded message.
+        messages.merge(history) { _, fetched in fetched }
+        return place(messages.values.sorted { $0.id < $1.id }, me: me)
+    }
 
     static func place(_ messages: [InstantMessage], me: Int?) -> [MessagePlacement] {
         var result: [MessagePlacement] = []
@@ -682,7 +708,7 @@ private struct MessageRow: View {
             .contentShape(Rectangle())
             .onHover { isHovering = $0 }
             .contextMenu {
-                if ParityGate.writes, !isDeleted { actions }
+                if ParityGate.writes, !isDeleted { contextActions }
             }
         }
     }
@@ -754,7 +780,7 @@ private struct MessageRow: View {
             let title = name ?? String(localized: "Attachment")
             let state = model.downloadStates[AppModel.messageAttachmentKey(message.messageId)]
             let canOpen = if let url, let origin = model.site?.baseURL {
-                FileAcquirer.canAcquireAttachment(at: url, origin: origin)
+                ItslearningHosts.isHostedFile(url, site: origin)
             } else { false }
             let failed = if case .failed = state { true } else { state == .websiteOnly }
             VStack(alignment: .leading, spacing: Space.s4) {
@@ -804,7 +830,7 @@ private struct MessageRow: View {
 
     @ViewBuilder private var starMark: some View {
         if isStarred {
-            Image(systemName: Symbol.star + ".fill")
+            Image(systemName: Symbol.star)
                 .font(.system(size: 10, weight: .regular))
                 .foregroundStyle(Color.textMuted)
                 .padding(.bottom, Space.s8)
@@ -819,23 +845,25 @@ private struct MessageRow: View {
         if ParityGate.writes, !isDeleted {
             HStack(spacing: 0) {
                 IconButton(Symbol.star, label: isStarred ? "Unstar" : "Star") { Task { await toggleStar() } }
-                Menu("Message actions", systemImage: Symbol.more) {
-                    actions
+                if canDelete {
+                    Menu("Message actions", systemImage: Symbol.more) {
+                        deleteAction
+                    }
+                    .labelStyle(.iconOnly)
+                    .font(.system(size: 13, weight: .regular))
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .tint(Color.textMuted)
+                    .fixedSize()
+                    .frame(minWidth: Size.controlSmall, minHeight: Size.controlSmall)
+                    .help("Message actions")
+                    .accessibilityLabel("Message actions")
                 }
-                .labelStyle(.iconOnly)
-                .font(.system(size: 13, weight: .regular))
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .tint(Color.textMuted)
-                .fixedSize()
-                .frame(minWidth: Size.controlSmall, minHeight: Size.controlSmall)
-                .help("Message actions")
-                .accessibilityLabel("Message actions")
             }
             .background(Color.stage, in: RoundedRectangle(cornerRadius: Radius.s))
             .overlay(RoundedRectangle(cornerRadius: Radius.s).strokeBorder(Color.border, lineWidth: 1))
             .opacity(showsToolbar ? 1 : 0)
-            .animation(Motion.fast, value: showsToolbar)
+            .motion(Motion.fast, value: showsToolbar)
         }
     }
 
@@ -849,14 +877,19 @@ private struct MessageRow: View {
             .padding(.vertical, Space.s4)
     }
 
-    /// The same actions in the row's menu and its context menu.
-    @ViewBuilder private var actions: some View {
+    private var canDelete: Bool { message.canDelete != false }
+
+    @ViewBuilder private var contextActions: some View {
         Button(isStarred ? "Unstar" : "Star") { Task { await toggleStar() } }
-        if message.canDelete != false {
+        if canDelete {
             Divider()
-            Button("Delete…", role: .destructive) {
-                withMotion(Motion.fast, reduceMotion: reduceMotion) { confirmingDelete = true }
-            }
+            deleteAction
+        }
+    }
+
+    private var deleteAction: some View {
+        Button("Delete…", role: .destructive) {
+            withMotion(Motion.fast, reduceMotion: reduceMotion) { confirmingDelete = true }
         }
     }
 
@@ -919,12 +952,8 @@ private struct ReplyComposer: View {
         let parts = attachments.files.map(\.part)
         let threadId = threadId
         let sent = await action.run {
-            _ = try await model.write { writer in
-                var ids: [String] = []
-                for part in parts {
-                    ids += try await writer.uploadMessageAttachment(part).map(\.fileId)
-                }
-                return try await writer.sendMessage(text: body, threadId: threadId, attachmentIds: ids)
+            _ = try await model.write {
+                try await $0.sendMessage(text: body, threadId: threadId, attachments: parts)
             }
         }
         if sent {

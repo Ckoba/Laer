@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import LaerCore
+import LaerFixtures
 
 actor Counter {
     private(set) var value = 0
@@ -369,7 +370,7 @@ private func waitUntil(_ condition: @Sendable () async -> Bool) async {
         let formatter = ISO8601DateFormatter()
         let from = try #require(formatter.date(from: "2026-05-04T00:00:00Z"))
         let end = try #require(formatter.date(from: "2026-05-11T00:00:00Z"))
-        let client = ItslearningClient(transport: FixtureTransport { request in
+        let client = ItslearningClient(transport: RecordingTransport(fallback: nil) { request in
             let index = request.query.first { $0.name == "PageIndex" }?.value
             switch index {
             case "0":

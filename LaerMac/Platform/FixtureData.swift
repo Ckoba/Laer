@@ -1,15 +1,63 @@
+#if DEBUG
 import AppKit
 import Foundation
 import LaerCore
+import LaerFixtures
+import os
+
+@MainActor
+enum FixtureSession {
+    static func launchIfRequested() -> AppModel? {
+        let defaults = UserDefaults.standard
+        guard defaults.bool(forKey: "LaerFixtureMode") else { return nil }
+        Perf.begin()
+        let model = makeModel(signedOut: defaults.bool(forKey: "LaerFixtureSignedOut"))
+        Task {
+            await start(model)
+            await model.refreshAll()
+        }
+        return model
+    }
+
+    fileprivate static func makeModel(
+        signedOut: Bool, transport: (any ReadTransport)? = nil, fileFetcher: FileOpen.Fetch? = nil
+    ) -> AppModel {
+        let sessionExpired = OSAllocatedUnfairLock(initialState: signedOut)
+        let root = FileManager.default.temporaryDirectory.appending(path: "LaerFixture-\(UUID().uuidString)")
+        return AppModel(
+            site: FixtureTransport.site,
+            transport: transport ?? FixtureTransport(isSignedOut: { sessionExpired.withLock { $0 } }),
+            storageRoot: root, hostedNetwork: FixtureNetwork.session,
+            courseFileFetch: fileFetcher ?? FixtureFiles.fetch,
+            restoreInjectedSession: { sessionExpired.withLock { $0 = false } }
+        )
+    }
+
+    fileprivate static func start(_ model: AppModel) async {
+        // The cached profile is available even when subsequent fixture reads simulate an expired session.
+        let client = ItslearningClient(transport: FixtureWorld())
+        await model.startIsolatedSession(person: try? await client.person())
+    }
+}
+
+extension AppModel {
+    static func forTesting(
+        signedOut: Bool = false, transport: (any ReadTransport)? = nil, fileFetcher: FileOpen.Fetch? = nil
+    ) async -> AppModel {
+        let model = FixtureSession.makeModel(signedOut: signedOut, transport: transport, fileFetcher: fileFetcher)
+        await FixtureSession.start(model)
+        return model
+    }
+}
 
 /// Synthetic data for UI tests and screenshots, switched on with `-LaerFixtureMode YES`.
 /// Every value is invented. The host is example.itslearning.com.
 struct FixtureTransport: ReadTransport {
-    static let site = Site(
-        shortName: "example", title: "Example Institution",
-        baseURL: URL(string: "https://example.itslearning.com")!, customerId: 1)
+    static let site = FixtureResponses.site
+    let writes = FixtureWrites()
+    private let pageReads = OSAllocatedUnfairLock(initialState: 0)
 
-    /// Set to make every read answer as a lost session, for the signed-out recovery test.
+    /// Makes account reads answer as a lost session, for the signed-out recovery test.
     let isSignedOut: @Sendable () -> Bool
 
     init(isSignedOut: @escaping @Sendable () -> Bool = { false }) {
@@ -17,199 +65,79 @@ struct FixtureTransport: ReadTransport {
     }
 
     func send(_ request: ReadRequest) async throws -> ReadResponse {
+        if request.routeTemplate == "sso/url/v1" {
+            // A missing hosted file stays missing when the downloader tries a signed link.
+            let unavailable = Self.site.baseURL.appending(path: "file/unavailable")
+            return .json(#"{"Url":"\#(unavailable.absoluteString)"}"#)
+        }
         if isSignedOut() {
             return ReadResponse(status: 200, contentType: "text/html", body: Data("<html><form></form></html>".utf8))
+        }
+        if UserDefaults.standard.bool(forKey: "LaerFixtureAssignmentDrafts") {
+            switch request.routeTemplate {
+            case "tasks/v1":
+                return .json(FixtureResponses.page("""
+                    {"TaskId":801,"Title":"First assignment","ElementId":70,"ElementType":"LearningToolElement","LocationId":12},
+                    {"TaskId":802,"Title":"Second assignment","ElementId":71,"ElementType":"LearningToolElement","LocationId":12}
+                    """, count: 2))
+            case "notifications/v2":
+                return .json(FixtureResponses.page("""
+                    {"NotificationId":1,"Text":"First assignment","ContentUrl":"/main.aspx?CourseID=12&ElementID=70&ElementType=131072"},
+                    {"NotificationId":2,"Text":"Second assignment","ContentUrl":"/main.aspx?CourseID=12&ElementID=71&ElementType=131072"}
+                    """, count: 2))
+            case "assignments/{id}/v1":
+                let first = request.path.contains("/70/")
+                return .json("""
+                    {"ElementId":\(first ? 70 : 71),"Title":"\(first ? "First" : "Second") assignment"}
+                    """)
+            default:
+                break
+            }
+        }
+        if request.routeTemplate == "pages/{id}/v1", UserDefaults.standard.bool(forKey: "LaerFixturePageMediaRefresh") {
+            let first = pageReads.withLock { count in
+                count += 1
+                return count == 1
+            }
+            let revision = first ? "First" : "Second"
+            return .json("""
+                {"elementId":703,"title":"\(revision) page","contentBlocks":[
+                  {"contentBlockId":1,"type":"Text","files":[
+                    {"fileId":1,"name":"\(revision) clip.mp4","mimeType":"video/mp4","url":"/file/clip?revision=\(revision)"}
+                  ]}
+                ]}
+                """)
         }
         if request.routeTemplate == "courses/{id}/resources/search/v1" {
             try await Task.sleep(for: .milliseconds(900))
         }
-        guard let body = Self.body(for: request) else {
-            let status = request.routeTemplate == "assignments/{id}/v1" ? 403 : 404
-            return ReadResponse(status: status, contentType: "application/json", body: Data("{}".utf8))
-        }
-        return ReadResponse(status: 200, contentType: "application/json; charset=utf-8", body: Data(body.utf8))
+        let world = FixtureWorld(
+            responses, sentMessages: { writes.sentMessages },
+            isStarred: { writes.isStarred(courseId: $0, initially: $1) })
+        return try await world.send(request)
     }
 
-    static func body(for request: ReadRequest) -> String? {
-        if ShowcaseFixtures.isOn, let showcase = ShowcaseFixtures.body(for: request) { return showcase }
-        if StressFixtures.isOn, let stressed = StressFixtures.body(for: request) { return stressed }
-        switch request.routeTemplate {
-        case "person/v1":
-            return #"{"PersonId": 1001, "FullName": "Alex Example", "TimeZoneId": "UTC"}"#
-        case "courses/v4":
-            return page(#"""
-            {"CourseId": 11, "Title": "Course one", "CourseCode": "C-101", "Url": "/main.aspx?CourseID=11"},
-            {"CourseId": 12, "Title": "Course two", "CourseCode": "C-102", "Url": "/main.aspx?CourseID=12"},
-            {"CourseId": 13, "Title": "Empty course"}
-            """#, count: 3)
-        case "courses/{id}/stream/v1":
-            if request.path.contains("/13/") { return page("", count: 0) }
-            return page(#"""
-            {"NotificationId": 501, "Text": "Week two reading is posted.", "PublishedDate": "2026-10-20T08:00:00Z",
-             "PublishedBy": {"FullName": "Sam Teacher", "ProfileImageUrl": "\#(FixtureAvatars.samPath)"}, "Url": "/note/501"},
-            {"NotificationId": 502, "Text": "Room change for Thursday.", "PublishedDate": "2026-10-18T08:00:00Z",
-             "PublishedBy": {"FullName": "Sam Teacher"}}
-            """#, count: 2)
-        case "courses/{id}/resources/v1":
-            if request.path.contains("/13/") { return #"{"Resources": \#(page("", count: 0))}"# }
-            return #"""
-            {"Resources": \#(page(#"""
-            {"ElementId": 701, "ElementType": "Folder", "Title": "Week one"},
-            {"ElementId": 702, "ElementType": "LearningToolElement", "Title": "Syllabus.pdf",
-             "LearningObjectId": 9001, "LearningObjectInstanceId": 9101},
-            {"ElementId": 703, "ElementType": "LearningToolElement", "Title": "Course page", "Url": "/page/703"}
-            """#, count: 3))}
-            """#
-        case "courses/{id}/resources/search/v1":
-            guard request.path.contains("/11/"),
-                  request.query.contains(where: { $0.name == "searchText" && $0.value?.lowercased() == "syllabus" })
-            else { return #"{"Resources": \#(page("", count: 0))}"# }
-            return #"""
-            {"Resources": \#(page(#"""
-            {"ElementId":702,"ElementType":"LearningToolElement","Title":"Syllabus.pdf","CourseId":11,"LearningObjectId":9001},
-            {"ElementId":799,"ElementType":"LearningToolElement","Title":"Fieldwork syllabus.pdf","CourseId":11,"LearningObjectId":9003}
-            """#, count: 2))}
-            """#
-        case "courses/{id}/folders/{id}/resources/v1":
-            return #"""
-            {"Resources": \#(page(#"""
-            {"ElementId": 704, "ElementType": "LearningToolElement", "Title": "Notes.pdf",
-             "LearningObjectId": 9002, "LearningObjectInstanceId": 9102}
-            """#, count: 1))}
-            """#
-        case "tasks/v1":
-            return page(#"""
-            {"TaskId": 801, "Title": "Essay draft", "LocationId": 11, "LocationTitle": "Course one",
-             "ElementId": 70, "ElementType": "LearningToolElement", "Deadline": "\#(openDeadline)", "Status": "Not submitted"},
-            {"TaskId": 802, "Title": "Reading quiz", "LocationId": 12, "LocationTitle": "Course two", "Homework": true}
-            """#, count: 2)
-        case "course/{id}/plans/all/v1":
-            return #"""
-            {"entityArray": [
-              {"id": 601, "title": "Week one", "start": "2026-10-05T00:00:00Z", "stop": "2026-10-11T00:00:00Z",
-               "displayDescription": "<p>Introduction and <b>reading</b>.</p>", "courseId": 11, "orderNumber": 1,
-               "elements": [{"id": 702, "title": "Syllabus.pdf", "isResource": true}, {"id": 701, "title": "Week one", "isFolder": true}]}
-            ], "total": 1, "currentPageIndex": 0, "pageSize": 100}
-            """#
-        case "courses/{id}/topics/v1":
-            return page("", count: 0)
-        default:
-            return ParityFixtures.body(for: request)
-        }
-    }
-
-    /// A week from now, so the essay assignment is still open whenever the tests run.
-    static var openDeadline: String {
-        ISO8601DateFormatter().string(from: Calendar.current.startOfDay(for: Date()).addingTimeInterval(7 * 86_400 + 22 * 3600))
-    }
-
-    static func page(_ items: String, count: Int) -> String {
-        #"{"EntityArray": [\#(items)], "Total": \#(count), "CurrentPageIndex": 0, "PageSize": 100}"#
+    private var responses: FixtureResponses {
+        let defaults = UserDefaults.standard
+        return FixtureResponses(
+            scheduledLectures: ScheduledLectureFixtures.isOn,
+            showcase: defaults.bool(forKey: "LaerFixtureShowcase"),
+            stress: defaults.bool(forKey: "LaerFixtureStress"),
+            paginatedMessages: defaults.bool(forKey: "LaerFixturePaginatedMessages")
+        )
     }
 }
 
-/// Synthetic answers for the parity routes.
-enum ParityFixtures {
-    static func body(for request: ReadRequest) -> String? {
-        switch request.routeTemplate {
-        case "instantmessages/messagethreads/unread/count/v1": return "1"
-        case "instantmessages/messagethreads/v4":
-            return #"""
-            {"Threads": {"EntityArray": [
-              {"InstantMessageThreadId": 300, "Name": "Group work", "SortIndex": 900, "LastReadInstantMessageId": 10,
-               "Participants": [{"PersonId": 2, "FullName": "Sam Teacher", "ProfileImageUrl": "\#(FixtureAvatars.samPath)"}, {"PersonId": 1001, "FullName": "Alex Example"}],
-               "LastMessage": {"MessageId": 12, "Text": "See you on Thursday.", "CreatedBy": 2, "CreatedByName": "Sam Teacher", "Created": "2026-10-30T10:00:00Z"},
-               "Messages": {"EntityArray": [\#(FixtureWrites.shared.sentMessagesJSON)
-                 {"MessageId": 12, "Text": "See you on Thursday.", "CreatedBy": 2, "CreatedByName": "Sam Teacher", "Created": "2026-10-30T10:00:00Z"},
-                 {"MessageId": 11, "Text": "Here is the outline.", "CreatedBy": 1001, "CreatedByName": "Alex Example", "Created": "2026-10-29T15:00:00Z",
-                  "AttachmentName": "outline.pdf", "AttachmentUrl": "/file/11"}
-               ], "Total": 2}},
-              {"InstantMessageThreadId": 301, "SortIndex": 800, "LastReadInstantMessageId": 20,
-               "Participants": [{"PersonId": 3, "FullName": "Robin Example"}],
-               "LastMessage": {"MessageId": 20, "Text": "Thanks", "CreatedByName": "Robin Example", "Created": "2026-10-20T09:00:00Z"}},
-              \#(FixtureRichText.labThread(id: 302, sortIndex: 700))
-            ], "Total": 3}, "HasMore": false}
-            """#
-        case "courses/{id}/calendarevents/v1":
-            return FixtureTransport.page(#"""
-            {"Id": 51, "EventTitle": "Seminar", "FromDate": "2026-11-04T12:00:00Z", "ToDate": "2026-11-04T14:00:00Z", "CourseId": 11},
-            {"Id": 52, "EventTitle": "Lecture", "FromDate": "2026-11-06T08:00:00Z", "ToDate": "2026-11-06T10:00:00Z", "CourseId": 11}
-            """#, count: 2)
-        case "calendar/events/v1":
-            return FixtureTransport.page(#"""
-            {"EventId": 41, "EventTitle": "Lecture", "FromDate": "2026-11-02T09:00:00Z", "ToDate": "2026-11-02T10:00:00Z",
-             "EventType": "Course", "LocationId": 11, "LocationTitle": "Course one"}
-            """#, count: 1)
-        case "courses/{id}/participants/v3":
-            return FixtureTransport.page(#"""
-            {"PersonId": 2, "FullName": "Sam Teacher", "Role": "Teacher"},
-            {"PersonId": 1001, "FullName": "Alex Example", "Role": "Student"},
-            {"PersonId": 3, "FullName": "Robin Example", "Role": "Student"}
-            """#, count: 3)
-        case "notifications/v2":
-            return FixtureTransport.page(#"""
-            {"NotificationId": 1, "Text": "New update in Course one", "PublishedDate": "2026-10-30T10:00:00Z", "IsRead": false,
-             "PublishedBy": {"FullName": "Sam Teacher", "ProfileImageUrl": "\#(FixtureAvatars.samPath)"},
-             "Url": "/ContentArea/ContentArea.aspx?LocationType=1&LocationID=11&FromNotification=true",
-             "ContentUrl": "/Course/Course.aspx?CourseID=11"},
-            {"NotificationId": 2, "Text": "Plan updated", "PublishedDate": "2026-10-25T10:00:00Z", "IsRead": true,
-             "ContentUrl": "/plans/courses/11/plan/601"}
-            """#, count: 2)
-        case "courses/{id}/bulletins/v1":
-            if request.path.contains("/13/") { return FixtureTransport.page("", count: 0) }
-            return FixtureTransport.page(#"""
-            {"LightBulletinId": 5, "Text": "<p>Exam moved to <b>Friday</b>.</p>", "Pinned": true, "AllowComments": true,
-             "CommentsCount": 1, "PublishedDate": "2026-10-28T08:00:00Z", "PublishedBy": {"FullName": "Sam Teacher", "ProfileImageUrl": "\#(FixtureAvatars.samPath)"}},
-            {"LightBulletinId": 4, "Text": "\#(FixtureRichText.announcement)", "AllowComments": false, "CommentsCount": 0,
-             "PublishedDate": "2026-10-26T08:00:00Z", "PublishedBy": {"FullName": "Sam Teacher", "ProfileImageUrl": "\#(FixtureAvatars.samPath)"}}
-            """#, count: 2)
-        case "lightbulletins/{id}/comments/v1":
-            return FixtureTransport.page(#"""
-            {"Id": 76, "CommentText": "Noted", "AllowEditComment": false, "AllowDeleteComment": false,
-             "CreatedDateTime": "2026-10-28T09:00:00Z", "Author": {"PersonId": 3, "FullName": "Robin Example"}}
-            """#, count: 1)
-        case "assignments/{id}/v1":
-            // Only the CustomActivity task is an assignment; the live site answers others with 403.
-            guard request.path.contains("/70/") else { return nil }
-            return #"""
-            {"ElementId": 70, "Title": "Essay draft", "Text": "<p>Write <b>500</b> words.</p>", "Deadline": "\#(FixtureTransport.openDeadline)",
-             "SubmissionType": "Individual", "Files": [{"FileId": 1, "Name": "brief.pdf", "Size": 2048}]}
-            """#
-        case "courses/cards/starred/v1":
-            let starred = [11, 12, 13, 14].filter {
-                FixtureWrites.shared.isStarred(courseId: $0, initially: $0 == 12 || (StressFixtures.isOn && $0 == 14))
-            }
-            let items = starred.map { #"{"CourseId": \#($0), "IsFavouriteCourse": true}"# }.joined(separator: ",")
-            return FixtureTransport.page(items, count: starred.count)
-        case "instantmessages/recipients/search/v1":
-            return #"""
-            [{"Id": 3, "Label": "Robin Example", "UserName": "robin", "TypeName": "Person", "CanReceive": true, "RoleInHierarchyTitle": "Student"},
-             {"Id": 40, "Label": "Course one", "TypeName": "Course", "CanReceive": true}]
-            """#
-        case "instantmessages/messagethreads/{id}/messages/v3":
-            if request.path.contains("/300/"), UserDefaults.standard.bool(forKey: "LaerFixturePaginatedMessages"),
-               !request.query.contains(where: { $0.name == "fromId" }) {
-                let items = (100..<130).reversed().map { id in
-                    #"{"MessageId": \#(id), "Text": "Recent history message \#(id)", "CreatedByName": "Sam Teacher"}"#
-                }.joined(separator: ",")
-                return #"{"HasMore": true, "Messages": \#(FixtureTransport.page(items, count: 30))}"#
-            }
-            return #"""
-            {"HasMore": false, "Messages": {"CurrentPageIndex": 0, "EntityArray": [
-              {"MessageId": 5, "Text": "Earlier message", "CreatedByName": "Sam Teacher", "Created": "2026-10-01T09:00:00Z"}
-            ]}}
-            """#
-        case "pages/{id}/v1":
-            return #"""
-            {"elementId": 703, "title": "Course page", "layout": "OneColumn", "isActive": true, "contentBlocks": [
-              {"contentBlockId": 1, "type": "Text", "title": "Welcome", "order": 1,
-               "processedText": "<p>This course meets <b>twice</b> a week.</p><ul><li>Bring the reader</li><li>Arrive on time</li></ul>"}
-            ]}
-            """#
-        default:
-            return nil
-        }
+enum ScheduledLectureFixtures {
+    static var isOn: Bool {
+        let defaults = UserDefaults.standard
+        return defaults.bool(forKey: "LaerFixtureMode") && defaults.bool(forKey: "LaerFixtureScheduledLectures")
     }
+
+    static let homeLayout = HomeLayout(items: [
+        .init(block: .schedule, size: .s4x2),
+        .init(block: .plans),
+    ])
 }
 
 extension FixtureTransport: WriteTransport {
@@ -218,43 +146,19 @@ extension FixtureTransport: WriteTransport {
         if isSignedOut() {
             return ReadResponse(status: 401, contentType: "text/html", body: Data())
         }
-        FixtureWrites.shared.record(request)
-        let body: String
-        switch request.routeTemplate {
-        case "instantmessages/v2":
-            body = #"""
-            {"InstantMessageThreadId": 300, "Name": "Group work", "SortIndex": 901, "LastReadInstantMessageId": 13,
-             "LastMessage": {"MessageId": 13, "Text": "Sent from Laer", "CreatedBy": 1001, "CreatedByName": "Alex Example", "Created": "2026-10-31T09:00:00Z"}}
-            """#
-        case "instantmessages/attachment/v1":
-            body = #"[{"m_Item1": "00000000-0000-0000-0000-000000000001", "m_Item2": "attachment.pdf"}]"#
-        case "instantmessages/{id}/v1", "instantmessages/togglemessagestar/{id}/v1":
-            body = #"{"MessageId": 11, "Text": "Here is the outline.", "IsDeleted": \#(request.method == .delete), "IsStarred": true}"#
-        case "fileupload/temp/v1":
-            body = #"{"FileRepoId": "repo-1", "SignedFileRepoId": "signed-1", "Name": "answer.pdf", "MimeType": "application/pdf"}"#
-        case "assignments/{id}/answers/v1":
-            body = #"{"AnswerId": 900}"#
-        case "lightbulletins/{id}/comments/v2":
-            body = #"{"Id": 77, "CommentText": "Thanks", "AllowEditComment": true, "AllowDeleteComment": true, "Author": {"PersonId": 1001, "FullName": "Alex Example"}}"#
-        default:
-            body = ""
-        }
+        writes.record(request)
+        let body = FixtureResponses.writeBody(for: request)
         return ReadResponse(status: 200, contentType: "application/json", body: Data(body.utf8))
     }
 }
 
-/// Writes made in fixture mode, newest last. Memory only.
+/// Writes made through one fixture transport, oldest first. Memory only.
 final class FixtureWrites: @unchecked Sendable {
-    static let shared = FixtureWrites()
     private let lock = NSLock()
     private var requests: [WriteRequest] = []
 
     func record(_ request: WriteRequest) {
         lock.withLock { requests.append(request) }
-    }
-
-    func reset() {
-        lock.withLock { requests.removeAll() }
     }
 
     var all: [WriteRequest] { lock.withLock { requests } }
@@ -265,22 +169,26 @@ final class FixtureWrites: @unchecked Sendable {
         return toggles % 2 == 0 ? initially : !initially
     }
 
-    /// Messages sent in this run, as thread-listing JSON items followed by a comma, newest first.
-    var sentMessagesJSON: String {
-        let texts: [String] = all.filter { $0.routeTemplate == "instantmessages/v2" }.compactMap { request in
+    var sentMessages: [String] {
+        all.filter { $0.routeTemplate == "instantmessages/v2" }.compactMap { request in
             guard case .json(let data) = request.body,
                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
             return object["Text"] as? String
         }
-        return texts.enumerated().reversed().map { index, text in
-            let quoted = (try? String(decoding: JSONSerialization.data(withJSONObject: [text], options: [.fragmentsAllowed]), as: UTF8.self)) ?? "[\"\"]"
-            return #"{"MessageId": \#(100 + index), "Text": \#(quoted.dropFirst().dropLast()), "CreatedBy": 1001, "CreatedByName": "Alex Example", "Created": "2026-10-31T09:00:00Z"},"#
-        }.joined()
     }
 }
 
 /// Saved-file bytes for fixture mode, so "open saved material" works without the network.
 enum FixtureFiles {
+    @MainActor
+    static func fetch(_ resource: Resource, _: FileAcquirer.PDFPageReady?) async throws -> FileAcquirer.Staged {
+        guard [702, 704].contains(resource.elementId) else { throw FileAcquirerError.websiteOnly }
+        let staged = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let scannedPage = UserDefaults.standard.bool(forKey: "LaerFixtureScannedPDF") ? 2 : nil
+        try pdf(title: resource.title, scannedPage: scannedPage).write(to: staged, options: .atomic)
+        return .init(file: staged, suggestedName: "\(resource.title).pdf", contentType: "application/pdf")
+    }
+
     /// A made-up reading about a fictional place, one entry per page. Not real course material.
     static let reading = [
         """
@@ -350,24 +258,118 @@ enum FixtureFiles {
     }
 }
 
-/// Synthetic profile pictures for fixture mode. Two people have one; everyone else has none, so
-/// their initials show. The paths sit on the fixture host and the avatar loader answers them with a
-/// generated image instead of the network.
-enum FixtureAvatars {
-    static let samPath = "/fixture-avatars/sam.png"
-    static let kimPath = "/fixture-avatars/kim.png"
+/// Answers the fixture app's hosted requests without reaching the network.
+final class FixtureNetwork: URLProtocol, @unchecked Sendable {
+    static let session = HostedNetwork(protocolClasses: [FixtureNetwork.self])
 
-    /// A JSON member with a leading comma that gives the named person their picture, or nothing.
-    static func field(for name: String) -> String {
-        switch name {
-        case "Sam Teacher": #", "ProfileImageUrl": "\#(samPath)""#
-        case "Kim Example": #", "ProfileImageUrl": "\#(kimPath)""#
-        default: ""
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
         }
+        var data: Data?
+        var headers: [String: String] = [:]
+        if ItslearningHosts.sameOrigin(url, FixtureTransport.site.baseURL) {
+            switch url.path {
+            case "/file/11":
+                data = FixtureFiles.pdf(title: "Outline")
+                headers = ["Content-Type": "application/pdf", "Content-Disposition": "attachment; filename=outline.pdf"]
+            case "/file/clip":
+                let revision = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first(where: { $0.name == "revision" })?.value
+                if let clip = revision.flatMap({ Self.clips[$0] }) {
+                    data = Data(base64Encoded: clip, options: .ignoreUnknownCharacters)
+                    headers = ["Content-Type": "video/mp4"]
+                }
+            case "/fixture-course-image.png":
+                data = Data(base64Encoded: Self.courseImage)
+                headers = ["Content-Type": "image/png"]
+            case "/fixture-avatars/sam.png", "/fixture-avatars/kim.png":
+                data = Self.avatar(for: url)
+                headers = ["Content-Type": "image/png"]
+            default:
+                break
+            }
+        }
+        headers["Content-Length"] = String(data?.count ?? 0)
+        guard let response = HTTPURLResponse(
+            url: url, statusCode: data == nil ? 404 : 200, httpVersion: "HTTP/1.1", headerFields: headers
+        ) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if let data { client?.urlProtocol(self, didLoad: data) }
+        client?.urlProtocolDidFinishLoading(self)
     }
 
+    override func stopLoading() {}
+
+    // Silent 16×16 H.264 clips, generated from solid colours at 2 fps.
+    // Different durations let the smoke test read which clip AVKit actually loaded.
+    private static let clips = [
+        "First": """
+        AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAANgbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAB9AAAQAA
+        AQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        AAAAAgAAAot0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAB9AAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAA
+        AAAAAAABAAAAAAAAAAAAAAAAAABAAAAAABAAAAAQAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAfQAABAAAABAAAAAAID
+        bWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAABAAAAAgABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRl
+        b0hhbmRsZXIAAAABrm1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAA
+        AQAAAW5zdGJsAAAAvnN0c2QAAAAAAAAAAQAAAK5hdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAABAAEABIAAAASAAAAAAA
+        AAABFExhdmM2My4xLjEwMSBsaWJ4MjY0AAAAAAAAAAAAAAAAGP//AAAANGF2Y0MBZAAK/+EAF2dkAAqs2V7ARAAAAwAEAAAD
+        ABA8SJZYAQAGaOvjyyLA/fj4AAAAABBwYXNwAAAAAQAAAAEAAAAUYnRydAAAAAAAAAu8AAAAAAAAABhzdHRzAAAAAAAAAAEA
+        AAAEAAAgAAAAABRzdHNzAAAAAAAAAAEAAAABAAAAKGN0dHMAAAAAAAAAAwAAAAEAAEAAAAAAAQAAgAAAAAACAAAgAAAAABxz
+        dHNjAAAAAAAAAAEAAAABAAAABAAAAAEAAAAkc3RzegAAAAAAAAAAAAAABAAAAssAAAAMAAAADAAAAAwAAAAUc3RjbwAAAAAA
+        AAABAAADkAAAAGF1ZHRhAAAAWW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALGlsc3QAAAAk
+        qXRvbwAAABxkYXRhAAAAAQAAAABMYXZmNjMuMS4xMDEAAAAIZnJlZQAAAvdtZGF0AAACrQYF//+p3EXpvebZSLeWLNgg2SPu
+        73gyNjQgLSBjb3JlIDE2NSByMzIyMiBiMzU2MDVhIC0gSC4yNjQvTVBFRy00IEFWQyBjb2RlYyAtIENvcHlsZWZ0IDIwMDMt
+        MjAyNSAtIGh0dHA6Ly93d3cudmlkZW9sYW4ub3JnL3gyNjQuaHRtbCAtIG9wdGlvbnM6IGNhYmFjPTEgcmVmPTMgZGVibG9j
+        az0xOjA6MCBhbmFseXNlPTB4MzoweDExMyBtZT1oZXggc3VibWU9NyBwc3k9MSBwc3lfcmQ9MS4wMDowLjAwIG1peGVkX3Jl
+        Zj0xIG1lX3JhbmdlPTE2IGNocm9tYV9tZT0xIHRyZWxsaXM9MSA4eDhkY3Q9MSBjcW09MCBkZWFkem9uZT0yMSwxMSBmYXN0
+        X3Bza2lwPTEgY2hyb21hX3FwX29mZnNldD0tMiB0aHJlYWRzPTEgbG9va2FoZWFkX3RocmVhZHM9MSBzbGljZWRfdGhyZWFk
+        cz0wIG5yPTAgZGVjaW1hdGU9MSBpbnRlcmxhY2VkPTAgYmx1cmF5X2NvbXBhdD0wIGNvbnN0cmFpbmVkX2ludHJhPTAgYmZy
+        YW1lcz0zIGJfcHlyYW1pZD0yIGJfYWRhcHQ9MSBiX2JpYXM9MCBkaXJlY3Q9MSB3ZWlnaHRiPTEgb3Blbl9nb3A9MCB3ZWln
+        aHRwPTIga2V5aW50PTI1MCBrZXlpbnRfbWluPTIgc2NlbmVjdXQ9NDAgaW50cmFfcmVmcmVzaD0wIHJjX2xvb2thaGVhZD00
+        MCByYz1jcmYgbWJ0cmVlPTEgY3JmPTIzLjAgcWNvbXA9MC42MCBxcG1pbj0wIHFwbWF4PTY5IHFwc3RlcD00IGlwX3JhdGlv
+        PTEuNDAgYXE9MToxLjAwAIAAAAAWZYiEABX//uzPfgU2aOYvw/FFc459gQAAAAhBmiNsQS/+4AAAAAhBnkF4gn+cgQAAAAgB
+        nmJqQS+hgA==
+        """,
+        "Second": """
+        AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAOQbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAD6AAAQAA
+        AQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        AAAAAgAAArt0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAD6AAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAA
+        AAAAAAABAAAAAAAAAAAAAAAAAABAAAAAABAAAAAQAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAA+gAABAAAABAAAAAAIz
+        bWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAABAAAABAABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRl
+        b0hhbmRsZXIAAAAB3m1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAA
+        AQAAAZ5zdGJsAAAAvnN0c2QAAAAAAAAAAQAAAK5hdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAABAAEABIAAAASAAAAAAA
+        AAABFExhdmM2My4xLjEwMSBsaWJ4MjY0AAAAAAAAAAAAAAAAGP//AAAANGF2Y0MBZAAK/+EAF2dkAAqs2V7ARAAAAwAEAAAD
+        ABA8SJZYAQAGaOvjyyLA/fj4AAAAABBwYXNwAAAAAQAAAAEAAAAUYnRydAAAAAAAAAZMAAAAAAAAABhzdHRzAAAAAAAAAAEA
+        AAAIAAAgAAAAABRzdHNzAAAAAAAAAAEAAAABAAAASGN0dHMAAAAAAAAABwAAAAEAAEAAAAAAAQAAoAAAAAABAABAAAAAAAEA
+        AAAAAAAAAQAAIAAAAAABAACAAAAAAAIAACAAAAAAHHN0c2MAAAAAAAAAAQAAAAEAAAAIAAAAAQAAADRzdHN6AAAAAAAAAAAA
+        AAAIAAACygAAAAwAAAAMAAAADAAAAAwAAAASAAAADgAAAAwAAAAUc3RjbwAAAAAAAAABAAADwAAAAGF1ZHRhAAAAWW1ldGEA
+        AAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALGlsc3QAAAAkqXRvbwAAABxkYXRhAAAAAQAAAABMYXZm
+        NjMuMS4xMDEAAAAIZnJlZQAAAy5tZGF0AAACrQYF//+p3EXpvebZSLeWLNgg2SPu73gyNjQgLSBjb3JlIDE2NSByMzIyMiBi
+        MzU2MDVhIC0gSC4yNjQvTVBFRy00IEFWQyBjb2RlYyAtIENvcHlsZWZ0IDIwMDMtMjAyNSAtIGh0dHA6Ly93d3cudmlkZW9s
+        YW4ub3JnL3gyNjQuaHRtbCAtIG9wdGlvbnM6IGNhYmFjPTEgcmVmPTMgZGVibG9jaz0xOjA6MCBhbmFseXNlPTB4MzoweDEx
+        MyBtZT1oZXggc3VibWU9NyBwc3k9MSBwc3lfcmQ9MS4wMDowLjAwIG1peGVkX3JlZj0xIG1lX3JhbmdlPTE2IGNocm9tYV9t
+        ZT0xIHRyZWxsaXM9MSA4eDhkY3Q9MSBjcW09MCBkZWFkem9uZT0yMSwxMSBmYXN0X3Bza2lwPTEgY2hyb21hX3FwX29mZnNl
+        dD0tMiB0aHJlYWRzPTEgbG9va2FoZWFkX3RocmVhZHM9MSBzbGljZWRfdGhyZWFkcz0wIG5yPTAgZGVjaW1hdGU9MSBpbnRl
+        cmxhY2VkPTAgYmx1cmF5X2NvbXBhdD0wIGNvbnN0cmFpbmVkX2ludHJhPTAgYmZyYW1lcz0zIGJfcHlyYW1pZD0yIGJfYWRh
+        cHQ9MSBiX2JpYXM9MCBkaXJlY3Q9MSB3ZWlnaHRiPTEgb3Blbl9nb3A9MCB3ZWlnaHRwPTIga2V5aW50PTI1MCBrZXlpbnRf
+        bWluPTIgc2NlbmVjdXQ9NDAgaW50cmFfcmVmcmVzaD0wIHJjX2xvb2thaGVhZD00MCByYz1jcmYgbWJ0cmVlPTEgY3JmPTIz
+        LjAgcWNvbXA9MC42MCBxcG1pbj0wIHFwbWF4PTY5IHFwc3RlcD00IGlwX3JhdGlvPTEuNDAgYXE9MToxLjAwAIAAAAAVZYiE
+        ABb//u5U/gU3Ux6dNVNIZEnvAAAACEGaJGxBX/7wAAAACEGeQniCn5eBAAAACAGeYXRBL6GAAAAACAGeY2pBL6GBAAAADkGa
+        Z0moQWiZTAgl//7hAAAACkGehUURLBP/nIEAAAAIAZ6makEvoYE=
+        """,
+    ]
+
+    private static let courseImage = "iVBORw0KGgoAAAANSUhEUgAAAUAAAABcCAIAAACQkfupAAABtUlEQVR42u3c3c1tUBSG0VWga01IuFEqiTKIBtTgJ5NpjeQp4LzbHJ9zpWz7KilpxU8gASwJYEkASwBLAlgSwJIAlgCWBLAkgCWAb9SPg99RAlgSwBLAAEsASwJYOlPTtQEBLAEMsAQwwAIYYAlggCWAARbAAAMsgH8NeF4m6TvFAH7qX+sNLHkDAyyAAZYABlgCGGABDDDAAhhgCWCAHY08C4AdjWcBMMAAexYAOxqAPQuAHY0ABtjReBYAOxqAPQuAHQ3AngXAjsazABjgCo7GCoABdvpWAAyw0wc4BrCPMKX7DpMVvonlDezdZYX/QgPs9K0AGGArAAbY6VsBMMBO3wqAAXb6ACcA7GissAJgR2MFwABbYQXAjsYKKwB2NFYADLCjsQJggK2wAmBHY4UVADsaKwAG2NFYATDAVlgBsKOxwgqAHY0VAId+E8t3mKzwTSxvYH/1rfAGBtgKKwB2NFZYAbCjsQJggB2NFQADbIUVADsaK6wA2NFYATDAjsYKgAG2worMgCVd7mXAkhK/gSUBLAlgCWBJAEsCWBLAEsCSAJYEsASwX0ECWBLAkgCWqugA0//Npl62axYAAAAASUVORK5CYII="
+
     /// A plain head-and-shoulders on a flat ground, 96 pixels square.
-    static func png(for url: URL) -> Data? {
+    private static func avatar(for url: URL) -> Data? {
         let ground: NSColor = url.lastPathComponent.hasPrefix("kim") ? .systemTeal : .systemIndigo
         let side = 96
         guard let bitmap = NSBitmapImageRep(
@@ -386,138 +388,4 @@ enum FixtureAvatars {
     }
 }
 
-/// Extremes for checking layout by eye, switched on with `-LaerFixtureStress YES` beside fixture mode:
-/// a very long course name, a current plan with 40 files, long unbroken words, overlapping and
-/// all-day events this week and 30 conversations. Dates are relative to now.
-enum StressFixtures {
-    static var isOn: Bool { UserDefaults.standard.bool(forKey: "LaerFixtureStress") }
-
-    static let longCourse = "Comparative Institutional Economics, Political Economy and the History of Economic Thought in Practice, autumn 2026. Example City"
-    static let longWord = String(repeating: "Unbrokenword", count: 7)
-    static let longTopic = "Institutions, incentives and the long run: a topic name that keeps going past one line"
-
-    private static func date(days: Double = 0, hours: Double = 0) -> String {
-        let start = Calendar.current.startOfDay(for: Date())
-        return ISO8601DateFormatter().string(from: start.addingTimeInterval(days * 86_400 + hours * 3600))
-    }
-
-    static func body(for request: ReadRequest) -> String? {
-        let path = request.path
-        switch request.routeTemplate {
-        case "courses/v4":
-            return FixtureTransport.page(#"""
-            {"CourseId": 11, "Title": "Course one", "CourseCode": "C-101", "Url": "/main.aspx?CourseID=11"},
-            {"CourseId": 12, "Title": "Course two", "CourseCode": "C-102", "Url": "/main.aspx?CourseID=12"},
-            {"CourseId": 13, "Title": "Empty course"},
-            {"CourseId": 14, "Title": "\#(longCourse)", "CourseCode": "ECON-4021-COMPARATIVE-INSTITUTIONS-AUTUMN", "Url": "/main.aspx?CourseID=14"}
-            """#, count: 4)
-        case "course/{id}/plans/all/v1" where path.contains("/14/"):
-            let files = (1...40).map { #"{"id": \#(7000 + $0), "title": "Lecture slides part \#($0) with a fairly long file name.pptx", "isResource": true}"# }
-                .joined(separator: ",")
-            return #"""
-            {"entityArray": [
-              {"id": 640, "title": "Lecture on \#(longWord) and the long title of a plan that keeps going", "start": "\#(date(hours: -1))", "stop": "\#(date(days: 1))",
-               "displayDescription": "<p>\#(longWord) \#(longWord)</p>", "courseId": 14, "orderNumber": 1, "elements": [\#(files)],
-               "topic": {"id": 1402, "name": "\#(longTopic)"}},
-              {"id": 641, "title": "Next week", "start": "\#(date(days: 7))", "stop": "\#(date(days: 8))", "courseId": 14, "orderNumber": 2, "elements": [],
-               "topic": {"id": 1402, "name": "\#(longTopic)"}},
-              {"id": 642, "title": "Earlier week", "start": "\#(date(days: -14))", "stop": "\#(date(days: -13))", "courseId": 14, "orderNumber": 0, "elements": [],
-               "topic": {"id": 1401, "name": "Introduction"}},
-              {"id": 643, "title": "Course information", "courseId": 14, "orderNumber": 3, "elements": []}
-            ], "total": 4, "currentPageIndex": 0, "pageSize": 100}
-            """#
-        case "courses/{id}/topics/v1" where path.contains("/14/"):
-            return FixtureTransport.page(#"""
-            {"TopicId": 1401, "TopicName": "Introduction", "FolderId": 7401},
-            {"TopicId": 1402, "TopicName": "\#(longTopic)", "FolderId": 7402}
-            """#, count: 2)
-        case "tasks/v1":
-            return FixtureTransport.page(#"""
-            {"TaskId": 801, "Title": "Essay draft", "LocationId": 11, "LocationTitle": "Course one",
-             "ElementId": 70, "ElementType": "LearningToolElement", "Deadline": "\#(date(days: 2, hours: 22))", "Status": "NotStarted"},
-            {"TaskId": 802, "Title": "Reading quiz", "LocationId": 12, "LocationTitle": "Course two", "Homework": true},
-            {"TaskId": 803, "Title": "Submit the \#(longWord) report on comparative institutions with all appendices attached", "LocationId": 14,
-             "LocationTitle": "\#(longCourse)", "ElementId": 71, "ElementType": "CustomActivity", "Deadline": "\#(date(days: -1, hours: 12))", "Status": "InProgress"},
-            {"TaskId": 804, "Title": "Due later", "LocationId": 14, "LocationTitle": "\#(longCourse)", "Deadline": "\#(date(days: 20))"}
-            """#, count: 4)
-        case "courses/{id}/bulletins/v1" where path.contains("/14/"):
-            return FixtureTransport.page(#"""
-            {"LightBulletinId": 6, "Text": "<p>\#(longWord) \#(longWord). A long update that runs past one line on any window.</p>", "Pinned": true,
-             "AllowComments": true, "CommentsCount": 0, "PublishedDate": "\#(date(days: -1))",
-             "PublishedBy": {"FullName": "Maximilian Alexander Example-Teacher von Longname"}},
-            {"LightBulletinId": 7, "Text": "\#(FixtureRichText.announcement)", "AllowComments": false, "CommentsCount": 0,
-             "PublishedDate": "\#(date(days: -2))", "PublishedBy": {"FullName": "Sam Teacher"}}
-            """#, count: 2)
-        case "calendar/events/v1":
-            let week = (0..<5).map { day -> String in
-                #"""
-                {"EventId": \#(900 + day * 10), "EventTitle": "\#(longCourse)", "FromDate": "\#(date(days: Double(day), hours: 9))", "ToDate": "\#(date(days: Double(day), hours: 15))",
-                 "EventType": "Course", "LocationId": 14, "LocationTitle": "\#(longCourse)"},
-                {"EventId": \#(901 + day * 10), "EventTitle": "Seminar", "FromDate": "\#(date(days: Double(day), hours: 10))", "ToDate": "\#(date(days: Double(day), hours: 12))",
-                 "EventType": "Course", "LocationId": 11, "LocationTitle": "Course one"},
-                {"EventId": \#(902 + day * 10), "EventTitle": "Lab", "FromDate": "\#(date(days: Double(day), hours: 11))", "ToDate": "\#(date(days: Double(day), hours: 13))",
-                 "EventType": "Course", "LocationId": 12, "LocationTitle": "Course two"},
-                {"EventId": \#(903 + day * 10), "EventTitle": "Open day", "FromDate": "\#(date(days: Double(day)))", "ToDate": "\#(date(days: Double(day), hours: 23.99))"}
-                """#
-            }
-            let past = (-7..<0).map { day in
-                #"{"EventId": \#(800 + day + 7), "EventTitle": "Lecture", "FromDate": "\#(date(days: Double(day), hours: 9))", "ToDate": "\#(date(days: Double(day), hours: 10))"}"#
-            }
-            let future = (5..<14).map { day in
-                #"{"EventId": \#(1000 + day), "EventTitle": "Lecture", "FromDate": "\#(date(days: Double(day), hours: 9))", "ToDate": "\#(date(days: Double(day), hours: 10))"}"#
-            }
-            let items = (past + week + future).joined(separator: ",")
-            return FixtureTransport.page(items, count: 7 + 20 + 9)
-        case "instantmessages/messagethreads/unread/count/v1": return "10"
-        case "instantmessages/messagethreads/v4":
-            let threads = (0..<30).map { index in
-                #"""
-                {"InstantMessageThreadId": \#(400 + index), "Name": "\#(index == 0 ? "A conversation with a very long name about \(longWord)" : "Conversation \(index + 1)")",
-                 "SortIndex": \#(2000 - index), "LastReadInstantMessageId": \#(index.isMultiple(of: 3) ? 0 : 5000 + index),
-                 "Participants": [{"PersonId": 3, "FullName": "Robin Example"}, {"PersonId": 2, "FullName": "Sam Teacher"}, {"PersonId": 1001, "FullName": "Alex Example"}],
-                 "LastMessage": {"MessageId": \#(5000 + index), "Text": "\#(longWord) message number \#(index + 1)", "CreatedBy": 3, "CreatedByName": "Robin Example", "Created": "\#(date(days: Double(-index)))"}\#(index == 0 ? FixtureRichText.groupMessages(last: 5000, at: date(days: -1, hours: 18)) : "")}
-                """#
-            }.joined(separator: ",")
-            return #"{"Threads": {"EntityArray": [\#(threads)], "Total": 30}, "HasMore": false}"#
-        default:
-            return nil
-        }
-    }
-}
-
-/// Made-up formatted text for the fixtures: an announcement with headings, lists, links and
-/// emphasis, and conversations with messages from both sides. JSON-escaped for the bodies above.
-enum FixtureRichText {
-    static let announcement = #"<h3>Week three</h3><p>Hi all, a few things before <strong>Thursday</strong>:</p>"#
-        + #"<ol><li>Read <em>chapter 4</em> and the <a href=\"https://example.itslearning.com/file/12\">lab notes</a></li>"#
-        + #"<li>Bring the lab sheet<ul><li>Printed, <u>not</u> on a phone</li><li>Signed by your partner</li></ul></li></ol>"#
-        + #"<h4>Hand-in</h4><p style=\"color:#c00;font-size:20px\">The report closes at <b>noon</b>.<br>Late work is marked <s>down</s> as zero.</p>"#
-        + #"<blockquote>Ask in the forum first; most questions are answered there.</blockquote>"#
-
-    /// A one-to-one thread: runs of received and sent messages, with formatting and a link.
-    static func labThread(id: Int, sortIndex: Int) -> String {
-        #"""
-        {"InstantMessageThreadId": \#(id), "Name": "Lab report", "SortIndex": \#(sortIndex), "LastReadInstantMessageId": 34,
-         "Participants": [{"PersonId": 4, "FullName": "Kim Example", "ProfileImageUrl": "\#(FixtureAvatars.kimPath)"}, {"PersonId": 1001, "FullName": "Alex Example"}],
-         "LastMessage": {"MessageId": 34, "Text": "Great, thanks!", "CreatedBy": 4, "CreatedByName": "Kim Example", "Created": "2026-10-27T14:20:00Z"},
-         "Messages": {"EntityArray": [
-           {"MessageId": 34, "Text": "Great, thanks!", "CreatedBy": 4, "CreatedByName": "Kim Example", "Created": "2026-10-27T14:20:00Z"},
-           {"MessageId": 33, "Text": "Done. I also fixed the <b>units</b> in table 2.", "CreatedBy": 1001, "CreatedByName": "Alex Example", "Created": "2026-10-27T14:12:00Z"},
-           {"MessageId": 32, "Text": "Sure, on it now.", "CreatedBy": 1001, "CreatedByName": "Alex Example", "Created": "2026-10-27T14:10:00Z"},
-           {"MessageId": 31, "Text": "<p>Two things left:</p><ul><li>the <i>method</i> section</li><li>the graph labels</li></ul>", "CreatedBy": 4, "CreatedByName": "Kim Example", "Created": "2026-10-27T13:02:00Z"},
-           {"MessageId": 30, "Text": "Hi! Could you check the draft?\nIt's at https://example.itslearning.com/file/30", "CreatedBy": 4, "CreatedByName": "Kim Example", "Created": "2026-10-27T13:00:00Z"}
-         ], "Total": 5}}
-        """#
-    }
-
-    /// Recent messages for a group thread whose last message is `last`, from three people.
-    static func groupMessages(last: Int, at stamp: String) -> String {
-        #"""
-        , "Messages": {"EntityArray": [
-           {"MessageId": \#(last - 1), "Text": "<p>I can take the <b>introduction</b> and the sources.</p>", "CreatedBy": 1001, "CreatedByName": "Alex Example", "Created": "\#(stamp)"},
-           {"MessageId": \#(last - 2), "Text": "<p>Plan for Friday:</p><ol><li>Outline</li><li>Split the sections</li></ol>", "CreatedBy": 2, "CreatedByName": "Sam Teacher", "Created": "\#(stamp)"},
-           {"MessageId": \#(last - 3), "Text": "Morning all", "CreatedBy": 2, "CreatedByName": "Sam Teacher", "Created": "\#(stamp)"}
-         ], "Total": 3}
-        """#
-    }
-}
+#endif

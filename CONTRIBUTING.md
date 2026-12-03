@@ -35,6 +35,7 @@ CI builds with `SWIFT_TREAT_WARNINGS_AS_ERRORS=YES`, so pull requests must build
 - `Packages/LaerCore`: models, API, storage and sync. Uses headless Apple frameworks only.
 - `LaerQuickLookService`: the Office preview helper (see [SECURITY.md](SECURITY.md)).
 - `LaerMacTests`, `LaerMacUITests`: app specs that run against fixtures, and UI smoke checks.
+- `LaerMac/Probes`: Debug-only live diagnostics. They compile out of Release builds and never run in tests.
 
 Sparkle is the only third-party runtime dependency. If you want to add another, open an issue to discuss it first.
 

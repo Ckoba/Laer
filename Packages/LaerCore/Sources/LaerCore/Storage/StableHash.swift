@@ -1,6 +1,6 @@
 import Foundation
 
-/// SHA-256 over UTF-8, used only to turn account and collection keys into opaque, stable path names.
+/// SHA-256 over UTF-8 for opaque, stable storage keys.
 /// Implemented here because the package imports Foundation only.
 enum StableHash {
     static func hex(_ string: String, length: Int = 64) -> String {

@@ -265,9 +265,13 @@ public struct PlanPreview: Codable, Sendable, Hashable, Identifiable {
 extension Resource {
     /// A plan's element in the shape the material routes expect.
     public init(planElement element: PlanPreview.Element, courseId: Int?) {
+        let types = ["LearningToolElement", "CustomActivity", "Discussion", "LearningPath", "Note", "WebLink"]
+        let type = [element.type, element.typeName].compactMap { $0 }.compactMap { name in
+            types.first { $0.caseInsensitiveCompare(name) == .orderedSame }
+        }.first
         self.init(
             elementId: element.id,
-            elementType: element.isFolder == true ? "Folder" : "LearningToolElement",
+            elementType: element.isFolder == true ? "Folder" : (type ?? "LearningToolElement"),
             title: element.title ?? "Material",
             courseId: courseId,
             url: element.url

@@ -5,11 +5,17 @@ import SwiftUI
 /// The menu bar panel: the next two lectures, each opening to its readings. Everything it shows
 /// is already in memory, so it draws complete at once; a stale refresh runs behind it.
 struct MenuBarView: View {
-    @Environment(AppModel.self) private var model
+    let model: AppModel
     @Environment(\.openWindow) private var openWindow
+    #if DEBUG
+    @Environment(\.menuBarBodyEvaluated) private var bodyEvaluated
+    #endif
     @State private var expanded: Set<Int> = []
 
     var body: some View {
+        #if DEBUG
+        let _ = bodyEvaluated?()
+        #endif
         let lectures = model.upcomingLectures()
         VStack(alignment: .leading, spacing: 0) {
             header
@@ -19,6 +25,8 @@ struct MenuBarView: View {
         }
         .frame(width: 340)
         .background(Color.chrome)
+        .environment(model)
+        .tint(Color.accent)
         .onAppear {
             model.menuBarOpened()
             // The soonest lecture opens to its readings the first time.
@@ -46,8 +54,15 @@ struct MenuBarView: View {
         switch model.authState {
         case .ready:
             if lectures.isEmpty {
-                EmptyLine(model.activeCourses.isEmpty ? "No active courses" : "No upcoming lectures")
-                    .padding(Space.s8)
+                // Unknown is not zero: "none" only once the plans have been read.
+                Group {
+                    if model.activeCourses.isEmpty {
+                        EmptyState(state: model.coursesState, empty: "No active courses")
+                    } else {
+                        EmptyState(state: model.upcomingPlansState, empty: "No upcoming lectures")
+                    }
+                }
+                .padding(.horizontal, Space.s8)
             } else {
                 VStack(spacing: Space.s8) {
                     ForEach(lectures) { lecture in
@@ -55,8 +70,8 @@ struct MenuBarView: View {
                             lecture: lecture,
                             isExpanded: expanded.contains(lecture.id),
                             toggle: { toggle(lecture.id) },
-                            openLecture: { show { model.openLectureFromMenuBar(lecture) } },
-                            openReading: { element in show { model.openFromMenuBar(element, in: lecture) } }
+                            openLecture: { show { model.navigation.openMenuBarLecture(lecture) } },
+                            openReading: { element in show { model.navigation.openMenuBarLecture(lecture, reading: element) } }
                         )
                     }
                 }
@@ -110,6 +125,24 @@ struct MenuBarView: View {
     }
 }
 
+#if DEBUG
+final class MenuBarBodyObserver: Equatable, Sendable {
+    private let record: @MainActor @Sendable () -> Void
+
+    init(_ record: @escaping @MainActor @Sendable () -> Void) {
+        self.record = record
+    }
+
+    static func == (lhs: MenuBarBodyObserver, rhs: MenuBarBodyObserver) -> Bool { lhs === rhs }
+
+    @MainActor func callAsFunction() { record() }
+}
+
+extension EnvironmentValues {
+    @Entry var menuBarBodyEvaluated: MenuBarBodyObserver?
+}
+#endif
+
 private struct MenuLectureCard: View {
     @Environment(AppModel.self) private var model
     let lecture: UpcomingLecture
@@ -157,7 +190,7 @@ private struct MenuLectureCard: View {
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                if let when = Self.when(lecture) {
+                if let when = StudyDates.lecture(lecture.plan, timeZone: model.profileTimeZone) {
                     Text(when)
                         .font(Type.t12.weight(.regular))
                         .foregroundStyle(Color.textMuted)
@@ -202,23 +235,6 @@ private struct MenuLectureCard: View {
         .focusEffectDisabled()
         .accessibilityLabel(isExpanded ? "Hide readings" : "Show readings")
     }
-
-    /// A plan of a day or less: when it starts, as lists say it ("Today 10:15 AM"). A week-long plan
-    /// is "This week" while it runs, else its range. A start at midnight has no time to show.
-    private static func when(_ lecture: UpcomingLecture, now: Date = .now) -> String? {
-        guard let start = lecture.start else { return nil }
-        let calendar = Calendar.current
-        let stop = StudyDates.usable(lecture.plan.stop)
-        if let stop, stop.timeIntervalSince(start) > 24 * 3600 {
-            return start <= now && now <= stop
-                ? String(localized: "This week")
-                : StudyDates.weekRange(start, stop)
-        }
-        if calendar.startOfDay(for: start) == start {
-            return start.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated))
-        }
-        return StudyDates.relative(start, now: now)
-    }
 }
 
 /// A plan file with its saved or website-only state. Shared by the menu bar and Home.
@@ -249,17 +265,19 @@ struct LectureReadingRow: View {
             }
         }
         .accessibilityElement(children: .combine)
+        .contextMenu {
+            MaterialActions(
+                resource: resource, allowsSaving: opensInApp && model.downloadStates[resource.id] != .websiteOnly,
+                openSaved: action, openUnsaved: action
+            )
+        }
     }
 
     @ViewBuilder private var status: some View {
         if model.downloadStates[resource.id] == .downloading {
             Spinner()
         } else if model.savedAssets[resource.id] != nil {
-            Image(systemName: Symbol.saved)
-                .font(.system(size: 12, weight: .regular))
-                .foregroundStyle(Color.textMuted)
-                .help("Saved on this Mac")
-                .accessibilityLabel("Saved")
+            SavedMark()
         } else if !opensInApp {
             WebsiteMark()
         }

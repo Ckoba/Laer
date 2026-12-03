@@ -7,9 +7,19 @@ enum LaerEntryPoint {
     static func main() {
         if NSClassFromString("XCTestCase") != nil {
             TestHostApp.main()
+        } else if let probe = debugProbeRequest {
+            probe()
         } else {
             LaerApp.main()
         }
+    }
+
+    /// A live probe the Debug app was launched to run instead of its windows. Release builds have none.
+    @MainActor private static var debugProbeRequest: (() -> Void)? {
+        #if DEBUG
+        if let selection = ReaderPerfProbe.requested { return { ReaderPerfProbe.runAndQuit(selection) } }
+        #endif
+        return nil
     }
 }
 
@@ -21,35 +31,27 @@ private struct TestHostApp: App {
 }
 
 struct LaerApp: App {
-    @State private var model = AppModel()
+    @State private var model: AppModel
     @State private var updater = Updater()
-    /// The Laer menu turns the menu bar icon on and off; removing it from the menu bar turns this off too.
-    @AppStorage(LaerApp.showsMenuBarKey) private var showsMenuBarExtra = true
+    private var menuBarInsertion = MenuBarInsertion()
 
-    static let showsMenuBarKey = "showsMenuBarExtra"
+    init() {
+        #if DEBUG
+        _model = State(initialValue: FixtureSession.launchIfRequested() ?? AppModel())
+        #else
+        _model = State(initialValue: AppModel())
+        #endif
+        LaerScenePreferences.migrate()
+    }
 
     var body: some Scene {
         Window("Laer", id: "main") {
-            RootView()
-                .environment(model)
-                .environment(updater)
-                .frame(minWidth: 860, minHeight: 520)
-                .background(UITestWindowSize())
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                    Task { await model.refreshIfStale() }
-                }
-                .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification).receive(on: RunLoop.main)) { _ in
-                    Task { await model.refreshIfStale() }
-                }
+            LaerWindowContent(model: model, updater: updater)
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1180, height: 760)
         .commands {
-            LaerCommands(model: model)
-            CommandGroup(after: .appInfo) {
-                Button("Check for Updates…") { updater.checkNow() }
-                    .disabled(updater.isBusy)
-            }
+            LaerCommands(content: LaerCommandContent(model: model, updater: updater))
         }
 
         Settings {
@@ -57,15 +59,65 @@ struct LaerApp: App {
                 .environment(model)
         }
 
-        MenuBarExtra(isInserted: $showsMenuBarExtra) {
-            MenuBarView()
-                .environment(model)
-                .tint(Color.accent)
+        MenuBarExtra(isInserted: menuBarInsertion.binding) {
+            MenuBarView(model: model)
         } label: {
             Image(systemName: Symbol.course)
                 .accessibilityLabel("Laer")
         }
         .menuBarExtraStyle(.window)
+    }
+}
+
+struct LaerWindowContent: View {
+    let model: AppModel
+    let updater: Updater
+
+    var body: some View {
+        RootView()
+            .environment(model)
+            .environment(updater)
+            .frame(minWidth: 860, minHeight: 520)
+            .background(UITestWindowSize())
+            .modifier(RefreshOnActivation(refresh: model.refreshIfStale))
+    }
+}
+
+struct RefreshOnActivation: ViewModifier {
+    let refresh: @MainActor () async -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                Task { await refresh() }
+            }
+            .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification).receive(on: RunLoop.main)) { _ in
+                Task { await refresh() }
+            }
+    }
+}
+
+enum LaerScenePreferences {
+    static let showsMenuBarKey = "showsMenuBarExtra"
+
+    /// Migrate the older dotted key once, before building the window.
+    @MainActor
+    static func migrate(in defaults: UserDefaults = .standard) {
+        guard defaults.object(forKey: PlansView.showsTopicsKey) == nil,
+              let legacy = defaults.object(forKey: PlansView.legacyShowsTopicsKey) else { return }
+        defaults.set(legacy, forKey: PlansView.showsTopicsKey)
+        defaults.removeObject(forKey: PlansView.legacyShowsTopicsKey)
+    }
+}
+
+@MainActor
+struct MenuBarInsertion: DynamicProperty {
+    @AppStorage(LaerScenePreferences.showsMenuBarKey) private var isInserted = true
+
+    // AppKit writes back through `isInserted` on scene and focus updates. An unchanged write
+    // would post UserDefaults.didChangeNotification and can cause another redraw.
+    var binding: Binding<Bool> {
+        Binding(get: { isInserted }, set: { if isInserted != $0 { isInserted = $0 } })
     }
 }
 

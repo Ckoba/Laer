@@ -16,6 +16,12 @@ public struct Snapshot<Record: Codable & Sendable>: Codable, Sendable {
     public var lastSuccess: Date
     public var coverage: Coverage
     public var checkpoint: String?
+    /// The record type's own format version when it was saved. Nil before the type had one.
+    /// A mismatch keeps the records readable, so the caller can show them and refetch.
+    public var recordVersion: Int?
+    /// True when the snapshot was invalidated (for example, the profile time zone changed mid-commit)
+    /// and must be reread before being treated as fresh.
+    public var isStale: Bool? = nil
 }
 
 /// Cached collections for one account. Only successful fetches are saved, so a failed refresh
@@ -27,7 +33,7 @@ public actor SnapshotStore {
     private let directory: URL
     private var index: SearchDatabase?
     private var indexCleanup: Task<Void, Error>?
-    private var isRetired = false
+    private(set) var isRetired = false
 
     public init(rootDirectory: URL, accountKey: String) {
         self.accountKey = accountKey
@@ -68,25 +74,27 @@ public actor SnapshotStore {
     /// Replaces the collection atomically. If encoding or writing fails, the previous snapshot,
     /// including its checkpoint, stays in place.
     public func save<R: Codable & Sendable>(
-        _ records: [R], collection: String, coverage: Coverage, checkpoint: String?, at date: Date
+        _ records: [R], collection: String, coverage: Coverage, checkpoint: String?, at date: Date,
+        recordVersion: Int? = nil
     ) throws {
-        guard !isRetired else { throw CancellationError() }
-        let snapshot = Snapshot(
+        try write(Snapshot(
             schemaVersion: Self.schemaVersion, accountKey: accountKey, collectionKey: collection,
-            records: records, lastSuccess: date, coverage: coverage, checkpoint: checkpoint)
-        let data = try JSONEncoder().encode(snapshot)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try data.write(to: fileURL(for: collection), options: .atomic)
+            records: records, lastSuccess: date, coverage: coverage, checkpoint: checkpoint,
+            recordVersion: recordVersion))
     }
 
-    /// A partial page can seed the cache, but it cannot displace a complete collection.
-    @discardableResult
-    public func savePage<Record: Codable & Sendable>(
-        _ page: PagedResult<Record>, collection: String, at date: Date
-    ) throws -> Bool {
-        if !page.isComplete, load(Record.self, collection: collection)?.coverage == .complete { return false }
-        try save(page.items, collection: collection, coverage: page.isComplete ? .complete : .incomplete, checkpoint: nil, at: date)
-        return true
+    /// Marks the saved copy of `collection` due for a fresh read while keeping its records readable offline.
+    public func markDue<R>(_ collection: SnapshotCollection<R>) {
+        guard !isRetired, var snapshot = load(R.self, collection: collection.key) else { return }
+        snapshot.isStale = true
+        try? write(snapshot)
+    }
+
+    private func write<R>(_ snapshot: Snapshot<R>) throws {
+        guard !isRetired else { throw CancellationError() }
+        let data = try JSONEncoder().encode(snapshot)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try data.write(to: fileURL(for: snapshot.collectionKey), options: .atomic)
     }
 
     /// Returns nil for a missing, corrupt, foreign or outdated snapshot. The caller refetches.
@@ -97,7 +105,24 @@ public actor SnapshotStore {
               header.accountKey == accountKey,
               header.collectionKey == collection
         else { return nil }
-        return try? JSONDecoder().decode(Snapshot<R>.self, from: data)
+        guard var snapshot = try? JSONDecoder().decode(Snapshot<R>.self, from: data) else { return nil }
+        // Remove signed HTML from older records in memory as well as on disk.
+        if let pages = snapshot.records as? [PageContent] {
+            let sanitized = pages.map { page in
+                var copy = page
+                copy.contentBlocks = page.contentBlocks?.map(\.snapshotBlock)
+                return copy
+            }
+            if let records = sanitized as? [R] { snapshot.records = records }
+            if !isRetired, sanitized != pages || pages.contains(where: { page in
+                page.contentBlocks?.contains { block in
+                    block.files?.contains { $0.url != $0.snapshotURL } == true
+                } == true
+            }) {
+                try? write(snapshot)
+            }
+        }
+        return snapshot
     }
 
     /// Closes this account's index while keeping the offline data for the next session.

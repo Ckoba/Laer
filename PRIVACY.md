@@ -7,15 +7,22 @@ Laer has no server, no account of its own, no analytics, no telemetry and no cra
 | Destination | When | What is sent |
 | --- | --- | --- |
 | `www.itslearning.com` | Choosing an institution | Your search text, sent to itslearning's public, unauthenticated site lookup. |
-| Your institution's `*.itslearning.com` site | Sign-in, token refresh and every screen | The OAuth authorization and token requests, then API requests with your access token in the `Authorization` header. In website-session mode, the site's own cookies are sent instead. |
+| Your institution's `*.itslearning.com` site | Sign-in, token refresh and every screen | OAuth authorization and token requests, then API requests with your access token in the `Authorization` header or your institution's own cookies in website-session mode. Inline images in native course and message text use the institution's session cookies or an access token in a header. Cross-origin images in this text open only when you click their link. |
+| Your institution's exact HTTPS origin | Opening a signed-in material view in Laer | The material URL or itslearning's signed entry URL, and applicable website-session cookies for the page and its resources. |
 | Your institution's identity provider | Sign-in | Whatever its login page asks for. Browser sign-in opens a system browser sheet (`ASWebAuthenticationSession`). The opt-in website session opens the page inside Laer. |
 | `resource.itslearning.com` and the download hosts it redirects to | Opening or saving a file | The request itslearning signs for that file. Redirects stay on HTTPS. |
+| `resource.itslearning.com` | Showing an image or media asset inside the signed-in material view | The asset URL, applicable website-session cookies, and WebKit request metadata such as the referrer. |
+| `cdn.itslearning.com` | Showing the signed-in material view | Requests for itslearning's stylesheets, fonts and interface images, with WebKit request metadata such as the referrer. |
+| `platform.itslearning.com` and your institution's Kaltura video tool (`*.kaf.itslearning.com`) | Opening an activity whose video is a Kaltura tool in the signed-in material view | Inside the page's video frame: the launch itslearning signs for you (your name, user and course details as itslearning sends them to the tool), applicable cookies for these hosts, and the tool's own requests. The tool's frame, and only that frame, may then load anything over HTTPS on port 443 from any host it chooses, plus `blob:` data it creates. Laer cannot list these hosts in advance: they are your institution's Kaltura deployment (player, media, playback analytics) and whatever else the tool's page embeds, such as Kaltura's font host or your institution's logo. |
+| YouTube (`www.youtube.com`, `www.youtube-nocookie.com`), Vimeo (`player.vimeo.com`), Panopto (`*.hosted.panopto.com`), Kaltura (`cdnapisec.kaltura.com`, `player.kaltura.com`), and Microsoft Stream (`web.microsoftstream.com`, `*.sharepoint.com`) | Choosing to play an embedded video | The provider's embed URL with its video identifier and any embed parameters, your IP address and browser metadata. The player starts with a fresh, in-memory session and uses Laer's app identifier as the initial referrer. The provider can contact its media delivery and other service hosts during playback. |
 | External HTTPS image hosts | Showing a profile picture hosted outside itslearning | A plain `GET` with no cookies, tokens or other credentials. These pictures are kept in memory only. |
 | An exam-plan address you enter | Only if you add one on Home | A request for that URL, to show the PDF. |
 | `github.com/Ckoba/Laer` releases (and GitHub's release-asset download hosts) | At launch, every six hours, and when you choose *Check for Updates…* | A request for `appcast.xml`. If you install an update, also the disk image (GitHub redirects release downloads to its asset CDN, such as `objects.githubusercontent.com` or `release-assets.githubusercontent.com`). Sparkle's system profile is turned off. |
 | Links you open | When you open them | Opened in your default browser or the in-app viewer, at your request. |
 
 macOS may contact Apple's services on its own, for example to check Laer's notarization ticket. Laer does not call them directly.
+
+The signed-in material view allows network loads only over HTTPS on port 443 to your institution's exact host, plus images and media from `resource.itslearning.com` and stylesheets, fonts and images from `cdn.itslearning.com`. A frame inside the page may launch a Kaltura video tool through `platform.itslearning.com` into `*.kaf.itslearning.com`; only that tool's frame may also load from any other HTTPS host on port 443, and from `blob:` data it creates. Video providers open in a separate WebKit session with their own temporary cookies.
 
 On-device features (lecture briefs, text recognition in search) use Apple's local frameworks and make no network requests.
 
@@ -33,7 +40,9 @@ Everything below lives in Laer's sandbox container (`~/Library/Containers/app.la
 | Files fetched before you open them | `Downloads` under Application Support, per account | Off by default. Only used if you turn on *Get files before you open them*. Laer evicts these files once they pass 300 MiB. Opening or saving a file keeps it for offline use. |
 | Lecture briefs | Under Application Support, per account | Only if you agree when asked. Made on your Mac with Apple Intelligence from readings you saved. |
 | Exam-plan PDF | Under Application Support (or the temporary directory, for unverified website sessions) | Only if you add an exam-plan address. |
-| Derived viewer caches | Caches (`Caches/`) and `URLCache` | Office files converted to PDF, named temporary copies used to open or export files (`NamedFiles`), and cached HTTP responses for the exam-plan URL. |
+| Derived viewer caches | Caches (`Caches/`) and `URLCache` | Office files converted to PDF, named temporary copies used to open or export files (`NamedFiles`), inline images from verified accounts (`CourseImages`), and cached HTTP responses for the exam-plan URL. |
+| Material viewer rules | WebKit content-rule cache | The institution host and rules for which resources the signed-in material viewer can load. |
+| Course audio and video played in Laer | Container `tmp/LaerPlayback` | Temporary downloads cleared when playback closes, at the next launch, and when you remove all local data. |
 | Preferences and UI metadata | `UserDefaults` | Chosen institution, the signed-in `Person`'s cached display name and profile image URL, recent file titles (`recentFiles-<id>`), study links, exam-plan address, appearance, layout and feature switches. |
 | Unverified website session data | Container `tmp/LaerEphemeral-*` | Temporary snapshots, downloads, search index, briefs and exam plan, used when an opt-in website session cannot verify your identity. Removed on sign-out, on quit and at the next launch. |
 | Exported files | Wherever you choose | Outside Laer's control once written. |
@@ -41,7 +50,7 @@ Everything below lives in Laer's sandbox container (`~/Library/Containers/app.la
 ## Removing data
 
 - **Sign Out (Keep Offline Files)** deletes saved credentials, the website session and derived viewer caches. Verified accounts keep their offline files. For an unverified website session, this option is labelled **Sign Out (Deletes Temporary Session Data)** and deletes the temporary session folder right away.
-- **Sign Out and Remove All Local Data** (in Settings and the app menu) also deletes snapshots, `search.sqlite`, saved and prefetched files, lecture briefs, the exam-plan PDF, the recent-file titles and exam-plan URL in `UserDefaults`, `URLCache`, and any temporary `LaerEphemeral-*` or `LaerOffice-*` folders, for every account on this Mac.
+- **Sign Out and Remove All Local Data** (in Settings and the app menu) also deletes snapshots, `search.sqlite`, saved and prefetched files, lecture briefs, the exam-plan PDF, the recent-file titles and exam-plan URL in `UserDefaults`, `URLCache`, and temporary `LaerEphemeral-*`, `LaerOffice-*`, and `LaerPlayback` folders, for every account on this Mac.
 - **Browser sign-in session.** Browser sign-in (`ASWebAuthenticationSession`) uses your default browser's cookie session so saved passwords and passkeys work. Signing out of Laer does not sign you out of your institution's identity provider in that browser. On a shared Mac, sign out in your browser as well.
 - Deleting `~/Library/Containers/app.laer.Laer` after quitting Laer removes everything except the Keychain items. You can remove those in Keychain Access by searching for `app.laer.Laer`.
 

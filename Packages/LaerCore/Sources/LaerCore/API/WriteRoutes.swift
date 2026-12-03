@@ -106,7 +106,8 @@ extension ReadResponse {
     public func validatedWrite() throws -> Data {
         switch status {
         case 200..<300: break
-        case 300..<400, 401: throw APIError.signedOut
+        case 300..<400: throw WriteError.unconfirmed
+        case 401: throw APIError.signedOut
         case 403: throw APIError.forbidden
         case 404: throw APIError.notFound
         case 429: throw APIError.throttled(retryAfter: retryAfter)
@@ -194,10 +195,14 @@ public enum WriteError: Error, Equatable, Sendable {
     case notStudentCompletable
     /// The service refused the change as invalid. Nothing changed.
     case refused
+    /// A redirect was refused after the service received the write.
+    case unconfirmed
     /// A message needs a thread or at least one recipient.
     case missingTarget
     /// The file area refused an upload.
     case uploadRejected
+    /// Submission was blocked before any upload or answer request.
+    case assignmentUnavailable(String)
     /// This session has no transport that can write.
     case unavailable
 }
@@ -258,11 +263,41 @@ public struct ItslearningWriter: Sendable {
         self.transport = transport
     }
 
+    /// What happened, in words. A server error says the result is unknown rather than guessing.
+    public static func failureMessage(for error: any Error) -> String {
+        let unconfirmed = "Laer couldn't confirm whether this went through. Check on the website before trying again."
+        return switch error {
+        case WriteError.unavailable: "This sign-in can't make changes."
+        case WriteError.missingTarget: "Choose who to send to."
+        case WriteError.uploadRejected: "The file was refused."
+        case WriteError.assignmentUnavailable(let reason): reason + ". Nothing was sent."
+        case WriteError.notStudentCompletable: "This task can't be marked by students. Nothing changed."
+        case WriteError.refused: "itslearning refused this. Nothing changed."
+        case APIError.signedOut: "Your session has ended. Sign in, then try again."
+        case APIError.offline: "You appear to be offline. Nothing was sent."
+        case let error as URLError where error.isPreSendOfflineFailure: "You appear to be offline. Nothing was sent."
+        // Any other URL error (timeout, lost connection, malformed response, etc.) may happen after the write left the Mac.
+        case WriteError.unconfirmed, is URLError: unconfirmed
+        case APIError.forbidden: "You don't have permission to do this."
+        case APIError.notFound: "This is no longer available."
+        case APIError.throttled: "The service asked Laer to slow down. Try again later."
+        case APIError.server: "The service had a problem. Check whether it went through before trying again."
+        default: "That didn't go through. Check before trying again."
+        }
+    }
+
     // Messages
 
-    /// Sends to an existing thread, or to people, which opens or reuses their thread.
-    public func sendMessage(text: String, threadId: Int? = nil, toPersonIds: [Int] = [], attachmentIds: [String] = [], replyingTo messageId: Int64? = nil) async throws -> MessageThread {
+    /// Uploads attachments in draft order, then sends once to a thread or to the recipients' conversation.
+    public func sendMessage(
+        text: String, threadId: Int? = nil, toPersonIds: [Int] = [], attachmentIds: [String] = [],
+        attachments: [UploadPart] = [], replyingTo messageId: Int64? = nil
+    ) async throws -> MessageThread {
         guard threadId != nil || !toPersonIds.isEmpty else { throw WriteError.missingTarget }
+        var fileIds = attachmentIds
+        for part in attachments {
+            fileIds += try await uploadMessageAttachment(part).map(\.fileId)
+        }
         struct Body: Encodable {
             let Text: String
             let InstantMessageThreadId: Int?
@@ -273,15 +308,19 @@ public struct ItslearningWriter: Sendable {
         let body = Body(
             Text: text, InstantMessageThreadId: threadId,
             ToPersonIds: toPersonIds.isEmpty ? nil : toPersonIds,
-            FileIds: attachmentIds.isEmpty ? nil : attachmentIds,
+            FileIds: fileIds.isEmpty ? nil : fileIds,
             InstantMessageIdToReplyTo: messageId)
         return try await send(.post, "/restapi/personal/instantmessages/v2", json: body, route: "instantmessages/v2")
     }
 
     public func uploadMessageAttachment(_ part: UploadPart) async throws -> [MessageAttachment] {
-        try await send(WriteRequest(
+        let attachments: [MessageAttachment] = try await send(WriteRequest(
             method: .post, path: "/restapi/personal/instantmessages/attachment/v1",
             body: .multipart([part]), routeTemplate: "instantmessages/attachment/v1"))
+        guard !attachments.isEmpty, attachments.allSatisfy({
+            !$0.fileId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) else { throw WriteError.uploadRejected }
+        return attachments
     }
 
     public func deleteMessage(messageId: Int64) async throws -> InstantMessage {
@@ -298,6 +337,51 @@ public struct ItslearningWriter: Sendable {
     }
 
     // Assignments and tasks
+
+    /// The reason the answer form is unavailable, if any.
+    public static func assignmentSubmissionUnavailableReason(for assignment: Assignment, now: Date = Date()) -> String? {
+        if assignment.canSubmitOrEditAnswer == false || assignment.canParticipate == false {
+            return "You can't submit an answer to this assignment"
+        }
+        if let activeFrom = realDate(assignment.activeFrom), activeFrom > now {
+            return "This assignment isn't open for submissions yet"
+        }
+        if let deadline = realDate(assignment.deadline), deadline < now, assignment.isSubmissionAfterDeadlineAllowed != true {
+            return "The deadline has passed and late answers are not accepted"
+        }
+        if let activeTo = realDate(assignment.activeTo), activeTo < now {
+            return "This assignment is no longer open for submissions"
+        }
+        if assignment.isActive == false {
+            return "This assignment isn't open for submissions"
+        }
+        return nil
+    }
+
+    /// Formats a plain-text draft and uploads its attachments before submitting the answer once.
+    public func submitAssignment(for assignment: Assignment, text: String, attachments: [UploadPart]) async throws -> Int {
+        if let reason = Self.assignmentSubmissionUnavailableReason(for: assignment) {
+            throw WriteError.assignmentUnavailable(reason)
+        }
+        return try await submitAssignment(elementId: assignment.elementId, text: text, attachments: attachments)
+    }
+
+    func submitAssignment(elementId: Int, text: String, attachments: [UploadPart]) async throws -> Int {
+        let body = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let html = body.isEmpty ? nil : body
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .components(separatedBy: "\n\n")
+            .map { "<p>\($0.replacingOccurrences(of: "\n", with: "<br>"))</p>" }
+            .joined()
+        var uploaded: [UploadedTempFile] = []
+        for part in attachments {
+            uploaded.append(try await uploadTempFile(part))
+        }
+        return try await submitAnswer(elementId: elementId, text: html, files: uploaded)
+    }
 
     public func uploadTempFile(_ part: UploadPart) async throws -> UploadedTempFile {
         try await send(WriteRequest(
@@ -400,6 +484,6 @@ public struct ItslearningWriter: Sendable {
 
     private func send<T: Decodable>(_ request: WriteRequest) async throws -> T {
         let data = try await transport.sendWrite(request).validatedWrite()
-        return try ItslearningClient.decode(T.self, from: data, route: request.routeTemplate)
+        return try ItslearningClient.decode(T.self, from: data, route: request.routeTemplate, dates: .macZone)
     }
 }

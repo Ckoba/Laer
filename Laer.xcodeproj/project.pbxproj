@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		B596F22402FE03D1BE496DE7 /* LaerCore in Frameworks */ = {isa = PBXBuildFile; productRef = E275BD78ADB7CA550B6F259D /* LaerCore */; };
+		057EE6C5C80943D985ABD741 /* LaerFixtures in Frameworks */ = {isa = PBXBuildFile; productRef = 447AFF3116C14618AE63A47E /* LaerFixtures */; };
 		A1C0DE5A1E0000000000F001 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = A1C0DE5A1E0000000000F003 /* Sparkle */; };
 		F1C56CFAC75702D2A3DD367D /* LaerQuickLookService.xpc in CopyFiles */ = {isa = PBXBuildFile; fileRef = 26FBB5F076122400EF8D5E19 /* LaerQuickLookService.xpc */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
@@ -103,6 +104,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				B596F22402FE03D1BE496DE7 /* LaerCore in Frameworks */,
+				057EE6C5C80943D985ABD741 /* LaerFixtures in Frameworks */,
 				A1C0DE5A1E0000000000F001 /* Sparkle in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -238,6 +240,7 @@
 			name = Laer;
 			packageProductDependencies = (
 				E275BD78ADB7CA550B6F259D /* LaerCore */,
+				447AFF3116C14618AE63A47E /* LaerFixtures */,
 				A1C0DE5A1E0000000000F003 /* Sparkle */,
 			);
 			productName = Laer;
@@ -450,7 +453,7 @@
 					"@executable_path/../Frameworks",
 				);
 				INFOPLIST_FILE = "Config/QuickLookService-Info.plist";
-				PRODUCT_BUNDLE_IDENTIFIER = app.laer.Laer.QuickLookService;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(inherited).QuickLookService";
 				SDKROOT = macosx;
 			};
 			name = Release;
@@ -561,6 +564,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEPLOYMENT_POSTPROCESSING = YES;
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				GCC_C_LANGUAGE_STANDARD = gnu11;
@@ -575,6 +579,8 @@
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
+				STRIP_INSTALLED_PRODUCT = YES;
+				STRIP_STYLE = debugging;
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 			};
@@ -592,7 +598,7 @@
 					"@executable_path/../Frameworks",
 				);
 				INFOPLIST_FILE = "Config/QuickLookService-Info.plist";
-				PRODUCT_BUNDLE_IDENTIFIER = app.laer.Laer.QuickLookService;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(inherited).QuickLookService";
 				SDKROOT = macosx;
 			};
 			name = Debug;
@@ -703,6 +709,10 @@
 		E275BD78ADB7CA550B6F259D /* LaerCore */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = LaerCore;
+		};
+		447AFF3116C14618AE63A47E /* LaerFixtures */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = LaerFixtures;
 		};
 		A1C0DE5A1E0000000000F003 /* Sparkle */ = {
 			isa = XCSwiftPackageProductDependency;

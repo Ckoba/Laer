@@ -1,30 +1,284 @@
+import AppKit
 import Foundation
 import LaerCore
+import LaerFixtures
+import SwiftUI
 import Testing
 @testable import Laer
+
+/// The fixture app's routes, with course plans from `records`.
+private func scheduledPlans(_ records: [String]) -> RecordingTransport {
+    let body = FixtureResponses.plansPage(records)
+    return RecordingTransport(fallback: FixtureTransport()) { request in
+        request.routeTemplate == "course/{id}/plans/all/v1" ? .json(body) : nil
+    }
+}
+
+private func instant(_ text: String) -> Date { try! Date(text, strategy: .iso8601) }
+
+private struct SuspendedPlanRead: ReadTransport {
+    let gate: SuspendedOperation
+    let body: String
+
+    func send(_ request: ReadRequest) async throws -> ReadResponse {
+        if request.routeTemplate == "course/{id}/plans/all/v1", request.path.contains("/90/") {
+            await gate.pause()
+            return .json(body)
+        }
+        return try await FixtureTransport().send(request)
+    }
+}
 
 @Suite(.serialized)
 @MainActor
 struct NavigationSpecTests {
-    private func withTestNavigation(_ body: (AppModel, Navigation) async throws -> Void) async throws {
-        let model = await AppModel.forTesting()
-        let navigation = Navigation()
-        navigation.start(model)
-        do {
-            try await body(model, navigation)
-        } catch {
-            await model.cleanupForTesting()
-            throw error
+    private func withTestNavigation(
+        transport: (any ReadTransport)? = nil, _ body: (AppModel, Navigation) async throws -> Void
+    ) async throws {
+        try await withTestModel(transport: transport) { model in
+            try await body(model, model.navigation)
         }
-        await model.cleanupForTesting()
+    }
+
+    /// Signing in as someone else starts at Home with no history, and the first moves afterwards stick,
+    /// whether or not the main window has appeared yet.
+    @Test func movesAfterAnAccountChangeStick() async throws {
+        try await withTestNavigation { model, navigation in
+            navigation.show(.messages)
+            await model.loadPlans(courseId: 11)
+            let plan = try #require(model.plans[11]?.first)
+            await model.installWebsiteIdentityForTesting(Person(personId: 2002, fullName: "Second Student"))
+            #expect(model.selection == .home)
+            #expect(!navigation.canGoBack)
+
+            navigation.show(.upcoming)
+            #expect(model.selection == .upcoming)
+            navigation.open(plan, courseId: 11)
+            navigation.selectCourseTab(.updates, courseId: 11)
+            #expect(model.selection == .course(11))
+            #expect(navigation.tab(for: 11) == .updates)
+            navigation.goBack()
+            #expect(navigation.openedPlanId(in: 11) == plan.planId)
+            navigation.goBack()
+            #expect(model.selection == .upcoming)
+        }
+    }
+
+    /// At launch the menus reach navigation before anyone has signed in.
+    @Test func firstMovesAfterSigningInStick() async throws {
+        try await withTestNavigation { model, navigation in
+            await model.loadPlans(courseId: 11)
+            let plan = try #require(model.plans[11]?.first)
+            await model.signOut()
+            navigation.show(.home)
+            await model.installWebsiteIdentityForTesting(Person(personId: 2002, fullName: "Second Student"))
+
+            navigation.show(.upcoming)
+            #expect(model.selection == .upcoming)
+            navigation.open(plan, courseId: 11)
+            navigation.selectCourseTab(.updates, courseId: 11)
+            #expect(model.selection == .course(11))
+            #expect(navigation.tab(for: 11) == .updates)
+        }
+    }
+
+    @Test func shellDestinationsEachRecordOneMove() async throws {
+        try await withTestNavigation { model, navigation in
+            let destinations: [AppModel.Selection] = [.upcoming, .calendar, .messages, .course(11), .home]
+            for destination in destinations {
+                navigation.show(destination)
+            }
+            for destination in destinations.dropLast().reversed() {
+                navigation.goBack()
+                #expect(model.selection == destination)
+            }
+            navigation.goBack()
+            #expect(model.selection == .home)
+            #expect(!navigation.canGoBack)
+            for destination in destinations {
+                navigation.goForward()
+                #expect(model.selection == destination)
+            }
+            #expect(!navigation.canGoForward)
+        }
+    }
+
+    @Test func backRestoresTheCurrentSavedRevisionAtThePreviousPage() async throws {
+        try await withTestNavigation { model, navigation in
+            let resource = Resource(elementId: 702, elementType: "LearningToolElement", title: "Syllabus.pdf", courseId: 11)
+            navigation.show(.course(11))
+            navigation.selectCourseTab(.materials, courseId: 11)
+            await model.download(resource)
+            let first = try #require(model.savedAssets[resource.id])
+            let store = try #require(model.downloads)
+            let oldURL = try #require(store.fileURLIfPresent(for: first))
+            model.viewerItem = ViewerItem(id: resource.id, title: resource.title, fileURL: oldURL, startPage: 2)
+            navigation.viewerDidChange()
+            navigation.selectCourseTab(.updates, courseId: 11)
+            // While another file tab is active, save the new revision into the original tab.
+            model.viewerItem = ViewerItem(id: "other-file", title: "Other", fileURL: nil)
+            await model.download(resource, replaceExisting: true)
+            let newest = try #require(model.viewerTabs.first(where: { $0.id == resource.id })?.fileURL)
+            try #require(newest != oldURL)
+            try #require(!FileManager.default.fileExists(atPath: oldURL.path))
+
+            navigation.goBack()
+            #expect(navigation.tab(for: 11) == .materials)
+            #expect(model.viewerItem?.fileURL == newest)
+            #expect(model.viewerItem?.startPage == 2)
+            #expect(model.viewerTabs.first(where: { $0.id == resource.id })?.fileURL == newest)
+        }
+    }
+
+    @Test func backRestoresTheSavedRevisionAfterItsTabWasClosed() async throws {
+        try await withTestNavigation { model, navigation in
+            let resource = Resource(elementId: 702, elementType: "LearningToolElement", title: "Syllabus.pdf", courseId: 11)
+            navigation.show(.course(11))
+            navigation.selectCourseTab(.materials, courseId: 11)
+            await model.download(resource)
+            let store = try #require(model.downloads)
+            let original = try #require(model.savedAssets[resource.id])
+            let oldURL = try #require(store.fileURLIfPresent(for: original))
+            let tab = ViewerItem(id: resource.id, title: resource.title, fileURL: oldURL, startPage: 2)
+            model.viewerItem = tab
+            navigation.viewerDidChange()
+            model.closeTab(tab)
+            navigation.viewerDidChange()
+
+            await model.download(resource, replaceExisting: true)
+            let revision = try #require(model.savedAssets[resource.id])
+            let newest = try #require(store.fileURLIfPresent(for: revision))
+            try #require(!FileManager.default.fileExists(atPath: oldURL.path))
+            try #require(model.viewerTabs.isEmpty)
+
+            navigation.goBack()
+            #expect(model.viewerItem?.fileURL == newest)
+            #expect(model.viewerItem?.startPage == 2)
+        }
+    }
+
+    @Test func changingCourseTabsAndReturningToAPlanRestoresTheExactPlace() async throws {
+        try await withTestNavigation { model, navigation in
+            await model.loadPlans(courseId: 11)
+            let plan = try #require(model.plans[11]?.first)
+            navigation.open(plan, courseId: 11)
+            navigation.tabBinding(for: 11).wrappedValue = .updates
+            #expect(navigation.tab(for: 11) == .updates)
+            #expect(navigation.openedPlanId(in: 11) == nil)
+
+            navigation.goBack()
+            #expect(navigation.tab(for: 11) == .plans)
+            #expect(navigation.openedPlanId(in: 11) == plan.planId)
+
+            navigation.showCourseTabRoot(.plans, courseId: 11)
+            #expect(navigation.tab(for: 11) == .plans)
+            #expect(navigation.openedPlanId(in: 11) == nil)
+            navigation.goBack()
+            #expect(navigation.openedPlanId(in: 11) == plan.planId)
+        }
+    }
+
+    @Test func homeAndMessageListSelectThreadsInOneMoveEach() async throws {
+        try await withTestNavigation { model, navigation in
+            navigation.openThread(300)
+            navigation.selectThread(301)
+
+            navigation.goBack()
+            #expect(model.selection == .messages)
+            #expect(navigation.selectedThread == 300)
+            navigation.goBack()
+            #expect(model.selection == .home)
+            #expect(navigation.selectedThread == nil)
+            navigation.goForward()
+            navigation.goForward()
+            #expect(navigation.selectedThread == 301)
+        }
+    }
+
+    @Test func notificationAssignmentReplacesTheMountedAssignmentLoader() async throws {
+        let transport = RecordingTransport(fallback: FixtureWorld()) { request in
+            switch request.routeTemplate {
+            case "tasks/v1":
+                .json(FixtureResponses.page("""
+                    {"TaskId":801,"Title":"First draft","ElementId":70,"ElementType":"LearningToolElement","LocationId":11},
+                    {"TaskId":802,"Title":"Second draft","ElementId":71,"ElementType":"LearningToolElement","LocationId":11}
+                    """, count: 2))
+            case "assignments/{id}/v1" where request.path.contains("/71/"):
+                .json(#"{"ElementId":71,"Title":"Second draft","Files":[]}"#)
+            default:
+                nil
+            }
+        }
+        try await withTestNavigation(transport: transport) { model, navigation in
+            await model.loadTasks()
+            let first = try #require(model.tasks.first { $0.elementId == 70 })
+            let second = try JSONDecoder().decode(ParityNotification.self, from: Data(#"""
+                {"NotificationId":1,"ContentUrl":"/main.aspx?CourseID=11&ElementID=71&ElementType=131072"}
+                """#.utf8))
+            navigation.openTask(first, fromHome: true)
+
+            let host = NSHostingView(rootView: UpcomingView().environment(model).environment(navigation))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 700),
+                                  styleMask: .borderless, backing: .buffered, defer: true)
+            window.contentView = host
+            defer { window.contentView = nil }
+
+            @MainActor func readAssignment(_ elementId: Int) async throws -> Bool {
+                for _ in 0..<40 {
+                    host.layoutSubtreeIfNeeded()
+                    if transport.requests.contains(where: {
+                        $0.routeTemplate == "assignments/{id}/v1" && $0.path.contains("/\(elementId)/")
+                    }) { return true }
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                return false
+            }
+
+            try #require(try await readAssignment(70))
+            #expect(navigation.openNotification(second) == nil)
+            try #require(navigation.openTask?.elementId == 71)
+            #expect(try await readAssignment(71))
+        }
+    }
+
+    @Test func openingAndClosingAnAssignmentFromItsListAreSeparateMoves() async throws {
+        try await withTestNavigation { model, navigation in
+            await model.loadTasks()
+            let task = try #require(model.tasks.first { $0.taskId == 801 })
+            navigation.show(.upcoming)
+            navigation.openTask(task)
+            navigation.closeTask()
+
+            navigation.goBack()
+            #expect(navigation.openTask == task)
+            navigation.goBack()
+            #expect(model.selection == .upcoming)
+            #expect(navigation.openTask == nil)
+            navigation.goBack()
+            #expect(model.selection == .home)
+        }
+    }
+
+    @Test func aDirectMoveDuringSearchArrivalFoldsIntoTheSearchEntry() async throws {
+        try await withTestNavigation { model, navigation in
+            let hit = SearchHit(id: "course-11", kind: .course, title: "Course", courseId: 11)
+            navigation.openSearchResult(hit, from: searchState(for: hit))
+            navigation.show(.messages)
+
+            navigation.goBack()
+            #expect(model.selection == .home)
+            #expect(navigation.paletteRestore?.selectedID == hit.id)
+            navigation.goForward()
+            #expect(model.selection == .messages)
+            #expect(navigation.searchTarget?.id == hit.id)
+        }
     }
 
     @Test func historyRecordsMovesAndRestoresSearchPaletteState() async throws {
         try await withTestNavigation { model, navigation in
             #expect(!navigation.canGoBack && !navigation.canGoForward)
 
-            model.selection = .course(11)
-            navigation.record()
+            navigation.show(.course(11))
             #expect(navigation.canGoBack)
 
             let hit = SearchHit(
@@ -43,11 +297,8 @@ struct NavigationSpecTests {
                 onlineSummary: nil,
                 expandedDocuments: []
             )
-            navigation.arrive(at: hit, from: returnState) {
-                model.selection = .course(11)
-                navigation.courseTabs[11] = .plans
-            }
-            #expect(navigation.searchTarget?.id == hit.id)
+            navigation.openSearchResult(hit, from: returnState)
+            #expect(navigation.openedPlanId(in: 11) == 601)
 
             navigation.goBack()
             #expect(navigation.isPaletteOpen)
@@ -57,14 +308,13 @@ struct NavigationSpecTests {
 
             navigation.goForward()
             #expect(!navigation.isPaletteOpen)
-            #expect(navigation.searchTarget?.id == hit.id)
+            #expect(navigation.openedPlanId(in: 11) == 601)
         }
     }
 
     @Test func unsentDraftBlocksHistoryMoveUntilConfirmed() async throws {
         try await withTestNavigation { model, navigation in
-            model.selection = .messages
-            navigation.record()
+            navigation.show(.messages)
             navigation.hasDraft = true
 
             navigation.goBack()
@@ -77,8 +327,47 @@ struct NavigationSpecTests {
         }
     }
 
+    @Test func confirmedBackDiscardsAnAssignmentDraftEvenIfItsInFlightSubmitFails() async throws {
+        try await withTestNavigation { model, navigation in
+            await model.loadTasks()
+            let task = try #require(model.tasks.first { $0.taskId == 801 })
+            let elementId = try #require(task.elementId)
+            navigation.show(.upcoming)
+            navigation.openTask(task)
+            let draft = navigation.assignmentDraft(for: elementId)
+            draft.text = "Discard this fixture"
+            navigation.hasDraft = true
+
+            let (started, start) = AsyncStream<Void>.makeStream()
+            let (finish, complete) = AsyncStream<Void>.makeStream()
+            let result = Task {
+                await draft.submit.run {
+                    start.yield()
+                    start.finish()
+                    for await _ in finish {}
+                    throw WriteError.unavailable
+                }
+            }
+            for await _ in started {}
+            #expect(draft.submit.isRunning)
+
+            navigation.goBack()
+            #expect(navigation.pendingMove == .back)
+            navigation.move(.back, confirmed: true)
+            #expect(navigation.openTask == nil)
+
+            complete.finish()
+            #expect(await result.value == false)
+            navigation.openTask(task)
+            let reopened = navigation.assignmentDraft(for: elementId)
+            #expect(reopened !== draft)
+            #expect(!reopened.hasInput)
+        }
+    }
+
     @Test func bellOpensCourseUpdatesAndPlanInTheWindow() async throws {
         try await withTestNavigation { model, navigation in
+            await model.refreshCourses()
             let items = try await ItslearningClient(transport: FixtureTransport()).notifications()
             let courseUpdate = try #require(items.first)
             let plan = try #require(items.last)
@@ -86,12 +375,10 @@ struct NavigationSpecTests {
             #expect(navigation.openNotification(courseUpdate) == nil)
             #expect(model.selection == .course(11))
             #expect(navigation.tab(for: 11) == .updates)
-            navigation.record()
 
             #expect(navigation.openNotification(plan) == nil)
             #expect(navigation.tab(for: 11) == .plans)
-            #expect(navigation.searchTarget?.destination == .plan(courseId: 11, planId: 601))
-            navigation.record()
+            #expect(navigation.openedPlanId(in: 11) == 601)
 
             navigation.goBack()
             #expect(navigation.tab(for: 11) == .updates)
@@ -99,12 +386,216 @@ struct NavigationSpecTests {
             #expect(model.selection == .home)
             navigation.goForward()
             navigation.goForward()
-            #expect(navigation.searchTarget?.destination == .plan(courseId: 11, planId: 601))
+            #expect(navigation.openedPlanId(in: 11) == 601)
         }
+    }
+
+    @Test func scheduledEventOpensThePlanOrSelectsTheCalendarBlock() async throws {
+        try await withTestNavigation { model, navigation in
+            let start = try Date("2026-10-05T00:00:00Z", strategy: .iso8601)
+            let event = CalendarEvent(eventId: 1, title: "Lecture", fromDate: start, courseId: 11)
+            await navigation.openScheduledEvent(event, courseId: 11)
+            #expect(model.selection == .course(11))
+            #expect(navigation.tab(for: 11) == .plans)
+            #expect(navigation.openedPlanId(in: 11) == 601)
+
+            let nextWeek = start.addingTimeInterval(7 * 86_400)
+            let unmatched = CalendarEvent(eventId: 2, title: "Workshop", fromDate: nextWeek, courseId: 11)
+            await navigation.openScheduledEvent(unmatched, courseId: 11)
+            #expect(model.selection == .calendar)
+            #expect(navigation.searchTarget?.destination == .event(2))
+            #expect(navigation.searchTarget?.date == nextWeek)
+            var showsDetails = false
+            let personal = CalendarEvent(eventId: 3, title: "Personal")
+            #expect(navigation.selectScheduledEvent(personal) { showsDetails = true } == nil)
+            #expect(showsDetails)
+            #expect(navigation.selectedCalendarEvent?.eventId == 2)
+        }
+    }
+
+    @Test(arguments: ["Europe/Copenhagen", "America/New_York"], [1, 2])
+    func ambiguousScheduledEventsOpenThePlansList(timeZone: String, firstWeekday: Int) async throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: timeZone))
+        calendar.firstWeekday = firstWeekday
+        let exact = try Date("2030-03-14T14:00:00Z", strategy: .iso8601)
+        let plans = scheduledPlans([
+            FixturePlans.plan(id: 1, start: exact, stop: nil, courseId: 11),
+            FixturePlans.plan(id: 2, start: exact, stop: nil, courseId: 11),
+            FixturePlans.plan(id: 3, start: instant("2030-03-15T19:00:00Z"), stop: nil, courseId: 11),
+        ])
+        try await withTestNavigation(transport: plans) { model, navigation in
+            let tied = CalendarEvent(eventId: 1, fromDate: exact, courseId: 11)
+            await navigation.openScheduledEvent(tied, calendar: calendar)
+            #expect(model.selection == .course(11))
+            #expect(navigation.tab(for: 11) == .plans)
+            #expect(navigation.openedPlanId(in: 11) == nil)
+            navigation.goBack()
+            #expect(model.selection == .home)
+
+            // The only plan on the lecture's day opens even though its times don't overlap.
+            let lone = CalendarEvent(eventId: 2, fromDate: exact.addingTimeInterval(86_400), courseId: 11)
+            await navigation.openScheduledEvent(lone, calendar: calendar)
+            #expect(model.selection == .course(11))
+            #expect(navigation.openedPlanId(in: 11) != nil)
+
+        }
+    }
+
+    @Test func scheduledLecturesOpenTheirOwnPlansWhenPlanCourseIdsAreZero() async throws {
+        let transport = scheduledPlans([
+            FixturePlans.plan(id: 611, start: instant("2030-03-11T00:00:00Z"), stop: instant("2030-03-11T23:59:00Z")),
+            FixturePlans.plan(id: 612, start: instant("2030-03-14T00:00:00Z"), stop: instant("2030-03-14T23:59:00Z")),
+        ])
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        let monday = try Date("2030-03-11T12:00:00Z", strategy: .iso8601)
+        let thursday = try Date("2030-03-14T12:00:00Z", strategy: .iso8601)
+
+        try await withTestNavigation(transport: transport) { model, navigation in
+            for (index, (start, planId)) in [(monday, 611), (thursday, 612)].enumerated() {
+                let event = CalendarEvent(eventId: index + 1, title: "Lecture", fromDate: start,
+                                          toDate: start.addingTimeInterval(2 * 3600), courseId: 11)
+                await navigation.openScheduledEvent(event, calendar: calendar)
+                #expect(model.selection == .course(11))
+                #expect(navigation.openedPlanId(in: 11) == planId)
+                navigation.goBack()
+                #expect(model.selection == .home)
+            }
+        }
+    }
+
+    @Test func scheduledEventWaitsForAConcurrentCoursePlanRead() async throws {
+        let gate = SuspendedOperation()
+        let start = instant("2030-03-14T14:00:00Z")
+        let body = FixtureResponses.plansPage([FixturePlans.plan(id: 1, start: start, stop: nil)])
+        let transport = SuspendedPlanRead(gate: gate, body: body)
+        try await withTestNavigation(transport: transport) { model, navigation in
+            let read = Task { await model.loadPlans(courseId: 90) }
+            await gate.waitUntilStarted()
+            #expect(model.plansState[90]?.phase == .loading)
+
+            let event = CalendarEvent(eventId: 1, fromDate: start, courseId: 90)
+            let click = Task { await navigation.openScheduledEvent(event) }
+            // Give navigation time to try its own load while the existing read is still held.
+            try? await Task.sleep(for: .milliseconds(150))
+            #expect(model.selection == .home)
+            gate.resume()
+            await read.value
+            await click.value
+            #expect(model.selection == .course(90))
+            #expect(navigation.openedPlanId(in: 90) == 1)
+        }
+    }
+
+    @Test func selectingTheNextCalendarWeekSupersedesAPendingPlanLookup() async throws {
+        let start = instant("2030-03-10T12:00:00Z")
+        let gate = SuspendedOperation()
+        let plans = FixtureResponses.plansPage([
+            FixturePlans.plan(id: 1, start: start, stop: start + 3600, in: FixtureResponses.profileTimeZone)
+        ])
+        try await withTestNavigation(transport: SuspendedPlanRead(gate: gate, body: plans)) { model, navigation in
+            navigation.show(.calendar)
+            let week = ScheduleWeeks.Request(weekContaining: start, model: model)
+            await model.scheduleWeeks.load(week, on: .calendar, using: model)
+
+            let event = CalendarEvent(eventId: 1, fromDate: start, courseId: 90)
+            let click = try #require(navigation.selectScheduledEvent(event) {})
+            await gate.waitUntilStarted()
+
+            let nextDate = try #require(Calendar.current.date(byAdding: .weekOfYear, value: 1, to: week.start))
+            let nextWeek = ScheduleWeeks.Request(weekContaining: nextDate, model: model)
+            await model.scheduleWeeks.load(nextWeek, on: .calendar, using: model)
+            gate.resume()
+            await click.value
+
+            #expect(model.selection == .calendar)
+            #expect(navigation.openedPlanId(in: 90) == nil)
+        }
+    }
+
+    @Test func selectingAPersonalEventSupersedesAPendingPlanLookup() async throws {
+        let start = instant("2030-03-10T12:00:00Z")
+        let gate = SuspendedOperation()
+        let plans = FixtureResponses.plansPage([FixturePlans.plan(id: 1, start: start, stop: start + 3600)])
+        try await withTestNavigation(transport: SuspendedPlanRead(gate: gate, body: plans)) { model, navigation in
+            navigation.show(.calendar)
+            let event = CalendarEvent(eventId: 1, fromDate: start, courseId: 90)
+            let click = try #require(navigation.selectScheduledEvent(event) {})
+            await gate.waitUntilStarted()
+
+            var detailsShown = false
+            let personal = CalendarEvent(eventId: 2, title: "Personal")
+            #expect(navigation.selectScheduledEvent(personal) { detailsShown = true } == nil)
+            #expect(detailsShown)
+            gate.resume()
+            await click.value
+
+            #expect(model.selection == .calendar)
+            #expect(navigation.openedPlanId(in: 90) == nil)
+        }
+    }
+
+    @Test func scheduledEventUsesTheDayInThePlansProfileZone() async throws {
+        let zone = FixtureResponses.profileTimeZone
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let day = try #require(calendar.dateInterval(of: .day, for: instant("2026-11-02T13:00:00Z")))
+        let lectureStart = day.end.addingTimeInterval(-60)
+        try #require(!Calendar.current.isDate(day.start, inSameDayAs: lectureStart))
+        let transport = scheduledPlans([
+            FixturePlans.plan(id: 1, start: day.start, stop: nil, in: zone),
+            FixturePlans.plan(id: 2, start: day.end, stop: nil, in: zone),
+        ])
+
+        try await withTestNavigation(transport: transport) { model, navigation in
+            await model.loadPlans(courseId: 11)
+            #expect(model.profileTimeZone == zone)
+            #expect(model.plans[11]?.compactMap(\.start) == [day.start, day.end])
+            let event = CalendarEvent(eventId: 1, fromDate: lectureStart, courseId: 11)
+            #expect(model.plan(for: event)?.planId == 1)
+            await navigation.openScheduledEvent(event)
+            #expect(navigation.openedPlanId(in: 11) == 1)
+        }
+    }
+
+    @Test(arguments: ["Europe/Copenhagen", "America/New_York"], [1, 2])
+    func calendarTodayKeepsSaturdayAfternoonInView(timeZone: String, firstWeekday: Int) throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: timeZone))
+        calendar.firstWeekday = firstWeekday
+        let saturday = try Date("2030-03-16T18:00:00Z", strategy: .iso8601)
+        let today = ScheduleWeek.today(now: saturday, calendar: calendar)
+        let daysSinceWeekStart = firstWeekday == 1 ? 6 : 5
+        let weekStart = calendar.date(byAdding: .day, value: -daysSinceWeekStart, to: today.day)
+        #expect(today.day == calendar.startOfDay(for: saturday))
+        #expect(today.week == weekStart)
+        #expect(WeekSchedule.defaultWeek(now: saturday, calendar: calendar) > today.week)
+
+        let event = CalendarEvent(eventId: 1, fromDate: saturday)
+        let days = WeekSchedule.days(events: [event], weekContaining: today.week, calendar: calendar)
+        let week = ScheduleWeek(start: today.week, days: days, state: CollectionState(), hasResult: true)
+        let visible = week.visibleDays(on: .calendar, calendar: calendar)
+        #expect(visible.first { $0.date == today.day }?.blocks.map(\.event) == [event])
+    }
+
+    @Test func scheduleBlockShowsTheEventTitleAndDistinctRoom() {
+        let course = Course(courseId: 11, title: "Example course")
+        var event = CalendarEvent(eventId: 1, title: "Workshop", courseId: 11)
+        event.locationFriendlyName = "Room 204"
+        let text = ScheduledEventText(event: event, courses: [course])
+        #expect(text.heading == "Example course")
+        #expect(text.title == "Workshop")
+        #expect(text.room == "Room 204")
+
+        event.locationFriendlyName = "Example course, Fall 30"
+        #expect(ScheduledEventText(event: event, courses: [course]).room == nil)
     }
 
     @Test func nativeLinksOpenTheSpecificAssignmentAndFolder() async throws {
         try await withTestNavigation { model, navigation in
+            await model.refreshCourses()
+            await model.loadTasks()
             let assignment = try #require(model.absoluteURL("/main.aspx?CourseID=11&ElementID=70&ElementType=131072"))
             #expect(navigation.openSiteLink(assignment))
             #expect(model.selection == .upcoming)
@@ -118,14 +609,166 @@ struct NavigationSpecTests {
         }
     }
 
-    @Test func unsupportedBellLinksStillFallBackToTheirWebsite() async throws {
+    @Test func openingATaskKeepsTheFileBesideIt() async throws {
         try await withTestNavigation { model, navigation in
+            await model.loadTasks()
+            let file = ViewerItem(id: "file-1", title: "Reading", fileURL: nil)
+            model.viewerItem = file
+            model.viewerIsFull = true
+            navigation.viewerDidChange()
+
+            let assignment = try #require(model.absoluteURL("/main.aspx?CourseID=11&ElementID=70&ElementType=131072"))
+            #expect(navigation.openSiteLink(assignment))
+            #expect(navigation.openTask?.taskId == 801)
+            #expect(model.viewerItem?.id == file.id)
+            #expect(!model.viewerIsFull)
+        }
+    }
+
+    @Test func unsupportedBellItemOpensCourseUpdates() async throws {
+        try await withTestNavigation { model, navigation in
+            await model.refreshCourses()
             let item = try JSONDecoder().decode(ParityNotification.self, from: Data(#"""
                 {"NotificationId": 9, "Url": "https://example.org/main.aspx?CourseId=11",
                  "ContentUrl":"/main.aspx?CourseId=11&ElementID=70&ElementType=1"}
                 """#.utf8))
+            #expect(navigation.openNotification(item) == nil)
+            #expect(model.selection == .course(11))
+            #expect(navigation.tab(for: 11) == .updates)
+        }
+    }
+
+    @Test func bellLinkWithoutAKnownCourseUsesItsWebsite() async throws {
+        try await withTestNavigation { model, navigation in
+            await model.refreshCourses()
+            let item = try JSONDecoder().decode(ParityNotification.self, from: Data(#"""
+                {"NotificationId": 9, "Url": "https://example.org/main.aspx?CourseId=11"}
+                """#.utf8))
             #expect(navigation.openNotification(item) == URL(string: "https://example.org/main.aspx?CourseId=11"))
             #expect(model.selection == .home)
         }
+    }
+
+    @Test func materialClicksHaveAnExplicitDestinationForEachElementAndKnownTool() async throws {
+        try await withTestNavigation { model, navigation in
+            let url = try #require(model.absoluteURL("/material"))
+            let cases: [(type: String, tool: Int?, destination: Navigation.MaterialDestination)] = [
+                ("Folder", nil, .folder),
+                ("LearningToolElement", nil, .file),
+                ("LearningToolElement", 5, .reader),
+                ("LearningToolElement", 5002, .reader),
+                ("LearningToolElement", 5009, .file),
+                ("CustomActivity", nil, .reader),
+                ("Discussion", nil, .reader),
+                ("LearningPath", nil, .reader),
+                ("Note", nil, .reader),
+                ("WebLink", nil, .reader),
+                ("SomethingNew", nil, .reader),
+            ]
+            for row in cases {
+                var resource = Resource(elementId: 79, elementType: row.type, title: row.type, courseId: 11,
+                                        url: url.absoluteString)
+                resource.learningToolId = row.tool
+                #expect(navigation.materialDestination(for: resource, courseId: 11) == row.destination,
+                        "Element type \(row.type), tool \(row.tool.map(String.init) ?? "unknown")")
+                if row.destination == .reader {
+                    navigation.openFilesRow(resource, courseId: 11)
+                    #expect(navigation.tab(for: 11) == .materials)
+                    #expect(navigation.folder(for: 11).reading == resource)
+                }
+            }
+            let orphan = Resource(elementId: 79, elementType: "Note", title: "Orphan", url: url.absoluteString)
+            // With no course, only the usable website address remains.
+            #expect(navigation.materialDestination(for: orphan, courseId: nil) == .website(url))
+        }
+    }
+
+    @Test func searchedEventsResolveToTheSamePlanOrSelectedCalendarBlock() async throws {
+        try await withTestNavigation { model, navigation in
+            let start = try Date("2026-10-05T00:00:00Z", strategy: .iso8601)
+            let nextWeek = start.addingTimeInterval(7 * 86_400)
+            let plan = SearchHit(id: "event-1", kind: .event, title: "Lecture", courseId: 11, date: start,
+                                 destination: .event(1))
+            await navigation.openSearchResult(plan, from: searchState(for: plan))?.value
+            #expect(model.selection == .course(11))
+            #expect(navigation.openedPlanId(in: 11) == 601)
+            navigation.goBack()
+            #expect(model.selection == .home)
+            #expect(navigation.paletteRestore?.selectedID == plan.id)
+            navigation.goForward()
+            #expect(navigation.openedPlanId(in: 11) == 601)
+
+            let unmatched = SearchHit(id: "event-2", kind: .event, title: "Workshop", courseId: 11, date: nextWeek,
+                                      destination: .event(2))
+            await navigation.openSearchResult(unmatched, from: searchState(for: unmatched))?.value
+            #expect(model.selection == .calendar)
+            #expect(navigation.searchTarget?.destination == .event(2))
+            #expect(navigation.searchTarget?.date == nextWeek)
+        }
+    }
+
+    @Test func planFoldersAndNonFilesOpenNativelyFromTheirClickPaths() async throws {
+        try await withTestNavigation { model, navigation in
+            await model.loadPlans(courseId: 11)
+            let plan = try #require(model.plans[11]?.first)
+            let folder = try #require(plan.elements?.first { $0.isFolder == true })
+            navigation.openPlanElement(folder, courseId: 11)
+            #expect(model.selection == .course(11))
+            #expect(navigation.tab(for: 11) == .materials)
+            #expect(navigation.folder(for: 11).path.map(\.elementId) == [701])
+
+            let page = try JSONDecoder().decode(PlanPreview.Element.self, from: Data(#"""
+                {"id": 79, "title": "Reading", "type": "CustomActivity", "isResource": false}
+                """#.utf8))
+            navigation.openPlanElement(page, courseId: 11)
+            let resource = try #require(navigation.folder(for: 11).reading)
+            #expect(resource.elementType == "CustomActivity")
+
+            let hit = SearchHit(resource: resource, courseId: 11, context: nil)
+            navigation.openSearchResult(hit, from: searchState(for: hit))
+            #expect(navigation.tab(for: 11) == .materials)
+            #expect(navigation.folder(for: 11).reading == resource)
+        }
+    }
+
+    @Test func menuBarReadingOpensItsPlanAndFile() async throws {
+        try await withTestNavigation { model, navigation in
+            await model.refreshCourses()
+            await model.loadPlans(courseId: 11)
+            let course = try #require(model.courses.first { $0.courseId == 11 })
+            let plan = try #require(model.plans[11]?.first)
+            let file = try #require(plan.elements?.first { $0.isResource == true })
+            await navigation.openMenuBarLecture(UpcomingLecture(course: course, plan: plan), reading: file)?.value
+            #expect(model.selection == .course(11))
+            #expect(navigation.tab(for: 11) == .plans)
+            #expect(navigation.openedPlanId(in: 11) == 601)
+            #expect(model.viewerItem?.id == "LearningToolElement-702")
+            #expect(model.viewerItem?.fileURL != nil)
+        }
+    }
+
+    @Test func websiteOnlyFileUsesANativeLinkOrThePageReader() async throws {
+        try await withTestNavigation { model, navigation in
+            await model.loadTasks()
+            var resource = Resource(elementId: 79, elementType: "LearningToolElement", title: "Reading",
+                                    courseId: 11, url: "/LearningToolElement/ViewLearningToolElement.aspx?LearningToolElementId=79")
+            await model.download(resource)
+            #expect(model.downloadStates[resource.id] == .websiteOnly)
+            navigation.openFilesRow(resource, courseId: 11)
+            #expect(navigation.tab(for: 11) == .materials)
+            #expect(navigation.folder(for: 11).reading == resource)
+
+            resource.url = "/main.aspx?CourseID=11&ElementID=70&ElementType=131072"
+            navigation.openFilesRow(resource, courseId: 11)
+            #expect(model.selection == .upcoming)
+            #expect(navigation.openTask?.taskId == 801)
+        }
+    }
+
+    private func searchState(for hit: SearchHit) -> SearchReturnState {
+        SearchReturnState(
+            text: hit.title, scope: .everywhere, kind: nil, fileType: nil, selectedID: hit.id,
+            visibleCount: 20, localHits: [hit], onlineHits: [], onlineSummary: nil, expandedDocuments: []
+        )
     }
 }

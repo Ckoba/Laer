@@ -227,13 +227,13 @@ private struct SignInView: View {
                     .lineLimit(1)
                 Spacer(minLength: Space.s8)
                 if model.usesWebsiteSignIn, let host = model.webSession?.currentHost {
-                    Label(host, systemImage: "lock.fill")
+                    Label(host, systemImage: Symbol.secure)
                         .font(Type.t12)
                         .foregroundStyle(Color.textMuted)
                         .accessibilityLabel("Secure website, \(host)")
                 }
                 if model.usesWebsiteSignIn {
-                    TextButton("Sign in with your browser") { model.beginSignIn() }
+                    TextButton("Use browser") { model.beginSignIn() }
                 }
                 TextButton("Change institution") { Task { await model.changeInstitution() } }
             }
@@ -259,12 +259,13 @@ private struct SignInView: View {
             } else {
                 VStack(spacing: Space.s12) {
                     if let status = model.signInStatus { ErrorLine(status) }
-                    Button("Sign in with your browser") { model.beginSignIn() }
-                        .buttonStyle(.borderedProminent)
+                    TextButton("Sign in", role: .primary) { model.beginSignIn() }
                         .keyboardShortcut(.defaultAction)
                         .disabled(model.isSigningIn)
                     if model.isSigningIn { Spinner() }
-                    TextButton("Use website session instead") { model.beginWebsiteSignIn() }
+                    if model.offersWebsiteSignIn, !model.isSigningIn {
+                        TextButton("Sign in here") { model.beginWebsiteSignIn() }
+                    }
                 }
                 .welcomeCard()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

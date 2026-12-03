@@ -1,12 +1,15 @@
+#if DEBUG
 import Foundation
+import LaerCore
 
 /// Native HTTP reads using an in-memory cookie jar that belongs to this transport.
-public final class URLSessionTransport: ReadTransport, @unchecked Sendable {
+/// Only the route probe uses it, to compare native reads with WebKit's.
+final class URLSessionTransport: ReadTransport, @unchecked Sendable {
     private let baseURL: URL
     private let session: URLSession
     private let cookieStorage: HTTPCookieStorage
 
-    public init(baseURL: URL, cookies: [HTTPCookie]) {
+    init(baseURL: URL, cookies: [HTTPCookie]) {
         self.baseURL = baseURL
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieAcceptPolicy = .always
@@ -22,7 +25,7 @@ public final class URLSessionTransport: ReadTransport, @unchecked Sendable {
         session.finishTasksAndInvalidate()
     }
 
-    public func send(_ request: ReadRequest) async throws -> ReadResponse {
+    func send(_ request: ReadRequest) async throws -> ReadResponse {
         guard let url = URL(string: request.relativeURLString, relativeTo: baseURL)?.absoluteURL else {
             throw APIError.unexpectedStatus(0)
         }
@@ -44,13 +47,13 @@ public final class URLSessionTransport: ReadTransport, @unchecked Sendable {
     }
 
     /// Session cookies as they stand now, including any the server rotated.
-    public var currentCookies: [HTTPCookie] {
+    var currentCookies: [HTTPCookie] {
         cookieStorage.cookies ?? []
     }
 }
 
 /// An API read that redirects off its origin is a login redirect, so it is returned rather than followed.
-final class SameOriginRedirects: NSObject, URLSessionTaskDelegate, Sendable {
+private final class SameOriginRedirects: NSObject, URLSessionTaskDelegate, Sendable {
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -58,29 +61,10 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate, Sendable {
         newRequest request: URLRequest
     ) async -> URLRequest? {
         guard let source = task.originalRequest?.url, let target = request.url,
-              SameOriginPortRedirects.isSameOrigin(source, target) else { return nil }
+              source.scheme?.lowercased() == "https", target.scheme?.lowercased() == "https",
+              let sourceHost = source.host()?.lowercased(), sourceHost == target.host()?.lowercased(),
+              (source.port ?? 443) == (target.port ?? 443) else { return nil }
         return request
     }
 }
-
-extension URLError {
-    public var isConnectivityFailure: Bool {
-        switch code {
-        case .notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotFindHost,
-             .cannotConnectToHost, .dnsLookupFailed, .dataNotAllowed, .internationalRoamingOff:
-            true
-        default:
-            false
-        }
-    }
-}
-
-/// Decides which cookies a native session may carry: only those for the given hosts, never the identity provider's.
-public enum CookieScope {
-    public static func filter(_ cookies: [HTTPCookie], forHosts hosts: [String]) -> [HTTPCookie] {
-        cookies.filter { cookie in
-            let domain = cookie.domain.hasPrefix(".") ? String(cookie.domain.dropFirst()) : cookie.domain
-            return hosts.contains { $0 == domain || $0.hasSuffix("." + domain) }
-        }
-    }
-}
+#endif

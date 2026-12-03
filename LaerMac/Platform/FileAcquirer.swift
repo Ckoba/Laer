@@ -12,11 +12,57 @@ enum FileAcquirerError: Error {
 final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     typealias PDFPageReady = @MainActor @Sendable (Data) -> Void
 
-    struct Staged {
-        var file: URL
-        var suggestedName: String?
-        var contentType: String?
+    typealias Staged = StagedFile
+
+    /// Resolver and links live as long as the website session and are cleared when it ends.
+    @MainActor
+    final class Lookup {
+        struct Link {
+            var url: URL
+            /// Present for plain HTTP links, scoped to the link's host.
+            var cookies: [HTTPCookie]?
+        }
+
+        private static let linkLifetime: Duration = .seconds(600)
+        private var links: [String: (link: Link, foundAt: ContinuousClock.Instant)] = [:]
+        private var client: NativeFileLink.Client?
+        fileprivate var standbyResolver: Task<WKWebView, Never>?
+
+        func resolvedLink(for key: String) -> Link? {
+            guard let entry = links[key] else { return nil }
+            guard ContinuousClock.now - entry.foundAt < Self.linkLifetime else {
+                links[key] = nil
+                return nil
+            }
+            return entry.link
+        }
+
+        fileprivate func takeLink(for key: String) -> Link? {
+            defer { links[key] = nil }
+            return resolvedLink(for: key)
+        }
+
+        fileprivate func storeLink(_ link: Link, for key: String) {
+            links[key] = (link, ContinuousClock.now)
+        }
+
+        fileprivate func nativeClient(origin: URL) -> NativeFileLink.Client {
+            if let client { return client }
+            let client = NativeFileLink.Client(origin: origin)
+            self.client = client
+            return client
+        }
+
+        func invalidate() {
+            links = [:]
+            client?.invalidate()
+            client = nil
+            standbyResolver?.cancel()
+            standbyResolver = nil
+        }
     }
+
+    static let playbackStagingDirectoryName = "LaerPlayback"
 
     private static let script = """
     (function() {
@@ -50,19 +96,6 @@ final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     })();
     """
 
-    // The element's HTML often includes the signed viewer frame. Reading that link
-    // can skip rendering the surrounding course page. Swift picks the frame out of the page.
-    private static let viewerLaunchScript = """
-    const response = await fetch(entry, {
-        credentials: 'same-origin', redirect: 'manual', headers: {'Accept': 'text/html'},
-        signal: AbortSignal.timeout(1500)
-    });
-    if (!response.ok || !response.headers.get('Content-Type')?.toLowerCase().startsWith('text/html')) {
-        return null;
-    }
-    return await response.text();
-    """
-
     private let session: WebSession
     private let client: ItslearningClient
     private let onPDFPage: PDFPageReady?
@@ -73,15 +106,6 @@ final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     private var sawSignInPage = false
     private var waiting: CheckedContinuation<URL?, Never>?
     private static var blockList: WKContentRuleList?
-    /// Signed links can reuse connections across downloads. The session carries no account state.
-    private static let downloadSession: URLSession = {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpShouldSetCookies = false
-        configuration.httpCookieStorage = nil
-        configuration.urlCredentialStorage = nil
-        configuration.urlCache = nil
-        return URLSession(configuration: configuration)
-    }()
 
     init(session: WebSession, client: ItslearningClient, onPDFPage: PDFPageReady? = nil) {
         self.session = session
@@ -90,18 +114,26 @@ final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     }
 
     static func canAttempt(_ resource: Resource) -> Bool {
-        !resource.isFolder && resource.elementType.caseInsensitiveCompare("LearningToolElement") == .orderedSame
+        FileOpen.Classification(resource).canAcquire
     }
 
-    /// `tryExistingSession` is false when a lookup for this file just ran the same chain and found nothing,
-    /// so the click signs in instead of repeating it.
-    func acquire(_ resource: Resource, tryExistingSession: Bool = true) async throws -> Staged {
+    func acquire(_ resource: Resource, after lookup: Task<Bool, Never>? = nil) async throws -> Staged {
+        // If a lookup just ran the same chain and found nothing, sign in instead of repeating it.
+        let tryExistingSession: Bool
+        if let lookup {
+            let revision = session.fileSessionRevision
+            let finished = await lookup.value
+            tryExistingSession = !finished || session.fileLookup.resolvedLink(for: resource.id) != nil
+                || session.fileSessionRevision != revision
+        } else {
+            tryExistingSession = true
+        }
         guard Self.canAttempt(resource),
               let element = Self.elementURL(for: resource, on: session.site) else { throw FileAcquirerError.websiteOnly }
         let revision = session.fileSessionRevision
 
         // A link found while the pointer rested on the row leaves only the bytes to fetch.
-        if let ahead = session.takeResolvedLink(for: resource.id) {
+        if let ahead = session.fileLookup.takeLink(for: resource.id) {
             Perf.mark("file link resolved ahead")
             if let staged = try await fetchCourseFile(ahead.url, cookies: ahead.cookies) { return staged }
         }
@@ -109,17 +141,17 @@ final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         if session.hasFileSession, !tryExistingSession {
             session.invalidateFileSession(ifCurrent: revision)
         } else if session.hasFileSession {
-            // Plain HTTP off the main thread first: no web view, so a busy window doesn't slow it.
-            if let found = await resolveNatively(element, elementId: resource.elementId),
-               session.fileSessionRevision == revision,
-               let staged = try await fetchCourseFile(found.link, cookies: found.cookies) {
-                return staged
+            let staged = try await Self.acquireInExistingSession {
+                // Plain HTTP off the main thread first.
+                guard let found = await resolveNatively(element, elementId: resource.elementId),
+                      session.fileSessionRevision == revision else { return nil }
+                return try await fetchCourseFile(found.link, cookies: found.cookies)
+            } webKit: {
+                try await resolveInWebKit(
+                    element, elementId: resource.elementId, revision: revision, use: { try await fetchCourseFile($0) }
+                )
             }
-            if let staged = try await resolveInWebKit(
-                element, elementId: resource.elementId, revision: revision, use: { try await fetchCourseFile($0) }
-            ) {
-                return staged
-            }
+            if let staged { return staged }
             session.invalidateFileSession(ifCurrent: revision)
         }
 
@@ -135,22 +167,33 @@ final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         return staged
     }
 
+    static func acquireInExistingSession(
+        native: () async throws -> Staged?, webKit: () async throws -> Staged?
+    ) async throws -> Staged? {
+        if let staged = try await native() { return staged }
+        return try await webKit()
+    }
+
+    static func canResolveAhead(_ resource: Resource, in session: WebSession) -> Bool {
+        canAttempt(resource) && session.hasFileSession && session.fileLookup.resolvedLink(for: resource.id) == nil
+    }
+
     /// Finds the download link without fetching the file, so a click right after only moves bytes.
     /// Works only inside an existing website session and never signs in. The link stays in memory.
     /// True when the whole chain ran uncancelled, whether or not it found a link. A lookup that lands on
     /// the sign-in page ends the file session, so the next click signs in straight away.
     @discardableResult
     func resolveAhead(_ resource: Resource) async -> Bool {
-        guard Self.canAttempt(resource), session.hasFileSession,
-              session.resolvedLink(for: resource.id) == nil,
+        guard Self.canResolveAhead(resource, in: session),
               let element = Self.elementURL(for: resource, on: session.site) else { return false }
         let revision = session.fileSessionRevision
         if let found = await resolveNatively(element, elementId: resource.elementId) {
             // Following the link to the file's host now leaves one request for the click, on a warm connection.
             let target = await Self.followToFile(found.link, cookies: found.cookies, origin: session.site.baseURL)
             guard !Task.isCancelled else { return false }
-            session.storeResolvedLink(target ?? .init(url: found.link, cookies: found.cookies),
-                                      for: resource.id, revision: revision)
+            if session.fileSessionRevision == revision {
+                session.fileLookup.storeLink(target ?? .init(url: found.link, cookies: found.cookies), for: resource.id)
+            }
             Perf.mark("file link resolved ahead of click")
             return true
         }
@@ -160,7 +203,9 @@ final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate
             if sawSignInPage { session.invalidateFileSession(ifCurrent: revision) }
             return true
         }
-        session.storeResolvedLink(.init(url: link, cookies: nil), for: resource.id, revision: revision)
+        if session.fileSessionRevision == revision {
+            session.fileLookup.storeLink(.init(url: link, cookies: nil), for: resource.id)
+        }
         Perf.mark("file link resolved ahead of click")
         return true
     }
@@ -186,22 +231,18 @@ final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         guard !Task.isCancelled else { return nil }
         let cookies = await session.allCookies()
         let found = await NativeFileLink.resolve(
-            element: element, elementId: elementId, siteCookies: cookies, using: session.fileLinkClient)
+            element: element, elementId: elementId, siteCookies: cookies, using: session.fileLookup.nativeClient(origin: session.site.baseURL))
         if found != nil { Perf.mark("file link resolved natively") }
         return found
     }
 
     /// Where the download link leads, read from the response headers only; the body is not fetched.
     /// Cookies go along only while the target stays on the link's own host.
-    private static func followToFile(_ link: URL, cookies: [HTTPCookie], origin: URL) async -> WebSession.ResolvedLink? {
-        let redirects = FileDownloadCookies(source: link, cookies: cookies)
-        guard let (bytes, response) = try? await downloadSession.bytes(
-            for: redirects.request(for: URLRequest(url: link)), delegate: redirects) else { return nil }
-        bytes.task.cancel()
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+    private static func followToFile(_ link: URL, cookies: [HTTPCookie], origin: URL) async -> Lookup.Link? {
+        guard let http = await HostedFetch.finalAddress(of: link, cookies: cookies), (200..<300).contains(http.statusCode),
               http.value(forHTTPHeaderField: "Content-Type")?.lowercased().hasPrefix("text/html") == false,
-              let target = http.url, canAcquireAttachment(at: target, origin: origin) else { return nil }
-        let sameHost = AvatarSession.sameOrigin(target, link)
+              let target = http.url, ItslearningHosts.isHostedFile(target, site: origin) else { return nil }
+        let sameHost = ItslearningHosts.sameOrigin(target, link)
         return .init(url: target, cookies: sameHost ? cookies : [])
     }
 
@@ -212,18 +253,16 @@ final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         return components?.url
     }
 
+    // The element's HTML often includes the signed viewer frame. Reading that link
+    // can skip rendering the surrounding course page. Swift picks the frame out of the page.
     private func viewerLaunch(for element: URL, elementId: Int) async throws -> URL? {
         try Task.checkCancellation()
-        guard let page = session.webView.url, AvatarSession.sameOrigin(page, session.site.baseURL) else { return nil }
-        let result = try? await session.webView.callAsyncJavaScript(
-            Self.viewerLaunchScript,
-            arguments: ["entry": element.absoluteString, "elementId": String(elementId)],
-            contentWorld: .defaultClient
-        )
+        // Off the site's origin the read throws, and the lookup goes on without the frame.
+        let response = try? await session.read(element.absoluteString, .viewerLaunch)
         try Task.checkCancellation()
-        guard let page = result as? String,
-              let url = NativeFileLink.viewerFrame(in: page, base: element, elementId: elementId),
-              Self.canAcquireAttachment(at: url, origin: session.site.baseURL) else { return nil }
+        guard let page = response.map({ String(decoding: $0.body, as: UTF8.self) }), !page.isEmpty,
+              let url = FileViewerPage.viewerFrame(in: page, base: element, elementId: elementId),
+              ItslearningHosts.isHostedFile(url, site: session.site.baseURL) else { return nil }
         Perf.mark("file signed viewer frame found")
         return url
     }
@@ -232,65 +271,15 @@ final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     private func fetchCourseFile(_ url: URL, cookies: [HTTPCookie]? = nil) async throws -> Staged? {
         Perf.mark("file download link ready")
         if let cookies {
-            return try await Self.fetchReusingConnections(url, cookies: cookies, onPDFPage: onPDFPage)
+            return try await HostedFetch.downloadWithCookieHeader(url, cookies: cookies, onPDFPage: onPDFPage)
         }
         // WebKit found this one, so the next lookup will likely want a warm resolver too.
         Self.prepareResolver(for: session)
-        let host = url.host()?.lowercased() ?? ""
-        let cookies = await session.allCookies().filter {
-            let domain = $0.domain.lowercased()
-            return domain.hasPrefix(".") ? host == domain.dropFirst() || host.hasSuffix(domain) : host == domain
-        }
-        if let staged = try await Self.fetchReusingConnections(url, cookies: cookies, onPDFPage: onPDFPage) {
+        let cookies = CookieScope.filter(await session.allCookies(), forHosts: [url.host() ?? ""])
+        if let staged = try await HostedFetch.downloadWithCookieHeader(url, cookies: cookies, onPDFPage: onPDFPage) {
             return staged
         }
-        return try await Self.fetch(url, session: session)
-    }
-
-    nonisolated static func canAcquireAttachment(at url: URL, origin: URL) -> Bool {
-        guard url.scheme == "https", url.user() == nil, url.password() == nil,
-              let host = url.host()?.lowercased() else { return false }
-        return AvatarSession.sameOrigin(url, origin)
-            || ((url.port ?? 443) == 443 && host.hasSuffix(".itslearning.com"))
-    }
-
-    /// Message attachments include signed links to separate itslearning download hosts.
-    static func acquireAttachment(at url: URL, origin: URL, session: WebSession?) async throws -> Staged? {
-        guard canAcquireAttachment(at: url, origin: origin) else { return nil }
-        let usesCookies = AvatarSession.sameOrigin(url, origin)
-            || (url.host()?.lowercased() == "resource.itslearning.com" && (url.port ?? 443) == 443)
-        let redirects = AttachmentRedirects(origin: origin)
-        if usesCookies, let session {
-            return try await fetch(url, session: session, redirects: redirects)
-        }
-        return try await download(url, using: downloadSession, redirects: redirects)
-    }
-
-    private final class AttachmentRedirects: NSObject, URLSessionTaskDelegate {
-        let origin: URL
-
-        init(origin: URL) {
-            self.origin = origin
-        }
-
-        func urlSession(
-            _ session: URLSession,
-            task: URLSessionTask,
-            willPerformHTTPRedirection response: HTTPURLResponse,
-            newRequest request: URLRequest
-        ) async -> URLRequest? {
-            guard let destination = request.url,
-                  FileAcquirer.canAcquireAttachment(at: destination, origin: origin) else { return nil }
-            guard let source = task.originalRequest?.url,
-                  AvatarSession.sameOrigin(source, destination) else {
-                var redirected = request
-                redirected.httpShouldHandleCookies = false
-                redirected.setValue(nil, forHTTPHeaderField: "Cookie")
-                redirected.setValue(nil, forHTTPHeaderField: "Authorization")
-                return redirected
-            }
-            return request
-        }
+        return try await HostedFetch.courseFileWithSessionCookies(url, sessionCookies: await session.allCookies())
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -305,20 +294,15 @@ final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     static func isTrustedFrame(_ frame: WKFrameInfo, site: URL) -> Bool {
         if frame.isMainFrame { return true }
         let origin = frame.securityOrigin
-        guard origin.protocol.lowercased() == "https" else { return false }
-        let host = origin.host.lowercased()
-        let port = origin.port == 0 ? 443 : origin.port
-        if host == "resource.itslearning.com", port == 443 { return true }
-        guard let siteHost = site.host()?.lowercased() else { return false }
-        return host == siteHost && port == (site.port ?? 443)
+        return ItslearningHosts.isSessionOrigin(scheme: origin.protocol, host: origin.host, port: origin.port, site: site)
     }
 
     /// The PDF viewer's address names the file, so the viewer itself never needs to load.
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
         guard webView === resolverView, let url = action.request.url else { return .allow }
         if usingExistingSession, action.targetFrame?.isMainFrame == true,
-           AvatarSession.sameOrigin(url, session.site.baseURL),
-           url.lastPathComponent.caseInsensitiveCompare("Login.aspx") == .orderedSame {
+           ItslearningHosts.sameOrigin(url, session.site.baseURL),
+           FileViewerPage.isSignInPage(url) {
             sawSignInPage = true
             finish(with: nil)
             return .cancel
@@ -326,14 +310,14 @@ final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         guard let value = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
             .first(where: { $0.name == "FileDownloadUrl" })?.value,
               let file = URL(string: value, relativeTo: url)?.absoluteURL,
-              Self.canAcquireAttachment(at: file, origin: session.site.baseURL) else { return .allow }
+              ItslearningHosts.isHostedFile(file, site: session.site.baseURL) else { return .allow }
         finish(with: file)
         return .cancel
     }
 
     private func finish(with url: URL?) {
         guard let waiting else { return }
-        if let url, !Self.canAcquireAttachment(at: url, origin: session.site.baseURL) { return }
+        if let url, !ItslearningHosts.isHostedFile(url, site: session.site.baseURL) { return }
         self.waiting = nil
         resolverView = nil
         waiting.resume(returning: url)
@@ -369,9 +353,9 @@ final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate
 
     /// Start the next resolver's web process without making any website request.
     static func prepareResolver(for session: WebSession) {
-        guard session.standbyFileResolver == nil else { return }
+        guard session.fileLookup.standbyResolver == nil else { return }
         let store = session.dataStore
-        session.standbyFileResolver = Task(priority: .utility) {
+        session.fileLookup.standbyResolver = Task(priority: .utility) {
             let view = await makeResolverView(in: store)
             if !Task.isCancelled { view.loadHTMLString("", baseURL: nil) }
             return view
@@ -379,8 +363,8 @@ final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     }
 
     private func takeResolver() async -> WKWebView {
-        if let standby = session.standbyFileResolver {
-            session.standbyFileResolver = nil
+        if let standby = session.fileLookup.standbyResolver {
+            session.fileLookup.standbyResolver = nil
             return await standby.value
         }
         return await Self.makeResolverView(in: session.dataStore)
@@ -428,97 +412,5 @@ final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         }
         try Task.checkCancellation()
         return result
-    }
-
-    /// Returns nil when the answer is a page rather than a file. Only cookies for the file's host travel.
-    private static func fetch(
-        _ url: URL, session: WebSession, redirects: (any URLSessionTaskDelegate)? = nil
-    ) async throws -> Staged? {
-        guard let host = url.host() else { return nil }
-        let configuration = URLSessionConfiguration.ephemeral
-        let cookies = CookieScope.filter(await session.allCookies(), forHosts: [host])
-        cookies.forEach { configuration.httpCookieStorage?.setCookie($0) }
-        if redirects != nil { configuration.urlCredentialStorage = nil }
-        let downloads = URLSession(configuration: configuration)
-        defer { downloads.finishTasksAndInvalidate() }
-        return try await download(url, using: downloads, redirects: redirects)
-    }
-
-    private static func fetchReusingConnections(_ url: URL, cookies: [HTTPCookie], onPDFPage: PDFPageReady?) async throws -> Staged? {
-        guard url.host() != nil else { return nil }
-        let redirects = FileDownloadCookies(source: url, cookies: cookies)
-        let request = redirects.request(for: URLRequest(url: url))
-        if let onPDFPage {
-            return try await PDFPreviewTransfer.fetch(request, using: downloadSession,
-                                                      redirect: redirects.redirectedRequest(for:), onPage: onPDFPage)
-        }
-        return try await download(request, using: downloadSession, redirects: redirects)
-    }
-
-    private final class FileDownloadCookies: NSObject, URLSessionTaskDelegate {
-        let source: URL
-        let cookies: [HTTPCookie]
-
-        init(source: URL, cookies: [HTTPCookie]) {
-            self.source = source
-            self.cookies = cookies
-        }
-
-        func request(for request: URLRequest) -> URLRequest {
-            var result = request
-            result.httpShouldHandleCookies = false
-            result.setValue(nil, forHTTPHeaderField: "Cookie")
-            if let target = request.url, AvatarSession.sameOrigin(source, target) {
-                let now = Date()
-                let requestedPath = target.path(percentEncoded: true)
-                let path = requestedPath.isEmpty ? "/" : requestedPath
-                let scoped = cookies.filter {
-                    let cookiePath = $0.path
-                    return ($0.expiresDate.map { $0 > now } ?? true)
-                        && (path == cookiePath || path.hasPrefix(cookiePath.hasSuffix("/") ? cookiePath : cookiePath + "/"))
-                }
-                if !scoped.isEmpty {
-                    result.setValue(HTTPCookie.requestHeaderFields(with: scoped)["Cookie"], forHTTPHeaderField: "Cookie")
-                }
-            }
-            return result
-        }
-
-        func redirectedRequest(for redirect: URLRequest) -> URLRequest? {
-            guard let target = redirect.url, target.scheme == "https",
-                  target.user() == nil, target.password() == nil else { return nil }
-            return request(for: redirect)
-        }
-
-        func urlSession(
-            _ session: URLSession, task: URLSessionTask,
-            willPerformHTTPRedirection response: HTTPURLResponse, newRequest redirect: URLRequest
-        ) async -> URLRequest? {
-            redirectedRequest(for: redirect)
-        }
-    }
-
-    private static func download(
-        _ url: URL, using session: URLSession, redirects: (any URLSessionTaskDelegate)?
-    ) async throws -> Staged? {
-        try await download(URLRequest(url: url), using: session, redirects: redirects)
-    }
-
-    private static func download(
-        _ request: URLRequest, using session: URLSession, redirects: (any URLSessionTaskDelegate)?
-    ) async throws -> Staged? {
-        try Task.checkCancellation()
-        let (temporary, response) = try await session.download(for: request, delegate: redirects)
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            return nil
-        }
-        let contentType = http.value(forHTTPHeaderField: "Content-Type")
-        if (try? DownloadStore.validate(fileAt: temporary, contentType: contentType)) == nil {
-            return nil
-        }
-        let staged = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-        try FileManager.default.moveItem(at: temporary, to: staged)
-        return Staged(file: staged, suggestedName: http.suggestedFilename, contentType: contentType)
     }
 }

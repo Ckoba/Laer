@@ -59,10 +59,14 @@ private struct AppearanceApplier: ViewModifier {
 private struct GeneralSettings: View {
     @Environment(AppModel.self) private var model
     @AppStorage(Appearance.key) private var appearance = Appearance.system
-    @AppStorage(LaerApp.showsMenuBarKey) private var showsMenuBarExtra = true
+    @AppStorage(LaerScenePreferences.showsMenuBarKey) private var showsMenuBarExtra = true
     @AppStorage(AppModel.fetchesAheadKey) private var fetchesAhead = false
     @State private var confirmsBriefsOff = false
     @State private var confirmsRemovingLocalData = false
+
+    private var isSignedIn: Bool {
+        if case .ready = model.authState { true } else { false }
+    }
 
     var body: some View {
         Form {
@@ -73,11 +77,8 @@ private struct GeneralSettings: View {
                 Toggle("Show Laer in the menu bar", isOn: $showsMenuBarExtra)
             }
             Section {
-                Toggle(isOn: $fetchesAhead) {
-                    Text("Get files before you open them")
-                    Text("Finds download links for files on screen and saves the next lessons’ readings, so they open at once. Off: only files you click are fetched.")
-                }
-                .onChange(of: fetchesAhead) { model.setFetchesAhead(fetchesAhead) }
+                Toggle("Get files before you open them", isOn: $fetchesAhead)
+                    .onChange(of: fetchesAhead) { model.setFetchesAhead(fetchesAhead) }
             }
             // Shown only where Apple's on-device model can run (decision 0014).
             if model.briefs.isAvailable {
@@ -91,18 +92,21 @@ private struct GeneralSettings: View {
                     ))
                 }
             }
-            if case .ready = model.authState {
+            if isSignedIn {
                 Section("Account") {
-                    Button(model.hasVerifiedIdentity ? "Sign Out (Keep Offline Files)" : "Sign Out (Deletes Temporary Session Data)") {
+                    Button("Sign out") {
                         Task { await model.signOut() }
                     }
-                    Button("Sign Out and Remove All Local Data", role: .destructive) {
+                    Button("Sign out and remove local data", role: .destructive) {
                         confirmsRemovingLocalData = true
                     }
                 }
             }
         }
         .formStyle(.grouped)
+        // Sections that come and go with the account or the Mac's abilities fade and the rest move, rather than jump.
+        .motion(Motion.base, value: model.briefs.isAvailable)
+        .motion(Motion.base, value: isSignedIn)
         .confirmsLocalDataRemoval(isPresented: $confirmsRemovingLocalData, model: model)
         .confirmationDialog("Turn off lecture briefs?", isPresented: $confirmsBriefsOff) {
             Button("Turn Off and Delete Briefs", role: .destructive) { Task { await model.setOnDeviceBriefs(false) } }
@@ -114,13 +118,13 @@ private struct GeneralSettings: View {
 
 extension View {
     func confirmsLocalDataRemoval(isPresented: Binding<Bool>, model: AppModel) -> some View {
-        alert("Sign Out and Remove All Local Data?", isPresented: isPresented) {
+        alert("Sign out and remove local data?", isPresented: isPresented) {
             Button("Cancel", role: .cancel) {}
-            Button("Sign Out and Remove All Local Data", role: .destructive) {
+            Button("Sign out and remove local data", role: .destructive) {
                 Task { await model.signOut(removeLocalData: true) }
             }
         } message: {
-            Text("This deletes offline files, course data, search indexes, lecture briefs, and the exam plan from this Mac.")
+            Text("This deletes saved files, course data, search indexes, lecture briefs, and the exam plan from this Mac.")
         }
     }
 }
@@ -132,6 +136,8 @@ private struct SearchSettings: View {
     @AppStorage(AppModel.searchOCRPreference) private var recognizesScans = false
     @State private var confirmsOCRRemoval = false
     @State private var confirmsOnline = false
+
+    private var showsOCRPaused: Bool { recognizesScans && model.searchOCRPowerPaused }
 
     var body: some View {
         Form {
@@ -148,7 +154,7 @@ private struct SearchSettings: View {
             Section {
                 Toggle(isOn: $recognizesScans) {
                     Text("Recognize text in scans and images")
-                    if recognizesScans && model.searchOCRPowerPaused {
+                    if showsOCRPaused {
                         Text("Paused in Low Power Mode")
                     }
                 }
@@ -176,6 +182,9 @@ private struct SearchSettings: View {
             }
         }
         .formStyle(.grouped)
+        .motion(Motion.base, value: showsOCRPaused)
+        .motion(Motion.fast, value: model.isIndexing)
+        .motion(Motion.fast, value: model.searchIndexFailed)
         // The palette may be closed, so the index reacts here, where the options change.
         .onChange(of: indexArchived) { Task { await model.changeSearchCoverage() } }
         .onChange(of: recognizesScans) { model.updateSearchOCR() }

@@ -4,6 +4,35 @@ Notable changes to Laer are listed here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-03
+
+Motion, a clearer Home and many fixes.
+
+### Added
+- Motion across the app: pages, the sidebar and Home edit mode animate, and respect Reduce Motion.
+- Home's week strip shows all-day events, event details and the kind of event.
+- Activities with an embedded video tool open straight in the site view, which can play the video full screen.
+- Appearance setting (System, Light or Dark).
+
+### Changed
+- Clearer Home and course views, with a compact course tab bar and a raised plan header.
+- Clicking a scheduled class opens its own plan, preferring the lecture's timed plan over broad date ranges.
+- Links in course text, files and media open inside Laer instead of the browser where possible.
+- Back restores the selected search result and query.
+- Smoother Plans scrolling, sidebar toggling and Home redraws.
+
+### Fixed
+- Submitting could target the previously opened assignment after switching from a notification.
+- A message could send without its attachment, and an assignment could accept uploads before it opened or after it closed.
+- A write could be sent twice after a server redirect. Writes are now sent exactly once and say clearly when nothing was sent.
+- Plan and deadline times now follow your itslearning profile's time zone, including daylight-saving changes and dates saved by earlier versions.
+- A slow plan lookup no longer pulls the calendar back after you move to another week.
+- Calendar, Messages and search keep their saved data when a refresh stops early.
+- Opening a file could show an older saved copy or a converted PDF of a different file.
+- Refreshing a page no longer keeps playing the previous video.
+- Word previews no longer add a blank last page.
+- Session cookies are only sent to the institution's own HTTPS hosts.
+
 ## [0.1.62] - 2026-11-26
 
 Crash fixes.
@@ -70,7 +99,8 @@ Bug fixes and polish.
 - Opt-in lecture briefs, made on your Mac with Apple Intelligence.
 - A menu bar icon with upcoming lectures.
 
-[Unreleased]: https://github.com/Ckoba/Laer/compare/v0.1.62...HEAD
+[Unreleased]: https://github.com/Ckoba/Laer/compare/v0.1.7...HEAD
+[0.1.7]: https://github.com/Ckoba/Laer/releases/tag/v0.1.7
 [0.1.62]: https://github.com/Ckoba/Laer/releases/tag/v0.1.62
 [0.1.6]: https://github.com/Ckoba/Laer/releases/tag/v0.1.6
 [0.1.5]: https://github.com/Ckoba/Laer/releases/tag/v0.1.5

@@ -225,7 +225,9 @@ final class SameOriginPortRedirects: NSObject, URLSessionTaskDelegate, Sendable 
         _ session: URLSession, task: URLSessionTask,
         willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest
     ) async -> URLRequest? {
-        guard let source = task.originalRequest?.url, let target = request.url else { return nil }
+        // URLSession may turn a redirect into a GET. Check the original method to refuse every write.
+        guard task.originalRequest?.httpMethod == "GET",
+              let source = task.originalRequest?.url, let target = request.url else { return nil }
         return Self.isSameOrigin(source, target) ? request : nil
     }
 
@@ -255,11 +257,15 @@ public final class BearerTransport: WriteTransport, @unchecked Sendable {
     private let box: TokenBox
     private let session: URLSession
 
-    public init(baseURL: URL, box: TokenBox) {
+    public convenience init(baseURL: URL, box: TokenBox) {
+        self.init(baseURL: baseURL, box: box, configuration: .ephemeral)
+    }
+
+    init(baseURL: URL, box: TokenBox, configuration: URLSessionConfiguration) {
         self.baseURL = baseURL
         self.box = box
-        let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = false
+        configuration.urlCache = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         session = URLSession(configuration: configuration, delegate: SameOriginPortRedirects(), delegateQueue: nil)
     }
@@ -269,6 +275,8 @@ public final class BearerTransport: WriteTransport, @unchecked Sendable {
     }
 
     public func send(_ request: ReadRequest) async throws -> ReadResponse {
+        // The site's own pages belong to the website session; the token is for the REST routes.
+        guard request.accept == .json else { throw APIError.signedOut }
         guard let url = URL(string: request.relativeURLString, relativeTo: baseURL)?.absoluteURL else {
             throw APIError.unexpectedStatus(0)
         }
@@ -295,10 +303,12 @@ public final class BearerTransport: WriteTransport, @unchecked Sendable {
             urlRequest.setValue(encoded.contentType, forHTTPHeaderField: "Content-Type")
             urlRequest.httpBody = encoded.data
         }
-        return try await perform(urlRequest)
+        return try await perform(urlRequest, isWrite: true)
     }
 
-    private func perform(_ urlRequest: URLRequest) async throws -> ReadResponse {
+    /// A write that timed out or lost its connection may already have reached the server, so it keeps
+    /// that error instead of becoming `offline`, which means nothing left the Mac.
+    private func perform(_ urlRequest: URLRequest, isWrite: Bool = false) async throws -> ReadResponse {
         do {
             let (data, response) = try await session.data(for: urlRequest)
             guard let http = response as? HTTPURLResponse else { throw APIError.notJSON }
@@ -310,6 +320,7 @@ public final class BearerTransport: WriteTransport, @unchecked Sendable {
                 body: data
             )
         } catch let error as URLError where error.isConnectivityFailure {
+            if isWrite, !error.isPreSendOfflineFailure { throw error }
             throw APIError.offline
         }
     }

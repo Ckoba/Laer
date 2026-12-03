@@ -59,14 +59,10 @@ final class CollectionLoader<Record: Codable & Sendable> {
     /// The last refresh's error, for screens that treat a specific error as an answer.
     private(set) var lastError: Error?
 
-    let key: String
-    private let coverage: Coverage
-    private let read: @Sendable (ItslearningClient) async throws -> PagedResult<Record>
+    private let collection: SnapshotCollection<Record>
 
-    init(key: String, coverage: Coverage = .complete, read: @escaping @Sendable (ItslearningClient) async throws -> PagedResult<Record>) {
-        self.key = key
-        self.coverage = coverage
-        self.read = read
+    init(_ collection: SnapshotCollection<Record>) {
+        self.collection = collection
     }
 
     @ObservationIgnored private var session: CollectionSession?
@@ -84,21 +80,28 @@ final class CollectionLoader<Record: Codable & Sendable> {
         return current
     }
 
-    func load(using model: AppModel) async {
+    func load(using model: AppModel, needsRefresh: ([Record]) -> Bool = { _ in false }) async {
         guard !Task.isCancelled else { return }
+        let session = await restore(using: model)
+        guard session.isCurrent(model) else { return }
+        guard needsRefresh(records) || SnapshotFreshness.isDue(lastSuccess: state.lastSuccess, includingBoundary: true) else { return }
+        await refresh(using: model)
+    }
+
+    /// Shows the saved records while nothing newer is on screen, without reading the website.
+    @discardableResult
+    func restore(using model: AppModel) async -> CollectionSession {
         let session = scope(to: model)
         if state.lastSuccess == nil, requestID == nil,
-           let snapshot = await session.store?.load(Record.self, collection: key) {
-            guard session.isCurrent(model), requestID == nil else { return }
+           let snapshot = await session.store?.saved(collection) {
+            guard session.isCurrent(model), requestID == nil else { return session }
             if state.lastSuccess == nil {
                 records = snapshot.records
                 state.lastSuccess = snapshot.lastSuccess
                 state.isIncomplete = snapshot.coverage == .incomplete
             }
         }
-        guard session.isCurrent(model) else { return }
-        if let last = state.lastSuccess, Date().timeIntervalSince(last) < FreshnessLine.staleAfter { return }
-        await refresh(using: model)
+        return session
     }
 
     func refresh(using model: AppModel) async {
@@ -114,14 +117,16 @@ final class CollectionLoader<Record: Codable & Sendable> {
             }
         }
         do {
-            let result = try await model.fetch(key: key, read)
+            let result = try await model.fetch(collection)
             guard session.isCurrent(model), requestID == request else { return }
-            let now = Date()
-            let saved: Coverage = result.isComplete ? coverage : .incomplete
-            try? await session.store?.save(result.items, collection: key, coverage: saved, checkpoint: nil, at: now)
+            let committed = await session.store?.commit(result, to: collection, at: Date())
             guard session.isCurrent(model), requestID == request else { return }
-            records = result.items
-            state = CollectionState(phase: .idle, lastSuccess: now, isIncomplete: !result.isComplete)
+            lastError = nil
+            // A partial read the store refused leaves the saved copy in place; show it if nothing is on screen yet.
+            let shown = state.lastSuccess == nil ? await session.store?.saved(collection) : nil
+            guard session.isCurrent(model), requestID == request, let saved = committed ?? shown else { return }
+            records = saved.records
+            state = CollectionState(saved)
             lastError = nil
         } catch is CancellationError {
             return
@@ -178,9 +183,19 @@ enum RichTextCache {
         return cache
     }()
 
+    private static let hexDigits = Array("0123456789abcdef".utf8)
+
     static func key(for html: String) -> String {
         let digest = SHA256.hash(data: Data(html.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        return String(unsafeUninitializedCapacity: SHA256.Digest.byteCount * 2) { bytes in
+            var index = 0
+            for byte in digest {
+                bytes[index] = hexDigits[Int(byte >> 4)]
+                bytes[index + 1] = hexDigits[Int(byte & 0x0f)]
+                index += 2
+            }
+            return index
+        }
     }
 
     private static func entry(for html: String, key: String) -> Entry? {
@@ -237,14 +252,25 @@ struct RichTextView: View {
     }
 
     private let content: Content
+    private var mediaBase: URL?
+    private var mediaWebsite: URL?
+    private var openSiteViewer: (() -> Void)?
+    private var refreshSignedLink: ((String) async -> String?)?
     @State private var parsed: (key: String, blocks: [RichBlock])?
+    @State private var linkRefreshFailed = false
     var tone: RichTextTone = .page
     var hugsWidth = false
 
-    init(html: String, tone: RichTextTone = .page, hugsWidth: Bool = false) {
+    init(html: String, tone: RichTextTone = .page, hugsWidth: Bool = false,
+         mediaBase: URL? = nil, mediaWebsite: URL? = nil, openSiteViewer: (() -> Void)? = nil,
+         refreshSignedLink: ((String) async -> String?)? = nil) {
         content = .html(html)
         self.tone = tone
         self.hugsWidth = hugsWidth
+        self.mediaBase = mediaBase
+        self.mediaWebsite = mediaWebsite
+        self.openSiteViewer = openSiteViewer
+        self.refreshSignedLink = refreshSignedLink
     }
 
     init(blocks: [RichBlock]) {
@@ -266,14 +292,42 @@ struct RichTextView: View {
         }
     }
 
-    private func rendered(_ blocks: [RichBlock]) -> some View {
-        RichTextBody(blocks: blocks, tone: tone, hugsWidth: hugsWidth) { link in
-            if let url = resolve(link), !navigation.openSiteLink(url) { NSWorkspace.shared.open(url) }
+    @ViewBuilder private func rendered(_ blocks: [RichBlock]) -> some View {
+        CourseRichTextBody(blocks: blocks, tone: tone, hugsWidth: hugsWidth, site: model.site?.baseURL,
+                           mediaBase: mediaBase, mediaWebsite: mediaWebsite, openSiteViewer: openSiteViewer,
+                           refreshSignedLink: refreshSignedLink, open: openLink)
+        if linkRefreshFailed {
+            ErrorLine("The link couldn’t be refreshed.")
         }
+    }
+
+    private func openLink(_ link: String) {
+        linkRefreshFailed = false
+        if let refreshSignedLink, ContentBlock.hasSignedLink(link) {
+            let selection = model.selection
+            let session = CollectionSession(model)
+            Task {
+                let refreshed = await refreshSignedLink(link)
+                guard session.isCurrent(model), model.selection == selection else { return }
+                if let refreshed {
+                    openResolvedLink(refreshed)
+                } else {
+                    linkRefreshFailed = true
+                }
+            }
+        } else {
+            openResolvedLink(link)
+        }
+    }
+
+    private func openResolvedLink(_ link: String) {
+        if let url = resolve(link), !navigation.openSiteLink(url) { NSWorkspace.shared.open(url) }
     }
 
     private func resolve(_ link: String) -> URL? {
         if link.lowercased().hasPrefix("mailto:") { return URL(string: link) }
+        if let mediaBase, let url = URL(string: link, relativeTo: mediaBase)?.absoluteURL,
+           url.scheme == "https" || url.scheme == "http" { return url }
         return model.absoluteURL(link)
     }
 }

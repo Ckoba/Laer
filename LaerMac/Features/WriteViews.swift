@@ -29,33 +29,13 @@ final class WriteAction {
             phase = .idle
             return true
         } catch {
-            phase = .failed(WriteText.failure(error))
+            phase = .failed(ItslearningWriter.failureMessage(for: error))
             return false
         }
     }
 
     func clearError() {
         if case .failed = phase { phase = .idle }
-    }
-}
-
-enum WriteText {
-    /// What happened, in words. A server error says the result is unknown rather than guessing.
-    static func failure(_ error: Error) -> String {
-        switch error {
-        case WriteError.unavailable: "This sign-in can't make changes."
-        case WriteError.missingTarget: "Choose who to send to."
-        case WriteError.uploadRejected: "The file was refused."
-        case WriteError.notStudentCompletable: "This task can't be marked by students. Nothing changed."
-        case WriteError.refused: "itslearning refused this. Nothing changed."
-        case APIError.signedOut: "Your session has ended. Sign in, then try again."
-        case APIError.offline, is URLError: "You appear to be offline. Nothing was sent."
-        case APIError.forbidden: "You don't have permission to do this."
-        case APIError.notFound: "This is no longer available."
-        case APIError.throttled: "The service asked Laer to slow down. Try again later."
-        case APIError.server: "The service had a problem. Check whether it went through before trying again."
-        default: "That didn't go through. Check before trying again."
-        }
     }
 }
 
@@ -88,9 +68,13 @@ struct PickedFile: Identifiable, Sendable {
 @MainActor
 @Observable
 final class AttachmentDraft {
-    private(set) var files: [PickedFile] = []
+    private(set) var files: [PickedFile]
     private(set) var error: String?
     private(set) var isLoading = false
+
+    init(files: [PickedFile] = []) {
+        self.files = files
+    }
 
     func pick() async {
         guard !isLoading else { return }
@@ -257,22 +241,14 @@ struct MessageComposerBar: View {
     var isReadingAttachments = false
     let onAttach: () -> Void
     let onSend: () -> Void
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
     @FocusState private var focused: Bool
 
     var body: some View {
         let height = Size.control + Space.s4
-        let shape = RoundedRectangle(cornerRadius: height / 2, style: .continuous)
-        let outlineOpacity = (focused ? 0.20 : 0.08) + (contrast == .increased ? 0.28 : 0)
+        let shape = RoundedRectangle(cornerRadius: Radius.m)
         HStack(alignment: .bottom, spacing: Space.s8) {
-            Button(action: onAttach) {
-                Label("Attach files", systemImage: Symbol.add).labelStyle(.iconOnly)
-            }
-            .buttonStyle(.bordered)
-            .help("Attach files")
-            .accessibilityLabel("Attach files")
-            .disabled(isSending || isReadingAttachments)
+            IconButton(Symbol.attach, label: "Attach files", action: onAttach)
+                .disabled(isSending || isReadingAttachments)
 
             TextField(label, text: $text, axis: .vertical)
                 .textFieldStyle(.plain)
@@ -284,17 +260,12 @@ struct MessageComposerBar: View {
                 .padding(.horizontal, Space.s12)
                 .padding(.vertical, Space.s6)
                 .frame(maxWidth: .infinity, minHeight: height, alignment: .leading)
-                .background {
-                    if reduceTransparency {
-                        shape.fill(Color.raised)
-                    } else {
-                        shape.fill(Color.text.opacity(0.04))
-                            .background(.thinMaterial, in: shape)
-                    }
-                }
+                .background(Color.raised, in: shape)
                 .overlay {
-                    shape.strokeBorder(Color.text.opacity(outlineOpacity), lineWidth: 1)
-                        .allowsHitTesting(false)
+                    if focused {
+                        shape.strokeBorder(Color.borderStrong, lineWidth: 1)
+                            .allowsHitTesting(false)
+                    }
                 }
                 .contentShape(shape)
                 .onTapGesture { focused = true }
@@ -468,12 +439,8 @@ struct NewMessageView: View {
         let ids = recipients.map(\.recipientId)
         var threadId: Int?
         let sent = await action.run {
-            threadId = try await model.write { writer in
-                var attachmentIds: [String] = []
-                for part in parts {
-                    attachmentIds += try await writer.uploadMessageAttachment(part).map(\.fileId)
-                }
-                return try await writer.sendMessage(text: body, toPersonIds: ids, attachmentIds: attachmentIds).threadId
+            threadId = try await model.write {
+                try await $0.sendMessage(text: body, toPersonIds: ids, attachments: parts).threadId
             }
         }
         if sent, let threadId { await onSent(threadId) }
@@ -493,9 +460,7 @@ struct BulletinComments: View {
     init(bulletin: Bulletin) {
         self.bulletin = bulletin
         let id = bulletin.bulletinId
-        _loader = State(initialValue: CollectionLoader(key: "bulletin-comments-\(id)") { client in
-            try await client.bulletinComments(bulletinId: id)
-        })
+        _loader = State(initialValue: CollectionLoader(.bulletinComments(bulletinId: id)))
     }
 
     var body: some View {
@@ -609,34 +574,62 @@ private struct CommentRow: View {
 
 // MARK: - Assignment
 
+/// The answer editor's state, kept for the assignment when another screen takes its place.
+@MainActor
+@Observable
+final class AssignmentDraft {
+    var text = ""
+    let attachments: AttachmentDraft
+    let submit = WriteAction()
+    var submittedAnswer: Int?
+
+    init(attachments: AttachmentDraft = AttachmentDraft()) {
+        self.attachments = attachments
+    }
+
+    var hasInput: Bool { !text.isBlank || !attachments.files.isEmpty }
+}
+
 /// An assignment's description, files, the person's answer, and a submit form.
 struct AssignmentView: View {
     @Environment(AppModel.self) private var model
+    @Environment(Navigation.self) private var navigation
     let elementId: Int
     let fallbackTitle: String
     let onClose: () -> Void
     @State private var loader: CollectionLoader<Assignment>
-    @State private var text = ""
-    @State private var attachments = AttachmentDraft()
-    @State private var submit = WriteAction()
-    @State private var submittedAnswer: Int?
+    let draft: AssignmentDraft
+    /// Where the person asked to go while an answer was unsent, held until they confirm.
+    @State private var pendingLeave: Leave?
+    @State private var attachmentSaveFailed = false
 
-    /// An answer typed or attached but not submitted.
-    private var hasDraft: Bool { !text.isBlank || !attachments.files.isEmpty }
+    private enum Leave {
+        case close, course(Int)
 
-    init(elementId: Int, title: String, onClose: @escaping () -> Void) {
+        var isClose: Bool {
+            if case .close = self { return true }
+            return false
+        }
+    }
+
+    init(elementId: Int, title: String, draft: AssignmentDraft, onClose: @escaping () -> Void) {
         self.elementId = elementId
         self.fallbackTitle = title
+        self.draft = draft
         self.onClose = onClose
-        _loader = State(initialValue: CollectionLoader(key: "assignment-\(elementId)") { client in
-            PagedResult(items: [try await client.assignment(elementId: elementId)], isComplete: true)
-        })
+        _loader = State(initialValue: CollectionLoader(.assignment(elementId: elementId)))
     }
 
     var body: some View {
-        let assignment = loader.records.first
+        let assignment = loader.records.first { $0.elementId == elementId }
         PageScroll {
+            // Above the title, so the title, course line and body keep one leading edge.
+            IconButton(Symbol.back, label: "Back") { leave(.close) }
+                // The chevron itself, not its hover square, starts on the page's edge.
+                .padding(.leading, -Space.s6)
+                .padding(.bottom, Space.s4)
             PageHeader(title: assignment?.title ?? fallbackTitle)
+                .accessibilityIdentifier("assignment.header.\(elementId)")
             courseLine(deadline: assignment?.deadline)
                 .padding(.top, -Space.s12)
                 .padding(.bottom, Space.s8)
@@ -650,7 +643,7 @@ struct AssignmentView: View {
                 ForEach(assignment.files ?? []) { file in
                     // No route fetches an assignment's file by its id, so it opens where the assignment lives.
                     let address = attachmentURL
-                    RowButton(action: { if let address { NSWorkspace.shared.open(address) } }) {
+                    RowButton(action: { openAttachment(file, at: address) }) {
                         HStack(spacing: Space.s8) {
                             Image(systemName: Symbol.file(extension: ((file.name ?? "") as NSString).pathExtension))
                                 .font(.system(size: 13, weight: .regular))
@@ -671,15 +664,62 @@ struct AssignmentView: View {
                     .padding(.horizontal, -Space.s8)
                 }
                 submitForm(for: assignment)
-            } else if case APIError.forbidden? = loader.lastError {
-                EmptyLine("This task has no assignment details")
             } else {
-                EmptyState(state: loader.state, empty: "This assignment is unavailable")
+                if case APIError.forbidden? = loader.lastError {
+                    EmptyLine("This task has no assignment details")
+                } else {
+                    EmptyState(state: loader.state, empty: "This assignment is unavailable")
+                }
+                recoverableDraft
             }
         }
-        .task { await loader.load(using: model) }
-        .focusedSceneValue(\.refreshCurrent, RefreshAction { await loader.refresh(using: model) })
-        .unsentDraft(hasDraft)
+        .task { await loader.load(using: model) { _ in draft.hasInput } }
+        .refreshAction { await loader.refresh(using: model) }
+        .unsentDraft(draft.hasInput)
+        .onExitCommand { leave(.close) }
+        // The same question Back asks before it drops a draft.
+        .alert(
+            "Discard your draft?",
+            isPresented: Binding(get: { pendingLeave != nil }, set: { if !$0 { pendingLeave = nil } }),
+            presenting: pendingLeave
+        ) { leave in
+            Button(leave.isClose ? "Discard and Go Back" : "Discard and Open", role: .destructive) {
+                navigation.discardAssignmentDraft(for: elementId)
+                perform(leave)
+            }
+            Button("Keep Editing", role: .cancel) {}
+        } message: { _ in
+            if isSubmitting {
+                Text("This discards the local draft. The submission in progress may still finish.")
+            } else {
+                Text("This discards the local draft.")
+            }
+        }
+    }
+
+    /// Leaves at once, or asks first when an answer is unsent.
+    private func leave(_ leave: Leave) {
+        if draft.hasInput { pendingLeave = leave } else { perform(leave) }
+    }
+
+    private func perform(_ leave: Leave) {
+        pendingLeave = nil
+        switch leave {
+        case .close: onClose()
+        case .course(let id): navigation.show(.course(id))
+        }
+    }
+
+    private func openAttachment(_ file: AssignmentFile, at address: URL?) {
+        guard let address else { return }
+        NSWorkspace.shared.open(address)
+        #if DEBUG
+        if UserDefaults.standard.bool(forKey: "LaerProbeAssignmentAttachment"), let session = model.webSession {
+            Task {
+                await RouteProbe(session: session).runAssignmentAttachment(file, elementId: elementId, page: address)
+            }
+        }
+        #endif
     }
 
     private var attachmentURL: URL? {
@@ -691,7 +731,8 @@ struct AssignmentView: View {
     @ViewBuilder private func courseLine(deadline: Date?) -> some View {
         let task = model.tasks.first { $0.elementId == elementId }
         let courseId = task?.courseId
-        let name = courseId.flatMap { id in model.courses.first { $0.courseId == id }?.shortTitle } ?? task?.courseTitle
+        let course = courseId.flatMap { id in model.courses.first { $0.courseId == id } }
+        let name = course?.shortTitle ?? task?.courseTitle
         let due = StudyDates.usable(deadline ?? task?.deadline)
         if name != nil || due != nil {
             HStack(spacing: Space.s6) {
@@ -701,7 +742,12 @@ struct AssignmentView: View {
                         .frame(width: 8, height: 8)
                         .accessibilityHidden(true)
                 }
-                if let name {
+                if let name, let course {
+                    Button { leave(.course(course.courseId)) } label: { Text(name).lineLimit(1) }
+                        .buttonStyle(QuietButtonStyle(outset: Space.s4))
+                        .focusEffectDisabled()
+                        .help("Open course")
+                } else if let name {
                     Text(name).lineLimit(1)
                 }
                 if name != nil, due != nil {
@@ -720,29 +766,30 @@ struct AssignmentView: View {
     }
 
     @ViewBuilder private func submitForm(for assignment: Assignment) -> some View {
-        let closed = isClosed(assignment)
+        @Bindable var draft = draft
+        let submit = draft.submit
+        let attachments = draft.attachments
         VStack(alignment: .leading, spacing: Space.s8) {
             Text("Your answer")
                 .font(Type.t15)
                 .foregroundStyle(Color.text)
                 .padding(.top, Space.s24)
                 .accessibilityAddTraits(.isHeader)
-            if let answerId = submittedAnswer ?? assignment.answerId {
-                Text(submittedAnswer != nil || answerId == 0 ? "Submitted" : "An answer is on file. Submitting again adds a new one.")
+            if let answerId = draft.submittedAnswer ?? assignment.answerId {
+                Text(draft.submittedAnswer != nil || answerId == 0 ? "Submitted" : "An answer is on file. Submitting again adds a new one.")
                     .font(Type.t12)
                     .foregroundStyle(Color.textMuted)
             }
-            if assignment.canSubmitOrEditAnswer == false || assignment.canParticipate == false {
-                EmptyLine("You can't submit an answer to this assignment")
-            } else if closed {
-                EmptyLine("The deadline has passed and late answers are not accepted")
+            if let reason = ItslearningWriter.assignmentSubmissionUnavailableReason(for: assignment) {
+                EmptyLine(reason)
+                recoverableDraft
             } else {
-                TextArea(label: "Answer text", text: $text, minHeight: 120)
+                TextArea(label: "Answer text", text: $draft.text, minHeight: 120)
                 AttachmentList(draft: attachments)
-                    .disabled(submit.isRunning)
+                    .disabled(isSubmitting)
                 HStack(spacing: Space.s8) {
                     IconButton(Symbol.attach, label: "Attach files") { Task { await attachments.pick() } }
-                        .disabled(attachments.isLoading || submit.isRunning)
+                        .disabled(attachments.isLoading || isSubmitting)
                     // The paperclip itself, not its hover square, starts on the answer box's edge.
                     .padding(.leading, -Space.s6)
                     // What Submit will send, said before it is pressed.
@@ -750,24 +797,68 @@ struct AssignmentView: View {
                         .font(Type.t11)
                         .foregroundStyle(Color.textMuted)
                     Spacer(minLength: Space.s8)
-                    if submit.isRunning { Spinner() }
+                    if isSubmitting { Spinner() }
                     if case .failed(let message) = submit.phase { ErrorLine(message) }
                     TextButton("Submit", role: .primary) { Task { await send() } }
-                        .disabled(submit.isRunning || attachments.isLoading || (text.isBlank && attachments.files.isEmpty))
+                        .disabled(isSubmitting || attachments.isLoading || !draft.hasInput)
                 }
             }
         }
     }
 
-    private func isClosed(_ assignment: Assignment) -> Bool {
-        guard let deadline = StudyDates.usable(assignment.deadline), deadline < Date() else { return false }
-        return assignment.isSubmissionAfterDeadlineAllowed != true
+    private var isSubmitting: Bool {
+        draft.submit.isRunning || model.submittingAssignments.contains(elementId)
+    }
+
+    @ViewBuilder private var recoverableDraft: some View {
+        if draft.hasInput {
+            VStack(alignment: .leading, spacing: Space.s8) {
+                Text("Draft")
+                    .font(Type.t13)
+                    .foregroundStyle(Color.textMuted)
+                    .accessibilityAddTraits(.isHeader)
+                if !draft.text.isEmpty {
+                    Text(draft.text)
+                        .font(Type.body)
+                        .foregroundStyle(Color.text)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                ForEach(draft.attachments.files) { file in
+                    HStack(spacing: Space.s8) {
+                        Image(systemName: Symbol.material)
+                            .foregroundStyle(Color.textMuted)
+                            .accessibilityHidden(true)
+                        Text(file.name)
+                            .font(Type.t13)
+                            .foregroundStyle(Color.text)
+                        TextButton("Save Copy…") { saveDraftAttachment(file) }
+                            .accessibilityLabel("Save a copy of \(file.name)")
+                    }
+                }
+                if attachmentSaveFailed { ErrorLine("The draft attachment couldn’t be saved.") }
+            }
+            .frame(maxWidth: Size.readingMax, alignment: .leading)
+        }
+    }
+
+    private func saveDraftAttachment(_ file: PickedFile) {
+        attachmentSaveFailed = false
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = DownloadStore.sanitizedDisplayName(file.name)
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        do {
+            try file.data.write(to: destination, options: .atomic)
+            NSWorkspace.shared.activateFileViewerSelecting([destination])
+        } catch {
+            attachmentSaveFailed = true
+        }
     }
 
     /// What Submit will send, said before it is pressed.
     private var summary: String {
-        let hasText = !text.isBlank
-        switch (hasText, attachments.files.count) {
+        let hasText = !draft.text.isBlank
+        switch (hasText, draft.attachments.files.count) {
         case (false, 0): return ""
         case (true, 0): return "Submits your text"
         case (false, let n): return n == 1 ? "Submits 1 file" : "Submits \(n) files"
@@ -776,28 +867,18 @@ struct AssignmentView: View {
     }
 
     private func send() async {
-        guard !submit.isRunning, !attachments.isLoading, hasDraft else { return }
-        let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let html = body.isEmpty ? nil : body
-            .replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "<", with: "&lt;")
-            .replacingOccurrences(of: ">", with: "&gt;")
-            .components(separatedBy: "\n\n")
-            .map { "<p>\($0.replacingOccurrences(of: "\n", with: "<br>"))</p>" }
-            .joined()
+        let submit = draft.submit
+        let attachments = draft.attachments
+        guard !isSubmitting, !attachments.isLoading, draft.hasInput else { return }
+        let text = draft.text
         let parts = attachments.files.map(\.part)
-        let elementId = elementId
         var answer: Int?
         let ok = await submit.run {
-            answer = try await model.write { writer in
-                var uploaded: [UploadedTempFile] = []
-                for part in parts { uploaded.append(try await writer.uploadTempFile(part)) }
-                return try await writer.submitAnswer(elementId: elementId, text: html, files: uploaded)
-            }
+            answer = try await model.submitAssignment(elementId: elementId, text: text, attachments: parts)
         }
         if ok {
-            submittedAnswer = answer
-            text = ""
+            draft.submittedAnswer = answer
+            if draft.text == text { draft.text = "" }
             attachments.clear()
         }
     }

@@ -2,20 +2,43 @@ import Foundation
 
 /// A read request against the signed-in site. `routeTemplate` is the only form that may be logged.
 public struct ReadRequest: Sendable, Hashable {
-    public var path: String
+    public var path: String {
+        didSet { pathIsPercentEncoded = false }
+    }
     public var query: [URLQueryItem]
     public var routeTemplate: String
+    /// What the route answers with. A page is read only in the website session.
+    public var accept: Accept
+    private var pathIsPercentEncoded = false
 
-    public init(path: String, query: [URLQueryItem] = [], routeTemplate: String) {
+    public enum Accept: Sendable, Hashable {
+        /// A REST route's JSON.
+        case json
+        /// One of the institution's own HTML pages, read same-origin in the website session.
+        case page
+    }
+
+    public init(path: String, query: [URLQueryItem] = [], routeTemplate: String, accept: Accept = .json) {
         self.path = path
         self.query = query
         self.routeTemplate = routeTemplate
+        self.accept = accept
+    }
+
+    /// For routes with individually escaped path segments.
+    init(percentEncodedPath: String, routeTemplate: String) {
+        self.init(path: percentEncodedPath, routeTemplate: routeTemplate)
+        pathIsPercentEncoded = true
     }
 
     /// Path and query, relative to the site origin.
     public var relativeURLString: String {
         var components = URLComponents()
-        components.path = path
+        if pathIsPercentEncoded {
+            components.percentEncodedPath = path
+        } else {
+            components.path = path
+        }
         if !query.isEmpty { components.queryItems = query }
         return components.string ?? path
     }
@@ -54,13 +77,6 @@ public enum APIError: Error, Equatable, Sendable {
     case notJSON
     case schema(String)
     case offline
-
-    public var isTransient: Bool {
-        switch self {
-        case .server, .offline: true
-        default: false
-        }
-    }
 }
 
 extension ReadResponse {
@@ -79,5 +95,22 @@ extension ReadResponse {
         if type.contains("text/html") { throw APIError.signedOut }
         guard type.contains("json") else { throw APIError.notJSON }
         return body
+    }
+}
+
+extension URLError {
+    /// Failed before any request bytes could reach the server.
+    public var isPreSendOfflineFailure: Bool {
+        switch code {
+        case .notConnectedToInternet, .cannotFindHost, .cannotConnectToHost,
+             .dnsLookupFailed, .dataNotAllowed, .internationalRoamingOff:
+            true
+        default:
+            false
+        }
+    }
+
+    public var isConnectivityFailure: Bool {
+        isPreSendOfflineFailure || code == .networkConnectionLost || code == .timedOut
     }
 }

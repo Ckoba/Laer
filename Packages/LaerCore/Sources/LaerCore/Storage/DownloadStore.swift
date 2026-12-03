@@ -112,6 +112,23 @@ public actor DownloadStore {
         return asset
     }
 
+    /// Updates the lookup key without moving or copying the saved file.
+    public func rekey(_ asset: LocalAsset, to key: String) throws -> LocalAsset? {
+        guard !isRetired else { return nil }
+        var current = loadEntries()
+        if let existing = current[key], isOnDisk(existing) { return existing }
+        guard current[asset.id] == asset, isOnDisk(asset) else { return nil }
+        guard !manifestBlocked else { throw DownloadError.writeFailed }
+
+        var renamed = asset
+        renamed.id = key
+        current[asset.id] = nil
+        current[key] = renamed
+        try writeManifest(current)
+        entries = current
+        return renamed
+    }
+
     public func allAssets() -> [LocalAsset] {
         loadEntries().values.filter(isOnDisk).sorted { $0.downloadedAt > $1.downloadedAt }
     }
@@ -251,7 +268,7 @@ public actor DownloadStore {
 
     // MARK: - Names
 
-    static func sanitizedDisplayName(_ name: String) -> String {
+    public static func sanitizedDisplayName(_ name: String) -> String {
         let unsafe = CharacterSet(charactersIn: "/\\:").union(.controlCharacters).union(.illegalCharacters)
         var cleaned = String(String.UnicodeScalarView(name.unicodeScalars.map { unsafe.contains($0) ? "-" : $0 }))
         cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)

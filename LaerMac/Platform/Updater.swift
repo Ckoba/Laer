@@ -47,7 +47,10 @@ final class Updater {
     }
 
     init() {
-        // Tests and debug runs from Xcode carry no feed and must never replace the app under test.
+        // Debug builds and tests never check for updates, so a release can never replace the app under work.
+        #if DEBUG
+        return
+        #else
         guard Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil,
               ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
               !ProcessInfo.processInfo.arguments.contains("-LaerUITestReset") else { return }
@@ -61,7 +64,11 @@ final class Updater {
         self.driver = driver
         self.updater = updater
         updater.checkForUpdatesInBackground()
+        #endif
     }
+
+    /// False in Debug builds and tests, where no updater runs.
+    var canCheck: Bool { updater != nil }
 
     /// One click: installs an update already found, or checks for one and installs what it finds.
     func update() {

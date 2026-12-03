@@ -5,7 +5,7 @@ import SwiftUI
 /// when a file is open, the file in a second panel on the right.
 struct MainView: View {
     @Environment(AppModel.self) private var model
-    @State private var navigation = Navigation()
+    private var navigation: Navigation { model.navigation }
 
     /// The person's own choice, kept between launches.
     @AppStorage("showsSidebar") private var savedSidebarPreference = true
@@ -50,22 +50,23 @@ struct MainView: View {
         .ignoresSafeArea(.container, edges: .top)
         .environment(navigation)
         .overlay {
-            if navigation.isPaletteOpen {
-                CommandPalette(restoring: navigation.paletteRestore)
-                    .id(navigation.paletteID)
-                    .environment(navigation)
-                    .transition(.opacity)
+            ZStack {
+                if navigation.isPaletteOpen {
+                    CommandPalette(restoring: navigation.paletteRestore)
+                        .id(navigation.paletteID)
+                        .environment(navigation)
+                        .transition(.opacity)
+                }
             }
+            .motion(Motion.base, value: navigation.isPaletteOpen)
         }
-        .motion(Motion.base, value: navigation.isPaletteOpen)
         .motion(Motion.base, value: model.viewerItem == nil)
         .onChange(of: model.viewerItem == nil) { _, closed in
             if closed { keepsSidebarWithFile = false }
         }
-        // Every change of place is one history entry; another account starts with none.
-        .onAppear { navigation.start(model) }
-        .onChange(of: navigation.place(model)) { navigation.record() }
-        .onChange(of: model.snapshots.map(ObjectIdentifier.init)) { navigation.start(model) }
+        .onDisappear { navigation.resetWindow() }
+        .onChange(of: model.viewerItem?.id) { navigation.viewerDidChange() }
+        .onChange(of: model.viewerItem?.startPage) { navigation.viewerDidChange() }
         .onPreferenceChange(UnsentDraftKey.self) { @Sendable [navigation] hasDraft in
             if Thread.isMainThread {
                 MainActor.assumeIsolated { navigation.hasDraft = hasDraft }
@@ -83,7 +84,11 @@ struct MainView: View {
             }
             Button("Keep Editing", role: .cancel) {}
         } message: { _ in
-            Text("What you have written here has not been sent.")
+            if navigation.isSubmittingOpenAssignment {
+                Text("This discards the local draft. The submission in progress may still finish.")
+            } else {
+                Text("This discards the local draft.")
+            }
         }
         .background(HistoryEventMonitor(
             canGoBack: navigation.canGoBack,
@@ -93,14 +98,14 @@ struct MainView: View {
             onForward: { navigation.goForward() },
             onSwipeProgress: { navigation.swipeFeedback = $0 }
         ))
-        .focusedSceneValue(\.history, HistoryActions(
+        .historyActions(
             canGoBack: navigation.canGoBack, canGoForward: navigation.canGoForward,
             back: { navigation.goBack() }, forward: { navigation.goForward() }
-        ))
+        )
         .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).receive(on: RunLoop.main)) { _ in
             model.updateSearchOCR()
         }
-        .focusedSceneValue(\.openPalette, PaletteAction { openPalette() })
+        .paletteAction { navigation.openPalette() }
         .overlay(alignment: .bottomTrailing) {
             if model.shouldPromptOptionalFeatures && !navigation.isPaletteOpen {
                 OptionalFeaturesCard()
@@ -108,37 +113,9 @@ struct MainView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(.easeOut(duration: 0.2), value: model.shouldPromptOptionalFeatures)
-        // A file opened from the menu bar shows its course on Plans, where the file lives.
-        .onAppear(perform: takePlansTabRequest)
-        .onChange(of: model.plansTabRequest) { _, _ in takePlansTabRequest() }
-        .onAppear(perform: takeSiteLinkRequest)
-        .onChange(of: model.siteLinkRequest) { _, _ in takeSiteLinkRequest() }
+        .motion(Motion.base, value: model.shouldPromptOptionalFeatures)
         // Settings removes recognized text without access to this window's navigation.
         .onChange(of: model.searchOCRIsClearing) { _, clearing in if clearing { navigation.forgetRecognizedText() } }
-    }
-
-    private func openPalette() {
-        navigation.paletteRestore = nil
-        navigation.isPaletteOpen = true
-    }
-
-    private func takeSiteLinkRequest() {
-        guard let request = model.siteLinkRequest else { return }
-        model.siteLinkRequest = nil
-        if !navigation.openSiteLink(request.url, courseId: request.courseId) {
-            if let courseId = request.courseId {
-                model.selection = .course(courseId)
-                navigation.courseTabs[courseId] = .plans
-            }
-            NSWorkspace.shared.open(request.url)
-        }
-    }
-
-    private func takePlansTabRequest() {
-        guard let id = model.plansTabRequest else { return }
-        navigation.courseTabs[id] = .plans
-        model.plansTabRequest = nil
     }
 
     /// The wider top edge of the frame: room for the window buttons, then the sidebar toggle.
@@ -164,7 +141,7 @@ struct MainView: View {
                 .accessibilityIdentifier("topbar.forward")
             Spacer(minLength: 0)
             // The same items in the same places with or without the sidebar.
-            SearchFieldButton { openPalette() }
+            SearchFieldButton { navigation.openPalette() }
             RefreshButton()
             if ParityGate.notifications {
                 NotificationsButton()
@@ -187,6 +164,8 @@ struct MainView: View {
                 }
                 detail
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .id(model.selection ?? .home)
+                    .transition(.identity)
             }
             .background(Color.stage)
             .modifier(HistorySwipeShift())
@@ -212,15 +191,14 @@ struct MainView: View {
         case .home, nil:
             HomeView()
         case .upcoming:
-            UpcomingView()
+            UpcomingView().accessibilityIdentifier("screen.assignments")
         case .messages:
-            MessagesView()
+            MessagesView().accessibilityIdentifier("screen.messages")
         case .calendar:
             PersonalCalendarView()
         case .course(let id):
             if let course = model.courses.first(where: { $0.courseId == id }) {
                 CourseDetailView(course: course)
-                    .id(id)
             } else {
                 PageScroll { EmptyLine("This course is no longer in your list") }
             }
@@ -252,36 +230,18 @@ private struct OptionalFeaturesCard: View {
             }
 
             VStack(alignment: .leading, spacing: Space.s8) {
-                Toggle(isOn: $fetchAhead) {
-                    VStack(alignment: .leading, spacing: Space.s2) {
-                        Text("Get files before you open them")
-                            .font(Type.t12)
-                            .foregroundStyle(Color.text)
-                        Text("Preloads links and upcoming readings (up to 300 MiB) so files open at once.")
-                            .font(Type.t11)
-                            .foregroundStyle(Color.textMuted)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .toggleStyle(.switch)
-                .controlSize(.small)
+                featureToggle(
+                    Text("Get files before you open them"),
+                    detail: Text("Preloads links and upcoming readings (up to 300 MiB) so files open at once."),
+                    isOn: $fetchAhead
+                )
 
                 if model.briefs.isAvailable {
-                    Toggle(isOn: $lectureBriefs) {
-                        VStack(alignment: .leading, spacing: Space.s2) {
-                            Text("Make lecture briefs on this Mac")
-                                .font(Type.t12)
-                                .foregroundStyle(Color.text)
-                            Text("On-device Apple Intelligence summaries from readings you save. Nothing is sent.")
-                                .font(Type.t11)
-                                .foregroundStyle(Color.textMuted)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
+                    featureToggle(
+                        Text("Make lecture briefs on this Mac"),
+                        detail: Text("On-device Apple Intelligence summaries from readings you save. Nothing is sent."),
+                        isOn: $lectureBriefs
+                    )
                 }
             }
 
@@ -297,6 +257,23 @@ private struct OptionalFeaturesCard: View {
         .background(Color.stage, in: RoundedRectangle(cornerRadius: Radius.l, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: Radius.l, style: .continuous).strokeBorder(Color.border, lineWidth: 1))
         .shadow(color: .black.opacity(0.14), radius: 14, y: 6)
+    }
+
+    private func featureToggle(_ title: Text, detail: Text, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            VStack(alignment: .leading, spacing: Space.s2) {
+                title
+                    .font(Type.t12)
+                    .foregroundStyle(Color.text)
+                detail
+                    .font(Type.t11)
+                    .foregroundStyle(Color.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .toggleStyle(.switch)
+        .controlSize(.small)
     }
 }
 
@@ -314,12 +291,16 @@ private struct SidebarSplit<SidebarContent: View>: ViewModifier, Animatable {
     func body(content: Content) -> some View {
         let visibleWidth = min(max(width, Sidebar.compactWidth), expandedWidth)
         let hasDetailsRoom = visibleWidth >= Sidebar.compactWidth + Size.sidebarIconSlot
+        let isInTransition = visibleWidth > Sidebar.compactWidth && visibleWidth < expandedWidth
+        let expansion = (visibleWidth - Sidebar.compactWidth) / (expandedWidth - Sidebar.compactWidth)
         GeometryReader { geometry in
             let panelWidth = max(0, geometry.size.width - visibleWidth - Size.frameEdge)
             let panelHeight = max(0, geometry.size.height - Size.frameEdge)
             HStack(alignment: .top, spacing: 0) {
                 sidebar()
                     .environment(\.sidebarHasDetailsRoom, hasDetailsRoom)
+                    .environment(\.sidebarIsInTransition, isInTransition)
+                    .environment(\.sidebarExpansion, expansion)
                     .frame(width: visibleWidth, height: geometry.size.height, alignment: .topLeading)
                     .clipped()
                 content
@@ -402,6 +383,7 @@ private struct Sidebar: View {
     private static let inset = Space.s8
     // The same gutters and leading icon column fit in the compact sidebar.
     static let compactWidth = 2 * (inset + Space.s8) + Size.sidebarIconSlot
+    static let courseRowPadding = Space.s4
 
     let showsLabels: Bool
     let expandedWidth: CGFloat
@@ -417,7 +399,9 @@ private struct Sidebar: View {
             VStack(alignment: .leading, spacing: Space.s8) { destinations }
                 .environment(\.rowVerticalPadding, Space.s6)
                 .padding(.horizontal, Self.inset)
-                .padding(.top, Space.s8)
+                // The first row starts where the content's top corner stops curving, as the last row
+                // ends where the bottom corner starts to.
+                .padding(.top, Radius.panel)
             if !model.activeCourses.isEmpty {
                 Rectangle()
                     .fill(Color.borderStrong)
@@ -442,6 +426,8 @@ private struct Sidebar: View {
                         }
                     }
                     .undividedRows()
+                    // The tab reveal already follows the animated width.
+                    .animation(nil, value: showsLabels)
                     .padding(.horizontal, Self.inset)
                     .padding(.top, Space.s8)
                     // The last row keeps clear of the bottom edge and the freshness line.
@@ -458,12 +444,12 @@ private struct Sidebar: View {
         }
         // The icon slot sets the height, even when the text is hidden.
         .environment(\.rowsCompact, true)
-        .environment(\.rowVerticalPadding, Space.s4)
+        .environment(\.rowVerticalPadding, Self.courseRowPadding)
         // Rows sit on the frame colour, so their fills are the stronger sidebar pair over it.
         .environment(\.rowSurface, Color.rail)
         .environment(\.rowSelectedFill, Color.sidebarSelected)
         .environment(\.rowHoverFill, Color.sidebarHover)
-        .environment(\.sidebarClosingLabelWidth, showsLabels ? nil : expandedWidth - Self.compactWidth)
+        .environment(\.sidebarMovingLabelWidth, expandedWidth - Self.compactWidth)
         .background(Color.rail)
     }
 
@@ -535,12 +521,12 @@ private struct Sidebar: View {
                 .padding(.vertical, Space.s4)
                 .sidebarDetails(showsLabels)
         }
-        // The last row ends where the content's bottom corner starts to curve, not beside the curve.
-        .padding(.bottom, Size.frameEdge + Radius.panel)
+        // The last row ends level with the content's bottom edge, where its bottom corner stops curving.
+        .padding(.bottom, Size.frameEdge)
     }
 
     private func courseRow(_ course: Course) -> some View {
-        CourseSidebarRow(course: course, showsLabels: showsLabels)
+        CourseSidebarRow(course: course, showsLabels: showsLabels, expandedRowWidth: expandedWidth - 2 * Self.inset)
             .contextMenu {
                 if ParityGate.writes {
                     // A child view reads the active list itself, because macOS keeps a context menu
@@ -572,6 +558,7 @@ private struct CourseSidebarRow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let course: Course
     let showsLabels: Bool
+    let expandedRowWidth: CGFloat
     @State private var isHovering = false
 
     private var isExpanded: Bool { navigation.expandedCourses.contains(course.courseId) }
@@ -584,9 +571,9 @@ private struct CourseSidebarRow: View {
     var body: some View {
         let isSelected = model.selection == .course(course.courseId)
         let colour = Color.course(course.courseId)
-        VStack(alignment: .leading, spacing: Space.s2) {
+        VStack(alignment: .leading, spacing: 0) {
             RowButton(selected: isSelected && !isExpanded, action: { open(nil) }) {
-                SidebarRowLabel(showsLabel: showsLabels) {
+                SidebarRowLabel(showsLabel: showsLabels, clearsChevron: isHovering || isExpanded) {
                     Text(monogram)
                         .font(Type.courseMonogram)
                         .foregroundStyle(colour)
@@ -599,8 +586,6 @@ private struct CourseSidebarRow: View {
                         .foregroundStyle(Color.text)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                    // No reserved gap for the hover chevron: it overlays the row's end, so
-                    // names only cut off when they are longer than the row itself.
                     Spacer(minLength: 0)
                 }
             }
@@ -609,27 +594,36 @@ private struct CourseSidebarRow: View {
             .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
             .accessibilityIdentifier("\(showsLabels ? "sidebar" : "rail").course.\(course.courseId)")
             .overlay(alignment: .trailing) {
-                chevron.sidebarDetails(showsLabels)
+                chevron
+                    .modifier(SidebarSettledFade())
+                    .sidebarDetails(showsLabels)
             }
+            // The icon rail shows courses only: tab icons without their names would read as more courses.
             if isExpanded {
-                ForEach(CourseTab.available(grades: GradesAvailability.shared.isAvailable(courseId: course.courseId, model: model)), id: \.self) { tab in
-                    let tabSelected = isSelected && navigation.tab(for: course.courseId) == tab
-                    RowButton(selected: tabSelected, action: { open(tab) }) {
-                        SidebarRowLabel(showsLabel: showsLabels) {
-                            Image(systemName: tab.symbol)
-                                .font(.system(size: 14, weight: .regular))
-                                .offset(x: Space.s4)
-                        } label: {
-                            Text(tab.title)
-                                .font(Type.t13)
-                                .lineLimit(1)
-                                .padding(.leading, Space.s4)
+                let tabs = navigation.availableCourseTabs(for: course.courseId)
+                SidebarTabReveal(tabCount: tabs.count, showsLabels: showsLabels, expandedRowWidth: expandedRowWidth) {
+                    VStack(alignment: .leading, spacing: Space.s2) {
+                        ForEach(tabs, id: \.self) { tab in
+                            let tabSelected = isSelected && navigation.tab(for: course.courseId) == tab
+                            RowButton(selected: tabSelected, action: { open(tab) }) {
+                                SidebarRowLabel(showsLabel: true) {
+                                    Image(systemName: tab.symbol)
+                                        .font(.system(size: 14, weight: .regular))
+                                        .offset(x: Space.s4)
+                                } label: {
+                                    Text(tab.title)
+                                        .font(Type.t13)
+                                        .lineLimit(1)
+                                        .padding(.leading, Space.s4)
+                                }
+                                .foregroundStyle(tabSelected ? Color.text : Color.textMuted)
+                            }
+                            .help(tab.title)
+                            .accessibilityLabel(tab.title)
+                            .accessibilityIdentifier("sidebar.course.\(course.courseId).\(tab.title)")
                         }
-                        .foregroundStyle(tabSelected ? Color.text : Color.textMuted)
                     }
-                    .help(tab.title)
-                    .accessibilityLabel(tab.title)
-                    .accessibilityIdentifier("sidebar.course.\(course.courseId).\(tab.title)")
+                    .padding(.top, Space.s2)
                 }
             }
         }
@@ -656,15 +650,61 @@ private struct CourseSidebarRow: View {
         .buttonStyle(FocusRingButtonStyle())
         .focusEffectDisabled()
         .padding(.trailing, Space.s4)
-        // Only on hover, so a selected row looks the same on every tab: a fill and no chevron.
-        .opacity(isHovering ? 1 : 0)
+        // On hover, and at rest while the course is open, so an open course always shows how to close it.
+        .opacity(isHovering || isExpanded ? 1 : 0)
         .accessibilityLabel(isExpanded ? "Hide sections of \(course.shortTitle)" : "Show sections of \(course.shortTitle)")
         .accessibilityIdentifier("sidebar.expand.\(course.courseId)")
     }
 
     private func open(_ tab: CourseTab?) {
-        if let tab { navigation.courseTabs[course.courseId] = tab }
-        model.selection = .course(course.courseId)
+        navigation.show(.course(course.courseId), tab: tab)
+    }
+}
+
+/// Reveal the tab rows at their settled width without remeasuring them as the sidebar moves.
+private struct SidebarTabReveal<Content: View>: View {
+    let tabCount: Int
+    let showsLabels: Bool
+    let expandedRowWidth: CGFloat
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        let tabHeight = Size.sidebarIconSlot + 2 * Sidebar.courseRowPadding + Space.s2
+        content()
+            .environment(\.sidebarMovingLabelWidth, nil)
+            .frame(width: expandedRowWidth)
+            .fixedSize(horizontal: false, vertical: true)
+            .modifier(SidebarRevealEffect(fullHeight: CGFloat(tabCount) * tabHeight))
+            .contentShape(Rectangle())
+            .allowsHitTesting(showsLabels)
+            .accessibilityHidden(!showsLabels)
+    }
+}
+
+/// The only part of a reveal that reads the sidebar's per-frame expansion, so the tab rows
+/// themselves are not rebuilt on every frame of the sidebar animation.
+private struct SidebarRevealEffect: ViewModifier {
+    @Environment(\.sidebarExpansion) private var expansion
+    let fullHeight: CGFloat
+
+    func body(content: Content) -> some View {
+        Color.clear
+            .frame(height: fullHeight * expansion)
+            .overlay(alignment: .topLeading) {
+                content.opacity(expansion)
+            }
+            .clipped()
+    }
+}
+
+/// Shows a trailing control only near the settled width: it leaves in the first quarter of a
+/// collapse and lands in the last quarter of an expand, so it never rides the moving edge.
+/// Like `SidebarRevealEffect`, only this modifier reads the per-frame expansion.
+private struct SidebarSettledFade: ViewModifier {
+    @Environment(\.sidebarExpansion) private var expansion
+
+    func body(content: Content) -> some View {
+        content.opacity(min(max((expansion - 0.75) / 0.25, 0), 1))
     }
 }
 
@@ -682,10 +722,13 @@ struct ActiveMenuItem: View {
     }
 }
 
-/// Opening lets the label reflow. Closing clips its expanded layout at the moving edge.
+/// At rest the label fits the row. While the sidebar moves, or sits closed, it keeps its
+/// expanded layout and the edge clips it, so it never re-truncates frame by frame.
 private struct SidebarRowLabel<Icon: View, Label: View>: View {
-    @Environment(\.sidebarClosingLabelWidth) private var closingLabelWidth
+    @Environment(\.sidebarMovingLabelWidth) private var movingLabelWidth
+    @Environment(\.sidebarIsInTransition) private var isInTransition
     let showsLabel: Bool
+    var clearsChevron = false
     @ViewBuilder var icon: () -> Icon
     @ViewBuilder var label: () -> Label
 
@@ -699,11 +742,13 @@ private struct SidebarRowLabel<Icon: View, Label: View>: View {
                 .overlay(alignment: .leading) {
                     HStack(spacing: Space.s8, content: label)
                         .padding(.leading, Space.s8)
-                        .frame(width: closingLabelWidth, alignment: .leading)
+                        .frame(width: !showsLabel || isInTransition ? movingLabelWidth : nil, alignment: .leading)
                         .allowsHitTesting(showsLabel)
                         .accessibilityHidden(!showsLabel)
                 }
                 .clipped()
+                // At rest the chevron overlays the row. While moving, clip the title before it.
+                .padding(.trailing, clearsChevron && isInTransition ? Space.s16 : 0)
         }
     }
 }
@@ -720,7 +765,9 @@ private struct SidebarSymbol: View {
 
 private extension EnvironmentValues {
     @Entry var sidebarHasDetailsRoom = true
-    @Entry var sidebarClosingLabelWidth: CGFloat? = nil
+    @Entry var sidebarIsInTransition = false
+    @Entry var sidebarExpansion: CGFloat = 1
+    @Entry var sidebarMovingLabelWidth: CGFloat? = nil
 }
 
 private struct SidebarDetails: ViewModifier {
@@ -744,6 +791,7 @@ private extension View {
 /// One of the app's own places in the source list: icon, label and an optional count.
 private struct DestinationRow: View {
     @Environment(AppModel.self) private var model
+    @Environment(Navigation.self) private var navigation
     let symbol: String
     let title: String
     let identifier: String
@@ -753,7 +801,7 @@ private struct DestinationRow: View {
 
     var body: some View {
         let isSelected = model.selection == selection || (selection == .home && model.selection == nil)
-        RowButton(selected: isSelected, action: { model.selection = selection }) {
+        RowButton(selected: isSelected, action: { navigation.show(selection) }) {
             SidebarRowLabel(showsLabel: showsLabel) {
                 SidebarSymbol(name: symbol)
             } label: {
@@ -763,10 +811,7 @@ private struct DestinationRow: View {
                     .lineLimit(1)
                 Spacer(minLength: 0)
                 if count > 0 {
-                    Text("\(count)")
-                        .font(Type.t12)
-                        .monospacedDigit()
-                        .foregroundStyle(Color.textMuted)
+                    CountLabel(count: count)
                 }
             }
         }
@@ -799,44 +844,9 @@ private struct RefreshButton: View {
             let current = refreshCurrent
             Task {
                 await model.refreshAll()
-                await current?.run()
+                await current?.actions()
             }
         }
         .accessibilityIdentifier("topbar.refresh")
-    }
-}
-
-/// Looks like a search field and opens the palette, so a new student sees where search is.
-private struct SearchFieldButton: View {
-    let action: () -> Void
-    @State private var isHovering = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: Space.s6) {
-                Image(systemName: Symbol.search)
-                    .font(.system(size: 11, weight: .medium))
-                    .accessibilityHidden(true)
-                Text("Search")
-                    .font(Type.t12)
-                    .lineLimit(1)
-                Spacer(minLength: Space.s8)
-                Text("⌘K")
-                    .font(Type.t11)
-                    .foregroundStyle(Color.textFaint)
-            }
-            .foregroundStyle(Color.textMuted)
-            .padding(.horizontal, Space.s8)
-            .padding(.horizontal, Space.s2)
-            .frame(width: 280, height: Size.controlSmall)
-            // Round ends, concentric with the window's corner 10pt away, as toolbar search fields are drawn.
-            .background(Capsule().fill(isHovering ? Color.selected : Color.hover))
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovering = $0 }
-        .help("Search (⌘K)")
-        .accessibilityLabel("Search")
-        .accessibilityIdentifier("topbar.search")
     }
 }

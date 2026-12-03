@@ -1,5 +1,6 @@
 import AppKit
 import LaerCore
+import os
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -9,72 +10,107 @@ struct HomeView: View {
     @Environment(AppModel.self) private var model
     @Environment(Navigation.self) private var navigation
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var events: [CalendarEvent] = []
-    @State private var eventsLoaded = false
-    @State private var upcomingMemo = Memo<UpcomingKey, UpcomingSections>()
-    @State private var lectureMemo = Memo<LectureKey, [UpcomingLecture]>()
-    @State private var weekMemo = Memo<TodayKey, [ScheduleDay]>()
-    @State private var width: CGFloat = 0
+    @State private var scheduleWeek = WeekSchedule.defaultWeek()
+    /// Home's first load has run, so a collection still unknown is unavailable rather than loading.
+    @State private var hasLoaded = false
+    @State private var content = HomeContent()
+    /// The pane's exact width, for placing a held tile. Not observed: it changes on every frame of
+    /// the sidebar animation, and only the column count changes what Home shows.
+    @State private var paneWidth = HomePaneWidth()
+    /// Columns for the pane's width, stored only when the count changes; nil until measured.
+    @State private var measuredColumns: Int?
     @State private var isEditingLinks = false
     @State private var isComposingMessage = false
     @State private var isShowingGallery = false
-    @State private var layout = HomeLayout.load()
-    @State private var isEditing = false
+    @State private var layout: HomeLayout
+    @State private var isEditing: Bool
     @State private var lift: HomeLift?
+    /// Where the drag started whose lift the pane's resizing ended; the rest of it does nothing.
+    @State private var abandonedDrag: CGPoint?
     /// Each tile's frame in the grid, for picking the slot a dragged tile lands in.
-    @State private var tileFrames: [HomeBlock: CGRect] = [:]
-    @State private var threads = CollectionLoader<MessageThread>(key: "message-threads", coverage: .recentWindow) { client in
-        let list = try await client.messageThreads()
-        return PagedResult(items: list.threads, isComplete: true)
+    @State private var tileFrames = HomeTileFrames()
+    /// The grid's rows as last laid out, read when a tile is picked up.
+    @State private var gridRows = HomeGridRowsBox()
+    @State private var threads = HomeContent.messageThreads()
+
+    /// The height of a row a tile can be dropped into that no tile sizes yet.
+    private let dropRowHeight: CGFloat = 152
+
+    init(layout: HomeLayout = HomeLayout.load(), isEditing: Bool = false) {
+        _layout = State(initialValue: layout)
+        _isEditing = State(initialValue: isEditing)
     }
 
-    private let editUnitHeight: CGFloat = 152
+    private var innerWidth: CGFloat { Self.innerWidth(paneWidth.value) }
 
-    private var innerWidth: CGFloat { max(width - 2 * Size.contentInset, 1) }
+    private var gridColumns: Int { measuredColumns ?? 1 }
+
+    private static func innerWidth(_ paneWidth: CGFloat) -> CGFloat { max(paneWidth - 2 * Size.contentInset, 1) }
 
     /// 4 columns on a wide pane, 2 on medium, 1 on narrow.
-    private var gridColumns: Int {
-        if innerWidth >= 760 { return 4 }
-        if innerWidth >= 460 { return 2 }
+    private static func columns(forPaneWidth paneWidth: CGFloat) -> Int {
+        let inner = innerWidth(paneWidth)
+        if inner >= 760 { return 4 }
+        if inner >= 460 { return 2 }
         return 1
     }
 
-    private var columnSpacing: CGFloat { isEditing ? Space.s16 : Space.s32 }
-    private var rowSpacing: CGFloat { isEditing ? Space.s16 : Space.s32 }
+    /// The same in edit mode, so arranging tiles never moves them.
+    private let columnSpacing: CGFloat = Space.s32
+    private let rowSpacing: CGFloat = Space.s32
+
+    private var scheduleRequest: ScheduleWeeks.Request {
+        ScheduleWeeks.Request(weekContaining: scheduleWeek, model: model)
+    }
 
     var body: some View {
         let now = Date()
-        let days = weekMemo.value(for: TodayKey(events: events, day: Calendar.current.startOfDay(for: now))) {
-            WeekSchedule.days(events: events, weekContaining: now, calendar: .current)
-        }
-        let sections = dueSections()
-        let classes = upcomingClasses(now: now, days: days)
-        let messages = inboxItems()
+        let request = scheduleRequest
+        let week = model.scheduleWeeks.week(request, on: .home)
+        let tiles = content.tiles(in: model, days: week.days, threads: threads, now: now, hasLoaded: hasLoaded)
         GeometryReader { proxy in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    header(now: now)
-                    homeGrid(now: now, days: days, sections: sections, classes: classes, messages: messages)
+            ScrollViewReader { scroll in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        header(now: now)
+                        homeGrid(now: now, week: week, tiles: tiles)
+                    }
+                    .padding(Size.contentInset)
+                    .padding(.bottom, Space.s32)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        Color.stage
+                            .contentShape(Rectangle())
+                            .onLongPressGesture(minimumDuration: 0.45) {
+                                guard !isEditing else { return }
+                                withMotion(Motion.base, reduceMotion: reduceMotion) { isEditing = true }
+                            }
+                    )
                 }
-                .padding(Size.contentInset)
-                .padding(.bottom, Space.s32)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    Color.stage
-                        .contentShape(Rectangle())
-                        .onLongPressGesture(minimumDuration: 0.45) {
-                            guard !isEditing else { return }
-                            withMotion(Motion.base, reduceMotion: reduceMotion) { isEditing = true }
-                        }
-                )
+                .onChange(of: navigation.requestsHomeUpdates && measuredColumns != nil && tileFrames[.updates] != nil, initial: true) { _, requested in
+                    if requested {
+                        scroll.scrollTo(HomeBlock.updates, anchor: .top)
+                        navigation.requestsHomeUpdates = false
+                    }
+                }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
         }
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+            // A held tile's size and the rows it snaps to were taken at the old width.
+            if let lift, abs(width - paneWidth.value) > 0.5 {
+                abandonedDrag = lift.startLocation
+                self.lift = nil
+            }
+            paneWidth.value = width
+            let columns = Self.columns(forPaneWidth: width)
+            if measuredColumns != columns { measuredColumns = columns }
+        }
         .background(Color.stage)
         .undividedRows()
         .environment(\.homeEditing, isEditing)
         .onChange(of: layout) { _, new in new.save() }
+        .onDisappear { navigation.requestsHomeUpdates = false }
         .onChange(of: isEditing) { _, editing in
             if !editing {
                 lift = nil
@@ -85,7 +121,7 @@ struct HomeView: View {
             if isShowingGallery {
                 isShowingGallery = false
             } else if isEditing {
-                withMotion(Motion.base, reduceMotion: reduceMotion) { isEditing = false }
+                withMotion(Motion.fast, reduceMotion: reduceMotion) { isEditing = false }
             }
         }
         .sheet(isPresented: $isComposingMessage) {
@@ -93,8 +129,7 @@ struct HomeView: View {
                 isComposingMessage = false
                 await threads.refresh(using: model)
                 await model.refreshUnreadThreadCount()
-                navigation.selectedThread = threadId
-                model.selection = .messages
+                navigation.openThread(threadId)
             }
             .environment(model)
             .environment(navigation)
@@ -102,18 +137,27 @@ struct HomeView: View {
         }
         .navigationTitle("Home")
         .task { await load() }
-        .focusedSceneValue(\.refreshCurrent, RefreshAction { await load(force: true) })
+        .task(id: request) { await loadSchedule(request) }
+        .onDefaultScheduleWeekChange { scheduleWeek = $0 }
+        .refreshAction {
+            let week = WeekSchedule.defaultWeek()
+            if week != scheduleWeek {
+                scheduleWeek = week
+                await load(force: true)
+            } else {
+                async let schedule: Void = loadSchedule(scheduleRequest)
+                await load(force: true)
+                await schedule
+            }
+        }
+    }
+
+    private func loadSchedule(_ request: ScheduleWeeks.Request) async {
+        guard ParityGate.personalCalendar else { return }
+        await model.scheduleWeeks.load(request, on: .home, using: model)
     }
 
     private func load(force: Bool = false) async {
-        if ParityGate.personalCalendar, !eventsLoaded {
-            let cached = await model.cachedEvents(weekContaining: Date())
-            if !cached.isEmpty {
-                events = cached
-                eventsLoaded = true
-            }
-        }
-        async let week: [CalendarEvent] = ParityGate.personalCalendar ? model.events(weekContaining: Date()) : []
         async let exams: Void = model.loadExamPlan(force: force)
         await model.loadTasks()
         if ParityGate.messages {
@@ -121,65 +165,28 @@ struct HomeView: View {
             if force { await threads.refresh(using: model) } else { await threads.load(using: model) }
             await unread
         }
-        await withTaskGroup(of: Void.self) { group in
-            for course in model.activeCourses.prefix(16) {
-                let id = course.courseId
-                group.addTask { await model.loadPlans(courseId: id) }
-            }
-        }
+        await model.loadActivePlans()
         await model.loadActiveUpdates()
-        events = await week
-        eventsLoaded = true
+        hasLoaded = true
         await exams
     }
 
     // MARK: Grid
 
-    /// Sections that can appear on Home for this account.
-    private var availableBlocks: [HomeBlock] {
-        HomeBlock.allCases.filter { block in
-            switch block {
-            case .schedule: ParityGate.personalCalendar
-            case .messages: ParityGate.messages
-            case .exams: model.examPlanAddress != nil
-            default: true
-            }
-        }
-    }
-
-    private func hasContent(
-        _ block: HomeBlock, now: Date, sections: UpcomingSections, classes: [ScheduleBlock], messages: [InboxItem]
-    ) -> Bool {
-        switch block {
-        case .due: !(isSignedOut && Self.dueItems(sections).isEmpty)
-        case .schedule: !(isSignedOut && classes.isEmpty)
-        case .messages: !(isSignedOut && messages.isEmpty)
-        case .updates: !model.recentAnnouncements(limit: 1).isEmpty
-        case .plans: !isSignedOut || !model.upcomingLectures(limit: 1, now: now).isEmpty
-        case .exams:
-            model.examPlan.phase == .loading || !model.examPlan.matches.isEmpty
-                || { if case .failed = model.examPlan.phase { true } else { false } }()
-        }
-    }
-
     @ViewBuilder
-    private func homeGrid(
-        now: Date, days: [ScheduleDay], sections: UpcomingSections, classes: [ScheduleBlock], messages: [InboxItem]
-    ) -> some View {
-        let available = availableBlocks
-        let visibleItems = layout.items.filter { item in
-            available.contains(item.block)
-                && (isEditing || hasContent(item.block, now: now, sections: sections, classes: classes, messages: messages))
-        }
+    private func homeGrid(now: Date, week: ScheduleWeek, tiles: HomeContent.Tiles) -> some View {
+        let visibleItems = layout.items.filter { tiles.shows($0.block) }
         let placements = HomeLayout.arrange(lift?.preview ?? visibleItems, columns: gridColumns)
-        let hidden = layout.hidden(among: available)
+        let hidden = layout.hidden(among: tiles.availableBlocks)
 
         VStack(alignment: .leading, spacing: Space.s24) {
             HomeGridLayout(
                 columns: gridColumns,
                 columnSpacing: columnSpacing,
                 rowSpacing: rowSpacing,
-                minRowHeight: isEditing ? editUnitHeight : 0
+                heldRows: lift?.rows,
+                dropRowHeight: dropRowHeight,
+                placedRows: gridRows
             ) {
                 ForEach(placements) { placement in
                     let block = placement.item.block
@@ -201,27 +208,30 @@ struct HomeView: View {
                         onEnded: { value in liftEnded(value, visible: visibleItems) },
                         onReset: { liftReset(block) }
                     ) {
-                        sectionContent(
-                            for: placement, now: now, days: days,
-                            sections: sections, classes: classes, messages: messages
-                        )
+                        sectionContent(for: placement, now: now, week: week, tiles: tiles)
                     }
                     .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("homeGrid")) } action: {
                         tileFrames[block] = $0
                     }
+                    .modifier(HomeTileFrameProbe(block: block))
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("home.tile.\(block.rawValue)")
+                    .id(block)
                     .layoutValue(key: HomePlacementKey.self, value: placement)
                 }
             }
             .coordinateSpace(name: "homeGrid")
+            .background(alignment: .topLeading) {
+                if let lift {
+                    HomeDropSpots(cells: dropCells(lift, placements: placements))
+                }
+            }
             .overlay(alignment: .topLeading) {
                 if let lift, let placement = placements.first(where: { $0.item.block == lift.block }) {
                     // The held tile itself, drawn live above the grid rather than as a snapshot.
                     let frame = liftFrame(lift)
                     HomeTileFace(isLifted: !lift.isSettling) {
-                        sectionContent(
-                            for: placement, now: now, days: days,
-                            sections: sections, classes: classes, messages: messages
-                        )
+                        sectionContent(for: placement, now: now, week: week, tiles: tiles)
                     }
                     .overlay(alignment: .bottomTrailing) {
                         if lift.kind == .resize {
@@ -229,6 +239,7 @@ struct HomeView: View {
                                 .stroke(Color.accent, style: StrokeStyle(lineWidth: 3, lineCap: .round))
                                 .frame(width: 14, height: 14)
                                 .padding(Space.s6)
+                                .offset(x: HomeTileOutline.outset, y: HomeTileOutline.outset)
                         }
                     }
                     .scaleEffect(lift.kind == .move && !lift.isSettling ? 1.03 : 1)
@@ -242,7 +253,7 @@ struct HomeView: View {
             .motion(Motion.base, value: isEditing ? placements : nil)
 
             if isEditing, !hidden.isEmpty {
-                addSectionBar(hidden: hidden)
+                addSectionBar(hidden: hidden, available: tiles.availableBlocks)
             }
         }
     }
@@ -254,38 +265,27 @@ struct HomeView: View {
         return max((innerWidth - (cols - 1) * columnSpacing) / cols, 1)
     }
 
-    /// Starts a lift on the first movement, from where the tile is shown now.
+    /// Starts a lift on the first movement, from where the tile is shown now. The rows keep the
+    /// heights they have now, plus a row below the last to drop into, until the tile settles.
     private func beginLift(_ kind: HomeLift.Kind, _ block: HomeBlock, _ value: DragGesture.Value, visible: [HomeLayout.Item]) -> HomeLift? {
+        if value.startLocation == abandonedDrag { return nil }
         if let lift {
             if lift.isSettling { return nil }
             // The same drag continues; anything else means the last drag never reported its end.
             if lift.block == block, lift.kind == kind, lift.startLocation == value.startLocation { return lift }
         }
         guard let frame = tileFrames[block] else { return nil }
-        let start = HomeLayout.pinned(visible, columns: gridColumns)
-        var rowTops: [Int: CGFloat] = [:]
-        for placement in HomeLayout.arrange(start, columns: gridColumns) {
-            guard let tile = tileFrames[placement.item.block] else { continue }
-            rowTops[placement.row] = min(rowTops[placement.row] ?? .infinity, tile.minY)
-        }
+        let (start, rows) = HomeGridRows.lifting(
+            visible, columns: gridColumns, placed: gridRows.value, dropRowHeight: dropRowHeight, gap: rowSpacing
+        )
         let session = HomeLift(
-            kind: kind, block: block, start: start, startFrame: frame, rowTops: rowTops,
+            kind: kind, block: block, start: start, startFrame: frame, rows: rows,
             grab: CGSize(width: value.startLocation.x - frame.minX, height: value.startLocation.y - frame.minY),
             startLocation: value.startLocation, pointer: value.location, translation: value.translation,
             preview: start
         )
         lift = session
         return session
-    }
-
-    /// The top of grid row `row` as the tiles stood when the lift began.
-    private func top(of row: Int, in lift: HomeLift) -> CGFloat {
-        let step = editUnitHeight + rowSpacing
-        if let y = lift.rowTops[row] { return y }
-        if let known = lift.rowTops.keys.filter({ $0 < row }).max(), let y = lift.rowTops[known] {
-            return y + CGFloat(row - known) * step
-        }
-        return CGFloat(row) * step
     }
 
     /// Where the held tile is drawn: under the pointer when moving, its corner on the pointer when
@@ -303,7 +303,7 @@ struct HomeView: View {
             )
         case .resize:
             let width = min(max(start.width + lift.translation.width, columnWidth * 0.75), innerWidth)
-            let height = max(start.height + lift.translation.height, editUnitHeight * 0.6)
+            let height = max(start.height + lift.translation.height, dropRowHeight * 0.6)
             return CGRect(x: min(start.minX, innerWidth - width), y: start.minY, width: width, height: height)
         }
     }
@@ -316,8 +316,7 @@ struct HomeView: View {
         session.pointer = value.location
         let frame = liftFrame(session)
         let column = min(max(Int((frame.minX / (columnWidth + columnSpacing)).rounded()), 0), cols - startPlacement.columnSpan)
-        let lastRow = startPlacements.map { $0.row + $0.rowSpan }.max() ?? 0
-        let row = (0...lastRow).min { abs(top(of: $0, in: session) - frame.minY) < abs(top(of: $1, in: session) - frame.minY) } ?? 0
+        let row = session.rows.nearestOpenRow(to: frame.minY)
         let preview = HomeLayout.placing(
             block, at: HomeGridCell(column: column, row: row), size: nil, in: session.start, columns: cols
         )
@@ -328,13 +327,37 @@ struct HomeView: View {
         guard var session = beginLift(.resize, block, value, visible: visible) else { return }
         session.translation = value.translation
         let frame = liftFrame(session)
+        let startRow = HomeLayout.arrange(session.start, columns: gridColumns).first { $0.item.block == block }?.row ?? 0
         let size = block.snapSize(
             targetColumns: Double((frame.width + columnSpacing) / (columnWidth + columnSpacing)),
-            targetRows: Double((frame.height + rowSpacing) / (editUnitHeight + rowSpacing)),
+            targetRows: session.rows.rowsReached(from: startRow, height: frame.height, fallback: dropRowHeight),
             maxColumns: gridColumns
         )
         let preview = HomeLayout.placing(block, at: nil, size: size, in: session.start, columns: gridColumns)
         update(session, preview: preview)
+    }
+
+    /// The empty cells a held tile can be dropped into, drawn only while one is held.
+    private func dropCells(_ lift: HomeLift, placements: [HomeGridPlacement]) -> [HomeDropSpots.Cell] {
+        let cols = max(1, gridColumns)
+        let rows = lift.rows.holding(placements, gap: rowSpacing, dropRowHeight: dropRowHeight)
+        var taken = Set<HomeGridCell>()
+        for p in placements {
+            for r in p.row..<(p.row + p.rowSpan) {
+                for c in p.column..<(p.column + p.columnSpan) { taken.insert(HomeGridCell(column: c, row: r)) }
+            }
+        }
+        var cells: [HomeDropSpots.Cell] = []
+        for r in 0..<rows.count where rows.heights[r] > 0 {
+            for c in 0..<cols where !taken.contains(HomeGridCell(column: c, row: r)) {
+                let rect = CGRect(
+                    x: CGFloat(c) * (columnWidth + columnSpacing), y: rows.top(of: r),
+                    width: columnWidth, height: rows.heights[r]
+                )
+                cells.append(HomeDropSpots.Cell(cell: HomeGridCell(column: c, row: r), frame: rect))
+            }
+        }
+        return cells
     }
 
     /// The held tile follows at once; the others glide when the spot it would land in changes.
@@ -348,9 +371,10 @@ struct HomeView: View {
         }
     }
 
-    /// Saves where the tile landed and lets it settle into its slot. A click on the corner steps
-    /// to the next size.
+    /// Saves where the tile landed and lets it settle into its slot, then the rows go back to
+    /// their content's height. A click on the corner steps to the next size.
     private func liftEnded(_ value: DragGesture.Value, visible: [HomeLayout.Item]) {
+        abandonedDrag = nil
         guard var session = lift, !session.isSettling else { return }
         if session.kind == .resize, hypot(value.translation.width, value.translation.height) < 4 {
             lift = nil
@@ -370,13 +394,16 @@ struct HomeView: View {
             lift = session
             layout.update(with: edited)
         } completion: {
-            if lift?.isSettling == true { lift = nil }
+            guard lift?.isSettling == true else { return }
+            withAnimation(Motion.base) { lift = nil }
         }
     }
 
     /// A drag SwiftUI cancelled without reporting its end puts the tile back where it was.
     private func liftReset(_ block: HomeBlock) {
-        if let lift, lift.block == block, !lift.isSettling { self.lift = nil }
+        if let lift, lift.block == block, !lift.isSettling {
+            withMotion(Motion.base, reduceMotion: reduceMotion) { self.lift = nil }
+        }
     }
 
     private func setSize(_ size: HomeTileSize, of block: HomeBlock, visible: [HomeLayout.Item]) {
@@ -386,38 +413,31 @@ struct HomeView: View {
     }
 
     @ViewBuilder
-    private func sectionContent(
-        for placement: HomeGridPlacement,
-        now: Date,
-        days: [ScheduleDay],
-        sections: UpcomingSections,
-        classes: [ScheduleBlock],
-        messages: [InboxItem]
-    ) -> some View {
+    private func sectionContent(for placement: HomeGridPlacement, now: Date, week: ScheduleWeek, tiles: HomeContent.Tiles) -> some View {
         let size = placement.item.size
         let spanW = placement.columnSpan
         switch placement.item.block {
         case .due:
-            due(now: now, sections: sections, size: size, effectiveColumns: spanW)
+            due(now: now, tiles: tiles, size: size, effectiveColumns: spanW)
         case .schedule:
-            schedule(now: now, days: days, classes: classes, size: size, effectiveColumns: spanW)
+            schedule(now: now, week: week, tiles: tiles, size: size, effectiveColumns: spanW)
         case .updates:
-            courseNews(size: size, effectiveColumns: spanW)
+            courseNews(tiles, size: size, effectiveColumns: spanW)
         case .messages:
-            inbox(messages, size: size, effectiveColumns: spanW)
+            inbox(tiles, size: size, effectiveColumns: spanW)
         case .plans:
-            upNext(now: now, size: size, effectiveColumns: spanW)
+            upNext(tiles, now: now, size: size, effectiveColumns: spanW)
         case .exams:
-            examRows(size: size, effectiveColumns: spanW)
+            examRows(tiles, size: size, effectiveColumns: spanW)
         }
     }
 
-    private func addSectionBar(hidden: [HomeBlock]) -> some View {
+    private func addSectionBar(hidden: [HomeBlock], available: [HomeBlock]) -> some View {
         HStack {
             Spacer(minLength: 0)
             AddSectionButton(isPresented: $isShowingGallery, hidden: hidden) { block in
                 withMotion(Motion.base, reduceMotion: reduceMotion) { layout.add(block) }
-                if layout.hidden(among: availableBlocks).isEmpty { isShowingGallery = false }
+                if layout.hidden(among: available).isEmpty { isShowingGallery = false }
             }
             Spacer(minLength: 0)
         }
@@ -428,35 +448,43 @@ struct HomeView: View {
         PageHeader(title: now.formatted(.dateTime.weekday(.wide).day().month(.wide))) {
             HStack(spacing: Space.s16) {
                 editButton
-                if !isEditing { linkStrip }
+                // Hidden rather than removed while editing, so Edit/Done never moves when clicked.
+                linkStrip
+                    .opacity(isEditing ? 0 : 1)
+                    .allowsHitTesting(!isEditing)
+                    .accessibilityHidden(isEditing)
             }
         }
     }
 
     private var editButton: some View {
         Button {
-            withMotion(Motion.base, reduceMotion: reduceMotion) { isEditing.toggle() }
+            // The edit controls fade in at the base pace and out a little faster.
+            withMotion(isEditing ? Motion.fast : Motion.base, reduceMotion: reduceMotion) { isEditing.toggle() }
         } label: {
-            Text(isEditing ? "Done" : "Edit")
-                .font(isEditing ? Type.t13.weight(.semibold) : Type.t13)
-                .foregroundStyle(isEditing ? Color.accent : Color.textMuted)
-                .contentShape(Rectangle())
+            // Both words share one width, so the button keeps its size when its title changes.
+            ZStack {
+                Text("Edit").font(Type.t13).opacity(isEditing ? 0 : 1)
+                Text("Done").font(Type.t13.weight(.semibold)).opacity(isEditing ? 1 : 0)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(isEditing ? "Done" : "Edit")
         }
-        .buttonStyle(.plain)
+        // The hover pill leaves the Add links chip's room around the word; it reaches past the
+        // button's edges, so nothing in the header moves.
+        .buttonStyle(QuietButtonStyle(foreground: isEditing ? Color.accent : nil, outset: Space.s8))
+        // The title swaps at once rather than cross-fading the two words.
+        .transaction { $0.animation = nil }
         .focusEffectDisabled()
         .keyboardShortcut(isEditing ? .defaultAction : nil)
         .accessibilityIdentifier("home.edit")
-    }
-
-    private static func dueItems(_ sections: UpcomingSections) -> [StudyTask] {
-        sections.overdue + sections.today + sections.thisWeek
     }
 
     /// The person's own links, such as exam, mail and sign-in sites, in one labelled menu.
     private var linkStrip: some View {
         Group {
             if model.studyLinks.isEmpty {
-                LinkChip(title: "Add links", symbol: Symbol.edit) { isEditingLinks = true }
+                LinkChip(title: "Add links", symbol: Symbol.add) { isEditingLinks = true }
             } else {
                 Menu {
                     ForEach(model.studyLinks) { link in
@@ -492,260 +520,46 @@ struct HomeView: View {
 
     // MARK: - Schedule
 
-    private func isTimed(_ block: ScheduleBlock) -> Bool {
-        block.end.timeIntervalSince(block.start) < 23 * 3600
-    }
-
-    /// Classes still to come this week, soonest first. All-day entries are not classes.
-    private func upcomingClasses(now: Date, days: [ScheduleDay]) -> [ScheduleBlock] {
-        days.flatMap(\.blocks)
-            .filter { isTimed($0) && $0.end > now }
-            .sorted { $0.start < $1.start }
-    }
-
-    private func course(of block: ScheduleBlock) -> Course? {
-        if let id = block.event.courseId, let match = model.courses.first(where: { $0.courseId == id }) {
-            return match
-        }
-        let names = [block.event.title, block.event.displayLocation].compactMap { $0 }.map(Course.shortName)
-        return model.courses.first { names.contains($0.shortTitle) }
-    }
-
-    private func classTitle(for block: ScheduleBlock) -> String {
-        course(of: block)?.shortTitle
-            ?? block.event.title.map(Course.shortName).flatMap(\.nonEmpty)
-            ?? String(localized: "Untitled event")
-    }
-
-    private func classRoom(for block: ScheduleBlock) -> String? {
-        guard let room = block.event.displayLocation, !room.isEmpty else { return nil }
-        let title = classTitle(for: block)
-        return Course.shortName(room) == title ? nil : room
-    }
-
-    private func matchingPlan(for block: ScheduleBlock) -> (plan: PlanPreview, courseId: Int)? {
-        guard let courseId = block.event.courseId ?? course(of: block)?.courseId,
-              let plan = model.plan(for: block.event, courseId: courseId) else { return nil }
-        return (plan, courseId)
-    }
-
     @ViewBuilder
     private func schedule(
-        now: Date, days: [ScheduleDay], classes: [ScheduleBlock], size: HomeTileSize, effectiveColumns: Int
+        now: Date, week: ScheduleWeek, tiles: HomeContent.Tiles, size: HomeTileSize, effectiveColumns: Int
     ) -> some View {
-        if ParityGate.personalCalendar, !(isSignedOut && classes.isEmpty) {
-            let showAction = size != .s1x1
+        let state = HomeContent.displayState(week.state, hasLoaded: hasLoaded)
+        if tiles.shows(.schedule) {
             HomeSection(
                 title: "Schedule",
-                action: showAction ? ("Open calendar", { model.selection = .calendar }) : nil
+                action: size == .s1x1 ? nil : ("Open calendar", { navigation.show(.calendar) })
             ) {
                 switch size {
                 case .s1x1:
-                    scheduleNextClass(now: now, classes: classes)
+                    schedulePreview(now: now, upcoming: tiles.schedule, state: state, limit: 1)
                 case .s2x1:
-                    scheduleCompactList(now: now, classes: classes)
+                    schedulePreview(now: now, upcoming: tiles.schedule, state: state, limit: 3)
                 case .s2x2:
-                    scheduleDetailedList(now: now, classes: classes)
+                    schedulePreview(now: now, upcoming: tiles.schedule, state: state, limit: 5)
                 default:
                     if effectiveColumns >= 3 {
-                        scheduleWeekStrip(now: now, days: days)
+                        scheduleWeekStrip(now: now, week: week, state: state)
                     } else if effectiveColumns == 2 {
-                        scheduleTwoDayStrip(now: now, days: days)
+                        scheduleTwoDayStrip(now: now, days: week.days, upcoming: tiles.schedule, state: state)
                     } else {
-                        scheduleDetailedList(now: now, classes: classes)
+                        schedulePreview(now: now, upcoming: tiles.schedule, state: state, limit: 5)
                     }
                 }
             }
-        }
-    }
-
-    /// 1×1: focus on the single next (or current) class.
-    @ViewBuilder
-    private func scheduleNextClass(now: Date, classes: [ScheduleBlock]) -> some View {
-        let calendar = Calendar.current
-        if let next = classes.first(where: { calendar.isDateInToday($0.start) || calendar.isDateInTomorrow($0.start) }) {
-            let courseId = next.event.courseId ?? course(of: next)?.courseId
-            let room = classRoom(for: next)
-            let isToday = calendar.isDateInToday(next.start)
-            RowButton(action: { openClass(next.event) }) {
-                VStack(alignment: .leading, spacing: Space.s4) {
-                    HStack(spacing: Space.s6) {
-                        if let courseId { CourseDot(courseId: courseId) }
-                        Text(classTitle(for: next))
-                            .font(Type.t13)
-                            .foregroundStyle(Color.text)
-                            .lineLimit(2)
-                    }
-                    Text(isToday
-                         ? classTimeRange(next, now: now)
-                         : "\(Self.dayWord.string(from: next.start)) · \(StudyDates.time(next.start))")
-                        .font(Type.t12)
-                        .foregroundStyle(Color.textMuted)
-                        .monospacedDigit()
-                        .lineLimit(1)
-                    if let room {
-                        Text(room)
-                            .font(Type.t12)
-                            .foregroundStyle(Color.textMuted)
-                            .lineLimit(1)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(.horizontal, -Space.s8)
-            .accessibilityElement(children: .combine)
-        } else if eventsLoaded {
-            HomeEmpty("No more classes")
-        } else {
-            Spinner()
-        }
-    }
-
-    /// 2×1: compact single-line rows for today and tomorrow's next classes.
-    @ViewBuilder
-    private func scheduleCompactList(now: Date, classes: [ScheduleBlock]) -> some View {
-        let calendar = Calendar.current
-        let coming = Array(classes
-            .filter { calendar.isDateInToday($0.start) || calendar.isDateInTomorrow($0.start) }
-            .prefix(3))
-        let times = coming.map { classTime($0, now: now) }
-        if coming.isEmpty {
-            if eventsLoaded { HomeEmpty("No more classes today or tomorrow") } else { Spinner() }
-        } else {
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(coming) { block in
-                    let courseId = block.event.courseId ?? course(of: block)?.courseId
-                    let room = classRoom(for: block)
-                    RowButton(action: { openClass(block.event) }) {
-                        HStack(spacing: Space.s6) {
-                            timeColumn(classTime(block, now: now), among: times)
-                                .font(Type.t12)
-                                .padding(.trailing, Space.s4)
-                            if let courseId { CourseDot(courseId: courseId) }
-                            Text(classTitle(for: block))
-                                .font(Type.t13)
-                                .foregroundStyle(Color.text)
-                                .lineLimit(1)
-                            Spacer(minLength: Space.s8)
-                            if let room {
-                                Text(room)
-                                    .font(Type.t12)
-                                    .foregroundStyle(Color.textMuted)
-                                    .lineLimit(1)
-                            } else if !calendar.isDateInToday(block.start) {
-                                Text(Self.dayWord.string(from: block.start))
-                                    .font(Type.t12)
-                                    .foregroundStyle(Color.textMuted)
-                                    .lineLimit(1)
-                            }
-                        }
-                    }
-                    .accessibilityElement(children: .combine)
-                }
-            }
-            .environment(\.rowsCompact, true)
-            .padding(.horizontal, -Space.s8)
-        }
-    }
-
-    /// 2×2: today's and tomorrow's classes with full time ranges, rooms, and the plan each covers.
-    @ViewBuilder
-    private func scheduleDetailedList(now: Date, classes: [ScheduleBlock]) -> some View {
-        let calendar = Calendar.current
-        let coming = Array(classes
-            .filter { calendar.isDateInToday($0.start) || calendar.isDateInTomorrow($0.start) }
-            .prefix(5))
-        let groupedDays = Dictionary(grouping: coming) { calendar.startOfDay(for: $0.start) }.keys.sorted()
-        let ranges = coming.map { classTimeRange($0, now: now) }
-
-        if coming.isEmpty {
-            if eventsLoaded { HomeEmpty("No more classes today or tomorrow") } else { Spinner() }
-        } else {
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(groupedDays, id: \.self) { day in
-                    if !calendar.isDateInToday(day) {
-                        Text(Self.dayWord.string(from: day))
-                            .font(Type.t12)
-                            .foregroundStyle(Color.textMuted)
-                            .padding(.horizontal, Space.s8)
-                            .padding(.top, day == groupedDays.first ? 0 : Space.s8)
-                            .padding(.bottom, Space.s2)
-                            .accessibilityAddTraits(.isHeader)
-                    }
-                    ForEach(coming.filter { calendar.isDate($0.start, inSameDayAs: day) }) { block in
-                        scheduleDetailedRow(block, now: now, ranges: ranges)
-                    }
-                }
-            }
-            .environment(\.rowsCompact, true)
-            .padding(.horizontal, -Space.s8)
-        }
-    }
-
-    private func scheduleDetailedRow(_ block: ScheduleBlock, now: Date, ranges: [String]) -> some View {
-        let courseId = block.event.courseId ?? course(of: block)?.courseId
-        let room = classRoom(for: block)
-        let match = matchingPlan(for: block)
-        return VStack(alignment: .leading, spacing: 0) {
-            RowButton(action: {
-                if let match {
-                    navigation.open(match.plan, courseId: match.courseId)
-                } else {
-                    openClass(block.event)
-                }
-            }) {
-                HStack(alignment: .firstTextBaseline, spacing: Space.s8) {
-                    timeColumn(classTimeRange(block, now: now), among: ranges)
-                        .font(Type.t12)
-                    VStack(alignment: .leading, spacing: Space.s2) {
-                        HStack(spacing: Space.s6) {
-                            if let courseId { CourseDot(courseId: courseId) }
-                            Text(classTitle(for: block))
-                                .font(Type.t13)
-                                .foregroundStyle(Color.text)
-                                .lineLimit(1)
-                            Spacer(minLength: Space.s4)
-                            if let room {
-                                Text(room)
-                                    .font(Type.t12)
-                                    .foregroundStyle(Color.textMuted)
-                                    .lineLimit(1)
-                            }
-                        }
-                        if let planName = match?.plan.name?.nonEmpty {
-                            HStack(spacing: Space.s4) {
-                                Image(systemName: Symbol.plan)
-                                    .font(.system(size: 10, weight: .regular))
-                                    .foregroundStyle(Color.textMuted)
-                                    .accessibilityHidden(true)
-                                Text(planName)
-                                    .font(Type.t12)
-                                    .foregroundStyle(Color.textMuted)
-                                    .lineLimit(1)
-                            }
-                        }
-                    }
-                }
-            }
-            .accessibilityElement(children: .combine)
         }
     }
 
     /// 4×2: working-week strip with one column per day and course-coloured schedule blocks.
     @ViewBuilder
-    private func scheduleWeekStrip(now: Date, days: [ScheduleDay]) -> some View {
-        let calendar = Calendar.current
-        let visible = days.filter { day in
-            !calendar.isDateInWeekend(day.date) || !day.blocks.filter(isTimed).isEmpty
-        }
-        if !eventsLoaded && visible.flatMap(\.blocks).isEmpty {
-            Spinner()
-        } else if visible.isEmpty {
-            HomeEmpty("No classes this week")
+    private func scheduleWeekStrip(now: Date, week: ScheduleWeek, state: CollectionState) -> some View {
+        let visible = week.visibleDays(on: .home)
+        if visible.isEmpty || (state.lastSuccess == nil && visible.allSatisfy { $0.blocks.isEmpty }) {
+            unknownOrEmpty(state, "No classes this week")
         } else {
             HStack(alignment: .top, spacing: Space.s12) {
                 ForEach(visible) { day in
-                    scheduleDayColumn(day: day, now: now, showPlans: calendar.isDateInToday(day.date))
+                    scheduleDayColumn(day: day, now: now)
                 }
             }
         }
@@ -753,31 +567,33 @@ struct HomeView: View {
 
     /// Medium-pane fallback for 4×2 Schedule: Today + Tomorrow side-by-side columns.
     @ViewBuilder
-    private func scheduleTwoDayStrip(now: Date, days: [ScheduleDay]) -> some View {
-        let calendar = Calendar.current
-        let pair = days.filter { calendar.isDateInToday($0.date) || calendar.isDateInTomorrow($0.date) }
-        if pair.isEmpty {
-            scheduleDetailedList(now: now, classes: upcomingClasses(now: now, days: days))
+    private func scheduleTwoDayStrip(
+        now: Date, days: [ScheduleDay], upcoming: [ScheduleBlock], state: CollectionState
+    ) -> some View {
+        let pair = ScheduleWeek.todayAndTomorrow(in: days)
+        if pair.isEmpty || (state.lastSuccess == nil && pair.allSatisfy { $0.blocks.isEmpty }) {
+            schedulePreview(now: now, upcoming: upcoming, state: state, limit: 5)
         } else {
             HStack(alignment: .top, spacing: Space.s16) {
                 ForEach(pair) { day in
-                    scheduleDayColumn(day: day, now: now, showPlans: true)
+                    scheduleDayColumn(day: day, now: now)
                 }
             }
         }
     }
 
-    private func scheduleDayColumn(day: ScheduleDay, now: Date, showPlans: Bool) -> some View {
+    private func scheduleDayColumn(day: ScheduleDay, now: Date) -> some View {
         let calendar = Calendar.current
         let isToday = calendar.isDateInToday(day.date)
-        let timed = day.blocks.filter(isTimed)
+        let labels = ScheduleWeek.dayLabels(day)
+        let blocks = ScheduleWeek.stripBlocks(in: day)
         return VStack(alignment: .leading, spacing: Space.s6) {
             HStack(spacing: Space.s4) {
-                Text(day.date.formatted(.dateTime.weekday(.abbreviated)))
+                Text(labels.weekday)
                     .font(Type.t12)
                     .foregroundStyle(isToday ? Color.text : Color.textMuted)
                     .lineLimit(1)
-                Text(day.date.formatted(.dateTime.day()))
+                Text(labels.number)
                     .font(isToday ? Type.t12.weight(.semibold) : Type.t12)
                     .foregroundStyle(isToday ? Color.onAccent : Color.textMuted)
                     .monospacedDigit()
@@ -789,12 +605,12 @@ struct HomeView: View {
 
             Rectangle().fill(Color.border).frame(height: 1).accessibilityHidden(true)
 
-            if timed.isEmpty {
+            if blocks.isEmpty {
                 Spacer(minLength: Space.s12)
             } else {
                 VStack(alignment: .leading, spacing: Space.s6) {
-                    ForEach(timed) { block in
-                        scheduleStripBlock(block, now: now, showPlan: showPlans)
+                    ForEach(blocks) { block in
+                        ScheduleStripBlock(block: block, now: now, time: ScheduleWeek.timeLabel(for: block, as: .strip(now: now)))
                     }
                 }
             }
@@ -802,197 +618,90 @@ struct HomeView: View {
         .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 
-    private func scheduleStripBlock(_ block: ScheduleBlock, now: Date, showPlan: Bool) -> some View {
-        let courseId = block.event.courseId ?? course(of: block)?.courseId
-        let tint = courseId.map(Color.course)
-        let room = classRoom(for: block)
-        let match = showPlan ? matchingPlan(for: block) : nil
-        let isPast = block.end < now
-        let shape = RoundedRectangle(cornerRadius: Radius.s, style: .continuous)
-
-        return Button {
-            if let match {
-                navigation.open(match.plan, courseId: match.courseId)
-            } else {
-                openClass(block.event)
-            }
-        } label: {
-            VStack(alignment: .leading, spacing: Space.s2) {
-                Text(classTimeRange(block, now: now))
-                    .font(Type.t11)
-                    .foregroundStyle(Color.textMuted)
-                    .monospacedDigit()
-                    .lineLimit(1)
-                Text(classTitle(for: block))
-                    .font(Type.t12.weight(.semibold))
-                    .foregroundStyle(isPast ? Color.textMuted : Color.text)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-                if let room {
-                    Text(room)
-                        .font(Type.t11)
-                        .foregroundStyle(Color.textMuted)
-                        .lineLimit(1)
-                }
-                if let planName = match?.plan.name?.nonEmpty {
-                    Text(planName)
-                        .font(Type.t11)
-                        .foregroundStyle(Color.textMuted)
-                        .lineLimit(1)
+    @ViewBuilder
+    private func schedulePreview(now: Date, upcoming: [ScheduleBlock], state: CollectionState, limit: Int) -> some View {
+        let preview = ScheduleWeek.preview(from: upcoming, now: now)
+        if preview.isEmpty {
+            unknownOrEmpty(state, "No more classes this week")
+        } else {
+            VStack(alignment: .leading, spacing: Space.s4) {
+                ForEach(Array(preview.prefix(limit))) { block in
+                    EventBlock(
+                        block: block, timeLabel: ScheduleWeek.timeLabel(for: block, as: .preview(now: now)),
+                        showsPlan: limit == 5
+                    )
                 }
             }
-            .padding(.leading, Space.s6 + (tint == nil ? 0 : 4))
-            .padding(.trailing, Space.s6)
-            .padding(.vertical, Space.s4)
-            .frame(maxWidth: .infinity, alignment: .topLeading)
-            .background(alignment: .leading) {
-                if let tint {
-                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                        .fill(tint.opacity(isPast ? 0.45 : 1))
-                        .frame(width: 3)
-                        .padding(.vertical, Space.s4)
-                        .padding(.leading, Space.s2)
-                }
-            }
-            .background(shape.fill(tint.map { $0.opacity(isPast ? 0.06 : 0.12) } ?? Color.accentTint))
-            .contentShape(shape)
         }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .accessibilityElement(children: .combine)
     }
 
-    private func classTime(_ block: ScheduleBlock, now: Date) -> String {
-        block.start <= now ? String(localized: "Now") : StudyDates.time(block.start)
+    /// The empty line once a read says there is nothing, else the spinner, the error or unavailable.
+    private func unknownOrEmpty(_ state: CollectionState, _ empty: String) -> some View {
+        EmptyState(state: state, empty: empty)
+            .padding(.vertical, Space.s6)
     }
 
-    private func classTimeRange(_ block: ScheduleBlock, now: Date) -> String {
-        if block.start <= now, block.end > now {
-            return "\(String(localized: "Now"))–\(StudyDates.time(block.end))"
-        }
-        return block.end > block.start ? StudyDates.timeRange(block.start, block.end) : StudyDates.time(block.start)
-    }
-
-    private static let dayWord: DateFormatter = {
-        let f = DateFormatter()
-        f.dateStyle = .full
-        f.timeStyle = .none
-        f.doesRelativeDateFormatting = true
-        return f
-    }()
-
-    private var isSignedOut: Bool { model.sessionNotice != nil }
-
-    private func timeColumn(_ time: String, among times: [String]) -> some View {
-        ZStack(alignment: .leading) {
-            ForEach(Array(times.enumerated()), id: \.offset) { _, other in
-                Text(other).hidden()
-            }
-            Text(time)
-        }
-        .foregroundStyle(Color.textMuted)
-        .monospacedDigit()
-        .lineLimit(1)
-        .fixedSize()
-        .layoutPriority(1)
-    }
-
-    // MARK: - Next plan
+    // MARK: - Next lectures
 
     @ViewBuilder
-    private func upNext(now: Date, size: HomeTileSize, effectiveColumns: Int) -> some View {
-        let courses = model.activeCourses
-        let plans = courses.map { model.plans[$0.courseId] ?? [] }
-        let lectures = lectureMemo.value(for: LectureKey(courses: courses, plans: plans, minute: currentMinute())) {
-            model.upcomingLectures(limit: 24, now: now)
-        }
-        let weekEnd = Calendar.current.dateInterval(of: .weekOfYear, for: now)?.end ?? now
-        let rest = Array(lectures.dropFirst())
-        let thisWeek = rest.filter { ($0.start ?? .distantFuture) < weekEnd }
-
-        if !(isSignedOut && lectures.isEmpty) {
-            HomeSection(title: "Next plan") {
-                if let first = lectures.first {
+    private func upNext(_ tiles: HomeContent.Tiles, now: Date, size: HomeTileSize, effectiveColumns: Int) -> some View {
+        if tiles.shows(.plans) {
+            HomeSection(title: "Next lectures", headingIdentifier: "home.heading.plans") {
+                if let first = tiles.lectures.first {
                     switch size {
                     case .s1x1:
                         upNextCompact(first, now: now)
                     case .s2x1:
-                        UpNextCard(
-                            lecture: first,
-                            topic: PlanTopics.displayName(of: first.plan, topics: model.topics[first.course.courseId] ?? []),
-                            note: nil,
-                            readingLimit: 2,
-                            now: now,
-                            openLecture: { openPlan(first) },
-                            openReading: { openReading($0, courseId: first.course.courseId) }
-                        )
+                        upNextCard(first, now: now, readingLimit: 2, showsNote: false)
                     case .s2x2:
                         VStack(alignment: .leading, spacing: 0) {
-                            UpNextCard(
-                                lecture: first,
-                                topic: PlanTopics.displayName(of: first.plan, topics: model.topics[first.course.courseId] ?? []),
-                                note: model.lectureNote(for: first.plan, course: first.course),
-                                readingLimit: 3,
-                                now: now,
-                                openLecture: { openPlan(first) },
-                                openReading: { openReading($0, courseId: first.course.courseId) }
-                            )
-                            if !thisWeek.isEmpty {
+                            upNextCard(first, now: now, readingLimit: 3)
+                            if !tiles.lecturesThisWeek.isEmpty {
                                 HomeList {
-                                    ForEach(thisWeek.prefix(3)) { entry in
-                                        lectureRow(entry, label: planWhenLabel(entry, now: now))
+                                    ForEach(tiles.lecturesThisWeek) { entry in
+                                        lectureRow(entry, label: StudyDates.lecture(entry.plan, now: now, timeZone: model.profileTimeZone))
                                     }
                                 }
                                 .padding(.top, Space.s8)
                             }
                         }
                     default:
-                        let secondary = thisWeek.isEmpty ? Array(rest.prefix(3)) : Array(thisWeek.prefix(3))
+                        let secondary = tiles.secondaryLectures
                         if effectiveColumns >= 2, !secondary.isEmpty {
                             HStack(alignment: .top, spacing: Space.s24) {
-                                UpNextCard(
-                                    lecture: first,
-                                    topic: PlanTopics.displayName(of: first.plan, topics: model.topics[first.course.courseId] ?? []),
-                                    note: model.lectureNote(for: first.plan, course: first.course),
-                                    readingLimit: 5,
-                                    now: now,
-                                    openLecture: { openPlan(first) },
-                                    openReading: { openReading($0, courseId: first.course.courseId) }
-                                )
-                                .frame(maxWidth: .infinity, alignment: .topLeading)
+                                upNextCard(first, now: now, readingLimit: 5)
+                                    .frame(maxWidth: .infinity, alignment: .topLeading)
 
                                 VStack(alignment: .leading, spacing: Space.s12) {
                                     ForEach(secondary) { entry in
-                                        UpNextCard(
-                                            lecture: entry,
-                                            topic: PlanTopics.displayName(of: entry.plan, topics: model.topics[entry.course.courseId] ?? []),
-                                            note: model.lectureNote(for: entry.plan, course: entry.course),
-                                            readingLimit: 2,
-                                            now: now,
-                                            openLecture: { openPlan(entry) },
-                                            openReading: { openReading($0, courseId: entry.course.courseId) }
-                                        )
+                                        upNextCard(entry, now: now, readingLimit: 2)
                                     }
                                 }
                                 .frame(maxWidth: .infinity, alignment: .topLeading)
                             }
                         } else {
-                            UpNextCard(
-                                lecture: first,
-                                topic: PlanTopics.displayName(of: first.plan, topics: model.topics[first.course.courseId] ?? []),
-                                note: model.lectureNote(for: first.plan, course: first.course),
-                                readingLimit: 5,
-                                now: now,
-                                openLecture: { openPlan(first) },
-                                openReading: { openReading($0, courseId: first.course.courseId) }
-                            )
+                            upNextCard(first, now: now, readingLimit: 5)
                         }
                     }
-                } else {
-                    HomeEmpty(model.activeCourses.isEmpty ? "No active courses" : "No upcoming plans")
+                } else if let empty = tiles.emptyLectures {
+                    unknownOrEmpty(empty.state, empty.message)
                 }
             }
         }
+    }
+
+    private func upNextCard(_ lecture: UpcomingLecture, now: Date, readingLimit: Int, showsNote: Bool = true) -> UpNextCard {
+        let courseId = lecture.course.courseId
+        return UpNextCard(
+            lecture: lecture,
+            topic: PlanTopics.displayName(of: lecture.plan, topics: model.topics[courseId] ?? []),
+            note: showsNote ? model.lectureNote(for: lecture.plan, course: lecture.course) : nil,
+            readingLimit: readingLimit,
+            now: now,
+            timeZone: model.profileTimeZone,
+            openLecture: { openPlan(lecture) },
+            openReading: { openReading($0, courseId: courseId) }
+        )
     }
 
     /// 1×1: title, course, and when only.
@@ -1011,7 +720,7 @@ struct HomeView: View {
                         .foregroundStyle(Color.textMuted)
                         .lineLimit(1)
                 }
-                if let when = planWhenLabel(lecture, now: now) {
+                if let when = StudyDates.lecture(lecture.plan, now: now, timeZone: model.profileTimeZone) {
                     Text(when)
                         .font(Type.t12)
                         .foregroundStyle(Color.textMuted)
@@ -1023,15 +732,6 @@ struct HomeView: View {
         }
         .padding(.horizontal, -Space.s8)
         .accessibilityElement(children: .combine)
-    }
-
-    private func planWhenLabel(_ lecture: UpcomingLecture, now: Date) -> String? {
-        guard let start = lecture.start else { return nil }
-        if start > now { return StudyDates.relative(start, now: now) }
-        let stop = StudyDates.usable(lecture.plan.stop)
-        if let stop, stop < now { return String(localized: "Ended") }
-        if let stop, stop.timeIntervalSince(start) <= 24 * 3600 { return String(localized: "Now") }
-        return String(localized: "This week")
     }
 
     private func lectureRow(_ entry: UpcomingLecture, label: String?) -> some View {
@@ -1050,19 +750,15 @@ struct HomeView: View {
 
     // MARK: - Messages
 
-    private var unreadCount: Int {
-        guard ParityGate.messages else { return 0 }
-        return model.unreadThreadCount ?? threads.records.filter(\.hasUnread).count
-    }
-
     @ViewBuilder
-    private func inbox(_ items: [InboxItem], size: HomeTileSize, effectiveColumns: Int) -> some View {
-        if !(isSignedOut && items.isEmpty) {
+    private func inbox(_ tiles: HomeContent.Tiles, size: HomeTileSize, effectiveColumns: Int) -> some View {
+        let items = tiles.messages
+        if tiles.shows(.messages) {
             let showsCompose = (size == .s2x2 || size == .s4x2) && ParityGate.writes
             let showsOpenLink = size != .s1x1 && ParityGate.messages
             HomeSection(
                 title: "Messages",
-                count: items.isEmpty ? nil : unreadCount,
+                count: items.isEmpty ? nil : tiles.unreadCount,
                 trailing: {
                     HStack(spacing: Space.s12) {
                         if showsCompose {
@@ -1077,26 +773,24 @@ struct HomeView: View {
                                         .font(Type.t12)
                                         .lineLimit(1)
                                 }
-                                .foregroundStyle(Color.accent)
-                                .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(QuietButtonStyle(foreground: Color.accent, outset: Space.s4))
                             .focusEffectDisabled()
                             .help("New message")
                             .accessibilityLabel("New message")
                         }
                         if showsOpenLink {
-                            SectionLink("Open messages") { model.selection = .messages }
+                            SectionLink("Open messages") { navigation.show(.messages) }
                         }
                     }
                 }
             ) {
                 if items.isEmpty {
-                    HomeEmpty("No recent messages")
+                    unknownOrEmpty(tiles.messagesState, "No recent messages")
                 } else {
                     switch size {
                     case .s1x1:
-                        inboxSummary(items)
+                        inboxSummary(unread: tiles.unreadCount, latest: tiles.latestMessage)
                     case .s2x1:
                         HomeList {
                             ForEach(items.prefix(3)) { item in messageRow(item, previewLines: 1) }
@@ -1107,16 +801,14 @@ struct HomeView: View {
                         }
                     default:
                         if effectiveColumns >= 2, items.count >= 2 {
-                            let unread = items.filter(\.isUnread)
-                            let read = items.filter { !$0.isUnread }
-                            let split = Self.splitInbox(unread: unread, read: read, all: items)
+                            let columns = tiles.messageColumns
                             HStack(alignment: .top, spacing: Space.s24) {
                                 HomeList {
-                                    ForEach(split.0) { item in messageRow(item, previewLines: 2) }
+                                    ForEach(columns.left) { item in messageRow(item, previewLines: 2) }
                                 }
                                 .frame(maxWidth: .infinity, alignment: .topLeading)
                                 HomeList {
-                                    ForEach(split.1) { item in messageRow(item, previewLines: 2) }
+                                    ForEach(columns.right) { item in messageRow(item, previewLines: 2) }
                                 }
                                 .frame(maxWidth: .infinity, alignment: .topLeading)
                             }
@@ -1133,11 +825,9 @@ struct HomeView: View {
 
 
     /// 1×1: unread count and latest thread sender.
-    private func inboxSummary(_ items: [InboxItem]) -> some View {
-        let unread = unreadCount
-        let latest = items.first(where: \.isUnread) ?? items.first
-        return VStack(alignment: .leading, spacing: Space.s4) {
-            RowButton(action: { model.selection = .messages }) {
+    private func inboxSummary(unread: Int, latest: InboxItem?) -> some View {
+        VStack(alignment: .leading, spacing: Space.s4) {
+            RowButton(action: { navigation.show(.messages) }) {
                 HStack(spacing: Space.s6) {
                     Circle()
                         .fill(unread > 0 ? Color.accent : Color.borderStrong)
@@ -1152,7 +842,7 @@ struct HomeView: View {
                 }
             }
             if let latest {
-                RowButton(action: { openThread(latest.threadId) }) {
+                RowButton(action: { navigation.openThread(latest.threadId) }) {
                     VStack(alignment: .leading, spacing: Space.s2) {
                         Text(latest.place)
                             .font(latest.isUnread ? Type.t13.weight(.semibold) : Type.t13)
@@ -1175,7 +865,7 @@ struct HomeView: View {
     }
 
     private func messageRow(_ item: InboxItem, previewLines: Int) -> some View {
-        RowButton(action: { openThread(item.threadId) }) {
+        RowButton(action: { navigation.openThread(item.threadId) }) {
             HStack(alignment: .center, spacing: Space.s8) {
                 Avatar(name: item.senderName, imageURL: item.imageURL, size: 28)
                     .overlay(alignment: .leading) {
@@ -1205,41 +895,12 @@ struct HomeView: View {
         .accessibilityValue(item.isUnread ? "Unread" : "")
     }
 
-    private func openThread(_ threadId: Int) {
-        navigation.selectedThread = threadId
-        model.selection = .messages
-    }
-
-    private func inboxItems() -> [InboxItem] {
-        guard ParityGate.messages else { return [] }
-        return threads.records.prefix(10).map { thread in
-            let preview = RichTextCache.preview(thread.lastMessage?.text ?? "")
-            return InboxItem(
-                id: "thread-\(thread.threadId)",
-                threadId: thread.threadId,
-                date: thread.lastMessage?.created,
-                title: preview.isEmpty ? (thread.name ?? "Conversation") : preview,
-                place: thread.name ?? thread.lastMessage?.createdByName ?? String(localized: "Conversation"),
-                senderName: thread.lastMessage?.createdByName ?? thread.name,
-                imageURL: thread.lastMessage.flatMap { thread.senderImageURLString(for: $0) },
-                isUnread: thread.hasUnread
-            )
-        }
-        .sorted { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }
-    }
-
     // MARK: - Updates
 
     @ViewBuilder
-    private func courseNews(size: HomeTileSize, effectiveColumns: Int) -> some View {
-        let limit: Int = switch size {
-        case .s1x1: 1
-        case .s2x1: 3
-        case .s2x2: 4
-        default: 6
-        }
-        let items = model.recentAnnouncements(limit: limit)
-        if !items.isEmpty || isEditing {
+    private func courseNews(_ tiles: HomeContent.Tiles, size: HomeTileSize, effectiveColumns: Int) -> some View {
+        let items = tiles.updates.prefix(size.updateLimit)
+        if tiles.shows(.updates) {
             HomeSection(title: "Updates") {
                 if items.isEmpty {
                     HomeEmpty("No recent updates")
@@ -1247,9 +908,9 @@ struct HomeView: View {
                     switch size {
                     case .s1x1:
                         if let entry = items.first {
-                            RowButton(action: { openCourse(entry.course.courseId, tab: .updates) }) {
+                            RowButton(action: { openUpdate(entry) }) {
                                 VStack(alignment: .leading, spacing: Space.s4) {
-                                    Text(entry.update.displayText.isEmpty ? String(localized: "Update") : entry.update.displayText)
+                                    Text(updateText(entry))
                                         .font(Type.body)
                                         .foregroundStyle(Color.text)
                                         .lineLimit(2)
@@ -1278,10 +939,11 @@ struct HomeView: View {
                         // One-line compact headlines.
                         HomeList {
                             ForEach(items, id: \.update.notificationId) { entry in
-                                RowButton(action: { openCourse(entry.course.courseId, tab: .updates) }) {
+                                RowButton(action: { openUpdate(entry) }) {
                                     HStack(alignment: .firstTextBaseline, spacing: Space.s6) {
                                         CourseDot(courseId: entry.course.courseId)
-                                        Text(entry.update.displayText.isEmpty ? String(localized: "Update") : entry.update.displayText)
+                                        // Only a dot marks the course here, so the sentence keeps its name.
+                                        Text(entry.update.displayText.nonEmpty ?? String(localized: "Update"))
                                             .font(Type.body)
                                             .foregroundStyle(Color.text)
                                             .lineLimit(1)
@@ -1329,11 +991,18 @@ struct HomeView: View {
         }
     }
 
+    /// The update's sentence without the course its row already shows.
+    private func updateText(_ entry: (course: Course, update: CourseUpdate)) -> String {
+        let names = [entry.update.locationTitle, entry.course.title, entry.course.displayTitle].compactMap { $0 }
+        return entry.update.text(withoutCourse: names).nonEmpty ?? String(localized: "Update")
+    }
+
     private func updateRichRow(_ entry: (course: Course, update: CourseUpdate), bodyLines: Int) -> some View {
-        let subtitle = [entry.course.shortTitle.nonEmpty, entry.update.publishedBy?.fullName?.nonEmpty]
+        let author = entry.update.textNamesAuthor ? nil : entry.update.publishedBy?.fullName?.nonEmpty
+        let subtitle = [entry.course.shortTitle.nonEmpty, author]
             .compactMap { $0 }
             .joined(separator: " · ")
-        return RowButton(action: { openCourse(entry.course.courseId, tab: .updates) }) {
+        return RowButton(action: { openUpdate(entry) }) {
             HStack(alignment: .top, spacing: Space.s8) {
                 Avatar(
                     name: entry.update.publishedBy?.fullName,
@@ -1343,7 +1012,7 @@ struct HomeView: View {
                 .padding(.top, Space.s2)
                 HStack(alignment: .firstTextBaseline, spacing: Space.s8) {
                     VStack(alignment: .leading, spacing: Space.s2) {
-                        Text(entry.update.displayText.isEmpty ? String(localized: "Update") : entry.update.displayText)
+                        Text(updateText(entry))
                             .font(Type.body)
                             .foregroundStyle(Color.text)
                             .lineLimit(bodyLines)
@@ -1366,24 +1035,18 @@ struct HomeView: View {
 
     // MARK: - Due
 
-    private func dueSections() -> UpcomingSections {
-        let activeIds = Set(model.activeCourses.map(\.courseId))
-        return upcomingMemo.value(for: UpcomingKey(tasks: model.tasks, activeIds: activeIds, minute: currentMinute())) {
-            UpcomingList.sections(model.tasks, activeCourseIds: activeIds, now: currentMinute(), calendar: .current)
-        }
-    }
-
     @ViewBuilder
-    private func due(now: Date, sections: UpcomingSections, size: HomeTileSize, effectiveColumns: Int) -> some View {
-        let items = Self.dueItems(sections)
-        if !(isSignedOut && items.isEmpty) {
+    private func due(now: Date, tiles: HomeContent.Tiles, size: HomeTileSize, effectiveColumns: Int) -> some View {
+        let sections = tiles.due
+        let items = tiles.dueItems
+        if tiles.shows(.due) {
             HomeSection(
                 title: "Due",
                 count: items.count,
-                action: size != .s1x1 ? ("All assignments", { model.selection = .upcoming }) : nil
+                action: size != .s1x1 ? ("All assignments", { navigation.show(.upcoming) }) : nil
             ) {
                 if items.isEmpty {
-                    EmptyState(state: model.tasksState, empty: "Nothing due in the next 7 days")
+                    EmptyState(state: tiles.dueState, empty: "Nothing due in the next 7 days")
                         .padding(.vertical, Space.s6)
                 } else {
                     switch size {
@@ -1416,7 +1079,7 @@ struct HomeView: View {
 
         return VStack(alignment: .leading, spacing: 0) {
             ForEach(rows, id: \.0) { label, count, critical in
-                RowButton(action: { model.selection = .upcoming }) {
+                RowButton(action: { navigation.show(.upcoming) }) {
                     HStack(spacing: Space.s8) {
                         Text(label)
                             .font(Type.t13)
@@ -1440,7 +1103,7 @@ struct HomeView: View {
     private func dueCompactRow(_ task: StudyTask, now: Date) -> some View {
         let deadline = StudyDates.usable(task.deadline)
         let isOverdue = (deadline ?? .distantFuture) < now
-        return RowButton(action: { openTask(task) }) {
+        return RowButton(action: { navigation.openTask(task, fromHome: true) }) {
             HStack(alignment: .firstTextBaseline, spacing: Space.s6) {
                 if let courseId = task.courseId { CourseDot(courseId: courseId) }
                 Text(task.title)
@@ -1529,7 +1192,7 @@ struct HomeView: View {
             title: task.title,
             subtitle: StudyDates.taskSubtitle(course: course, status: task.status),
             subtitleDot: task.courseId.map { Color.course($0) },
-            action: { openTask(task) },
+            action: { navigation.openTask(task, fromHome: true) },
             meta: { RowTrailing(date: deadline.map { StudyDates.relative($0, now: now) }, isOverdue: isOverdue) }
         )
         .help(StudyDates.deadline(task.deadline))
@@ -1548,7 +1211,7 @@ struct HomeView: View {
             title: task.title,
             subtitle: course,
             subtitleDot: task.courseId.map { Color.course($0) },
-            action: { openTask(task) },
+            action: { navigation.openTask(task, fromHome: true) },
             meta: {
                 RowTrailing(
                     date: deadline.map { StudyDates.relative($0, now: now) },
@@ -1560,24 +1223,14 @@ struct HomeView: View {
         .help(StudyDates.deadline(task.deadline))
     }
 
-    private func openTask(_ task: StudyTask) {
-        if task.elementId != nil, task.opensAssignment ? ParityGate.assignments : ParityGate.pages {
-            navigation.open(task)
-        } else if let url = model.absoluteURL(task.url) {
-            if !navigation.openSiteLink(url, courseId: task.courseId) { NSWorkspace.shared.open(url) }
-        } else {
-            model.selection = .upcoming
-        }
-    }
-
     // MARK: - Exams
 
     @ViewBuilder
-    private func examRows(size: HomeTileSize, effectiveColumns: Int) -> some View {
-        let plan = model.examPlan
-        let isLoading = plan.phase == .loading && plan.fileURL == nil
-        let failure: String? = if case .failed(let message) = plan.phase { message } else { nil }
-        if model.examPlanAddress != nil, isEditing || isLoading || failure != nil || !plan.matches.isEmpty {
+    private func examRows(_ tiles: HomeContent.Tiles, size: HomeTileSize, effectiveColumns: Int) -> some View {
+        let plan = tiles.exams
+        let isLoading = tiles.isLoadingExam
+        let failure = tiles.examFailure
+        if tiles.shows(.exams) {
             HomeSection(
                 title: "Exams",
                 count: size == .s1x1 ? nil : plan.matches.count,
@@ -1685,9 +1338,8 @@ struct HomeView: View {
                         .foregroundStyle(Color.text)
                         .lineLimit(1)
                 }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(QuietButtonStyle(outset: Space.s4))
             .focusEffectDisabled()
 
             Spacer(minLength: Space.s8)
@@ -1697,11 +1349,10 @@ struct HomeView: View {
                     Button { model.openExamPlan(page: page) } label: {
                         Text("p. \((page + 1).formatted())")
                             .font(Type.t12)
-                            .foregroundStyle(Color.textMuted)
                             .monospacedDigit()
                             .lineLimit(1)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(QuietButtonStyle(outset: Space.s4))
                     .focusEffectDisabled()
                     .accessibilityLabel("Open \(match.courseTitle), page \(page + 1)")
                 }
@@ -1728,39 +1379,14 @@ struct HomeView: View {
         return "p. \(shown.joined(separator: ", "))\(suffix)"
     }
 
-    /// Unread beside read when there are both; otherwise the list split in half.
-    private static func splitInbox(unread: [InboxItem], read: [InboxItem], all: [InboxItem]) -> ([InboxItem], [InboxItem]) {
-        if !unread.isEmpty, !read.isEmpty { return (Array(unread.prefix(4)), Array(read.prefix(4))) }
-        let shown = Array(all.prefix(8))
-        let mid = (shown.count + 1) / 2
-        return (Array(shown.prefix(mid)), Array(shown.dropFirst(mid)))
-    }
-
     // MARK: Actions
 
-    /// A class opens the plan covering its time, or the calendar when no plan does.
-    private func openClass(_ event: CalendarEvent) {
-        Task {
-            await model.loadPlansIfNeeded(for: event)
-            if let course = event.courseId, let plan = model.plan(for: event, courseId: course) {
-                navigation.open(plan, courseId: course)
-            } else {
-                model.selection = .calendar
-            }
-        }
-    }
-
-    private func openCourse(_ id: Int, tab: CourseTab) {
-        navigation.courseTabs[id] = tab
-        model.selection = .course(id)
+    private func openUpdate(_ entry: (course: Course, update: CourseUpdate)) {
+        navigation.openUpdate(entry.update, courseId: entry.course.courseId)
     }
 
     private func openReading(_ element: PlanPreview.Element, courseId: Int) {
-        if element.isResource != false {
-            Task { await model.open(element, courseId: courseId) }
-        } else if let url = model.absoluteURL(element.url) {
-            if !navigation.openSiteLink(url, courseId: courseId) { NSWorkspace.shared.open(url) }
-        }
+        navigation.openPlanElement(element, courseId: courseId)
     }
 }
 
@@ -1772,13 +1398,136 @@ private struct HomePlacementKey: LayoutValueKey {
     )
 }
 
-/// Deterministic 2D grid layout for Home tiles. Out of edit mode rows hug their content so no
-/// section carries empty dead space; in edit mode `minRowHeight` keeps grid proportions clear.
+/// The heights of Home's grid rows and the gap below each. A row no tile reaches has neither,
+/// so a gap in the arrangement never leaves a band of blank page.
+struct HomeGridRows: Equatable {
+    var heights: [CGFloat] = []
+    var gaps: [CGFloat] = []
+
+    var count: Int { heights.count }
+
+    mutating func append(height: CGFloat, gap: CGFloat) {
+        heights.append(height)
+        gaps.append(gap)
+    }
+
+    /// The row shows on the page, rather than being closed up.
+    func isOpen(_ row: Int) -> Bool {
+        row < count && (heights[row] > 0 || gaps[row] > 0)
+    }
+
+    func top(of row: Int) -> CGFloat {
+        (0..<min(row, count)).reduce(CGFloat(0)) { $0 + heights[$1] + gaps[$1] }
+    }
+
+    /// The height of `span` rows from `row`, with the gaps between them.
+    func height(from row: Int, span: Int) -> CGFloat {
+        let end = min(row + span, count)
+        guard row < end else { return 0 }
+        return (row..<end).reduce(CGFloat(0)) { $0 + heights[$1] } + (row..<(end - 1)).reduce(CGFloat(0)) { $0 + gaps[$1] }
+    }
+
+    var totalHeight: CGFloat { count == 0 ? 0 : top(of: count - 1) + heights[count - 1] }
+
+    /// The row a held tile at `y` lands in. Rows Home closes up stay closed, so the tile only
+    /// lands where a row shows.
+    func nearestOpenRow(to y: CGFloat) -> Int {
+        (0..<count).filter(isOpen).min { abs(top(of: $0) - y) < abs(top(of: $1) - y) } ?? 0
+    }
+
+    /// The tiles pinned to the cells they show in and the rows a held tile moves over, from the
+    /// rows as `placed` last, with one more below the last to drop into. Rows Home closes up are
+    /// left out, which changes nothing on screen, so no held tile can open one and move the rows
+    /// below away from where the pointer finds them.
+    static func lifting(
+        _ visible: [HomeLayout.Item], columns: Int, placed: HomeGridRows, dropRowHeight: CGFloat, gap: CGFloat
+    ) -> (items: [HomeLayout.Item], rows: HomeGridRows) {
+        let cols = max(1, columns)
+        let pinned = HomeLayout.pinned(visible, columns: cols)
+        let placements = HomeLayout.arrange(pinned, columns: cols)
+        let end = placements.map { $0.row + $0.rowSpan }.max() ?? 0
+        var covered = Array(repeating: false, count: end)
+        for p in placements {
+            for r in p.row..<(p.row + p.rowSpan) { covered[r] = true }
+        }
+        var shownRow = Array(repeating: 0, count: end)
+        var rows = HomeGridRows()
+        for r in 0..<end {
+            shownRow[r] = rows.count
+            if covered[r] { rows.append(height: r < placed.count ? placed.heights[r] : dropRowHeight, gap: gap) }
+        }
+        rows.append(height: dropRowHeight, gap: gap)
+        let items = pinned.map { item in
+            guard let cell = item.cell(columns: cols), cell.row < end else { return item }
+            var item = item
+            item.positions[String(cols)] = HomeGridCell(column: cell.column, row: shownRow[cell.row])
+            return item
+        }
+        return (items, rows)
+    }
+
+    /// These rows while a tile is held: each keeps its height so the drop targets stay put under
+    /// the pointer, and a closed row a tile is pushed into opens at `dropRowHeight`.
+    func holding(_ placements: [HomeGridPlacement], gap: CGFloat, dropRowHeight: CGFloat) -> HomeGridRows {
+        let end = max(count, placements.map { $0.row + $0.rowSpan }.max() ?? 0)
+        var covered = Array(repeating: false, count: end)
+        for p in placements {
+            for r in p.row..<min(p.row + p.rowSpan, end) { covered[r] = true }
+        }
+        var rows = HomeGridRows()
+        for r in 0..<end {
+            if isOpen(r) {
+                rows.append(height: heights[r], gap: gaps[r])
+            } else if covered[r] {
+                rows.append(height: dropRowHeight, gap: gap)
+            } else {
+                rows.append(height: 0, gap: 0)
+            }
+        }
+        return rows
+    }
+
+    /// How many rows, in fractions, a tile starting at `row` and `height` tall reaches. Closed
+    /// rows don't count, a row measured zero tall is reached once its gap is, and rows past the
+    /// end count as `fallback` tall.
+    func rowsReached(from row: Int, height: CGFloat, fallback: CGFloat) -> Double {
+        var remaining = height
+        var reached = 0.0
+        var r = row
+        while reached < 8 {
+            defer { r += 1 }
+            if r < count, !isOpen(r) { continue }
+            let unit = r < count ? heights[r] : fallback
+            let gap = r < count ? gaps[r] : (gaps.last ?? 0)
+            if unit > 0, remaining <= unit { return reached + Double(remaining / unit) }
+            remaining -= unit
+            if remaining <= gap { return reached + 1 }
+            remaining -= gap
+            reached += 1
+        }
+        return reached
+    }
+}
+
+/// Where Home's grid last put its rows. Not observed: it is read only when a tile is picked up.
+private final class HomeGridRowsBox: Sendable {
+    private let storage = OSAllocatedUnfairLock(initialState: HomeGridRows())
+
+    var value: HomeGridRows {
+        get { storage.withLock { $0 } }
+        set { storage.withLock { $0 = newValue } }
+    }
+}
+
+/// Deterministic 2D grid layout for Home tiles. Rows hug their content, in and out of edit mode,
+/// so arranging tiles never moves them; while a tile is held the rows keep `heldRows`.
 private struct HomeGridLayout: Layout {
     var columns: Int
     var columnSpacing: CGFloat
     var rowSpacing: CGFloat
-    var minRowHeight: CGFloat
+    var heldRows: HomeGridRows?
+    var dropRowHeight: CGFloat
+    var placedRows: HomeGridRowsBox
 
     struct Cache {
         var placements: [HomeGridPlacement] = []
@@ -1794,11 +1543,12 @@ private struct HomeGridLayout: Layout {
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
         let metrics = computeMetrics(width: proposal.width ?? 800, subviews: subviews, placements: cache.placements)
-        return CGSize(width: metrics.totalWidth, height: metrics.totalHeight)
+        return CGSize(width: metrics.totalWidth, height: metrics.rows.totalHeight)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
         let metrics = computeMetrics(width: bounds.width, subviews: subviews, placements: cache.placements)
+        if heldRows == nil { placedRows.value = metrics.rows }
         for (index, subview) in subviews.enumerated() {
             guard index < metrics.frames.count else { continue }
             let frame = metrics.frames[index]
@@ -1812,7 +1562,7 @@ private struct HomeGridLayout: Layout {
 
     private struct Metrics {
         var totalWidth: CGFloat
-        var totalHeight: CGFloat
+        var rows: HomeGridRows
         var frames: [CGRect]
     }
 
@@ -1820,12 +1570,25 @@ private struct HomeGridLayout: Layout {
         let cols = max(1, columns)
         let totalWidth = max(width, 1)
         let colWidth = max((totalWidth - CGFloat(cols - 1) * columnSpacing) / CGFloat(cols), 1)
-        let totalRows = placements.map { $0.row + $0.rowSpan }.max() ?? 0
-        guard totalRows > 0 else {
-            return Metrics(totalWidth: totalWidth, totalHeight: 0, frames: [])
+        let rows = heldRows.map { $0.holding(placements, gap: rowSpacing, dropRowHeight: dropRowHeight) }
+            ?? measuredRows(colWidth: colWidth, subviews: subviews, placements: placements)
+        let frames = placements.map { p in
+            CGRect(
+                x: CGFloat(p.column) * (colWidth + columnSpacing),
+                y: rows.top(of: p.row),
+                width: CGFloat(p.columnSpan) * colWidth + CGFloat(max(p.columnSpan - 1, 0)) * columnSpacing,
+                height: rows.height(from: p.row, span: p.rowSpan)
+            )
         }
+        return Metrics(totalWidth: totalWidth, rows: rows, frames: frames)
+    }
 
-        var rowHeights = Array(repeating: minRowHeight, count: totalRows)
+    /// Each row as tall as the tallest tile in it.
+    private func measuredRows(colWidth: CGFloat, subviews: Subviews, placements: [HomeGridPlacement]) -> HomeGridRows {
+        let totalRows = placements.map { $0.row + $0.rowSpan }.max() ?? 0
+        guard totalRows > 0 else { return HomeGridRows() }
+
+        var rowHeights = Array(repeating: CGFloat(0), count: totalRows)
         var measuredHeights: [CGFloat] = []
         measuredHeights.reserveCapacity(subviews.count)
 
@@ -1858,36 +1621,16 @@ private struct HomeGridLayout: Layout {
             }
         }
 
-        // A row no tile reaches keeps its height only in edit mode, where it is somewhere to drop
-        // a tile; otherwise it closes up so a gap never leaves a band of blank page.
+        // A row no tile reaches closes up, so a gap never leaves a band of blank page.
         var isCovered = Array(repeating: false, count: totalRows)
         for p in placements {
             for r in p.row..<min(p.row + p.rowSpan, totalRows) { isCovered[r] = true }
         }
-        var gaps = Array(repeating: rowSpacing, count: totalRows)
-        for r in 0..<totalRows where !isCovered[r] && minRowHeight == 0 {
-            rowHeights[r] = 0
-            gaps[r] = 0
+        var rows = HomeGridRows()
+        for r in 0..<totalRows {
+            rows.append(height: isCovered[r] ? rowHeights[r] : 0, gap: isCovered[r] ? rowSpacing : 0)
         }
-        var rowY = Array(repeating: CGFloat(0), count: totalRows)
-        for r in 1..<totalRows {
-            rowY[r] = rowY[r - 1] + rowHeights[r - 1] + gaps[r - 1]
-        }
-        let totalHeight = rowY[totalRows - 1] + rowHeights[totalRows - 1]
-
-        var frames: [CGRect] = []
-        frames.reserveCapacity(placements.count)
-        for p in placements {
-            let endRow = min(p.row + p.rowSpan, totalRows)
-            let x = CGFloat(p.column) * (colWidth + columnSpacing)
-            let y = p.row < totalRows ? rowY[p.row] : 0
-            let w = CGFloat(p.columnSpan) * colWidth + CGFloat(max(p.columnSpan - 1, 0)) * columnSpacing
-            let h = (p.row..<endRow).reduce(CGFloat(0)) { $0 + rowHeights[$1] }
-                + (p.row..<(endRow - 1)).reduce(CGFloat(0)) { $0 + gaps[$1] }
-            frames.append(CGRect(x: x, y: y, width: w, height: h))
-        }
-
-        return Metrics(totalWidth: totalWidth, totalHeight: totalHeight, frames: frames)
+        return rows
     }
 }
 
@@ -1895,8 +1638,9 @@ private struct HomeGridLayout: Layout {
 
 /// Wraps one section tile. Out of edit mode it adds no border or fill; in edit mode it draws a
 /// concentric tile frame with a top-leading remove control, a body that moves the tile, and a
-/// curved bottom-trailing Control Center resize handle.
-private struct HomeTileChrome<Content: View>: View {
+/// curved bottom-trailing Control Center resize handle, all in the gap around the tile so the
+/// tile keeps the frame it has out of edit mode.
+struct HomeTileChrome<Content: View>: View {
     let placement: HomeGridPlacement
     let isEditing: Bool
     /// Held under the pointer; its slot shows where it will land.
@@ -1916,53 +1660,80 @@ private struct HomeTileChrome<Content: View>: View {
     private var item: HomeLayout.Item { placement.item }
 
     var body: some View {
-        if isEditing {
-            let shape = RoundedRectangle(cornerRadius: Radius.panel, style: .continuous)
-            HomeTileFace(content: content)
-                .opacity(isLifted ? 0 : 1)
-                .overlay {
-                    if isLifted {
-                        shape.fill(isResizing ? Color.accentTint : Color.clear)
-                            .overlay(shape.strokeBorder(
-                                isResizing ? Color.accent : Color.borderStrong,
-                                style: StrokeStyle(lineWidth: 1, dash: [5, 4])
-                            ))
-                    }
+        // One content view in and out of edit mode, so the content never fades or reloads; the
+        // edit layer fades in around it.
+        content()
+            .allowsHitTesting(!isEditing)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            // While a tile is held the rows keep their height, so taller content stops at the outline.
+            .clipShape(HomeTileClip(isClipping: isEditing))
+            .opacity(isLifted ? 0 : 1)
+            .overlay {
+                if isEditing {
+                    editLayer.transition(.opacity)
                 }
-                .contentShape(shape)
-                .gesture(
-                    DragGesture(minimumDistance: 3, coordinateSpace: .named("homeGrid"))
-                        .updating($isMoving) { _, state, _ in state = true }
-                        .onChanged(onMoveChanged)
-                        .onEnded(onEnded)
-                )
-                .onChange(of: isMoving) { _, moving in
-                    // After `onEnded` has had its turn, so only a cancelled drag is reset.
-                    if !moving { DispatchQueue.main.async { onReset() } }
-                }
-                // Overlaid outside the drag so removing and corner resizing never move the tile.
-                .overlay(alignment: .topLeading) {
-                    RemoveTileButton(title: item.block.title, action: onRemove)
-                        .offset(x: -7, y: -7)
-                        .opacity(isLifted ? 0 : 1)
-                }
-                .overlay(alignment: .bottomTrailing) {
-                    CornerResizeHandle(
-                        block: item.block,
-                        size: item.size,
-                        gridColumns: gridColumns,
-                        isResizing: isResizing,
-                        onDragChanged: onResizeChanged,
-                        onDragEnded: onEnded,
-                        onReset: onReset,
-                        onStepSize: onSetSize
-                    )
-                    .opacity(isLifted ? 0 : 1)
-                }
-        } else {
-            content()
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+    }
+
+    /// The outline, the body that moves the tile, and the remove and resize controls, all in the
+    /// gap around the tile.
+    private var editLayer: some View {
+        let shape = HomeTileOutline.shape
+        let outset = HomeTileOutline.outset
+        return ZStack {
+            if isLifted {
+                shape.fill(isResizing ? Color.accentTint : Color.clear)
+                    .overlay(shape.strokeBorder(
+                        isResizing ? Color.accent : Color.borderStrong,
+                        style: StrokeStyle(lineWidth: 1, dash: [5, 4])
+                    ))
+            } else {
+                shape.strokeBorder(Color.borderStrong, lineWidth: 1)
+            }
         }
+        .padding(-outset)
+        .contentShape(shape.inset(by: -outset))
+        .gesture(
+            DragGesture(minimumDistance: 3, coordinateSpace: .named("homeGrid"))
+                .updating($isMoving) { _, state, _ in state = true }
+                .onChanged(onMoveChanged)
+                .onEnded(onEnded)
+        )
+        .onChange(of: isMoving) { _, moving in
+            // After `onEnded` has had its turn, so only a cancelled drag is reset.
+            if !moving { DispatchQueue.main.async { onReset() } }
+        }
+        // Overlaid outside the drag so removing and corner resizing never move the tile.
+        .overlay(alignment: .topLeading) {
+            RemoveTileButton(title: item.block.title, action: onRemove)
+                .offset(x: -outset - 7, y: -outset - 7)
+                .opacity(isLifted ? 0 : 1)
+        }
+        .overlay(alignment: .bottomTrailing) {
+            CornerResizeHandle(
+                block: item.block,
+                size: item.size,
+                gridColumns: gridColumns,
+                isResizing: isResizing,
+                onDragChanged: onResizeChanged,
+                onDragEnded: onEnded,
+                onReset: onReset,
+                onStepSize: onSetSize
+            )
+            .offset(x: outset, y: outset)
+            .opacity(isLifted ? 0 : 1)
+        }
+    }
+}
+
+/// Clips a tile to its outline in edit mode, and not at all otherwise.
+private struct HomeTileClip: Shape {
+    var isClipping: Bool
+
+    func path(in rect: CGRect) -> Path {
+        guard isClipping else { return Path(rect.insetBy(dx: -10_000, dy: -10_000)) }
+        let outset = HomeTileOutline.outset
+        return HomeTileOutline.shape.path(in: rect.insetBy(dx: -outset, dy: -outset))
     }
 }
 
@@ -2072,7 +1843,8 @@ private struct HomeLift: Equatable {
     /// The shown tiles, each pinned to its cell, as they stood when the lift began.
     var start: [HomeLayout.Item]
     var startFrame: CGRect
-    var rowTops: [Int: CGFloat]
+    /// The rows as they stood when the lift began, with one more below to drop into.
+    var rows: HomeGridRows
     /// The pointer's offset from the tile's top-leading corner when it was picked up.
     var grab: CGSize
     var startLocation: CGPoint
@@ -2085,22 +1857,69 @@ private struct HomeLift: Equatable {
     var isSettling: Bool { settleFrame != nil }
 }
 
-/// A tile as it looks in edit mode, in its slot or lifted under the pointer.
+/// The outline around a tile in edit mode.
+private enum HomeTileOutline {
+    static let shape = RoundedRectangle(cornerRadius: Radius.panel, style: .continuous)
+    /// How far the outline sits outside the tile, inside the gap between tiles.
+    static let outset = Space.s12
+}
+
+/// A tile as it looks in edit mode, in its slot or lifted under the pointer. The outline and fill
+/// reach out into the gap, so the content keeps exactly the frame it has out of edit mode.
 private struct HomeTileFace<Content: View>: View {
     var isLifted = false
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Radius.panel, style: .continuous)
+        let shape = HomeTileOutline.shape
         content()
             .allowsHitTesting(false)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .padding(.horizontal, Space.s16)
-            .padding(.vertical, Space.s12)
+            .padding(HomeTileOutline.outset)
             .background(shape.fill(Color.stage))
             .clipShape(shape)
             .overlay(shape.strokeBorder(Color.borderStrong, lineWidth: 1))
             .shadow(color: isLifted ? Color.shadowPopup : .clear, radius: 12, x: 0, y: 8)
+            .padding(-HomeTileOutline.outset)
+    }
+}
+
+/// Empty cells a held tile can be dropped into, outlined like a tile.
+private struct HomeDropSpots: View {
+    struct Cell: Identifiable {
+        var cell: HomeGridCell
+        var frame: CGRect
+        var id: HomeGridCell { cell }
+    }
+
+    let cells: [Cell]
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            ForEach(cells) { cell in
+                HomeTileOutline.shape
+                    .strokeBorder(Color.border, style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+                    .padding(-HomeTileOutline.outset)
+                    .frame(width: cell.frame.width, height: cell.frame.height)
+                    .offset(x: cell.frame.minX, y: cell.frame.minY)
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Reports a tile's frame in the window to `homeTileFrameProbe`, when a test sets one.
+private struct HomeTileFrameProbe: ViewModifier {
+    @Environment(\.homeTileFrameProbe) private var probe
+    let block: HomeBlock
+
+    func body(content: Content) -> some View {
+        if let probe {
+            content.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { probe(block, $0) }
+        } else {
+            content
+        }
     }
 }
 
@@ -2176,15 +1995,117 @@ private struct DueGroup: Identifiable {
     var isCritical: Bool
 }
 
-private struct LectureKey: Equatable {
-    var courses: [Course]
-    var plans: [[PlanPreview]]
-    var minute: Date
+private final class HomePaneWidth {
+    var value: CGFloat = 0
 }
 
-private struct TodayKey: Equatable {
-    var events: [CalendarEvent]
-    var day: Date
+private final class HomeTileFrames {
+    private var frames: [HomeBlock: CGRect] = [:]
+
+    subscript(block: HomeBlock) -> CGRect? {
+        get { frames[block] }
+        set { frames[block] = newValue }
+    }
+}
+
+/// One compact block in Home's expanded week strip: time range above course name, with a left
+/// course bar and wash, and the event kind and room below. Clicks behave as in Calendar: a course
+/// event opens its matching plan through `Navigation`, any other event shows its details.
+private struct ScheduleStripBlock: View {
+    @Environment(AppModel.self) private var model
+    @Environment(Navigation.self) private var navigation
+    @State private var isShowingDetails = false
+    let block: ScheduleBlock
+    let now: Date
+    let time: String
+
+    var body: some View {
+        let event = block.event
+        let text = ScheduledEventText(event: event, courses: model.courses)
+        let tint = text.courseId.map(Color.course)
+        let isPast = block.end < now
+        // "Lecture · U48A": the event's own title when it differs from the course, then the room.
+        let detail = [text.title, text.room].compactMap { $0 }.joined(separator: " · ").nonEmpty
+
+        Button {
+            navigation.selectScheduledEvent(event) { isShowingDetails = true }
+        } label: {
+            VStack(alignment: .leading, spacing: Space.s2) {
+                Text(time)
+                    .font(Type.t11)
+                    .foregroundStyle(Color.textMuted)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                Text(text.heading)
+                    .font(Type.t12.weight(.semibold))
+                    .foregroundStyle(isPast ? Color.textMuted : Color.text)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                if let detail {
+                    Text(detail)
+                        .font(Type.t11)
+                        .foregroundStyle(Color.textMuted)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .buttonStyle(ScheduleStripBlockStyle(tint: tint, isPast: isPast))
+        .focusEffectDisabled()
+        .help([text.heading, text.title, text.room].compactMap { $0 }.joined(separator: "\n"))
+        .contextMenu {
+            Button("Show details") { isShowingDetails = true }
+        }
+        .popover(isPresented: $isShowingDetails, arrowEdge: .bottom) {
+            EventDetails(event: event)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(
+            [text.heading, block.start.formatted(.dateTime.weekday(.wide).day().month()), time, detail]
+                .compactMap { $0 }.joined(separator: ", ")
+        )
+        .accessibilityHint(text.courseId == nil ? "Shows details" : "Opens plan")
+        .accessibilityIdentifier("calendar.event.\(block.event.eventId)")
+    }
+}
+
+private struct ScheduleStripBlockStyle: ButtonStyle {
+    let tint: Color?
+    let isPast: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        ScheduleStripBlockChrome(tint: tint, isPast: isPast, configuration: configuration)
+    }
+}
+
+private struct ScheduleStripBlockChrome: View {
+    @Environment(\.isFocused) private var isFocused
+    @State private var isHovering = false
+    let tint: Color?
+    let isPast: Bool
+    let configuration: ButtonStyleConfiguration
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Radius.s, style: .continuous)
+        configuration.label
+            .padding(.leading, Space.s6 + (tint == nil ? 0 : 4))
+            .padding(.trailing, Space.s6)
+            .padding(.vertical, Space.s4)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .background(alignment: .leading) {
+                if let tint {
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                        .fill(tint.opacity(isPast ? 0.45 : 1))
+                        .frame(width: 3)
+                        .padding(.vertical, Space.s4)
+                        .padding(.leading, Space.s2)
+                }
+            }
+            .background(shape.fill(tint.map { $0.opacity(isPast ? 0.06 : 0.12) } ?? Color.accentTint))
+            .background(shape.fill(configuration.isPressed ? Color.pressed : isHovering ? Color.hover : Color.clear))
+            .overlay { if isFocused { shape.strokeBorder(Color.accent, lineWidth: 2).allowsHitTesting(false) } }
+            .contentShape(shape)
+            .highlightOnHover { isHovering = $0 }
+    }
 }
 
 /// An icon and text a few points apart, for meta lines.
@@ -2203,17 +2124,20 @@ private struct HomeSection<Trailing: View, Content: View>: View {
     @Environment(\.homeEditing) private var isEditing
     let title: String
     var count: Int?
+    var headingIdentifier: String?
     @ViewBuilder var trailing: () -> Trailing
     @ViewBuilder var content: () -> Content
 
     init(
         title: String,
         count: Int? = nil,
+        headingIdentifier: String? = nil,
         @ViewBuilder trailing: @escaping () -> Trailing,
         @ViewBuilder content: @escaping () -> Content
     ) {
         self.title = title
         self.count = count
+        self.headingIdentifier = headingIdentifier
         self.trailing = trailing
         self.content = content
     }
@@ -2227,10 +2151,13 @@ private struct HomeSection<Trailing: View, Content: View>: View {
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel(shownCount.map { "\(title), \($0)" } ?? title)
                     .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier(headingIdentifier ?? "")
                 Spacer(minLength: Space.s8)
-                if !isEditing {
-                    trailing()
-                }
+                // Hidden rather than removed in edit mode, so the heading keeps its height.
+                trailing()
+                    .opacity(isEditing ? 0 : 1)
+                    .allowsHitTesting(!isEditing)
+                    .accessibilityHidden(isEditing)
             }
             .padding(.bottom, Space.s8)
             content()
@@ -2250,12 +2177,14 @@ extension HomeSection where Trailing == AnyView {
     init(
         title: String,
         count: Int? = nil,
+        headingIdentifier: String? = nil,
         action: (String, () -> Void)? = nil,
         @ViewBuilder content: @escaping () -> Content
     ) {
         self.init(
             title: title,
             count: count,
+            headingIdentifier: headingIdentifier,
             trailing: {
                 action.map { AnyView(SectionLink($0.0, action: $0.1)) } ?? AnyView(EmptyView())
             },
@@ -2280,7 +2209,7 @@ private struct HomeEmpty: View {
 }
 
 /// A course's own hue as a small dot, before its name or a class named after it.
-private struct CourseDot: View {
+struct CourseDot: View {
     let courseId: Int
     var isFaint = false
 
@@ -2377,7 +2306,7 @@ struct LinksEditor: View {
                     HStack(spacing: Space.s8) {
                         Menu {
                             ForEach(Symbol.linkChoices, id: \.self) { choice in
-                                Button { setIcon(choice, for: link) } label: { Label(choice, systemImage: choice) }
+                                Button { setIcon(choice, for: link) } label: { Label(Symbol.linkChoiceName(choice), systemImage: choice) }
                             }
                         } label: {
                             Image(systemName: link.icon)
@@ -2394,7 +2323,7 @@ struct LinksEditor: View {
                             Text(link.url?.host() ?? link.address).font(Type.t11).foregroundStyle(Color.textMuted).lineLimit(1)
                         }
                         Spacer(minLength: Space.s8)
-                        IconButton("arrow.up", label: "Move \(link.title) up") { move(link, by: -1) }
+                        IconButton(Symbol.moveUp, label: "Move \(link.title) up") { move(link, by: -1) }
                             .disabled(model.studyLinks.first == link)
                         IconButton(Symbol.close, label: "Remove \(link.title)") {
                             model.setStudyLinks(model.studyLinks.filter { $0 != link })
@@ -2457,6 +2386,7 @@ private struct UpNextCard: View {
     let note: LectureNote?
     var readingLimit: Int = 3
     let now: Date
+    let timeZone: TimeZone?
     let openLecture: () -> Void
     let openReading: (PlanPreview.Element) -> Void
     @State private var isHovering = false
@@ -2479,9 +2409,9 @@ private struct UpNextCard: View {
                             Text("·")
                             Text(topic).lineLimit(1).layoutPriority(-1)
                         }
-                        if let start = lecture.start {
+                        if let start = lecture.start, let when = StudyDates.lecture(lecture.plan, now: now, timeZone: timeZone) {
                             Text("·")
-                            Text(when(start))
+                            Text(when)
                                 .monospacedDigit()
                                 .lineLimit(1)
                                 .help(start.formatted(date: .complete, time: .shortened))
@@ -2512,26 +2442,6 @@ private struct UpNextCard: View {
         .background(shape.fill(isHovering ? Color.hover : Color.clear))
         .padding(.horizontal, -Space.s8)
     }
-
-    private func when(_ start: Date) -> String {
-        if start > now { return StudyDates.relative(start, now: now) }
-        let stop = StudyDates.usable(lecture.plan.stop)
-        if let stop, stop < now { return String(localized: "Ended") }
-        if let stop, stop.timeIntervalSince(start) <= 24 * 3600 { return String(localized: "Now") }
-        return String(localized: "This week")
-    }
-}
-
-/// One line of the inbox: a message thread.
-private struct InboxItem: Identifiable {
-    var id: String
-    var threadId: Int
-    var date: Date?
-    var title: String
-    var place: String
-    var senderName: String?
-    var imageURL: String?
-    var isUnread: Bool
 }
 
 /// Rows in a Home section, apart with no lines between them; hover reaches 8pt into the gutter.
@@ -2545,11 +2455,10 @@ private struct HomeList<Content: View>: View {
     }
 }
 
-/// A section's link to its full screen: quiet beside the header, accent on hover, never above the content.
+/// A section's link to its full screen: quiet beside the header, never above the content.
 private struct SectionLink: View {
     private let title: String
     private let action: () -> Void
-    @State private var isHovering = false
 
     init(_ title: String, action: @escaping () -> Void) {
         self.title = title
@@ -2561,16 +2470,28 @@ private struct SectionLink: View {
             Text(title)
                 .font(Type.t12)
                 .lineLimit(1)
-                .foregroundStyle(isHovering ? Color.accent : Color.textMuted)
-                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(QuietButtonStyle(outset: Space.s4))
         .focusEffectDisabled()
-        .onHover { isHovering = $0 }
     }
+}
+
+/// Test hook that receives each Home tile's frame in the window.
+final class HomeTileFrameObserver: Equatable, Sendable {
+    private let record: @MainActor @Sendable (HomeBlock, CGRect) -> Void
+
+    init(_ record: @escaping @MainActor @Sendable (HomeBlock, CGRect) -> Void) {
+        self.record = record
+    }
+
+    static func == (lhs: HomeTileFrameObserver, rhs: HomeTileFrameObserver) -> Bool { lhs === rhs }
+
+    @MainActor func callAsFunction(_ block: HomeBlock, _ frame: CGRect) { record(block, frame) }
 }
 
 extension EnvironmentValues {
     /// True while Home's sections are being arranged.
     @Entry var homeEditing = false
+    /// Called with each Home tile's frame in the window; set only by tests.
+    @Entry var homeTileFrameProbe: HomeTileFrameObserver?
 }

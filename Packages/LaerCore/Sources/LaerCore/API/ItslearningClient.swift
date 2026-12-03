@@ -29,13 +29,17 @@ public struct ItslearningClient: Sendable {
     public static let pageLimit = 50
 
     let transport: any ReadTransport
+    /// The zone set in the person's profile, which some routes write their times in. Nil when it
+    /// is not known: website sessions can't read the profile, and Laer may not know its zone ID.
+    public let profileTimeZone: TimeZone?
 
-    public init(transport: any ReadTransport) {
+    public init(transport: any ReadTransport, profileTimeZone: TimeZone? = nil) {
         self.transport = transport
+        self.profileTimeZone = profileTimeZone
     }
 
     public func person() async throws -> Person {
-        try await get(ReadRequest(path: "/restapi/personal/person/v1", routeTemplate: "person/v1"))
+        try await get(ReadRequest(path: "/restapi/personal/person/v1", routeTemplate: "person/v1"), dates: .macZone)
     }
 
     /// True when the session is accepted. The identity route refuses website sessions, so this
@@ -45,12 +49,12 @@ public struct ItslearningClient: Sendable {
             path: "/restapi/personal/courses/v4",
             query: pageQuery(index: 0, size: 1),
             routeTemplate: "courses/v4"
-        ))
+        ), dates: .macZone)
         return true
     }
 
     public func allCourses() async throws -> PagedResult<Course> {
-        try await allPages(path: "/restapi/personal/courses/v4", routeTemplate: "courses/v4")
+        try await allPages(path: "/restapi/personal/courses/v4", routeTemplate: "courses/v4", dates: .macZone)
     }
 
     public func updates(courseId: Int, pageSize: Int = 30) async throws -> [CourseUpdate] {
@@ -58,7 +62,7 @@ public struct ItslearningClient: Sendable {
             path: "/restapi/personal/courses/\(courseId)/stream/v1",
             query: pageQuery(index: 0, size: pageSize),
             routeTemplate: "courses/{id}/stream/v1"
-        ))
+        ), dates: .macZone)
         return page.items
     }
 
@@ -82,32 +86,14 @@ public struct ItslearningClient: Sendable {
             path: "/restapi/personal/courses/\(courseId)/resources/search/v1",
             query: [URLQueryItem(name: "locationType", value: "1"), URLQueryItem(name: "searchText", value: text)],
             routeTemplate: "courses/{id}/resources/search/v1"
-        ))
+        ), dates: .macZone)
         let page = response.resources
         let complete = page.total.map { page.items.count >= $0 } ?? false
         return PagedResult(items: page.items, isComplete: complete && (page.pageIndex ?? 0) == 0)
     }
 
     public func tasks() async throws -> PagedResult<StudyTask> {
-        try await allPages(path: "/restapi/personal/tasks/v1", routeTemplate: "tasks/v1")
-    }
-
-    /// The full plan history for a course. `planner/v1` refuses website sessions.
-    public func plans(courseId: Int) async throws -> PagedResult<PlanPreview> {
-        struct CamelPage: Decodable, Sendable {
-            let entityArray: [PlanPreview]
-            let total: Int?
-            let currentPageIndex: Int?
-            let pageSize: Int?
-        }
-        return try await collect { index in
-            let page: CamelPage = try await get(ReadRequest(
-                path: "/restapi/personal/course/\(courseId)/plans/all/v1",
-                query: pageQuery(index: index, size: Self.maxPageSize),
-                routeTemplate: "course/{id}/plans/all/v1"
-            ))
-            return Page(items: page.entityArray, total: page.total, pageIndex: page.currentPageIndex, pageSize: page.pageSize)
-        }
+        try await allPages(path: "/restapi/personal/tasks/v1", routeTemplate: "tasks/v1", dates: .macZone)
     }
 
     /// Exchanges a site URL for a signed-in link. The result expires, so it is never stored.
@@ -117,25 +103,38 @@ public struct ItslearningClient: Sendable {
             path: "/restapi/personal/sso/url/v1",
             query: [URLQueryItem(name: "url", value: url.absoluteString)],
             routeTemplate: "sso/url/v1"
-        ))
+        ), dates: .macZone)
         return response.Url
     }
 
     // MARK: - Helpers
 
-    func pageQuery(index: Int, size: Int) -> [URLQueryItem] {
-        [URLQueryItem(name: "PageIndex", value: String(index)), URLQueryItem(name: "PageSize", value: String(size))]
+    func pageQuery(index: Int, size: Int, prefix: String = "") -> [URLQueryItem] {
+        [
+            URLQueryItem(name: prefix + "PageIndex", value: String(index)),
+            URLQueryItem(name: prefix + "PageSize", value: String(size)),
+        ]
     }
 
-    func get<T: Decodable>(_ request: ReadRequest) async throws -> T {
+    /// Zoned times are instants. Zoneless times require a known profile zone.
+    var profileZone: APIDate.Rule { .profileZone(profileTimeZone) }
+
+    /// Times in the profile's wall clock. Without a known profile zone they are read in this Mac's zone.
+    var profileWallClock: APIDate.Rule { .profileWallClock(profileTimeZone ?? .current) }
+
+    /// Reads one route. Each route names how its times become instants.
+    func get<T: Decodable>(_ request: ReadRequest, dates: APIDate.Rule) async throws -> T {
         let response = try await transport.send(request)
         let data = try response.validatedJSON()
-        return try Self.decode(T.self, from: data, route: request.routeTemplate)
+        return try Self.decode(T.self, from: data, route: request.routeTemplate, dates: dates)
     }
 
-    static func decode<T: Decodable>(_ type: T.Type, from data: Data, route: String) throws -> T {
+    /// The default rule serves the site lookup and sign-in, which carry no times.
+    static func decode<T: Decodable>(
+        _ type: T.Type, from data: Data, route: String, dates: APIDate.Rule = .macZone
+    ) throws -> T {
         let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = APIDate.decoding
+        decoder.dateDecodingStrategy = dates.decoding
         do {
             return try decoder.decode(type, from: data)
         } catch let error as DecodingError {
@@ -155,11 +154,14 @@ public struct ItslearningClient: Sendable {
         }
     }
 
-    func allPages<Element: Decodable & Sendable>(path: String, routeTemplate: String) async throws -> PagedResult<Element> {
+    func allPages<Element: Decodable & Sendable>(
+        path: String, routeTemplate: String, dates: APIDate.Rule, pagingPrefix: String = ""
+    ) async throws -> PagedResult<Element> {
         try await collect { index in
             let page: Page<Element> = try await get(ReadRequest(
-                path: path, query: pageQuery(index: index, size: Self.maxPageSize), routeTemplate: routeTemplate
-            ))
+                path: path, query: pageQuery(index: index, size: Self.maxPageSize, prefix: pagingPrefix),
+                routeTemplate: routeTemplate
+            ), dates: dates)
             return page
         }
     }
@@ -173,7 +175,7 @@ public struct ItslearningClient: Sendable {
         return try await collect { index in
             let envelope: ResourceEnvelope = try await get(ReadRequest(
                 path: path, query: pageQuery(index: index, size: Self.maxPageSize), routeTemplate: routeTemplate
-            ))
+            ), dates: .macZone)
             return envelope.resources
         }
     }
@@ -214,10 +216,15 @@ public struct PagedResult<Element: Sendable>: Sendable {
 public struct SiteDirectory: Sendable {
     public static let lookupHost = URL(string: "https://www.itslearning.com")!
 
-    let session: URLSession
+    let transport: any ReadTransport
 
-    public init(session: URLSession = .shared) {
-        self.session = session
+    /// Reads the public lookup on `lookupHost`.
+    public init() {
+        self.init(transport: PublicLookupTransport(host: Self.lookupHost))
+    }
+
+    public init(transport: any ReadTransport) {
+        self.transport = transport
     }
 
     public func site(shortName: String) async throws -> Site {
@@ -225,7 +232,9 @@ public struct SiteDirectory: Sendable {
         guard let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .alphanumerics), !encoded.isEmpty else {
             throw APIError.notFound
         }
-        let data = try await read(path: "restapi/sites/shortnames/\(encoded)/v1")
+        let data = try await read(ReadRequest(
+            percentEncodedPath: "/restapi/sites/shortnames/\(encoded)/v1", routeTemplate: "sites/shortnames/{name}/v1"
+        ))
         let site = try ItslearningClient.decode(Site.self, from: data, route: "sites/shortnames/{name}/v1")
         guard Self.isItslearningHost(site) else {
             throw APIError.schema("site base URL is not an itslearning host")
@@ -236,7 +245,7 @@ public struct SiteDirectory: Sendable {
     /// Every institution the public lookup lists, for searching by name as the person types.
     /// Entries whose base URL is not an itslearning host are dropped, as in `site(shortName:)`.
     public func allSites() async throws -> [Site] {
-        let data = try await read(path: "restapi/sites/all/v1")
+        let data = try await read(ReadRequest(path: "/restapi/sites/all/v1", routeTemplate: "sites/all/v1"))
         let page = try ItslearningClient.decode(Page<Site>.self, from: data, route: "sites/all/v1")
         return page.items.filter(Self.isItslearningHost)
     }
@@ -280,19 +289,40 @@ public struct SiteDirectory: Sendable {
         site.baseURL.scheme == "https" && site.baseURL.host()?.hasSuffix(".itslearning.com") == true
     }
 
-    private func read(path: String) async throws -> Data {
-        var request = URLRequest(url: Self.lookupHost.appending(path: path))
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let (data, response) = try await session.data(for: request)
+    private func read(_ request: ReadRequest) async throws -> Data {
+        let read = try await transport.send(request)
+        // The lookup is public, so an HTML answer means no such site rather than a lost session.
+        guard read.status == 200, read.contentType.lowercased().contains("json") else { throw APIError.notFound }
+        return read.body
+    }
+}
+
+/// Unauthenticated reads against the public lookup host, without website cookies.
+struct PublicLookupTransport: ReadTransport {
+    static let cookieFreeSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        return URLSession(configuration: configuration)
+    }()
+
+    let host: URL
+    var session: URLSession = Self.cookieFreeSession
+
+    func send(_ request: ReadRequest) async throws -> ReadResponse {
+        guard let url = URL(string: request.relativeURLString, relativeTo: host)?.absoluteURL else {
+            throw APIError.notFound
+        }
+        var urlRequest = URLRequest(url: url)
+        urlRequest.httpShouldHandleCookies = false
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
+        let (data, response) = try await session.data(for: urlRequest)
         guard let http = response as? HTTPURLResponse else { throw APIError.notJSON }
-        let read = ReadResponse(
+        return ReadResponse(
             status: http.statusCode,
             contentType: http.value(forHTTPHeaderField: "Content-Type") ?? "",
             finalURL: http.url,
             body: data
         )
-        // The lookup is public, so an HTML answer means no such site rather than a lost session.
-        guard read.status == 200, read.contentType.lowercased().contains("json") else { throw APIError.notFound }
-        return data
     }
 }

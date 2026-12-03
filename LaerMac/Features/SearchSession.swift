@@ -1,0 +1,456 @@
+import Foundation
+import LaerCore
+import Observation
+
+/// One palette's search: the query and filters, the local and online results for it, and how they
+/// are shown, as titled sections of rows with their second lines, a page at a time.
+///
+/// The palette draws what this returns and keeps only focus and the selected row. Back from a
+/// result rebuilds a session from `returnState(selecting:)`, so the same results come back.
+@MainActor
+@Observable
+final class SearchSession {
+    /// Everywhere, or one course shown as a token in the field.
+    enum Scope: Hashable {
+        case everywhere
+        case course(Int)
+    }
+
+    /// What the results are for: the trimmed text and the filters.
+    struct Query: Equatable {
+        var text: String
+        var scope: SearchScope
+        var kind: SearchKind?
+        var fileType: String?
+
+        var isEmpty: Bool { text.isEmpty && fileType == nil }
+    }
+
+    /// What a local search depends on; a change to any of it runs the search again.
+    struct LocalRequest: Equatable {
+        var query: Query
+        var limit: Int
+        var revision: Int
+    }
+
+    /// What an online search depends on.
+    struct OnlineRequest: Equatable {
+        var query: Query
+        var enabled: Bool
+        var courses: [Int]
+    }
+
+    /// One titled group of rows. Under a tab there is one untitled group.
+    struct Section: Identifiable {
+        var id: String
+        var title: String?
+        var rows: [Row]
+        /// The tab with every match of this kind, when the section shows only the first few.
+        var more: SearchKind?
+    }
+
+    /// One result as the palette shows it.
+    struct Row: Identifiable {
+        var hit: SearchHit
+        /// A second line that adds to the title, or nothing.
+        var subtitle: String?
+        /// Set on the first page of a document that matched on several pages, in an untitled group.
+        var document: DocumentMatches?
+
+        var id: String { hit.id }
+    }
+
+    struct DocumentMatches: Equatable {
+        var key: String
+        var count: Int
+        var isExpanded: Bool
+    }
+
+    /// What follows the last row under a tab.
+    enum Paging: Equatable {
+        case complete
+        case more
+        /// The cap is reached; narrowing the search is the only way to see other matches.
+        case capped
+    }
+
+    /// Local results for a query arrived and are shown.
+    struct Arrival: Equatable {
+        /// The results belong to a different query than those shown before.
+        var isNewQuery: Bool
+        var firstID: String?
+    }
+
+    static let fileTypes = ["pdf", "txt", "png", "jpg", "jpeg", "pptx", "docx", "xlsx"]
+    /// The order of the sections under All, after the best match.
+    static let sectionOrder: [SearchKind] = [.material, .plan, .task, .announcement, .message, .event, .course]
+    /// Rows per section under All; the rest are one tab away.
+    static let sectionLimit = 4
+    static let pageSize = 60
+    static let maxResults = 500
+
+    /// The tabs along the bottom, in order; `nil` is All. Courses and calendar entries appear under All only.
+    static var tabs: [SearchKind?] {
+        var kinds: [SearchKind?] = [nil, .material, .plan, .task]
+        if ParityGate.messages { kinds.append(.message) }
+        kinds.append(.announcement)
+        return kinds
+    }
+
+    private struct Input {
+        var text = ""
+        var scope = Scope.everywhere
+        var kind: SearchKind?
+        var fileType: String?
+    }
+
+    private var input = Input()
+    private(set) var localHits: [SearchHit] = []
+    private(set) var onlineHits: [SearchHit] = []
+    private(set) var onlineSummary: OnlineSearchSummary?
+    private(set) var searchingOnline = false
+    private(set) var hasSearched = false
+    private(set) var visibleCount = pageSize
+    private(set) var expandedDocuments: Set<String> = []
+    /// The query the shown local results belong to.
+    private var localQuery: Query?
+    /// Back restored online results; the first online run keeps them instead of asking again.
+    private var keepsRestoredOnline = false
+    /// Restored from history, so opening inside a course keeps the scope it was left with.
+    let isRestored: Bool
+
+    init(restoring state: SearchReturnState? = nil) {
+        isRestored = state != nil
+        guard let state else { return }
+        input = Input(text: state.text, scope: state.scope, kind: state.kind, fileType: state.fileType)
+        visibleCount = state.visibleCount
+        localHits = state.localHits
+        onlineHits = state.onlineHits
+        onlineSummary = state.onlineSummary
+        expandedDocuments = state.expandedDocuments
+        if state.selectedID != nil || !state.localHits.isEmpty || !state.onlineHits.isEmpty { localQuery = query }
+        hasSearched = true
+        keepsRestoredOnline = state.onlineSummary != nil || !state.onlineHits.isEmpty
+    }
+
+    // MARK: Query
+
+    var text: String {
+        get { input.text }
+        set { change { $0.text = newValue } }
+    }
+
+    var scope: Scope {
+        get { input.scope }
+        set { change { $0.scope = newValue } }
+    }
+
+    var kind: SearchKind? {
+        get { input.kind }
+        set { change { $0.kind = newValue } }
+    }
+
+    /// Only under Files.
+    var fileType: String? {
+        get { input.fileType }
+        set { change { $0.fileType = newValue } }
+    }
+
+    var scopedCourse: Int? {
+        if case .course(let id) = input.scope { return id }
+        return nil
+    }
+
+    var query: Query {
+        let scope: SearchScope = switch input.scope {
+        case .everywhere: .everywhere
+        case .course(let id): .course(id)
+        }
+        return Query(text: input.text.trimmingCharacters(in: .whitespacesAndNewlines), scope: scope,
+                     kind: input.kind, fileType: input.fileType)
+    }
+
+    /// The shown local results are for the current query.
+    var isCurrent: Bool { localQuery == query }
+
+    /// A new query starts at the first page with documents folded. Local results stay until the
+    /// next local lookup finishes.
+    private func change(_ edit: (inout Input) -> Void) {
+        let before = query
+        edit(&input)
+        if input.kind != .material { input.fileType = nil }
+        guard query != before else { return }
+        keepsRestoredOnline = false
+        visibleCount = Self.pageSize
+        expandedDocuments = []
+        onlineHits = []
+        onlineSummary = nil
+        if query.isEmpty {
+            localHits = []
+            hasSearched = false
+        }
+    }
+
+    // MARK: Results
+
+    /// Local and online results in rank order, each object once.
+    var allHits: [SearchHit] { SearchHit.unique(localHits + onlineHits) }
+
+    /// Under All: the best match, then a few rows of each kind. Under a tab: every row.
+    func sections(courses: [Course]) -> [Section] {
+        let page = page(allHits)
+        let visible = shownHits(page)
+        func row(_ hit: SearchHit, document: DocumentMatches? = nil) -> Row {
+            Row(hit: hit, subtitle: subtitle(for: hit, courses: courses), document: document)
+        }
+        func singleSection() -> [Section] {
+            let documents = Dictionary(grouping: page.compactMap { hit in hit.document.map { ($0.resourceKey, hit.id) } }, by: \.0)
+            let rows = visible.map { hit in
+                guard let key = hit.document?.resourceKey, let pages = documents[key], pages.count > 1,
+                      pages.first?.1 == hit.id else { return row(hit) }
+                return row(hit, document: DocumentMatches(key: key, count: pages.count, isExpanded: expandedDocuments.contains(key)))
+            }
+            return [Section(id: "all", title: nil, rows: rows, more: nil)]
+        }
+        guard input.kind == nil, let best = visible.first else { return singleSection() }
+        let grouped = Dictionary(grouping: visible, by: \.kind)
+        let present = Self.sectionOrder.filter { grouped[$0] != nil }
+        guard present.count > 1 else { return singleSection() }
+        var result = [Section(id: "best", title: "Best match", rows: [row(best)], more: nil)]
+        for item in present {
+            let hits = grouped[item, default: []].filter { $0.id != best.id }
+            guard !hits.isEmpty else { continue }
+            let hasTab = Self.tabs.contains(item)
+            let shown = hasTab ? Array(hits.prefix(Self.sectionLimit)) : hits
+            result.append(Section(id: item.rawValue, title: Self.title(for: item), rows: shown.map { row($0) },
+                                  more: hasTab && hits.count > shown.count ? item : nil))
+        }
+        return result
+    }
+
+    /// Under a tab, whether more results follow the shown page.
+    var paging: Paging {
+        guard input.kind != nil, Self.resultCount(allHits) > visibleCount else { return .complete }
+        return visibleCount < Self.maxResults ? .more : .capped
+    }
+
+    func showMore() {
+        visibleCount = min(visibleCount + Self.pageSize, Self.maxResults)
+    }
+
+    func toggleDocument(_ key: String) {
+        if expandedDocuments.contains(key) { expandedDocuments.remove(key) } else { expandedDocuments.insert(key) }
+    }
+
+    /// Every matching page of one document counts as one result.
+    private static func resultKey(_ hit: SearchHit) -> String { hit.document?.resourceKey ?? hit.id }
+
+    private static func resultCount(_ matches: [SearchHit]) -> Int { Set(matches.map(resultKey)).count }
+
+    private func page(_ matches: [SearchHit]) -> [SearchHit] {
+        var keys = Set<String>()
+        return matches.filter { hit in
+            let key = Self.resultKey(hit)
+            if keys.contains(key) { return true }
+            guard keys.count < visibleCount else { return false }
+            keys.insert(key)
+            return true
+        }
+    }
+
+    private func shownHits(_ page: [SearchHit]) -> [SearchHit] {
+        var seen = Set<String>()
+        return page.filter { hit in
+            guard let key = hit.document?.resourceKey else { return true }
+            return expandedDocuments.contains(key) || seen.insert(key).inserted
+        }
+    }
+
+    // MARK: Second lines
+
+    /// A second line that adds to the title, or nothing.
+    func subtitle(for hit: SearchHit, courses: [Course]) -> String? {
+        let courseTitle = hit.courseId.flatMap { id in courses.first { $0.courseId == id }?.shortTitle }
+        var parts: [String] = []
+        // With a course token in the field every result is in that course; it is not repeated.
+        let course = scopedCourse == nil ? courseTitle : nil
+        let detail = trimmedDetail(hit, course: courseTitle)
+        switch hit.kind {
+        case .event:
+            if let date = hit.date { parts.append(StudyDates.relative(date)) }
+            // The course dot and title row already name the course; only add detail that says more.
+            if let detail, !Self.sameText(detail, courseTitle), !Self.sameText(detail, hit.title) {
+                parts.append(detail)
+            }
+        case .task:
+            if let detail = detail ?? course, !detail.isEmpty { parts.append(detail) }
+            if let date = hit.date { parts.append(StudyDates.relative(date)) }
+        case .material:
+            if let position = hit.document {
+                if let page = position.page { parts.append("Page \(page + 1)") }
+                parts.append("Saved copy")
+                if position.recognizedText == true { parts.append("OCR · may contain errors") }
+            }
+            if let detail = detail ?? course, !detail.isEmpty {
+                parts.append(detail.replacingOccurrences(of: " / ", with: " › ").replacingOccurrences(of: ", ", with: " › "))
+            }
+        case .announcement:
+            // Who, where and when; the text itself is already the title.
+            if let author = hit.author, !author.isEmpty { parts.append(author) }
+            if let course { parts.append(course) }
+            if let date = hit.date { parts.append(StudyDates.relative(date)) }
+        default:
+            if let detail = detail ?? course, !detail.isEmpty { parts.append(detail) }
+        }
+        let line = parts.joined(separator: " · ")
+        return line.isEmpty || Self.sameText(line, hit.title) ? nil : line
+    }
+
+    /// The hit's detail without a leading name of the course the search is limited to.
+    private func trimmedDetail(_ hit: SearchHit, course: String?) -> String? {
+        guard let detail = hit.detail, !detail.isEmpty else { return nil }
+        guard scopedCourse != nil, let course, !course.isEmpty,
+              detail.range(of: course, options: [.anchored, .caseInsensitive, .diacriticInsensitive]) != nil
+        else { return detail }
+        var rest = Substring(detail.dropFirst(course.count))
+        while let first = rest.first, " ›/,·-–".contains(first) { rest = rest.dropFirst() }
+        return rest.isEmpty ? nil : String(rest)
+    }
+
+    private static func sameText(_ a: String, _ b: String?) -> Bool {
+        guard let b else { return false }
+        return a.compare(b, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+    }
+
+    static func title(for kind: SearchKind) -> String {
+        switch kind {
+        case .course: "Courses"
+        case .plan: "Plans"
+        case .material: "Files"
+        case .task: "Assignments"
+        case .message: "Messages"
+        case .event: "Calendar"
+        case .announcement: "Updates"
+        }
+    }
+
+    // MARK: Status
+
+    func isSearching(_ model: AppModel) -> Bool { searchingOnline || model.isIndexing || model.searchOCRIsRunning }
+
+    /// Work is still running for a typed query.
+    func isBusy(_ model: AppModel) -> Bool { !query.text.isEmpty && isSearching(model) }
+
+    /// A file type alone is still being looked up, with nothing to show yet.
+    func showsSearchingSpinner(_ model: AppModel) -> Bool {
+        query.text.isEmpty && query.fileType != nil && !model.searchIndexFailed && isSearching(model)
+    }
+
+    /// What the list says when it has no rows.
+    func emptyText(_ model: AppModel) -> String {
+        if query.isEmpty { return "Type to search" }
+        if model.searchIndexFailed { return "Local search is unavailable" }
+        if isSearching(model) { return "" }
+        if onlineSummary?.error != nil || model.searchCoverageIncomplete { return hasSearched ? "No matches in the sources searched" : "" }
+        return hasSearched ? "Nothing matches" : ""
+    }
+
+    /// Only what changes how far to trust the list: a broken index, work still running, or partial coverage.
+    func statusLines(_ model: AppModel, recognizesScans: Bool) -> [String] {
+        guard !query.isEmpty || model.searchIndexFailed else { return [] }
+        if model.searchIndexFailed { return ["The local index could not be read. Rebuild it in Settings."] }
+        var lines: [String] = []
+        if recognizesScans && model.searchOCRPowerPaused {
+            lines.append("Text recognition paused in Low Power Mode")
+        } else if model.isIndexing || model.searchOCRIsRunning {
+            lines.append("Indexing in progress, more results may appear")
+        } else if model.searchCoverageIncomplete {
+            lines.append("Some courses aren't fully indexed yet")
+        }
+        // The spinner already says a search is running; the line reports only how it ended.
+        if !searchingOnline, let summary = onlineSummary {
+            if let error = summary.error {
+                lines.append("itslearning: \(error)")
+            } else if summary.incomplete {
+                lines.append("itslearning searched \(summary.searched) of \(summary.total) courses")
+            }
+        }
+        return lines
+    }
+
+    // MARK: Searching
+
+    func localRequest(revision: Int) -> LocalRequest {
+        LocalRequest(query: query, limit: visibleCount, revision: revision)
+    }
+
+    /// The courses itslearning is asked to search for the current scope.
+    func onlineCourses(_ model: AppModel) -> [Course] {
+        switch query.scope {
+        case .everywhere: model.activeCourses + model.archivedCourses
+        case .activeCourses: model.activeCourses
+        case .course(let id): model.courses.filter { $0.courseId == id }
+        }
+    }
+
+    func onlineRequest(_ model: AppModel, enabled: Bool) -> OnlineRequest {
+        OnlineRequest(query: query, enabled: enabled, courses: onlineCourses(model).map(\.courseId))
+    }
+
+    /// Searches the local index after a short pause. Returns what arrived, or nil when the query
+    /// changed or the search was cancelled first.
+    func runLocal(_ model: AppModel) async -> Arrival? {
+        let current = query
+        guard !current.isEmpty else { return nil }
+        // A background index write re-runs the same query; wait longer so the list doesn't shuffle as it fills.
+        try? await Task.sleep(for: .milliseconds(current == localQuery ? 1_000 : 60))
+        guard !Task.isCancelled else { return nil }
+        let kinds: Set<SearchKind> = current.kind.map { [$0] } ?? []
+        let found = await model.search(current.text, scope: current.scope, kinds: kinds,
+                                       fileExtension: current.fileType, limit: visibleCount + 1)
+        guard !Task.isCancelled, current == query else { return nil }
+        let arrival = Arrival(isNewQuery: localQuery != current, firstID: found.first?.id)
+        localHits = found
+        localQuery = current
+        hasSearched = true
+        return arrival
+    }
+
+    /// Searches itslearning when online search is on, merging each course's answer as it arrives.
+    func runOnline(_ model: AppModel, enabled: Bool) async {
+        if keepsRestoredOnline { keepsRestoredOnline = false; return }
+        let current = query
+        let targets = onlineCourses(model)
+        guard enabled, current.text.count >= 3, current.kind == nil || current.kind == .material, !targets.isEmpty else {
+            onlineHits = []
+            onlineSummary = nil
+            searchingOnline = false
+            return
+        }
+        searchingOnline = true
+        try? await Task.sleep(for: .milliseconds(400))
+        guard !Task.isCancelled, current == query else { return }
+        // A rerun of the same query replaces its online rows with the first fresh batch.
+        var replaced = false
+        let summary = await model.onlineSearch(current.text, courses: targets, fileExtension: current.fileType) { newHits in
+            guard current == query else { return }
+            onlineHits = replaced ? SearchHit.unique(onlineHits + newHits) : newHits
+            replaced = true
+        }
+        guard !Task.isCancelled, current == query else { return }
+        if !replaced { onlineHits = [] }
+        onlineSummary = summary
+        searchingOnline = false
+    }
+
+    // MARK: History
+
+    /// The session as it is now with `id` selected, for Back to put back.
+    func returnState(selecting id: String?) -> SearchReturnState {
+        SearchReturnState(
+            text: input.text, scope: input.scope, kind: input.kind, fileType: input.fileType, selectedID: id,
+            visibleCount: visibleCount, localHits: localHits, onlineHits: onlineHits, onlineSummary: onlineSummary,
+            expandedDocuments: expandedDocuments
+        )
+    }
+}
