@@ -143,6 +143,8 @@ final class LaerSmokeUITests: XCTestCase {
             "-LaerFixtureMode", "YES",
             "-LaerFixtureScheduledLectures", "YES",
             "-LaerUITestWindowSize", "1180x760",
+            // Hosted CI displays are 1024pt wide; the narrowest sidebar keeps Home's week strip (4 columns).
+            "-sidebarWidth", "180",
         ]
         app.launch()
         return app

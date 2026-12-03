@@ -80,6 +80,7 @@ jobs:
       - name: Run macOS UI smoke tests
         timeout-minutes: 10
         run: |
+          system_profiler SPDisplaysDataType | grep -E 'Resolution|UI Looks like' || true
           xcodebuild -project Laer.xcodeproj -scheme Laer -configuration Debug \
             -destination 'platform=macOS,arch=arm64' -derivedDataPath "$RUNNER_TEMP/dd-test" \
             -onlyUsePackageVersionsFromResolvedFile -only-testing:LaerMacUITests/LaerSmokeUITests \
