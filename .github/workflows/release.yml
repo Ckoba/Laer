@@ -109,14 +109,20 @@ jobs:
           printf '%s' "$P12_BASE64" | base64 --decode > "$SECRETS_DIR/certificate.p12"
           security import "$SECRETS_DIR/certificate.p12" -k "$keychain" -P "$P12_PASSWORD" -f pkcs12 -T /usr/bin/codesign
           rm -f "$SECRETS_DIR/certificate.p12"
-          # The Developer ID intermediate, in case the runner image lacks it; the .p12 may include it too.
-          if curl -fsSL --proto '=https' https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer -o "$RUNNER_TEMP/DeveloperIDG2CA.cer"; then
-            security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$keychain" >/dev/null 2>&1 || true
-          fi
+          # Both Developer ID intermediates (G1 issued older certificates), in case the runner image lacks them.
+          for ca in DeveloperIDCA DeveloperIDG2CA; do
+            if curl -fsSL --proto '=https' "https://www.apple.com/certificateauthority/$ca.cer" -o "$RUNNER_TEMP/$ca.cer"; then
+              security import "$RUNNER_TEMP/$ca.cer" -k "$keychain" >/dev/null 2>&1 || true
+            fi
+          done
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
           security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
           identity=$(security find-identity -v -p codesigning "$keychain" | awk '/"Developer ID Application/{print $2; exit}')
-          [[ -n "$identity" ]] || { echo "::error::no valid Developer ID Application identity in the certificate"; exit 1; }
+          [[ -n "$identity" ]] || {
+            # Names hidden; the hash and the invalid reason show which certificate failed and why.
+            security find-identity -p codesigning "$keychain" | sed -E 's/"[^"]*"/"…"/'
+            echo "::error::no valid Developer ID Application identity in the certificate"; exit 1
+          }
           echo "SIGN_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
           echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
 
