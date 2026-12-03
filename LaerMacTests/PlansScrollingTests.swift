@@ -241,6 +241,8 @@ struct PlansScrollingTests {
 
         // Offscreen layout and bitmap drawing measure synchronous work. Trackpad events and
         // compositor frame delivery need a visible window. Allow 25 ms per draw for shared CI.
+        // The release workflow skips these budgets: its shared runners time too unevenly to gate a release.
+        guard ProcessInfo.processInfo.environment["LAER_SKIP_TIMING_BUDGETS"] != "1" else { return }
         #expect(initialLayout < .milliseconds(200))
         #expect(scrolling < .milliseconds(300))
         #expect(splitLayout < .milliseconds(200))

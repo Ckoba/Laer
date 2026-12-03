@@ -63,7 +63,10 @@ jobs:
           echo "Laer $version (build $build) from $(git rev-parse HEAD)"
           xcodebuild -version
 
+      # Timing budgets stay in local and CI runs; shared release runners time too unevenly to gate on them.
       - name: Run headless tests
+        env:
+          TEST_RUNNER_LAER_SKIP_TIMING_BUDGETS: "1"
         run: |
           swift test --package-path Packages/LaerCore --scratch-path "$RUNNER_TEMP/spm" \
             -Xswiftc -warnings-as-errors
