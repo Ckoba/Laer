@@ -57,11 +57,11 @@ struct OfficePDFConverterTests {
         let page = FileManager.default.temporaryDirectory.appending(path: "LaerRulesSpec-\(UUID().uuidString).html")
         try Data(#"<html><body><img src="laerspec://example.itslearning.com/a.png"></body></html>"#.utf8).write(to: page)
         defer { try? FileManager.default.removeItem(at: page) }
+        // The page's load event comes after its image was fetched or refused, so the count is final then.
+        let loaded = NavigationEnd()
+        view.navigationDelegate = loaded
         view.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
-        let deadline = ContinuousClock.now + .seconds(3)
-        while ContinuousClock.now < deadline, counter.requests == 0 {
-            try await Task.sleep(for: .milliseconds(50))
-        }
+        await loaded.finished()
         #expect(counter.requests == (withRules ? 0 : 1))
     }
 }
@@ -81,6 +81,27 @@ private final class PreviewService: NSObject, NSXPCListenerDelegate, QuickLookPr
 
     func preparePreview(reply: @escaping () -> Void) { reply() }
     func writePreview(sourcePath: String, outputPath: String, reply: @escaping (Bool) -> Void) { reply(false) }
+}
+
+private final class NavigationEnd: NSObject, WKNavigationDelegate {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var isDone = false
+
+    func finished() async {
+        await withCheckedContinuation { continuation in
+            if isDone { continuation.resume() } else { self.continuation = continuation }
+        }
+    }
+
+    private func end() {
+        isDone = true
+        continuation?.resume()
+        continuation = nil
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { end() }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) { end() }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) { end() }
 }
 
 private final class SchemeCounter: NSObject, WKURLSchemeHandler {

@@ -15,7 +15,7 @@ struct ActivityRead: Sendable, Equatable {
         let account = CollectionSession(model)
         let isCurrent = { account.isCurrent(model) && session === model.webSession }
         do {
-            if let session, !model.usesWebsiteSignIn, !session.hasFileSession {
+            if let session, !session.hasFileSession {
                 try await model.fetch(key: "prepare-activity-session") { client in
                     await session.prepareFileSession(client: client)
                 }

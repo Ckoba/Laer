@@ -1,3 +1,4 @@
+import AppKit
 import LaerCore
 import SwiftUI
 
@@ -7,7 +8,10 @@ struct LaerCommands: Commands {
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) { content.newItem }
+        // The one ⌘W item. Beside the system Close, Close Tab lost its shortcut and ⌘W closed (and quit) Laer.
+        CommandGroup(replacing: .saveItem) { content.closeItem }
         CommandGroup(before: .windowArrangement) { content.windowArrangement }
+        CommandGroup(after: .textEditing) { content.readerFindMenu }
         CommandGroup(after: .toolbar) { content.toolbar }
         CommandMenu("Go") { content.go }
         CommandGroup(after: .appSettings) { content.appSettings }
@@ -20,22 +24,44 @@ struct LaerCommands: Commands {
 struct LaerCommandContent: DynamicProperty {
     let model: AppModel
     let updater: Updater
+    @FocusedValue(\.checkForUpdate) private var checkForUpdate
     @FocusedValue(\.courseTab) private var courseTab
     @FocusedValue(\.refreshCurrent) private var refreshCurrent
     @FocusedValue(\.openPalette) private var openPalette
     @FocusedValue(\.history) private var history
     @FocusedValue(\.fileTabs) private var fileTabs
+    @FocusedValue(\.readerFind) private var readerFind
+    @FocusedValue(\.pageFind) private var pageFind
     @AppStorage(LaerScenePreferences.showsMenuBarKey) private var showsMenuBarExtra = true
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
+    @AppStorage(LaerScenePreferences.showsReaderControlsKey) private var showsReaderControls = true
 
     @ViewBuilder var newItem: some View {
         Button("New Tab") { model.openNewTab() }
             .keyboardShortcut("t", modifiers: .command)
             .disabled(!isReady)
-        // Only while a tab shows, so otherwise ⌘W reaches the window's own Close.
-        if let fileTabs {
-            Button("Close Tab") { fileTabs.actions.close() }
-                .keyboardShortcut("w", modifiers: .command)
+    }
+
+    /// ⌘W closes the showing tab in the main window, and otherwise the front window (Settings, or the
+    /// main window with no tab).
+    @ViewBuilder var closeItem: some View {
+        Button(closesTab ? "Close Tab" : "Close") {
+            if let fileTabs {
+                fileTabs.actions.close()
+            } else if Self.mainWindowIsKey, let item = model.viewerItem {
+                model.closeTab(item)
+            } else {
+                (NSApp.keyWindow ?? NSApp.mainWindow)?.performClose(nil)
+            }
         }
+        .keyboardShortcut("w", modifiers: .command)
+    }
+
+    private var closesTab: Bool { fileTabs != nil || (Self.mainWindowIsKey && model.viewerItem != nil) }
+
+    /// SwiftUI names the window of `Window("Laer", id: "main")` after its id.
+    private static var mainWindowIsKey: Bool {
+        NSApp.keyWindow?.identifier?.rawValue.hasPrefix("main") == true
     }
 
     @ViewBuilder var windowArrangement: some View {
@@ -49,6 +75,21 @@ struct LaerCommandContent: DynamicProperty {
         Divider()
     }
 
+    @ViewBuilder var readerFindMenu: some View {
+        if let readerFind = readerFind ?? pageFind {
+            Menu("Find") {
+                Button("Find…") { readerFind.actions.open() }
+                    .keyboardShortcut("f", modifiers: .command)
+                Button("Find Next") { readerFind.actions.step(.next) }
+                    .keyboardShortcut("g", modifiers: .command)
+                    .disabled(!readerFind.availability)
+                Button("Find Previous") { readerFind.actions.step(.previous) }
+                    .keyboardShortcut("g", modifiers: [.command, .shift])
+                    .disabled(!readerFind.availability)
+            }
+        }
+    }
+
     @ViewBuilder var toolbar: some View {
         Button("Refresh") {
             let current = refreshCurrent
@@ -59,6 +100,18 @@ struct LaerCommandContent: DynamicProperty {
         }
             .keyboardShortcut("r", modifiers: .command)
             .disabled(!isReady)
+        if model.viewerItem != nil {
+            Button(model.viewerIsFull ? "Restore Split View" : "Expand Reader") {
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { model.viewerIsFull.toggle() }
+            }
+            .keyboardShortcut("f", modifiers: [.shift, .command])
+        }
+        if usesNewUI {
+            Toggle("Show Reader Controls", isOn: $showsReaderControls)
+                .keyboardShortcut("r", modifiers: [.control, .command])
+        }
         Divider()
     }
 
@@ -125,8 +178,14 @@ struct LaerCommandContent: DynamicProperty {
     }
 
     var updates: some View {
-        Button("Check for Updates…") { updater.checkNow() }
-            .disabled(updater.isBusy || !updater.canCheck)
+        Button("Check for Updates…") {
+            if let checkForUpdate {
+                checkForUpdate.actions()
+            } else {
+                updater.checkNow()
+            }
+        }
+        .disabled(updater.isBusy || !updater.canCheck)
     }
 
     private var isReady: Bool {

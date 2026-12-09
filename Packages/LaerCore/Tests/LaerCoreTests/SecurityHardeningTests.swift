@@ -78,6 +78,7 @@ import Testing
 
 /// Serves canned responses for `example.itslearning.com` and records every URL asked for.
 final class RedirectingProtocol: URLProtocol, @unchecked Sendable {
+    static let assignmentFilePath = "/restapi/personal/assignments/70/files/1/v1"
     nonisolated(unsafe) private static var requested: [String: [URL]] = [:]
     private static let lock = NSLock()
 
@@ -90,7 +91,17 @@ final class RedirectingProtocol: URLProtocol, @unchecked Sendable {
         guard let url = request.url else { return }
         let tag = request.value(forHTTPHeaderField: "X-Test-Tag") ?? url.host() ?? ""
         Self.lock.withLock { Self.requested[tag, default: []].append(url) }
-        if url.path.hasSuffix("oauth2/token") || url.path == "/restapi/personal/notifications/v2" {
+        if url.path == Self.assignmentFilePath {
+            let location = "/file/11?key=fixture"
+            let target = URL(string: location, relativeTo: url)!.absoluteURL
+            let response = HTTPURLResponse(url: url, statusCode: 302, httpVersion: "HTTP/1.1",
+                                           headerFields: ["Location": location])!
+            var redirected = URLRequest(url: target)
+            redirected.setValue(tag, forHTTPHeaderField: "X-Test-Tag")
+            client?.urlProtocol(self, wasRedirectedTo: redirected, redirectResponse: response)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocolDidFinishLoading(self)
+        } else if url.path.hasSuffix("oauth2/token") || url.path == "/restapi/personal/notifications/v2" {
             let target = url.path.hasSuffix("oauth2/token")
                 ? URL(string: "https://attacker.example.com/collect")!
                 : url.deletingLastPathComponent().appending(path: "redirected")
@@ -151,6 +162,21 @@ final class RedirectingProtocol: URLProtocol, @unchecked Sendable {
                 "Laer couldn't confirm whether this went through. Check on the website before trying again.")
         }
         #expect(RedirectingProtocol.requests(tag: tag).map(\.path) == [request.path])
+    }
+
+    @Test func assignmentFileLookupReturnsTheRedirectWithoutFollowingIt() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RedirectingProtocol.self]
+        let tag = UUID().uuidString
+        configuration.httpAdditionalHeaders = ["X-Test-Tag": tag]
+        let box = TokenBox(tokens: OAuthTokens(accessToken: "fixture", refreshToken: "fixture-refresh", expiresAt: .distantFuture))
+        let transport = BearerTransport(
+            baseURL: URL(string: "https://example.itslearning.com")!, box: box, configuration: configuration)
+        let client = ItslearningClient(transport: transport)
+
+        #expect(try await client.assignmentFileURL(elementId: 70, fileId: 1) ==
+            URL(string: "https://example.itslearning.com/file/11?key=fixture"))
+        #expect(RedirectingProtocol.requests(tag: tag).map(\.path) == [RedirectingProtocol.assignmentFilePath])
     }
 
     @Test func bearerRedirectsCompareSchemeHostAndPort() {

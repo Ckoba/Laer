@@ -16,6 +16,10 @@ extension AppModel {
     /// read yet": a date once every active course's plans have been read, else loading, the first
     /// failure, or unknown. The courses are the ones Home and the menu bar load.
     var upcomingPlansState: CollectionState {
+        // With no courses ever read, the courses failure is why there are no lectures.
+        if coursesState.lastSuccess == nil, case .failed(let message) = coursesState.phase {
+            return CollectionState(phase: .failed(message))
+        }
         let states = activeCourses.prefix(Self.activePlanLoadLimit).map { plansState[$0.courseId] ?? CollectionState() }
         let dates = states.compactMap(\.lastSuccess)
         // A partial read can't prove "none coming", so it stays unknown.
@@ -27,6 +31,15 @@ extension AppModel {
             if case .failed(let message) = state.phase { return CollectionState(phase: .failed(message)) }
         }
         return CollectionState()
+    }
+
+    /// Home has something true to show after a sign-in: courses and their plans read, or a read
+    /// failed and Home says so. Until then the sign-in skeleton stays in its place.
+    var homeHasFirstRead: Bool {
+        if case .failed = coursesState.phase { return true }
+        let plans = upcomingPlansState
+        if case .failed = plans.phase { return true }
+        return coursesState.lastSuccess != nil && plans.lastSuccess != nil
     }
 
     /// The plan matching a calendar event from plans already in memory, if any.

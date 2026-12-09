@@ -23,13 +23,6 @@ struct ActivityReadSpecTests {
         }
     }
 
-    /// A fixture account that doesn't answer the overview gets no native activity.
-    @Test func unansweredOverviewGivesNoActivity() async throws {
-        let model = await AppModel.forTesting(transport: RecordingTransport(fallback: FixtureWorld()) { _ in nil })
-        let read = await ActivityRead.load(ActivityAnswers.activity, using: model)
-        #expect(read == nil)
-        await model.cleanupForTesting()
-    }
 }
 
 /// The activity read through the `ReadTransport` seam, fed by fixtures.

@@ -38,15 +38,10 @@ final class WebSession: NSObject {
         return view
     }()
     let dataStore = WKWebsiteDataStore.nonPersistent()
-    private(set) var currentHost: String?
     private var navigationWaiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored let fileLookup = FileAcquirer.Lookup()
     private(set) var hasFileSession = false
     private(set) var fileSessionRevision = 0
-
-    /// Called after each finished navigation, so sign-in can notice the return to the site.
-    var onNavigationFinished: (() -> Void)?
-    var onLoadFailed: (() -> Void)?
 
     init(site: Site) {
         self.site = site
@@ -55,16 +50,6 @@ final class WebSession: NSObject {
 
     var isOnSiteOrigin: Bool {
         webView.url.map { ItslearningHosts.sameOrigin($0, site.baseURL) } ?? false
-    }
-
-    func loadSite() {
-        webView.load(URLRequest(url: site.baseURL))
-    }
-
-    /// Loads the site and waits for navigation to settle, including sign-on redirects.
-    func loadSiteAndWait(timeout: Duration = .seconds(20)) async {
-        loadSite()
-        await waitForNavigation(timeout: timeout)
     }
 
     func waitForNavigation(timeout: Duration) async {
@@ -87,8 +72,6 @@ final class WebSession: NSObject {
         webView.load(URLRequest(url: site.baseURL.appending(path: "robots.txt")))
         await waitForNavigation(timeout: .seconds(15))
     }
-
-    var cookieStore: WKHTTPCookieStore { dataStore.httpCookieStore }
 
     /// How one in-page GET is made. Each read keeps its own headers, redirect, timeout and size rules.
     struct PageFetch {
@@ -156,11 +139,11 @@ final class WebSession: NSObject {
 
     /// Runs one fixed same-origin GET. A REST route reads as JSON, a site page as HTML.
     func read(_ request: ReadRequest) async throws -> ReadResponse {
-        let fetch: PageFetch = switch request.accept {
-        case .json: .json
-        case .page: .page
+        switch request.accept {
+        case .json: return try await read(request.relativeURLString, .json)
+        case .page: return try await read(request.relativeURLString, .page)
+        case .fileRedirect: throw APIError.forbidden
         }
-        return try await read(request.relativeURLString, fetch)
     }
 
     /// Runs one GET from the site's own page, so it carries only the website session's same-origin cookies.
@@ -223,7 +206,6 @@ final class WebSession: NSObject {
         invalidateFileSession()
         webView.stopLoading()
         releaseWaiters()
-        currentHost = nil
         await Self.clear(dataStore)
     }
 
@@ -251,13 +233,8 @@ extension WebSession: WKNavigationDelegate {
         }
     }
 
-    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-        currentHost = webView.url?.scheme == "https" ? webView.url?.host() : nil
-    }
-
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         releaseWaiters()
-        onNavigationFinished?()
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -266,10 +243,6 @@ extension WebSession: WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         releaseWaiters()
-        let code = (error as? URLError)?.code
-        if code == .notConnectedToInternet || code == .networkConnectionLost || code == .timedOut || code == .cannotFindHost {
-            onLoadFailed?()
-        }
     }
 }
 

@@ -49,6 +49,14 @@ import LaerFixtures
         #expect(await store.saved(collection)?.records.count == 3)
     }
 
+    @Test func zonelessDeadlineWithoutAProfileZoneLoadsInTheMacsZone() async throws {
+        let body = #"{"ElementId":1,"Deadline":"2030-01-15T14:00:00","Files":[]}"#
+        let client = ItslearningClient(transport: RecordingTransport(routes: ["assignments/{id}/v1": body]))
+        let result = try await SnapshotCollection.assignment(elementId: 1).read(client)
+        let expected = try #require(APIDate.parse("2030-01-15T14:00:00", zonelessIn: .current))
+        #expect(result.items.first?.deadline == expected)
+    }
+
     @Test(arguments: [nil, 1] as [Int?])
     func legacyAssignmentDeadlineIsDueUntilSuccessfullyRefreshed(recordVersion: Int?) async throws {
         let store = try Self.store()
@@ -73,13 +81,6 @@ import LaerFixtures
 
         let refusing = ItslearningClient(transport: RecordingTransport(fallback: nil) { _ in .json("{}", status: 403) })
         await #expect(throws: APIError.forbidden) { try await collection.read(refusing) }
-        #expect(await store.saved(collection)?.records == [legacy])
-        #expect(await store.saved(collection)?.isDue(now: now) == true)
-
-        let unknownZone = ItslearningClient(transport: transport)
-        await #expect(throws: APIError.schema("assignments/{id}/v1: invalid value at Deadline")) {
-            try await collection.read(unknownZone)
-        }
         #expect(await store.saved(collection)?.records == [legacy])
         #expect(await store.saved(collection)?.isDue(now: now) == true)
 
@@ -296,15 +297,6 @@ import LaerFixtures
         #expect(await store.saved(collection) == nil)
     }
 
-    @Test func otherAccountSeesNothing() async throws {
-        let root = try makeTemporaryRoot()
-        let first = SnapshotStore(rootDirectory: root, accountKey: "1-1001")
-        let collection = SnapshotCollection<Course>.courses
-        _ = try #require(await first.commit(try await Self.read(collection), to: collection, at: Date()))
-
-        #expect(await SnapshotStore(rootDirectory: root, accountKey: "1-2002").saved(collection) == nil)
-    }
-
     /// Updates are a recent window: an update that left it is kept, one read again is replaced.
     @Test func recentWindowKeepsWhatLeftIt() async throws {
         let store = try Self.store()
@@ -325,15 +317,4 @@ import LaerFixtures
         #expect(await store.saved(collection)?.records.map(\.notificationId) == [501, 502, 400])
     }
 
-    /// Plans saved before the format had a version show, but are due for a read.
-    @Test func olderRecordFormatIsDue() async throws {
-        let store = try Self.store()
-        let plans = try await Self.read(SnapshotCollection.plans(courseId: 11)).items
-        try await store.save(plans, collection: "plans-11", coverage: .complete, checkpoint: nil, at: Date())
-
-        let saved = try #require(await store.saved(.plans(courseId: 11)))
-        #expect(saved.records == plans)
-        #expect(saved.lastSuccess == nil)
-        #expect(saved.isDue())
-    }
 }

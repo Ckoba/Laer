@@ -4,6 +4,31 @@ Notable changes to Laer are listed here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-09
+
+An optional new interface, a new sign-in and Settings, and Intel Mac support.
+
+### Added
+- An optional new interface. Turn it on with "Use new UI" in Settings. The classic interface stays the default.
+- Laer runs on Intel Macs. Lecture briefs need Apple Intelligence, so they stay unavailable there.
+
+### Changed
+- New sign-in and Settings.
+
+### Removed
+- Signing in through the itslearning website inside Laer.
+
+### Fixed
+- Unsent assignment and message drafts are kept until you discard them.
+- Laer checks that an assignment is open before uploading.
+- A write the server redirects is reported as unconfirmed, not as sent.
+- Downloads recover after their links are renewed.
+- Replacing a page's media plays the new clip.
+- Assignment dates without a time zone use your profile's time zone.
+- Choosing another lecture while one is opening no longer opens the earlier one.
+- ⌘W closes the open tab, not Laer.
+- A pasted school address with :443 is recognised again.
+
 ## [0.1.7] - 2026-12-03
 
 Motion, a clearer Home and many fixes.
@@ -99,7 +124,8 @@ Bug fixes and polish.
 - Opt-in lecture briefs, made on your Mac with Apple Intelligence.
 - A menu bar icon with upcoming lectures.
 
-[Unreleased]: https://github.com/Ckoba/Laer/compare/v0.1.7...HEAD
+[Unreleased]: https://github.com/Ckoba/Laer/compare/v0.1.8...HEAD
+[0.1.8]: https://github.com/Ckoba/Laer/releases/tag/v0.1.8
 [0.1.7]: https://github.com/Ckoba/Laer/releases/tag/v0.1.7
 [0.1.62]: https://github.com/Ckoba/Laer/releases/tag/v0.1.62
 [0.1.6]: https://github.com/Ckoba/Laer/releases/tag/v0.1.6

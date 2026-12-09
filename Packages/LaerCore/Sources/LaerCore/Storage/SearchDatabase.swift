@@ -148,6 +148,28 @@ public actor SearchDatabase {
         return changed
     }
 
+    /// Course ownership for manifests written before they stored a course ID.
+    public func courseIDs(forResourceKeys keys: [String]) throws -> [String: Int] {
+        let canonical = Dictionary(keys.map { ($0.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
+        guard !canonical.isEmpty else { return [:] }
+        return try db.withStatement("""
+            SELECT DISTINCT course, hit_id FROM search_records WHERE course > 0 AND kind = 'material'
+            """) { statement in
+            var matches: [String: Set<Int>] = [:]
+            while true {
+                let status = sqlite3_step(statement)
+                if status == SQLITE_DONE { break }
+                try db.check(status, expected: SQLITE_ROW)
+                let course = Int(sqlite3_column_int64(statement, 0))
+                let hit = String(decoding: db.data(statement, column: 1), as: UTF8.self)
+                let prefix = "material-\(course)-"
+                guard hit.hasPrefix(prefix), let key = canonical[String(hit.dropFirst(prefix.count))] else { continue }
+                matches[key, default: []].insert(course)
+            }
+            return matches.compactMapValues { $0.count == 1 ? $0.first : nil }
+        }
+    }
+
     public func removeDocument(resourceKey: String) throws {
         let key = "document-" + resourceKey
         try db.transaction {

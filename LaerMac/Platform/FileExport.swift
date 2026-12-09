@@ -28,6 +28,14 @@ enum FileExport {
         await place(destination) { data }
     }
 
+    static func annotatedPDF(from source: URL, marks: [ReaderMark], rotations: [Int], to destination: URL) async {
+        guard source.standardizedFileURL.resolvingSymlinksInPath() != destination.standardizedFileURL.resolvingSymlinksInPath() else {
+            show(CocoaError(.fileWriteFileExists), for: destination)
+            return
+        }
+        await place(destination) { try ReaderMark.annotatedPDF(from: source, marks: marks, rotations: rotations) }
+    }
+
     private static func place(_ destination: URL, bytes: @escaping @Sendable () throws -> Data) async {
         let failure: Error? = await Task.detached(priority: .userInitiated) {
             do {

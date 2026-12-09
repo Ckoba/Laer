@@ -67,7 +67,7 @@ extension MaterialsView {
         HStack(spacing: Space.s6) {
             crumb("Files", levels: 0)
             ForEach(Array(path.enumerated()), id: \.offset) { index, folder in
-                Image(systemName: "chevron.right")
+                Image(systemName: Symbol.disclosure)
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(Color.textMuted)
                     .accessibilityHidden(true)

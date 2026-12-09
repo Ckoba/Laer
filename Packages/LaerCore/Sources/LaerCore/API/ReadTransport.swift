@@ -14,6 +14,8 @@ public struct ReadRequest: Sendable, Hashable {
     public enum Accept: Sendable, Hashable {
         /// A REST route's JSON.
         case json
+        /// A REST file route's redirect, returned before following it.
+        case fileRedirect
         /// One of the institution's own HTML pages, read same-origin in the website session.
         case page
     }
@@ -49,13 +51,18 @@ public struct ReadResponse: Sendable {
     public var contentType: String
     public var retryAfter: TimeInterval?
     public var finalURL: URL?
+    public var redirectLocation: URL?
     public var body: Data
 
-    public init(status: Int, contentType: String, retryAfter: TimeInterval? = nil, finalURL: URL? = nil, body: Data) {
+    public init(
+        status: Int, contentType: String, retryAfter: TimeInterval? = nil, finalURL: URL? = nil,
+        redirectLocation: URL? = nil, body: Data
+    ) {
         self.status = status
         self.contentType = contentType
         self.retryAfter = retryAfter
         self.finalURL = finalURL
+        self.redirectLocation = redirectLocation
         self.body = body
     }
 }

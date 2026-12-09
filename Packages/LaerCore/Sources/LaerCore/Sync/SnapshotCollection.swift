@@ -163,6 +163,14 @@ extension SnapshotCollection where Record == Bulletin {
     }
 }
 
+extension SnapshotCollection where Record == BulletinElement {
+    public static func bulletinElements(bulletinId: Int) -> Self {
+        Self(key: "bulletin-elements-\(bulletinId)") { client in
+            try await client.bulletinElements(bulletinId: bulletinId)
+        }
+    }
+}
+
 extension SnapshotCollection where Record == BulletinComment {
     public static func bulletinComments(bulletinId: Int) -> Self {
         Self(key: "bulletin-comments-\(bulletinId)") { client in

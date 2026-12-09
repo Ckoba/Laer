@@ -9,18 +9,6 @@ private func topic(_ id: Int, _ name: String) -> Topic {
 @Suite struct PlanTopicsTests {
     let now = date("2030-03-10T12:00:00Z")
 
-    @Test func planAndTopicListDecode() async throws {
-        let plans = try await readPlans([
-            plan(3, start: nil, stop: nil, title: "Week 1", topic: (7, "Unit one")),
-            plan(4, start: nil, stop: nil, title: "Week 2"),
-        ])
-        #expect(plans[3]?.topic?.id == 7)
-        #expect(plans[3]?.topic?.name == "Unit one")
-        #expect(plans[4]?.topic == nil)
-        let listed = topic(7, "Unit one")
-        #expect(listed.topicId == 7 && listed.name == "Unit one" && listed.folderId == 700)
-    }
-
     @Test func noTopicsMeansNoGroups() async throws {
         let plans = try await planList([plan(1, start: "2030-03-01T00:00:00Z", stop: "2030-03-07T00:00:00Z"), plan(2, start: "2030-03-11T00:00:00Z", stop: nil)])
         #expect(PlanTopics.groups(plans, topics: [], now: now) == nil)

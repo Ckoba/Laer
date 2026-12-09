@@ -69,6 +69,21 @@ extension ItslearningClient {
         try await get(ReadRequest(path: "/restapi/personal/assignments/\(elementId)/v1", routeTemplate: "assignments/{id}/v1"), dates: profileZone)
     }
 
+    public func assignmentFileURL(elementId: Int, fileId: Int) async throws -> URL? {
+        let response = try await transport.send(ReadRequest(
+            path: ParityFilePaths.assignmentFile(elementId: elementId, fileId: fileId),
+            routeTemplate: "assignments/{id}/files/{id}/v1", accept: .fileRedirect
+        ))
+        switch response.status {
+        case 301, 302, 303, 307, 308: return response.redirectLocation
+        case 401: throw APIError.signedOut
+        case 200..<300 where response.contentType.lowercased().contains("text/html"): throw APIError.signedOut
+        case 429: throw APIError.throttled(retryAfter: response.retryAfter)
+        case 500..<600: throw APIError.server(status: response.status)
+        default: return nil
+        }
+    }
+
     public func assignmentAnswer(elementId: Int, personId: Int) async throws -> AssignmentAnswer {
         try await get(ReadRequest(
             path: "/restapi/personal/assignments/\(elementId)/answers/persons/\(personId)/v1",

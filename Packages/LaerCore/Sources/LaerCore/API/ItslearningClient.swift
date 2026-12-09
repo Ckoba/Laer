@@ -42,17 +42,6 @@ public struct ItslearningClient: Sendable {
         try await get(ReadRequest(path: "/restapi/personal/person/v1", routeTemplate: "person/v1"), dates: .macZone)
     }
 
-    /// True when the session is accepted. The identity route refuses website sessions, so this
-    /// reads a route that does accept them and validates its envelope. An empty list is still valid.
-    public func sessionIsValid() async throws -> Bool {
-        let _: Page<Course> = try await get(ReadRequest(
-            path: "/restapi/personal/courses/v4",
-            query: pageQuery(index: 0, size: 1),
-            routeTemplate: "courses/v4"
-        ), dates: .macZone)
-        return true
-    }
-
     public func allCourses() async throws -> PagedResult<Course> {
         try await allPages(path: "/restapi/personal/courses/v4", routeTemplate: "courses/v4", dates: .macZone)
     }
@@ -116,8 +105,8 @@ public struct ItslearningClient: Sendable {
         ]
     }
 
-    /// Zoned times are instants. Zoneless times require a known profile zone.
-    var profileZone: APIDate.Rule { .profileZone(profileTimeZone) }
+    /// Zoned times are instants. Zoneless times use the profile's zone, or this Mac's zone when the profile has none.
+    var profileZone: APIDate.Rule { .profileZone(profileTimeZone ?? .current) }
 
     /// Times in the profile's wall clock. Without a known profile zone they are read in this Mac's zone.
     var profileWallClock: APIDate.Rule { .profileWallClock(profileTimeZone ?? .current) }

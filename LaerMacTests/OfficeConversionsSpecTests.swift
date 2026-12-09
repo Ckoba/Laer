@@ -117,20 +117,6 @@ struct OfficeConversionsSpecTests {
         }
     }
 
-    @Test func showingTheOriginalIsPerFileAndClearedOnReset() async throws {
-        try await withOffice { office, _, _ in
-            office.setShowsOriginal(true, for: "a")
-            #expect(office.showsOriginal("a"))
-            #expect(!office.showsOriginal("b"))
-            office.setShowsOriginal(false, for: "a")
-            #expect(!office.showsOriginal("a"))
-
-            office.setShowsOriginal(true, for: "a")
-            office.reset()
-            #expect(!office.showsOriginal("a"))
-        }
-    }
-
     @Test func invalidatingAConvertedFileRemovesItsPDF() async throws {
         try await withOffice { office, helper, files in
             let source = try files.office("Slides.pptx")

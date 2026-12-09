@@ -1,0 +1,79 @@
+import Foundation
+import LaerCore
+import LaerFixtures
+import Testing
+@testable import Laer
+
+@MainActor
+struct NewCourseTasksSpecTests {
+    @Test func `the task filter is available only in the course that has tasks`() async throws {
+        let transport = FixtureTransport()
+        try await withTestModel(transport: transport) { model in
+            await model.loadTasks()
+            let withTasks = NewCourseTasks(model.tasks, courseID: 11, now: .now, calendar: .current)
+            let otherCourse = NewCourseTasks(model.tasks, courseID: 999, now: .now, calendar: .current)
+            #expect(withTasks.showsFilter)
+            #expect(withTasks.rows.map(\.task.title) == ["Essay draft"])
+            #expect(!otherCourse.showsFilter)
+        }
+    }
+
+    @Test func `rows sort by urgency and only unfinished tasks past their deadlines are overdue`() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let transport = specTransport { request in
+            guard request.routeTemplate == "tasks/v1" else { return nil }
+            let tasks = [
+                task(1, "Later", deadline: now.addingTimeInterval(3600)),
+                task(2, "Older overdue", deadline: now.addingTimeInterval(-3600)),
+                task(3, "At the deadline", deadline: now),
+                task(4, "Submitted", deadline: now.addingTimeInterval(-7200), status: "Submitted"),
+                task(5, "Recent overdue", deadline: now.addingTimeInterval(-60)),
+                task(6, "No deadline", deadline: nil),
+                task(7, "Other course", deadline: now, courseID: 12),
+                task(8, "No course", deadline: now, courseID: nil),
+            ]
+            return .json(FixtureResponses.page(tasks.joined(separator: ","), count: tasks.count))
+        }
+        try await withTestModel(transport: transport) { model in
+            await model.loadTasks()
+            let content = NewCourseTasks(model.tasks, courseID: 11, now: now, calendar: .current)
+            #expect(content.rows.map(\.task.taskId) == [5, 2, 3, 1, 4, 6])
+            #expect(content.rows.filter(\.isOverdue).map(\.task.taskId) == [5, 2])
+            #expect(content.rows.first(where: { $0.task.taskId == 4 })?.status == "Submitted")
+        }
+    }
+
+    @Test func `opening a task keeps the course and returns to its updates`() async throws {
+        try await withTestModel(transport: FixtureTransport()) { model in
+            await model.loadTasks()
+            let navigation = model.navigation
+            navigation.show(.course(11), tab: .updates)
+            let task = try #require(model.tasks.first { $0.courseId == 11 })
+
+            navigation.openTask(task)
+            #expect(navigation.selection == .course(11))
+            #expect(navigation.openTask == task)
+
+            navigation.show(.upcoming)
+            #expect(navigation.openTask == nil)
+
+            navigation.goBack()
+            #expect(navigation.selection == .course(11))
+            #expect(navigation.tab(for: 11) == .updates)
+            #expect(navigation.openTask == task)
+
+            navigation.goBack()
+            #expect(navigation.selection == .course(11))
+            #expect(navigation.openTask == nil)
+        }
+    }
+
+    nonisolated private func task(_ id: Int, _ title: String, deadline: Date?, status: String = "Not submitted",
+                                  courseID: Int? = 11) -> String {
+        let due = deadline.map { #""\#(ISO8601DateFormatter().string(from: $0))""# } ?? "null"
+        return #"""
+        {"TaskId": \#(id), "Title": "\#(title)", "LocationId": \#(courseID.map(String.init) ?? "null"),
+         "ElementId": \#(id), "ElementType": "LearningToolElement", "Deadline": \#(due), "Status": "\#(status)"}
+        """#
+    }
+}

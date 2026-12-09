@@ -208,7 +208,7 @@ public struct OAuthTokenClient: Sendable {
     }
 }
 
-/// Token requests carry codes and refresh tokens in their bodies, so they never follow a redirect.
+/// Token requests and file redirect lookups never follow redirects.
 final class RefuseRedirects: NSObject, URLSessionTaskDelegate, Sendable {
     func urlSession(
         _ session: URLSession, task: URLSessionTask,
@@ -276,14 +276,14 @@ public final class BearerTransport: WriteTransport, @unchecked Sendable {
 
     public func send(_ request: ReadRequest) async throws -> ReadResponse {
         // The site's own pages belong to the website session; the token is for the REST routes.
-        guard request.accept == .json else { throw APIError.signedOut }
+        guard request.accept != .page else { throw APIError.signedOut }
         guard let url = URL(string: request.relativeURLString, relativeTo: baseURL)?.absoluteURL else {
             throw APIError.unexpectedStatus(0)
         }
         var urlRequest = URLRequest(url: url)
         urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
         urlRequest.setValue("Bearer \(await box.tokens.accessToken)", forHTTPHeaderField: "Authorization")
-        return try await perform(urlRequest)
+        return try await perform(urlRequest, capturesRedirect: request.accept == .fileRedirect)
     }
 
     /// One attempt only. Writes are never retried or replayed here.
@@ -308,15 +308,19 @@ public final class BearerTransport: WriteTransport, @unchecked Sendable {
 
     /// A write that timed out or lost its connection may already have reached the server, so it keeps
     /// that error instead of becoming `offline`, which means nothing left the Mac.
-    private func perform(_ urlRequest: URLRequest, isWrite: Bool = false) async throws -> ReadResponse {
+    private func perform(
+        _ urlRequest: URLRequest, isWrite: Bool = false, capturesRedirect: Bool = false
+    ) async throws -> ReadResponse {
         do {
-            let (data, response) = try await session.data(for: urlRequest)
+            let (data, response) = try await session.data(for: urlRequest, delegate: capturesRedirect ? RefuseRedirects() : nil)
             guard let http = response as? HTTPURLResponse else { throw APIError.notJSON }
+            let location = capturesRedirect ? http.value(forHTTPHeaderField: "Location") : nil
             return ReadResponse(
                 status: http.statusCode,
                 contentType: http.value(forHTTPHeaderField: "Content-Type") ?? "",
                 retryAfter: http.value(forHTTPHeaderField: "Retry-After").flatMap(TimeInterval.init),
                 finalURL: http.url,
+                redirectLocation: location.flatMap { $0.isEmpty ? nil : URL(string: $0, relativeTo: http.url)?.absoluteURL },
                 body: data
             )
         } catch let error as URLError where error.isConnectivityFailure {

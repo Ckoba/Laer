@@ -1,0 +1,444 @@
+import AppKit
+import SwiftUI
+
+struct NewUITokens {
+    let scheme: ColorScheme
+    private let courseColorSlots: [Int: Int]
+
+    init(scheme: ColorScheme, courseColorSlots: [Int: Int] = [:]) {
+        self.scheme = scheme
+        self.courseColorSlots = courseColorSlots
+    }
+
+    private var dark: Bool { scheme == .dark }
+    // Home uses the stage’s --panel and scoped --card.
+    var canvas: Color { dark ? color(0x1E1E20) : color(0xF5F5F4) }
+    var card: Color { dark ? color(0x38383B) : .white }
+    var updatesCanvas: Color { dark ? color(0x161617) : color(0xF1F1F0) }
+    var updatesPost: Color { dark ? color(0x232325) : .white }
+    var text: Color { dark ? color(0xF2F2F4) : color(0x1C1C1E) }
+    var muted: Color { dark ? color(0xB8B8BC) : color(0x56565B) }
+    var cardMuted: Color { dark ? color(0xC9C9CD) : muted }
+    var schoolLinkInk: Color { dark ? color(0x9CC2F5) : color(0x3064A0) }
+
+    func fileKindColor(fileName: String, isFolder: Bool = false, isLink: Bool = false, past: Bool = false) -> Color {
+        var kind = NewCourseFileKind(fileName: fileName, isFolder: isFolder, isLink: isLink)
+        // A name with no extension is an unknown file, not a purple page, as its icon says.
+        if kind == .page { kind = .other }
+        return courseKindColor(kind, past: past)
+    }
+    var hairline: Color { ink.opacity(dark ? 0.07 : 0.06) }
+    var hover: Color { ink.opacity(dark ? 0.06 : 0.045) }
+    var press: Color { ink.opacity(dark ? 0.10 : 0.08) }
+    var tint: Color { ink.opacity(dark ? 0.07 : 0.05) }
+    var focus: Color { ink.opacity(0.12) } // --control-focus
+    var selection: Color { text.opacity(0.08) } // --state-fill on expanded rows
+    var focusedSelection: Color { text.opacity(0.14) }
+    /// Laid over a `selection` pill, it gives `focusedSelection`.
+    var selectionOnPill: Color { text.opacity(0.065) }
+    /// Find highlights in the reader, the same in both appearances: the current match, then the rest.
+    /// The document's dark text stays on top of both.
+    var findMatch: Color { color(0xFFFF54) }
+    var findCurrentMatch: Color { color(0xF19B4A) }
+    var glass: Color { dark ? color(0x2C2C2E).opacity(0.62) : color(0xFAFAFA).opacity(0.66) }
+    var glassHairline: Color { ink.opacity(dark ? 0.12 : 0.10) }
+    /// The light tint under a text-heavy floating panel's glass (the plan overview, the rail preview): at most
+    /// a little under half, so plans scrolling beneath show through "a lil" while the text stays readable (owner,
+    /// 8 Dec 2026; a fifth let plan text compete with the panel's own).
+    var glassPanelTint: Color { dark ? color(0x2C2C2E).opacity(0.46) : color(0xFAFAFA).opacity(0.44) }
+    // The search palette floats over busy content, so its glass is thicker than a control's.
+    var paletteGlass: Color { dark ? color(0x262629).opacity(0.9) : color(0xF9F9F8).opacity(0.9) }
+    var paletteScrim: Color { dark ? .black.opacity(0.44) : color(0x141416).opacity(0.20) }
+    /// The highlighted result; the field always has focus, so there is no unfocused state.
+    var paletteSelection: Color { text.opacity(dark ? 0.11 : 0.085) }
+    var paletteMark: Color { text.opacity(dark ? 0.14 : 0.08) }
+    var notificationEmptyIcon: Color { dark ? color(0xA1A1A8) : muted }
+    func notificationSearchPlaceholder(inPopover: Bool) -> Color {
+        dark && inPopover ? color(0xD6D6DB) : muted
+    }
+
+    var notificationSearchSeparator: Color { dark ? ink.opacity(0.20) : glassHairline }
+
+    var now: Color { dark ? color(0xE0443B) : color(0xD72C20) }
+    var nowOverEvent: Color { dark ? color(0xFF8A80) : now }
+    var bellBadgeInk: Color { dark ? color(0x161617) : canvas }
+    var today: Color { dark ? color(0xD1342B) : color(0xC92C23) }
+    func notificationRowFill(expanded: Bool, focused: Bool, hovered: Bool) -> Color {
+        if expanded { return text.opacity(focused ? 0.17 : 0.08) }
+        if focused { return focusedSelection }
+        return hovered ? text.opacity(0.05) : .clear
+    }
+
+    var notificationPopoverSurface: Color { dark ? color(0x3E3E41) : Color(white: 0.98) }
+
+    func notificationRowSecondary(inPopover: Bool) -> Color {
+        guard inPopover else { return muted }
+        return dark ? Color(white: 0.88) : Color(white: 0.285)
+    }
+
+    var notificationPersonInitialsInk: Color { dark ? .white : text }
+
+    func notificationRowPress(expanded: Bool, focused: Bool, hovered: Bool, inPopover: Bool) -> Color {
+        guard dark else {
+            // The focused row fill already darkens the canvas behind the timestamp.
+            return expanded && focused && !inPopover ? .black.opacity(0.02) : press
+        }
+        if expanded { return .black.opacity(0.08) }
+
+        let environment = EnvironmentValues()
+        let base = (inPopover ? notificationPopoverSurface : canvas).resolve(in: environment)
+        let fill = notificationRowFill(expanded: false, focused: focused, hovered: hovered).resolve(in: environment)
+
+        // The mockup subtracts 7.65 from each sRGB channel of the row fill.
+        func pressedChannel(_ base: Float, _ overlay: Float) -> Float {
+            base * (1 - fill.opacity) + overlay * fill.opacity - 0.03
+        }
+        return Color(Color.Resolved(red: pressedChannel(base.red, fill.red),
+                                    green: pressedChannel(base.green, fill.green),
+                                    blue: pressedChannel(base.blue, fill.blue)))
+    }
+
+    func notificationFilterFill(selected: Bool, focused: Bool, pressed: Bool, hovered: Bool) -> Color {
+        if selected {
+            // Dark: as light as the label's 4.5:1 allows, and a step deeper with focus.
+            return dark ? color(focused ? 0x5E5E62 : 0x6A6A6E) : Color(white: focused ? 0.91 : 1)
+        }
+        if focused { return dark ? color(0x626266) : focus }
+        if hovered && dark { return ink.opacity(0.12) }
+        return pressed || hovered ? press : .clear
+    }
+
+    func notificationFilterInk(selected: Bool, focused: Bool, hovered: Bool) -> Color {
+        selected || focused || (dark && hovered) ? text : muted
+    }
+
+    func notificationSearchClearFill(focused: Bool) -> Color {
+        dark ? color(focused ? 0xBDBDC2 : 0xA1A1A8) : muted
+    }
+
+    struct FocusAppearance {
+        let ink: Color
+        let fill: Color
+        let pressedFill: Color
+    }
+
+    func notificationActionFocus(inPopover: Bool) -> FocusAppearance {
+        if dark && inPopover {
+            // The row and capsule also lighten the popover surface.
+            return .init(ink: .white, fill: .white.opacity(0.065), pressedFill: .white.opacity(0.08))
+        }
+        return .init(ink: text, fill: focus, pressedFill: press)
+    }
+
+    var courseInk: Color { dark ? color(0xD1D1D3) : color(0x48484A) }
+
+    private var ink: Color { dark ? .white : .black }
+
+    static let spacing: CGFloat = 16
+    static let inset: CGFloat = 24
+    static let lectureRadius: CGFloat = 24
+    static let lectureHeight: CGFloat = 368
+    static var proseMeasure: CGFloat {
+        ("0" as NSString).size(withAttributes: [.font: nativeFont(.content)]).width * 68
+    }
+    static let detailRadius: CGFloat = 24
+    static let notificationRadius: CGFloat = 18
+    static let controlRadius: CGFloat = 9
+
+    func cardBackground(radius: CGFloat, compact: Bool = false) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        return ZStack {
+            if dark {
+                shape.fill(card).shadow(color: .black.opacity(0.25), radius: 2, y: 2)
+                shape.fill(card).padding(compact ? 4 : 12)
+                    .shadow(color: .black.opacity(compact ? 0.25 : 0.48), radius: compact ? 6 : 20, y: compact ? 4 : 18)
+            } else {
+                shape.fill(card).padding(compact ? 6 : 16)
+                    .shadow(color: .black.opacity(0.10), radius: compact ? 9 : 26, y: compact ? 7 : 20)
+                shape.fill(card).padding(compact ? 2 : 5)
+                    .shadow(color: .black.opacity(0.07), radius: compact ? 5 : 14, y: compact ? 4 : 12)
+                shape.fill(card).shadow(color: .black.opacity(0.04), radius: 3, y: 2)
+                shape.fill(card).shadow(color: .black.opacity(0.03), radius: 1, y: 1)
+            }
+            shape.fill(card).overlay {
+                shape.strokeBorder(
+                    LinearGradient(colors: [dark ? .white.opacity(0.08) : hairline, hairline],
+                                   startPoint: .top, endPoint: .bottom),
+                    lineWidth: 0.5
+                )
+            }
+        }
+    }
+
+    private func color(_ rgb: UInt32) -> Color {
+        Color(red: Double(rgb >> 16 & 255) / 255,
+              green: Double(rgb >> 8 & 255) / 255,
+              blue: Double(rgb & 255) / 255)
+    }
+
+    struct CourseColors {
+        let hue: Color
+        let tint: Color
+    }
+
+    var coursePalette: [CourseColors] {
+        // --course-UM/PT/QM/CP and the sRGB equivalents of their --course-square colors.
+        let swatches: [(UInt32, UInt32)] = dark
+            ? [(0x6FA0FF, 0x2D384D), (0xAA8CF2, 0x3A344B), (0x4CC4B8, 0x1D3F3B), (0xE5A53D, 0x443520)]
+            : [(0x2F6BD9, 0xD5E2F9), (0x7650CC, 0xE2DDF7), (0x0A7068, 0xC8E9E5), (0x9A6000, 0xF1DEC9)]
+        return swatches.map { CourseColors(hue: color($0.0), tint: color($0.1)) }
+    }
+
+    func courseColors(for courseID: Int) -> CourseColors {
+        courseSwatch(at: courseColorSlots[courseID] ?? courseID)
+    }
+
+    func courseSwatch(at index: Int) -> CourseColors {
+        let palette = coursePalette
+        return palette[Int(index.magnitude % UInt(palette.count))]
+    }
+
+    /// The course's soft square behind its initials in the sidebar (owner, 8 Dec 2026: the mocks' tint, not a solid hue).
+    func sidebarCourseBadgeFill(for courseID: Int) -> Color {
+        courseColors(for: courseID).tint
+    }
+
+    /// Initials in the course hue, taken 15% toward black (light) or white (dark) so they pass 4.5:1 on the tint.
+    func sidebarCourseBadgeInk(for courseID: Int) -> Color {
+        let hue = NSColor(courseColors(for: courseID).hue)
+        return Color(nsColor: hue.blended(withFraction: 0.15, of: dark ? .white : .black) ?? hue)
+    }
+
+    enum SidebarDestination: CaseIterable {
+        case home, calendar, messages
+    }
+
+    /// Distinct glyph hues for Home, Calendar and Messages (owner, 8 Dec 2026); labels stay neutral.
+    /// Search and Archived have no hue of their own.
+    func sidebarDestinationColor(_ destination: SidebarDestination) -> Color {
+        switch destination {
+        case .home: color(dark ? 0x73B8F2 : 0x1A66A3)
+        case .calendar: color(dark ? 0xE8AE64 : 0x8F5106)
+        case .messages: color(dark ? 0x7ACA90 : 0x236E3D)
+        }
+    }
+
+    enum EventState: CaseIterable {
+        case upcoming, past, selected
+    }
+
+    func eventBackground(_ state: EventState) -> Color {
+        switch state {
+        case .upcoming: color(dark ? 0x2E2E32 : 0xE3E3E1)
+        case .past: color(dark ? 0x202022 : 0xEDEDEC)
+        case .selected: dark ? color(0x48484D) : card
+        }
+    }
+
+    func eventHairline(_ state: EventState) -> Color {
+        guard dark else { return hairline }
+        return ink.opacity(state == .selected ? 0.10 : 0.06)
+    }
+
+    func eventSecondary(_ state: EventState) -> Color {
+        switch state {
+        case .selected: dark ? color(0xE5E5E9) : muted
+        case .upcoming, .past: muted
+        }
+    }
+
+    var eventFocus: Color { text.opacity(0.08) }
+    var eventHover: Color { text.opacity(0.06) }
+
+    func eventPress(_ state: EventState) -> Color {
+        state == .selected ? .black.opacity(0.08) : press
+    }
+
+    func eventStripeOverlay(_ state: EventState) -> Color {
+        switch state {
+        case .upcoming: .clear
+        case .past: eventBackground(state).opacity(dark ? 0.20 : 0.08)
+        case .selected: dark ? .white.opacity(0.18) : .clear
+        }
+    }
+
+    enum TextSize: CGFloat {
+        case title = 26
+        case content = 14
+        case secondary = 12
+        case menu = 13
+    }
+
+    static func font(_ size: TextSize, _ weight: Font.Weight = .regular) -> Font {
+        .system(size: size.rawValue, weight: weight)
+    }
+
+    static func nativeFont(_ size: TextSize) -> NSFont {
+        .systemFont(ofSize: size.rawValue)
+    }
+}
+
+extension AppModel {
+    func newUITokens(scheme: ColorScheme) -> NewUITokens {
+        NewUITokens(scheme: scheme, courseColorSlots: courseColorSlots)
+    }
+}
+
+struct NewHomeButton<Label: View>: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.newHomePressInput) private var pressInput
+    @Environment(\.newHomeKeyboardFillSuppressed) private var fillSuppressed
+    @FocusState private var focused: Bool
+    @State private var hovered = false
+    @State private var pressPulse: UUID?
+
+    var selected = false
+    /// The selected fill is drawn by the control's shared, sliding pill (`segmentPill`), so the
+    /// button adds only the focused or pressed deepening on top of it.
+    var selectionIsPill = false
+    var keyboardFocused = false
+    var eventState: NewUITokens.EventState?
+    var radius = NewUITokens.controlRadius
+    var focusAppearance: NewUITokens.FocusAppearance?
+    var itemFocus: (binding: FocusState<String?>.Binding, id: String)?
+    var clearsHoverOnAction = false
+    var pressScale: CGFloat = 1
+    var hoverFill: Color?
+    var pressFill: Color?
+    var chromeInset: CGFloat = 0
+    var role: ButtonRole?
+    let action: () -> Void
+    @ViewBuilder let label: () -> Label
+
+    var body: some View {
+        Group {
+            if let itemFocus, eventState != nil {
+                button
+                    .focusable()
+                    .focusEffectDisabled()
+                    .focused(itemFocus.binding, equals: itemFocus.id)
+            } else if let itemFocus {
+                button.focused(itemFocus.binding, equals: itemFocus.id)
+            } else {
+                button.focused($focused)
+            }
+        }
+        .highlightOnHover { hovered = $0 }
+        .task(id: pressPulse) { [pressPulse] in
+            guard pressPulse != nil else { return }
+            if let pressInput {
+                await pressInput.pause(Self.minimumPress)
+            } else {
+                try? await Task.sleep(for: Self.minimumPress)
+            }
+            guard !Task.isCancelled, self.pressPulse == pressPulse else { return }
+            self.pressPulse = nil
+        }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private static var minimumPress: Duration { .milliseconds(100) }
+
+    private var button: some View {
+        Button(role: role, action: {
+            let pointer = pressInput?.isPointer() ?? NewHomeInput.isPointer
+            // A light tap has no held press, so a pointer click shows the press fill for a moment.
+            // Reduce Motion keeps the fill and drops only the scale and its animation.
+            if pointer { pressPulse = UUID() }
+            if clearsHoverOnAction { NewHomeInput.animate(nil) { hovered = false } }
+            action()
+        }, label: label)
+            .buttonStyle(Style(
+                tokens: NewUITokens(scheme: scheme), selected: selected, focused: (focused || keyboardFocused) && !fillSuppressed,
+                hovered: hovered, radius: radius, eventState: eventState, focusAppearance: focusAppearance,
+                pulsing: pressPulse != nil, pressScale: pressScale, hoverFill: hoverFill, pressFill: pressFill,
+                chromeInset: chromeInset, selectionIsPill: selectionIsPill
+            ))
+            .focusEffectDisabled()
+    }
+
+    private struct Style: ButtonStyle {
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.isEnabled) private var isEnabled
+        @Environment(\.newHomePressInput) private var pressInput
+        @State private var heldByPointer = false
+        let tokens: NewUITokens
+        let selected: Bool
+        let focused: Bool
+        let hovered: Bool
+        let radius: CGFloat
+        let eventState: NewUITokens.EventState?
+
+        let focusAppearance: NewUITokens.FocusAppearance?
+        let pulsing: Bool
+        let pressScale: CGFloat
+        let hoverFill: Color?
+        let pressFill: Color?
+        let chromeInset: CGFloat
+        let selectionIsPill: Bool
+
+        @ViewBuilder func makeBody(configuration: Configuration) -> some View {
+            let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+            let reduced = pressInput?.reduceMotion ?? reduceMotion
+            let pressed = pulsing || (isEnabled && heldByPointer)
+            let label = configuration.label
+                .background { shape.inset(by: chromeInset).fill(fill(pressed: pressed)) }
+                .scaleEffect(pressed && !reduced ? pressScale : 1)
+                .animation(reduced ? nil : Motion.press, value: pressed)
+                .contentShape(shape)
+                .onChange(of: configuration.isPressed) { _, down in
+                    heldByPointer = down && (pressInput?.isPointer() ?? NewHomeInput.isPointer)
+                }
+            if focused, let focusAppearance {
+                label.foregroundStyle(focusAppearance.ink)
+            } else {
+                label
+            }
+        }
+
+        private func fill(pressed: Bool) -> Color {
+            if selected && selectionIsPill { return focused || pressed ? tokens.selectionOnPill : .clear }
+            if selected { return focused || pressed ? tokens.focusedSelection : tokens.selection }
+            if focused, let focusAppearance { return pressed ? focusAppearance.pressedFill : focusAppearance.fill }
+            if pressed { return pressFill ?? eventState.map(tokens.eventPress) ?? tokens.press }
+            if focused { return eventState == nil ? tokens.focus : tokens.eventFocus }
+            return isEnabled && hovered ? (hoverFill ?? (eventState == nil ? tokens.hover : tokens.eventHover)) : .clear
+        }
+    }
+}
+
+struct NewHomeIcon: View {
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let symbol: String
+    let title: String
+    var selected = false
+    var rotateValue = 0
+    let action: () -> Void
+
+    var body: some View {
+        NewHomeButton(selected: selected, pressScale: 0.97, action: action) {
+            Image(systemName: symbol)
+                .symbolRenderingMode(.hierarchical)
+                .symbolRotateEffect(value: rotateValue, reduceMotion: reduceMotion)
+                .font(.system(size: 13, weight: .medium))
+                .frame(width: 30, height: 28)
+                .opacity(enabled ? 1 : 0.4)
+        }
+        .accessibilityLabel(title)
+        .help(title)
+    }
+}
+
+struct NewHomePressInput {
+    let isPointer: @MainActor () -> Bool
+    let reduceMotion: Bool
+    let pause: @MainActor (Duration) async -> Void
+}
+
+extension EnvironmentValues {
+    @Entry var newHomePressInput: NewHomePressInput?
+    /// The notification search field is the real first responder. SwiftUI's focus state can still name another
+    /// view then (the list, an event), so nothing shows Home's keyboard-focus fill until the field lets go.
+    @Entry var newHomeKeyboardFillSuppressed = false
+}

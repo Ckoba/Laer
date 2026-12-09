@@ -139,12 +139,14 @@ struct SessionBanner: View {
 
     var body: some View {
         HStack(spacing: Space.s8) {
+            // A narrow pane, such as Home beside the reader, wraps the message rather than cutting it.
             Text(message)
                 .font(Type.t13)
                 .foregroundStyle(Color.text)
-                .lineLimit(1)
+                .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: Space.s8)
             TextButton("Sign in", role: .primary) { model.beginSignIn() }
+                .fixedSize()
         }
         .padding(.horizontal, Size.contentInset)
         .padding(.vertical, Space.s6)
@@ -184,6 +186,7 @@ struct PageScroll<Content: View>: View {
     var lazy = false
     @ViewBuilder var content: () -> Content
     @Environment(\.pageTopInset) private var topInset
+    @Environment(\.pageBackground) private var background
 
     var body: some View {
         ScrollView {
@@ -198,7 +201,7 @@ struct PageScroll<Content: View>: View {
             .padding(.top, topInset)
             .padding(.bottom, Size.contentInset)
         }
-        .background(Color.stage)
+        .background(background)
     }
 }
 
@@ -341,13 +344,34 @@ enum StudyDates {
         [course?.nonEmpty, statusText(status)].compactMap { $0 }.joined(separator: " · ").nonEmpty
     }
 
+    private enum TaskStatus {
+        case done, inProgress, submitted
+
+        init?(_ raw: String?) {
+            switch raw?.lowercased() {
+            case "completed", "done": self = .done
+            case "inprogress", "started": self = .inProgress
+            case "submitted", "handedin": self = .submitted
+            default: return nil
+            }
+        }
+    }
+
+    /// True when the task has a confirmed completed or submitted status.
+    static func isCompleted(_ task: StudyTask) -> Bool {
+        switch TaskStatus(task.status) {
+        case .done, .submitted: true
+        case .inProgress, nil: false
+        }
+    }
+
     /// A task's status in words. The normal state, not started, shows nothing.
     static func statusText(_ status: String?) -> String? {
-        switch status?.lowercased() {
-        case "completed", "done": "Done"
-        case "inprogress", "started": "In progress"
-        case "submitted", "handedin": "Submitted"
-        default: nil
+        switch TaskStatus(status) {
+        case .done: "Done"
+        case .inProgress: "In progress"
+        case .submitted: "Submitted"
+        case nil: nil
         }
     }
 
@@ -381,13 +405,14 @@ struct Avatar: View {
     let name: String?
     var imageURL: String?
     var size: CGFloat = 28
+    var colors: (fill: Color, ink: Color)?
     @State private var loaded: (key: String, picture: NSImage)?
 
     var body: some View {
         let key = AvatarLoader.key(imageURL, model: model)
         let picture = loaded?.key == key ? loaded?.picture : AvatarLoader.shared.cachedImage(for: key)
         ZStack {
-            Circle().fill(Color.course(Self.tintSeed(name)).opacity(0.2))
+            Circle().fill(colors?.fill ?? Color.course(Self.tintSeed(name)).opacity(0.2))
             if let picture {
                 Image(nsImage: picture)
                     .resizable()
@@ -395,14 +420,14 @@ struct Avatar: View {
             } else {
                 Text(Self.initials(name))
                     .font(.system(size: size * 0.38, weight: .medium))
-                    .foregroundStyle(Color.text.opacity(0.7))
+                    .foregroundStyle(colors?.ink ?? Color.text.opacity(0.7))
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
             }
         }
         .frame(width: size, height: size)
         .clipShape(Circle())
-        .overlay(Circle().strokeBorder(Color.border, lineWidth: 1))
+        .overlay(Circle().strokeBorder(colors?.fill ?? Color.border, lineWidth: 1))
         .accessibilityHidden(true)
         .task(id: key) {
             guard let key, let picture = await AvatarLoader.shared.image(imageURL, for: key, model: model),

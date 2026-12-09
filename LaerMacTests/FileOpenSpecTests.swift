@@ -98,6 +98,61 @@ struct FileOpenSpecTests {
         }
     }
 
+    @Test func redesignedUnsupportedFileKeepsItsTabAndDoesNotFetchAgain() async throws {
+        var requests = 0
+        try await withFileOpen(fetch: { _, _, _ in
+            requests += 1
+            throw FileAcquirerError.websiteOnly
+        }) { model, _ in
+            let resource = Resource(elementId: 903, elementType: "LearningToolElement", title: "Field guide.pdf",
+                                    courseId: 11, url: "/resource", learningObjectId: 20)
+            let website = try #require(URL(string: "https://example.itslearning.com/resource"))
+            #expect(await model.open(resource, interface: .redesigned) == .openedWebsite)
+            #expect(model.viewerItem?.websiteURL == website)
+            #expect(model.viewerItem?.fileURL == nil)
+            #expect(model.savedAssets[resource.id] == nil)
+            #expect(model.downloadStates[resource.id] == .websiteOnly)
+
+            model.closeViewer()
+            #expect(await model.open(resource, interface: .redesigned) == .openedWebsite)
+            #expect(model.viewerTabs.map(\.id) == [resource.id])
+            #expect(requests == 1)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func websiteFallbackDoesNotSelectABackgroundTabOrReopenAClosedOne(closesTab: Bool) async throws {
+        let response = AsyncStream<Void>.makeStream()
+        try await withFileOpen(fetch: { _, _, _ in
+            for await _ in response.stream {}
+            throw FileAcquirerError.websiteOnly
+        }) { model, _ in
+            let resource = Resource(elementId: 903, elementType: "LearningToolElement", title: "Field guide.pdf",
+                                    courseId: 11, url: "/resource", learningObjectId: 20)
+            let open = Task { await model.open(resource, interface: .redesigned) }
+            defer { response.continuation.finish() }
+            try await waitUntil { model.downloadStates[resource.id] == .downloading }
+            let pending = try #require(model.viewerItem)
+            #expect(pending.websiteURL == nil)
+            model.openNewTab()
+            let selectedID = model.viewerItem?.id
+            if closesTab { model.closeTab(pending) }
+
+            response.continuation.finish()
+            let result = await open.value
+
+            #expect(result == (closesTab ? .unavailable : .openedWebsite))
+            #expect(model.viewerItem?.id == selectedID)
+            let updated = model.viewerTabs.first { $0.id == resource.id }
+            if closesTab {
+                #expect(updated == nil)
+            } else {
+                #expect(updated?.websiteURL?.path == "/resource")
+                #expect(updated?.openingID == nil)
+            }
+        }
+    }
+
     @Test func commandKWebsiteFallbackRunsWhenAHiddenViewerTabExists() async throws {
         try await withFileOpen(fetch: { resource, _, staging in
             if resource.elementId == 903 { throw FileAcquirerError.websiteOnly }
@@ -230,6 +285,33 @@ struct FileOpenSpecTests {
         }
     }
 
+    @Test func finishedDownloadFillsItsTabWithoutStealingTheSelection() async throws {
+        let release = AsyncStream<Void>.makeStream()
+        try await withFileOpen(fetch: { resource, _, staging in
+            if resource.title == "Slow.txt" { for await _ in release.stream {} }
+            return try stage(Data("Reading".utf8), named: resource.title, type: "text/plain", in: staging)
+        }) { model, _ in
+            let slow = file("Slow.txt")
+            let element = try JSONDecoder().decode(PlanPreview.Element.self, from: Data(#"""
+                {"id":900,"title":"Slow.txt","isResource":true,"url":"/resource"}
+                """#.utf8))
+            let opening = try #require(model.navigation.openPlanElement(element, courseId: 11))
+            defer { release.continuation.finish() }
+            try await waitUntil { model.downloadStates[slow.id] == .downloading }
+            let other = Resource(elementId: 901, elementType: "LearningToolElement", title: "Other.txt", learningObjectId: 20)
+            guard case .opened = await model.open(other) else {
+                Issue.record("Expected the second file to open")
+                return
+            }
+            #expect(model.viewerItem?.id == other.id)
+            release.continuation.finish()
+            await opening.value
+            let tab = try #require(model.viewerTabs.first { $0.id == slow.id })
+            #expect(tab.fileURL != nil)
+            #expect(model.viewerItem?.id == other.id, "The finished download took the reader's selection")
+        }
+    }
+
     @Test func alreadySavedFileReopensWithoutFetching() async throws {
         var fetchCount = 0
         try await withFileOpen(fetch: { resource, _, staging in
@@ -307,6 +389,193 @@ struct FileOpenSpecTests {
             #expect(tab.openingID == nil)
             #expect(model.viewerItem?.id == selectedID)
             if !backgroundTab { #expect(model.viewerItem?.fileURL == replacement) }
+        }
+    }
+
+    @Test func explicitSaveStopsWithoutKeepingIncompleteBytes() async throws {
+        var started = false
+        var cancelled = false
+        try await withFileOpen(fetch: { _, _, _ in
+            started = true
+            do {
+                try await Task.sleep(for: .seconds(30))
+            } catch {
+                cancelled = true
+                throw error
+            }
+            throw DownloadError.invalidResponse
+        }) { model, staging in
+            let resource = file("Handout.pdf")
+            model.startFileSave(resource)
+            model.startFileSave(resource)
+            try await waitUntil { started && model.downloadStates[resource.id] == .downloading }
+            let save = try #require(model.fileSaves[resource.id])
+            model.stopFileSave(resource)
+            await save.value
+            try await waitUntil { cancelled && model.downloadStates[resource.id] == .idle }
+            #expect(model.fileSaves[resource.id] == nil)
+            try await expectNothingSaved(resource, model: model, staging: staging)
+        }
+    }
+
+    @Test func explicitSaveReportsOnlyCommittedBytesAndRemovesTheCopy() async throws {
+        try await withFileOpen(fetch: { _, _, directory in
+            try stage(Data("%PDF-1.4\n%%EOF".utf8), named: "Handout.pdf", type: "application/pdf", in: directory)
+        }) { model, _ in
+            let resource = file("Handout.pdf")
+            model.startFileSave(resource)
+            let save = try #require(model.fileSaves[resource.id])
+            await save.value
+            let url = try #require(model.localFileURL(for: resource.id))
+            #expect(try Data(contentsOf: url) == Data("%PDF-1.4\n%%EOF".utf8))
+            await model.removeSavedFile(resource)
+            #expect(model.localFileURL(for: resource.id) == nil)
+            #expect(!FileManager.default.fileExists(atPath: url.path))
+        }
+    }
+
+    @Test func savedStorageCountsOnDiskBytesByCourseAndRemovesOnlyTheConfirmedCopies() async throws {
+        try await withFileOpen(fetch: { resource, _, directory in
+            let length = resource.courseId == 12 ? 90 : 160
+            return try stage(Data(repeating: 65, count: length), named: resource.title, type: "text/plain", in: directory)
+        }) { model, _ in
+            await model.refreshCourses()
+            var first = file("Handout.txt")
+            first.courseId = 12
+            var second = file("Worksheet.txt")
+            second.elementId += 1
+            second.courseId = 11
+            var missing = file("Missing.txt")
+            missing.elementId += 2
+            missing.courseId = 12
+            for resource in [first, second, missing] { await model.download(resource) }
+            try FileManager.default.removeItem(at: try #require(model.localFileURL(for: missing.id)))
+
+            let storage = await model.savedFileStorage()
+            #expect(storage.bytes == 250)
+            #expect(storage.groups.map(\.id) == [11, 12])
+            #expect(storage.groups.map(\.bytes) == [160, 90])
+            let remove = try #require(storage.groups.first?.assets)
+            let store = try #require(model.downloads)
+            #expect(await model.removeSavedFiles(remove, in: store))
+            #expect(model.localFileURL(for: second.id) == nil)
+            #expect(model.localFileURL(for: first.id) != nil)
+            #expect(await model.savedFileStorage().bytes == 90)
+            #expect(await model.removeSavedFiles(storage.assets.filter { $0.id == first.id }, in: store))
+            #expect(await model.savedFileStorage().assets.isEmpty)
+        }
+    }
+
+    @Test func preparingAFolderReadsTheListingWithoutDownloadingAnyFiles() async throws {
+        var transfers = 0
+        try await withTestModel(fileFetcher: { _, _ in
+            transfers += 1
+            throw DownloadError.invalidResponse
+        }) { model in
+            let scope = OfflineFileScope(courseId: 12, folderId: 701)
+            let plan = try await model.prepareOfflineFiles(scope)
+            #expect(plan.files.map(\.elementId) == [704])
+            #expect(plan.files.first?.courseId == scope.courseId)
+            #expect(plan.downloadCount == 1)
+            #expect(plan.unknownSizes == 1)
+            #expect(transfers == 0)
+        }
+    }
+
+    @Test func offlinePlanDeduplicatesFilesSkipsWebsiteItemsAndTracksUnknownSizes() async throws {
+        try await withTestModel { model in
+            var page = file("Web page.pdf")
+            page.elementType = "WebLink"
+            var noID = file("Untitled.pdf")
+            noID.elementId = 0
+            let handout = file("Handout.pdf")
+            var slides = file("Slides.pptx")
+            slides.elementId += 1
+            var plan = OfflineFilePlan(
+                scope: OfflineFileScope(courseId: 12, folderId: 42),
+                session: CollectionSession(model),
+                candidates: [handout, page, handout, slides, noID],
+                canSave: model.canSaveOffline
+            )
+            #expect(plan.files == [handout, slides])
+            #expect(plan.skipped == 2)
+            plan.addDownload(size: 4000)
+            plan.addDownload(size: nil)
+            #expect(plan.knownBytes == 4000)
+            #expect(plan.unknownSizes == 1)
+            #expect(plan.downloadCount == 2)
+        }
+    }
+
+    @Test func offlineSaveIsSequentialAndNeverRetriesOrReportsFailedFilesReady() async throws {
+        var requests: [String] = []
+        let first = file("Worksheet.txt")
+        var second = file("Handout.txt")
+        second.elementId += 1
+        let scope = OfflineFileScope(courseId: 12, folderId: 42)
+        try await withFileOpen(fetch: { resource, _, directory in
+            requests.append(resource.id)
+            if resource.id == first.id { throw DownloadError.invalidResponse }
+            return try stage(Data("Test material".utf8), named: resource.title, type: "text/plain", in: directory)
+        }) { model, _ in
+            let plan = OfflineFilePlan(scope: scope, session: CollectionSession(model), candidates: [first, second], canSave: model.canSaveOffline)
+            #expect(requests.isEmpty)
+            let task = try #require(model.offlineFileSaves.start(plan, using: model))
+            await task.value
+            #expect(requests == [first.id, second.id])
+            #expect(model.offlineFileSaves.incomplete.contains(scope))
+            #expect(model.offlineFileSaves.savedCopies(for: scope, using: model).map(\.id) == [second.id])
+            let saved = try #require(model.localFileURL(for: second.id))
+            let store = try #require(model.downloads)
+            #expect(await model.removeSavedFiles(model.offlineFileSaves.savedCopies(for: scope, using: model), in: store))
+            #expect(!FileManager.default.fileExists(atPath: saved.path))
+        }
+    }
+
+    @Test func stoppingAnOfflineSaveLeavesCompletedCopiesAndDoesNotStartLaterFiles() async throws {
+        var first = file("First.txt")
+        var second = file("Second.txt")
+        var third = file("Third.txt")
+        first.courseId = 12
+        second.elementId += 1
+        third.elementId += 2
+        let scope = OfflineFileScope(courseId: 12, folderId: nil)
+        var requests: [String] = []
+        try await withFileOpen(fetch: { resource, _, directory in
+            requests.append(resource.id)
+            if resource.id == second.id { try await Task.sleep(for: .seconds(30)) }
+            return try stage(Data("Test material".utf8), named: resource.title, type: "text/plain", in: directory)
+        }) { model, _ in
+            let plan = OfflineFilePlan(scope: scope, session: CollectionSession(model), candidates: [first, second, third], canSave: model.canSaveOffline)
+            let task = try #require(model.offlineFileSaves.start(plan, using: model))
+            try await waitUntil { requests.count == 2 }
+            #expect(model.offlineFileSaves.savedCopies(for: scope, using: model).count == 1)
+            model.offlineFileSaves.stop(scope)
+            await task.value
+            #expect(requests == [first.id, second.id])
+            #expect(model.offlineFileSaves.progress == nil)
+            #expect(model.offlineFileSaves.savedCopies(for: scope, using: model).map(\.id) == [first.id])
+        }
+    }
+
+    @Test func offlineReadySurvivesRestoringThePlanAndRequiresEveryCopyOnDisk() async throws {
+        let resource = file("Handout.txt")
+        let scope = OfflineFileScope(courseId: 12, folderId: 42)
+        try await withFileOpen(fetch: { resource, _, directory in
+            try stage(Data("Test material".utf8), named: resource.title, type: "text/plain", in: directory)
+        }) { model, _ in
+            let plan = OfflineFilePlan(scope: scope, session: CollectionSession(model), candidates: [resource],
+                                       canSave: model.canSaveOffline)
+            let task = try #require(model.offlineFileSaves.start(plan, using: model))
+            await task.value
+
+            let restored = OfflineFileSaves()
+            await restored.restore(courseId: scope.courseId, using: model)
+            let record = try #require(restored.record(for: scope))
+            #expect(record.isReady(with: restored.savedCopies(for: scope, using: model)))
+            let saved = try #require(model.localFileURL(for: resource.id))
+            try FileManager.default.removeItem(at: saved)
+            #expect(!record.isReady(with: restored.savedCopies(for: scope, using: model)))
         }
     }
 

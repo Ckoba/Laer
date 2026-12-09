@@ -165,20 +165,17 @@ private let emptyOK = ReadResponse(status: 200, contentType: "application/json",
         ])
     }
 
-    @Test func assignmentAnswerFormatsWindowsLineBreaks() async throws {
+    /// Windows and old Mac line breaks become the same paragraphs and line breaks.
+    @Test(arguments: [
+        ("First\r\nContinued\r\n\r\nSecond & last", "<p>First<br>Continued</p><p>Second &amp; last</p>"),
+        ("First\rContinued\r\rSecond", "<p>First<br>Continued</p><p>Second</p>"),
+    ])
+    func assignmentAnswerFormatsWindowsAndOldMacLineBreaks(_ text: String, _ html: String) async throws {
         let transport = recorder(["assignments/{id}/answers/v1": .json(#"{"AnswerId":55}"#)])
         _ = try await ItslearningWriter(transport: transport).submitAssignment(
-            elementId: 70, text: "First\r\nContinued\r\n\r\nSecond & last", attachments: [])
+            elementId: 70, text: text, attachments: [])
         let body = try #require(try jsonObject(transport.writes.first) as? [String: Any])
-        #expect(body["Text"] as? String == "<p>First<br>Continued</p><p>Second &amp; last</p>")
-    }
-
-    @Test func assignmentAnswerFormatsOldMacLineBreaks() async throws {
-        let transport = recorder(["assignments/{id}/answers/v1": .json(#"{"AnswerId":55}"#)])
-        _ = try await ItslearningWriter(transport: transport).submitAssignment(
-            elementId: 70, text: "First\rContinued\r\rSecond", attachments: [])
-        let body = try #require(try jsonObject(transport.writes.first) as? [String: Any])
-        #expect(body["Text"] as? String == "<p>First<br>Continued</p><p>Second</p>")
+        #expect(body["Text"] as? String == html)
     }
 
     @Test func fileOnlyAnswerOmitsText() async throws {

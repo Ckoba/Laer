@@ -7,15 +7,17 @@ import Observation
 @Observable
 final class ScheduleWeeks {
     enum Surface: Hashable {
-        case home, calendar
+        case home, homeBrowse, calendar, redesignedCalendar
     }
 
     struct Request: Equatable {
         let start: Date
+        fileprivate let calendar: Calendar
         fileprivate let session: CollectionSession
 
-        @MainActor init(weekContaining date: Date, model: AppModel) {
-            start = ScheduleWeek.start(of: date)
+        @MainActor init(weekContaining date: Date, model: AppModel, calendar: Calendar = .current) {
+            start = ScheduleWeek.start(of: date, calendar: calendar)
+            self.calendar = calendar
             session = CollectionSession(model)
         }
     }
@@ -31,6 +33,7 @@ final class ScheduleWeeks {
         var phase: CollectionState.Phase = .idle
         /// Each screen's own load, so one screen leaving does not drop the other's result.
         var pending: [Surface: UUID] = [:]
+        var retainedAfterPartial = false
 
         var hasCompleteContent: Bool {
             content?.lastSuccess != nil && content?.isIncomplete == false
@@ -45,7 +48,7 @@ final class ScheduleWeeks {
 
     private var entries: [Date: Entry] = [:]
     private var session: CollectionSession?
-    @ObservationIgnored private var requestedWeeks: [Surface: Date] = [:]
+    @ObservationIgnored private var requestedWeeks: [Surface: Set<Date>] = [:]
     @ObservationIgnored private var daysMemo = Memo<DaysKey, [ScheduleDay]>()
 
     func reset() {
@@ -55,6 +58,11 @@ final class ScheduleWeeks {
         daysMemo = Memo()
     }
 
+    func cachedEvents(for request: Request) -> [CalendarEvent]? {
+        guard session == request.session else { return nil }
+        return entries[request.start]?.content?.events
+    }
+
     func week(_ request: Request, on surface: Surface, including selectedEvent: CalendarEvent? = nil) -> ScheduleWeek {
         let entry = session == request.session ? entries[request.start] : nil
         let content = entry?.content
@@ -62,36 +70,62 @@ final class ScheduleWeeks {
         if let selectedEvent, !events.contains(where: { $0.eventId == selectedEvent.eventId }) {
             events.append(selectedEvent)
         }
-        let calendar = Calendar.current
+        let calendar = request.calendar
         let days = daysMemo.value(for: DaysKey(week: request.start, events: events, calendar: calendar)) {
             WeekSchedule.days(events: events, weekContaining: request.start, calendar: calendar)
         }
         var phase = entry?.phase ?? .idle
         // Home has no empty state of its own: until a week arrives it is loading.
-        if surface == .home, content == nil, phase == .idle { phase = .loading }
+        if surface == .home || surface == .homeBrowse {
+            if content == nil, phase == .idle { phase = .loading }
+        }
+        let incomplete = content?.isIncomplete == true
+            || (surface == .redesignedCalendar && entry?.retainedAfterPartial == true)
         return ScheduleWeek(
             start: request.start, days: days,
             state: CollectionState(
                 phase: phase,
-                lastSuccess: content?.lastSuccess, isIncomplete: content?.isIncomplete ?? false
+                lastSuccess: content?.lastSuccess, isIncomplete: incomplete
             ),
             hasResult: content != nil
         )
     }
 
     func load(_ request: Request, on surface: Surface, using model: AppModel) async {
-        guard request.session.isCurrent(model) else { return }
+        guard prepare([request], on: surface, using: model) else { return }
+        await loadPrepared(request, on: surface, using: model)
+    }
+
+    /// The month grid needs all its weeks together, including the days from neighboring months.
+    func loadCalendar(_ requests: [Request], using model: AppModel) async {
+        let surface = Surface.redesignedCalendar
+        guard prepare(requests, on: surface, using: model) else { return }
+        for request in requests {
+            guard request.session.isCurrent(model), requestedWeeks[surface]?.contains(request.start) == true else {
+                return
+            }
+            await loadPrepared(request, on: surface, using: model)
+        }
+    }
+
+    private func prepare(_ requests: [Request], on surface: Surface, using model: AppModel) -> Bool {
+        guard let request = requests.first, request.session.isCurrent(model) else { return false }
         if session != request.session {
             reset()
             session = request.session
         }
-        if surface == .calendar, let previous = requestedWeeks[surface], previous != request.start {
+        let dates = Set(requests.map(\.start))
+        if surface == .calendar, let previous = requestedWeeks[surface], previous != dates {
             model.navigation.cancelScheduledEventOpening()
         }
-        requestedWeeks[surface] = request.start
+        requestedWeeks[surface] = dates
         // A week neither screen is using can be restored from disk on the next visit.
-        entries = entries.filter { requestedWeeks.values.contains($0.key) }
+        let inUse = Set(requestedWeeks.values.joined())
+        entries = entries.filter { inUse.contains($0.key) }
+        return true
+    }
 
+    private func loadPrepared(_ request: Request, on surface: Surface, using model: AppModel) async {
         let id = UUID()
         entries[request.start, default: Entry()].pending[surface] = id
         entries[request.start]?.phase = .loading
@@ -103,11 +137,12 @@ final class ScheduleWeeks {
             }
         }
         func isCurrent() -> Bool {
-            request.session.isCurrent(model) && entries[request.start]?.pending[surface] == id
+            request.session.isCurrent(model) && requestedWeeks[surface]?.contains(request.start) == true
+                && entries[request.start]?.pending[surface] == id
         }
 
         if entries[request.start]?.content == nil,
-           let saved = await model.cachedWeekEvents(weekContaining: request.start) {
+           let saved = await model.cachedWeekEvents(weekContaining: request.start, calendar: request.calendar) {
             guard isCurrent() else { return }
             entries[request.start]?.content = Content(
                 events: saved.records, lastSuccess: saved.coverage == .complete ? saved.lastSuccess : nil,
@@ -115,7 +150,7 @@ final class ScheduleWeeks {
             )
         }
         guard isCurrent() else { return }
-        let result = await model.loadWeekEvents(weekContaining: request.start)
+        let result = await model.loadWeekEvents(weekContaining: request.start, calendar: request.calendar)
         guard isCurrent(), var entry = entries[request.start] else { return }
         switch result {
         case .loaded(let events, let isComplete):
@@ -123,11 +158,13 @@ final class ScheduleWeeks {
             if case .failed = entry.phase { entry.phase = .loading }
             // Keep a complete week over a partial read, matching every other screen.
             if !isComplete, entry.hasCompleteContent {
+                entry.retainedAfterPartial = true
                 entries[request.start] = entry
                 return
             }
             // Keep the visible events when pagination stops before returning any.
             let visible = if !isComplete, events.isEmpty { entry.content?.events ?? [] } else { events }
+            entry.retainedAfterPartial = false
             entry.content = Content(events: visible, lastSuccess: isComplete ? Date() : nil, isIncomplete: !isComplete)
         case .failed(let message):
             entry.phase = .failed(message)
@@ -340,9 +377,9 @@ enum CalendarWeekLoad {
 
 extension AppModel {
     /// Saved events for a week, for showing before the refresh returns.
-    func cachedWeekEvents(weekContaining date: Date) async -> CollectionSnapshot<CalendarEvent>? {
+    func cachedWeekEvents(weekContaining date: Date, calendar: Calendar = .current) async -> CollectionSnapshot<CalendarEvent>? {
         let session = CollectionSession(self)
-        guard let collection = SnapshotCollection.weekEvents(containing: date) else { return nil }
+        guard let collection = SnapshotCollection.weekEvents(containing: date, calendar: calendar) else { return nil }
         let cached = await session.store?.saved(collection)
         return session.isCurrent(self) ? cached : nil
     }
@@ -363,9 +400,9 @@ extension AppModel {
         }
     }
 
-    func loadWeekEvents(weekContaining date: Date) async -> CalendarWeekLoad {
+    func loadWeekEvents(weekContaining date: Date, calendar: Calendar = .current) async -> CalendarWeekLoad {
         let session = CollectionSession(self)
-        guard let collection = SnapshotCollection.weekEvents(containing: date) else {
+        guard let collection = SnapshotCollection.weekEvents(containing: date, calendar: calendar) else {
             return .failed(String(localized: "The week couldn’t be loaded."))
         }
         do {

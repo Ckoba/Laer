@@ -89,7 +89,7 @@ final class SearchSession {
     static let pageSize = 60
     static let maxResults = 500
 
-    /// The tabs along the bottom, in order; `nil` is All. Courses and calendar entries appear under All only.
+    /// The kind tabs under the field, in order; `nil` is All. Courses and calendar entries appear under All only.
     static var tabs: [SearchKind?] {
         var kinds: [SearchKind?] = [nil, .material, .plan, .task]
         if ParityGate.messages { kinds.append(.message) }
@@ -109,9 +109,13 @@ final class SearchSession {
     private(set) var onlineHits: [SearchHit] = []
     private(set) var onlineSummary: OnlineSearchSummary?
     private(set) var searchingOnline = false
+    private var onlineOverride: Bool?
     private(set) var hasSearched = false
     private(set) var visibleCount = pageSize
     private(set) var expandedDocuments: Set<String> = []
+    /// Return pressed before the current query's results arrived opens the first of them.
+    /// Any change of query drops it, so a stale Return never opens a later query's hit.
+    var opensWhenCurrent = false
     /// The query the shown local results belong to.
     private var localQuery: Query?
     /// Back restored online results; the first online run keeps them instead of asking again.
@@ -119,7 +123,20 @@ final class SearchSession {
     /// Restored from history, so opening inside a course keeps the scope it was left with.
     let isRestored: Bool
 
-    init(restoring state: SearchReturnState? = nil) {
+    /// How long a search waits before it runs; specs shorten these, the app never does.
+    struct Pauses {
+        /// Before a changed query reads the local index.
+        var newQuery: Duration = .milliseconds(60)
+        /// Before the same query re-runs after an index write, so the list doesn't shuffle as it fills.
+        var sameQuery: Duration = .milliseconds(1_000)
+        /// Before an online search starts.
+        var online: Duration = .milliseconds(400)
+    }
+
+    private let pauses: Pauses
+
+    init(restoring state: SearchReturnState? = nil, pauses: Pauses = Pauses()) {
+        self.pauses = pauses
         isRestored = state != nil
         guard let state else { return }
         input = Input(text: state.text, scope: state.scope, kind: state.kind, fileType: state.fileType)
@@ -127,6 +144,7 @@ final class SearchSession {
         localHits = state.localHits
         onlineHits = state.onlineHits
         onlineSummary = state.onlineSummary
+        onlineOverride = state.onlineOverride
         expandedDocuments = state.expandedDocuments
         if state.selectedID != nil || !state.localHits.isEmpty || !state.onlineHits.isEmpty { localQuery = query }
         hasSearched = true
@@ -180,6 +198,7 @@ final class SearchSession {
         edit(&input)
         if input.kind != .material { input.fileType = nil }
         guard query != before else { return }
+        opensWhenCurrent = false
         keepsRestoredOnline = false
         visibleCount = Self.pageSize
         expandedDocuments = []
@@ -197,11 +216,19 @@ final class SearchSession {
     var allHits: [SearchHit] { SearchHit.unique(localHits + onlineHits) }
 
     /// Under All: the best match, then a few rows of each kind. Under a tab: every row.
-    func sections(courses: [Course]) -> [Section] {
-        let page = page(allHits)
+    func sections(courses: [Course], forNewPalette: Bool = false) -> [Section] {
+        let matches = allHits
+        // A newly selected scope applies immediately, while the local index catches up.
+        let scoped = if forNewPalette, let course = scopedCourse {
+            matches.filter { $0.courseId == course }
+        } else {
+            matches
+        }
+        let page = page(scoped)
         let visible = shownHits(page)
         func row(_ hit: SearchHit, document: DocumentMatches? = nil) -> Row {
-            Row(hit: hit, subtitle: subtitle(for: hit, courses: courses), document: document)
+            Row(hit: hit, subtitle: subtitle(for: hit, courses: courses, includesDocumentPosition: !forNewPalette),
+                document: document)
         }
         func singleSection() -> [Section] {
             let documents = Dictionary(grouping: page.compactMap { hit in hit.document.map { ($0.resourceKey, hit.id) } }, by: \.0)
@@ -269,7 +296,7 @@ final class SearchSession {
     // MARK: Second lines
 
     /// A second line that adds to the title, or nothing.
-    func subtitle(for hit: SearchHit, courses: [Course]) -> String? {
+    func subtitle(for hit: SearchHit, courses: [Course], includesDocumentPosition: Bool = true) -> String? {
         let courseTitle = hit.courseId.flatMap { id in courses.first { $0.courseId == id }?.shortTitle }
         var parts: [String] = []
         // With a course token in the field every result is in that course; it is not repeated.
@@ -286,7 +313,7 @@ final class SearchSession {
             if let detail = detail ?? course, !detail.isEmpty { parts.append(detail) }
             if let date = hit.date { parts.append(StudyDates.relative(date)) }
         case .material:
-            if let position = hit.document {
+            if includesDocumentPosition, let position = hit.document {
                 if let page = position.page { parts.append("Page \(page + 1)") }
                 parts.append("Saved copy")
                 if position.recognizedText == true { parts.append("OCR · may contain errors") }
@@ -403,7 +430,7 @@ final class SearchSession {
         let current = query
         guard !current.isEmpty else { return nil }
         // A background index write re-runs the same query; wait longer so the list doesn't shuffle as it fills.
-        try? await Task.sleep(for: .milliseconds(current == localQuery ? 1_000 : 60))
+        try? await Task.sleep(for: current == localQuery ? pauses.sameQuery : pauses.newQuery)
         guard !Task.isCancelled else { return nil }
         let kinds: Set<SearchKind> = current.kind.map { [$0] } ?? []
         let found = await model.search(current.text, scope: current.scope, kinds: kinds,
@@ -416,28 +443,50 @@ final class SearchSession {
         return arrival
     }
 
+    func offersTryOnline(_ model: AppModel, enabled: Bool) -> Bool {
+        !enabled && isCurrent && hasSearched && localHits.isEmpty && !isSearching(model)
+            && model.searchIndex != nil && !model.searchIndexFailed
+            && canSearchOnline && !onlineCourses(model).isEmpty
+    }
+
+    func onlineEnabled(default preference: Bool) -> Bool { onlineOverride ?? preference }
+
+    func setOnlineEnabled(_ enabled: Bool) {
+        onlineOverride = enabled
+        keepsRestoredOnline = false
+        if !enabled { clearOnlineResults() }
+    }
+
+    private var canSearchOnline: Bool {
+        query.text.count >= 3 && (query.kind == nil || query.kind == .material)
+    }
+
+    private func clearOnlineResults() {
+        onlineHits = []
+        onlineSummary = nil
+        searchingOnline = false
+    }
+
     /// Searches itslearning when online search is on, merging each course's answer as it arrives.
     func runOnline(_ model: AppModel, enabled: Bool) async {
         if keepsRestoredOnline { keepsRestoredOnline = false; return }
         let current = query
         let targets = onlineCourses(model)
-        guard enabled, current.text.count >= 3, current.kind == nil || current.kind == .material, !targets.isEmpty else {
-            onlineHits = []
-            onlineSummary = nil
-            searchingOnline = false
+        guard enabled, canSearchOnline, !targets.isEmpty else {
+            clearOnlineResults()
             return
         }
         searchingOnline = true
-        try? await Task.sleep(for: .milliseconds(400))
+        try? await Task.sleep(for: pauses.online)
         guard !Task.isCancelled, current == query else { return }
         // A rerun of the same query replaces its online rows with the first fresh batch.
         var replaced = false
         let summary = await model.onlineSearch(current.text, courses: targets, fileExtension: current.fileType) { newHits in
-            guard current == query else { return }
+            guard !Task.isCancelled, onlineOverride != false, current == query else { return }
             onlineHits = replaced ? SearchHit.unique(onlineHits + newHits) : newHits
             replaced = true
         }
-        guard !Task.isCancelled, current == query else { return }
+        guard !Task.isCancelled, onlineOverride != false, current == query else { return }
         if !replaced { onlineHits = [] }
         onlineSummary = summary
         searchingOnline = false
@@ -450,7 +499,7 @@ final class SearchSession {
         SearchReturnState(
             text: input.text, scope: input.scope, kind: input.kind, fileType: input.fileType, selectedID: id,
             visibleCount: visibleCount, localHits: localHits, onlineHits: onlineHits, onlineSummary: onlineSummary,
-            expandedDocuments: expandedDocuments
+            expandedDocuments: expandedDocuments, onlineOverride: onlineOverride
         )
     }
 }

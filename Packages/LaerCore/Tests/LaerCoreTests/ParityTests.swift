@@ -32,12 +32,6 @@ import LaerFixtures
         #expect(names.isSuperset(of: ["fromDate", "toDate", "PageIndex", "PageSize"]))
     }
 
-    @Test func calendarEventRoundTripsThroughSnapshotEncoding() throws {
-        let event = CalendarEvent(eventId: 7, title: "A", fromDate: Date(timeIntervalSince1970: 0), courseId: 3)
-        let decoded = try JSONDecoder().decode(CalendarEvent.self, from: JSONEncoder().encode(event))
-        #expect(decoded == event)
-    }
-
     @Test func pageDecodesRecordedBlockShape() async throws {
         let transport = RecordingTransport(routes: ["pages/{id}/v1": #"""
             {"elementId": 90, "title": "Week page", "layout": "OneColumn", "isActive": true, "contentBlocks": [

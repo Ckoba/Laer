@@ -18,7 +18,6 @@ Only the latest release is supported. Laer updates itself, so fixes are not back
 | Hardened Runtime | Every executable in the bundle is signed with the Hardened Runtime and a secure timestamp. |
 | Tokens | OAuth access and refresh tokens are stored in the macOS Keychain, sent only in the `Authorization` header, and never put in URLs or logs. |
 | Sign-in | `ASWebAuthenticationSession` opens the institution's own login page in a system browser sheet, so Laer never sees your password. The authorization code flow uses PKCE (`S256`) and a fresh `state` for each attempt. |
-| Website-session fallback | Opt-in only. Runs in Laer's own WebKit data store, separate from Safari. Signing out clears that store and the fallback cookies saved to the Keychain. |
 | Logging | Operation names, route templates, status codes and error categories only. No URLs with query values, cookies, request or response bodies, or course text. |
 | Responses | Status, content type and schema are checked. A login page returned as HTTP 200 is treated as signed out. |
 | Writes | Every write (send, submit, delete, mark) is a single explicit action in the UI and is never retried automatically. |
@@ -49,4 +48,4 @@ Releases are signed with Developer ID, notarized by Apple, and published with `S
 - **Shared OAuth client.** Laer signs in with the public client ID that itslearning's own mobile app and other open-source clients use (`10ae9d30-1853-48ff-81cb-47b58a325685`, scope `"SCOPE"`). It is not registered to Laer. itslearning can revoke or restrict it at any time, and using it may conflict with itslearning's terms. The token endpoint does not authenticate the client, so any app using this ID gets the same access. PKCE protects the code exchange, not the client's identity.
 - **Unofficial.** Laer is not affiliated with itslearning. Its routes are worked out from public clients and documentation and may change without notice.
 - **Shared browser sign-in session.** `ASWebAuthenticationSession` uses your default browser's session (`prefersEphemeralWebBrowserSession = false`) so saved passwords and passkeys work. Signing out of Laer clears Laer's tokens and caches, but not your browser's session with your institution. On a shared Mac, sign out in your browser too.
-- **Fallback session.** When Laer cannot verify a website account, it keeps that session's local data in a new temporary directory (`tmp/LaerEphemeral-*`). These directories are removed on sign-out, on a normal quit and at the next launch.
+- **Leftover temporary sessions.** Earlier versions could keep an unverified website session's data in `tmp/LaerEphemeral-*`. Laer no longer creates these and removes any it finds at launch.

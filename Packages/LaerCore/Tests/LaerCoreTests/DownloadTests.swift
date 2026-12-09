@@ -31,6 +31,27 @@ func stageFile(in root: URL, bytes: Data) throws -> URL {
         #expect(await reopened.asset(for: "r1") == asset)
     }
 
+    @Test func removingAnAssetAfterRekeyRemovesTheFile() async throws {
+        let root = try makeTemporaryRoot()
+        let store = DownloadStore(rootDirectory: root, accountKey: "a")
+        let staged = try stageFile(in: root, bytes: pdf)
+        let old = try await store.commit(stagedFile: staged, resourceKey: "A", suggestedName: "n.pdf", contentType: "application/pdf", at: date)
+        let renamed = try #require(try await store.rekey(old, to: "B"))
+        #expect(try await store.remove(old))
+        #expect(await store.allAssets().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: await store.fileURL(for: renamed).path))
+    }
+
+    @Test func removingAnUnknownAssetReportsFailure() async throws {
+        let root = try makeTemporaryRoot()
+        let store = DownloadStore(rootDirectory: root, accountKey: "a")
+        let staged = try stageFile(in: root, bytes: pdf)
+        var other = try await store.commit(stagedFile: staged, resourceKey: "A", suggestedName: "n.pdf", contentType: "application/pdf", at: date)
+        other.relativePath = "unknown.pdf"
+        #expect(try await store.remove(other) == false)
+        #expect(await store.allAssets().count == 1)
+    }
+
     @Test func loginHTMLIsRejected() throws {
         let root = try makeTemporaryRoot()
         let login = try stageFile(in: root, bytes: Data("\u{FEFF}\n  <!DOCTYPE html><html><body><form action=\"/login\"></form></body></html>".utf8))

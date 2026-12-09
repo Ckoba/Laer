@@ -85,7 +85,7 @@ extension AppModel {
         }
     }
 
-    private var examPlanFile: URL { examPlanRoot.appending(path: "ExamPlan.pdf") }
+    private var examPlanFile: URL { localDataRoot.appending(path: "ExamPlan.pdf") }
 
     func cancelExamPlan() {
         examPlanGeneration += 1
@@ -187,11 +187,14 @@ extension AppModel {
             .map { $0 }
     }
 
-    func loadActiveUpdates() async {
+    func loadActiveUpdates(refreshing: Bool = false) async {
         await withTaskGroup(of: Void.self) { group in
             for course in activeCourses.prefix(16) {
                 let id = course.courseId
-                group.addTask { await self.loadUpdates(courseId: id) }
+                group.addTask {
+                    if refreshing { await self.refreshUpdates(courseId: id) }
+                    else { await self.loadUpdates(courseId: id) }
+                }
             }
         }
     }

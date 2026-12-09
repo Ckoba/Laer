@@ -1,0 +1,149 @@
+import LaerCore
+import SwiftUI
+
+/// A course in the redesigned interface: one head (name, tabs, Today, search, ⋯) floating over the
+/// tab's content.
+struct NewCourseView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(Navigation.self) private var navigation
+    @Environment(\.colorScheme) private var scheme
+    @State private var query: String
+    @State private var visited: Set<CourseTab> = []
+    @State private var todayRequests = 0
+
+    let course: Course
+    /// Where a snapshot starts; a person starts with an empty field, the overview closed and no folder open.
+    let initialOverviewOpen: Bool
+    let initialOpenFolders: Set<String>
+    let initialUpdatesShowTasks: Bool
+
+    init(
+        course: Course, initialQuery: String = "", initialOverviewOpen: Bool = false, initialOpenFolders: Set<String> = [],
+        initialUpdatesShowTasks: Bool = false
+    ) {
+        self.course = course
+        self.initialOverviewOpen = initialOverviewOpen
+        self.initialOpenFolders = initialOpenFolders
+        self.initialUpdatesShowTasks = initialUpdatesShowTasks
+        _query = State(initialValue: initialQuery)
+    }
+
+    private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
+
+    var body: some View {
+        let selected = navigation.tab(for: course.courseId)
+        let available = navigation.availableCourseTabs(for: course.courseId)
+        let tabs = CourseTab.redesigned.filter { available.contains($0) }
+        GeometryReader { geometry in
+            let width = geometry.size.width
+            ZStack(alignment: .top) {
+                tokens.canvas
+                ForEach(CourseTab.allCases, id: \.self) { tab in
+                    let isActive = tab == selected
+                    if isActive || visited.contains(tab) {
+                        page(for: tab, width: width, height: geometry.size.height)
+                            .environment(\.courseTabActive, isActive)
+                            .opacity(isActive ? 1 : 0)
+                            .zIndex(isActive ? 1 : 0)
+                            .allowsHitTesting(isActive)
+                            .accessibilityHidden(!isActive)
+                            .disabled(!isActive)
+                    }
+                }
+                scrim
+                NewCourseHead(
+                    title: course.shortTitle, tabs: tabs, selection: selected,
+                    select: { navigation.selectCourseTab($0, courseId: course.courseId) },
+                    query: $query, searchLabel: searchLabel(for: selected),
+                    showsToday: selected == .plans && !isSearching, today: { todayRequests += 1 },
+                    hasWebsite: model.absoluteURL(course.url) != nil,
+                    openWebsite: { if let url = model.absoluteURL(course.url) { NSWorkspace.shared.open(url) } },
+                    edge: NewCourseMetrics.edge(for: width), findsOnCommandF: selected == .plans,
+                    searchInMenu: selected == .plans
+                )
+                .zIndex(3)
+            }
+        }
+        .onChange(of: selected, initial: true) { _, tab in visited.insert(tab) }
+        // A tab with no search field cannot show or clear its text, so it never carries over to Plans or Resources.
+        .onChange(of: selected) { _, tab in
+            if searchLabel(for: tab) == nil { query = "" }
+        }
+        .navigationTitle(course.shortTitle)
+        // The open search palette uses ⌘1–6 for its own tabs, so the course tabs step aside.
+        .courseTabAction(isActive: !navigation.isPaletteOpen) { tab in
+            navigation.selectCourseTab(tab, courseId: course.courseId)
+        }
+        .task { await navigation.probeCourseTabs(for: course.courseId) }
+        .accessibilityIdentifier("course.redesigned")
+    }
+
+    private var isSearching: Bool { !NewCourseText.words(query).isEmpty }
+
+    /// The one search field filters Plans and Resources.
+    private func searchLabel(for tab: CourseTab) -> String? {
+        switch tab {
+        case .plans: String(localized: "Search Plans")
+        case .materials: String(localized: "Search Resources")
+        default: nil
+        }
+    }
+
+    /// The head's soft edge: content scrolls under the head and shows through its glass controls, softened
+    /// toward the top so it never competes with them. There is no solid band (owner, 8 Dec 2026: the
+    /// controls are the only objects, like Music's floating bar).
+    private var scrim: some View {
+        LinearGradient(
+            stops: [
+                .init(color: tokens.canvas.opacity(0.85), location: 0),
+                .init(color: tokens.canvas.opacity(0.55), location: 0.6),
+                .init(color: tokens.canvas.opacity(0), location: 1),
+            ],
+            startPoint: .top, endPoint: .bottom
+        )
+        .frame(height: NewCourseHead.band + NewCourseHead.fade)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        .zIndex(2)
+    }
+
+    @ViewBuilder private func page(for tab: CourseTab, width: CGFloat, height: CGFloat) -> some View {
+        switch tab {
+        case .plans:
+            NewCoursePlansView(
+                course: course, query: query, width: width, height: height, todayRequests: todayRequests,
+                overviewOpen: initialOverviewOpen
+            )
+        case .materials:
+            let reading = navigation.folder(for: course.id).reading
+            NewCourseResourcesView(course: course, query: query, width: width, openFolders: initialOpenFolders)
+                .opacity(reading == nil ? 1 : 0)
+                .allowsHitTesting(reading == nil)
+                .accessibilityHidden(reading != nil)
+                .overlay {
+                    if let reading {
+                        PageReaderView(resource: reading) { navigation.closePage(courseId: course.id) }
+                            .id(reading.id)
+                            .padding(.top, NewCourseHead.band)
+                    }
+                }
+        case .updates:
+            NewCourseUpdatesView(course: course, width: width, showTasks: initialUpdatesShowTasks)
+        case .calendar:
+            legacy { CourseCalendarView(course: course) }
+        case .grades:
+            legacy { GradesView(course: course) }
+        case .participants:
+            legacy { ParticipantsView(course: course) }
+        }
+    }
+
+    /// A tab not yet redesigned, below the head.
+    private func legacy<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        content()
+            .environment(\.pageBackground, tokens.canvas)
+            .padding(.top, NewCourseHead.band)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+}

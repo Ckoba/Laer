@@ -83,11 +83,7 @@ struct SiteMaterialViewer: View {
             // A viewer with no rules must never make a request using the signed-in store.
             let rules = try await policy.compileRules()
             guard account.isCurrent(model), session === model.webSession else { return }
-            let entry = if model.usesWebsiteSignIn {
-                target
-            } else {
-                try await model.fetch(key: "material-viewer:\(resourceID)") { try await $0.ssoURL(for: target) }
-            }
+            let entry = try await model.fetch(key: "material-viewer:\(resourceID)") { try await $0.ssoURL(for: target) }
             guard account.isCurrent(model), session === model.webSession else { return }
             guard policy.permitsNavigation(to: entry, signedEntry: entry) else {
                 problem = policy.isSignInURL(entry) ? .signInRequired : .failed

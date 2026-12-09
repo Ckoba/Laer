@@ -42,8 +42,6 @@ Download the latest `Laer-<version>.dmg` from [Releases](../../releases/latest),
 
 **Shared OAuth client.** Laer uses the public client ID that itslearning's mobile app and other open-source clients use (`10ae9d30-1853-48ff-81cb-47b58a325685`), with the literal scope value `"SCOPE"` that this client expects. The client is not registered to Laer. itslearning can revoke or restrict it at any time, and using it may conflict with itslearning's terms.
 
-**Website-session fallback (opt-in).** If OAuth sign-in cannot complete, you can choose to sign in to the website inside Laer instead. This uses Laer's own WebKit data store, separate from Safari. Fewer features work in this mode, and anything that changes data requires OAuth. If Laer cannot verify the account, its local data goes in a temporary directory that is removed on sign-out, on quit and at the next launch.
-
 ## Privacy and security
 
 Laer has no telemetry, analytics, crash reporting, account or server. Course data, files and tokens stay on your Mac. Laer connects only to:
@@ -83,4 +81,4 @@ Bug reports and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) ex
 
 Laer is released under the [MIT License](LICENSE). Copyright (c) 2026 Ckoba.
 
-The [third-party notices](LaerMac/ThirdPartyNotices.txt) cover the Unicode CLDR time-zone data and ship with the macOS app.
+The [third-party notices](LaerMac/ThirdPartyNotices.txt) ship with the macOS app. [SnapshotTesting's notice](LaerMacTests/ThirdPartyNotices.txt) applies to the test suite.

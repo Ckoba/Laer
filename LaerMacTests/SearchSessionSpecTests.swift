@@ -38,11 +38,24 @@ struct SearchSessionSpecTests {
         return hit
     }
 
+    /// The real pauses only pace typing; no spec depends on them, so none waits them out.
+    private static let noPauses = SearchSession.Pauses(newQuery: .zero, sameQuery: .zero, online: .zero)
+
     private func withCoursesLoaded(transport: (any ReadTransport)? = nil, _ body: (AppModel) async throws -> Void) async throws {
         try await withTestModel(transport: transport) { model in
             await model.refreshCourses()
             try await body(model)
         }
+    }
+
+    @Test func clearingTheFieldDropsAReturnPressedBeforeResultsArrived() {
+        let search = SearchSession()
+        search.text = "ab"
+        search.opensWhenCurrent = true
+        search.text = ""
+        #expect(!search.opensWhenCurrent)
+        search.text = "cd"
+        #expect(!search.opensWhenCurrent)
     }
 
     // MARK: Sections
@@ -136,7 +149,7 @@ struct SearchSessionSpecTests {
     }
 
     @Test func leavingFilesDropsTheFileType() {
-        let search = SearchSession()
+        let search = SearchSession(pauses: Self.noPauses)
         search.kind = .material
         search.fileType = "pdf"
         #expect(search.query.fileType == "pdf")
@@ -206,7 +219,7 @@ struct SearchSessionSpecTests {
             await model.indexBulletins(bulletins, courseId: 11, store: model.snapshots)
             let course = try #require(model.courses.first { $0.courseId == 11 }).shortTitle
 
-            let search = SearchSession()
+            let search = SearchSession(pauses: Self.noPauses)
             search.text = "field trip"
             _ = await search.runLocal(model)
             let rows = search.sections(courses: model.courses).flatMap(\.rows)
@@ -227,7 +240,7 @@ struct SearchSessionSpecTests {
     @Test func anEmptyQueryShowsNothingAndAsksForText() async throws {
         try await withCoursesLoaded { model in
             await model.waitForSearchReadyForTesting()
-            let search = SearchSession()
+            let search = SearchSession(pauses: Self.noPauses)
             #expect(await search.runLocal(model) == nil)
             #expect(search.emptyText(model) == "Type to search")
             #expect(search.statusLines(model, recognizesScans: false).isEmpty)
@@ -242,10 +255,76 @@ struct SearchSessionSpecTests {
         }
     }
 
+    @Test func aCourseScopeHidesOtherCoursesWhileTheLocalLookupCatchesUp() async throws {
+        try await withCoursesLoaded { model in
+            await model.waitForSearchReadyForTesting()
+            let search = SearchSession(pauses: Self.noPauses)
+            search.text = "Course"
+            _ = await search.runLocal(model)
+            try #require(search.localHits.contains { $0.courseId == 11 })
+            try #require(search.localHits.contains { $0.courseId == 12 })
+
+            @MainActor func shownCourses() -> Set<Int> {
+                Set(search.sections(courses: model.courses, forNewPalette: true)
+                    .flatMap(\.rows).compactMap(\.hit.courseId))
+            }
+
+            search.scope = .course(12)
+            #expect(shownCourses() == [12])
+            _ = await search.runLocal(model)
+            #expect(shownCourses() == [12])
+
+            search.scope = .everywhere
+            _ = await search.runLocal(model)
+            #expect(shownCourses().isSuperset(of: [11, 12]))
+        }
+    }
+
+    @Test func tryOnlineIsOfferedOnlyForAnEligibleLocalMissAndUsesTheCurrentCourse() async throws {
+        let transport = RecordingTransport(fallback: FixtureTransport()) { _ in nil }
+        try await withCoursesLoaded(transport: transport) { model in
+            await model.waitForSearchReadyForTesting()
+            let search = SearchSession(pauses: Self.noPauses)
+            search.scope = .course(11)
+            search.text = "zzzzqqq"
+            #expect(!search.offersTryOnline(model, enabled: false))
+            _ = await search.runLocal(model)
+            try #require(search.localHits.isEmpty)
+            #expect(search.offersTryOnline(model, enabled: false))
+            #expect(!search.offersTryOnline(model, enabled: true))
+
+            search.setOnlineEnabled(true)
+            #expect(search.onlineEnabled(default: false))
+            await search.runOnline(model, enabled: search.onlineEnabled(default: false))
+            let requests = transport.requests.filter { $0.routeTemplate == "courses/{id}/resources/search/v1" }
+            #expect(requests.map(\.path) == ["/restapi/personal/courses/11/resources/search/v1"])
+            #expect(requests.first?.query.first { $0.name == "searchText" }?.value == "zzzzqqq")
+            #expect(transport.writes.isEmpty)
+            let restored = SearchSession(restoring: search.returnState(selecting: nil))
+            #expect(restored.onlineEnabled(default: false))
+
+            search.setOnlineEnabled(false)
+            #expect(!search.onlineEnabled(default: true))
+            #expect(search.onlineSummary == nil)
+            search.text = "zz"
+            _ = await search.runLocal(model)
+            #expect(!search.offersTryOnline(model, enabled: false))
+            search.text = "zzzzqqq"
+            search.kind = .plan
+            _ = await search.runLocal(model)
+            #expect(!search.offersTryOnline(model, enabled: false))
+            search.kind = nil
+            search.text = "Course"
+            _ = await search.runLocal(model)
+            try #require(!search.localHits.isEmpty)
+            #expect(!search.offersTryOnline(model, enabled: false))
+        }
+    }
+
     @Test func localResultsArriveForTheCurrentQuery() async throws {
         try await withCoursesLoaded { model in
             await model.waitForSearchReadyForTesting()
-            let search = SearchSession()
+            let search = SearchSession(pauses: Self.noPauses)
             search.text = "Course two"
             let arrival = try #require(await search.runLocal(model))
             #expect(arrival.isNewQuery)
@@ -262,7 +341,7 @@ struct SearchSessionSpecTests {
     @Test func nothingFoundSaysSo() async throws {
         try await withCoursesLoaded { model in
             await model.waitForSearchReadyForTesting()
-            let search = SearchSession()
+            let search = SearchSession(pauses: Self.noPauses)
             search.text = "zzzzqqq"
             _ = await search.runLocal(model)
             #expect(search.hasSearched)
@@ -276,7 +355,7 @@ struct SearchSessionSpecTests {
         try await withCoursesLoaded { model in
             await model.waitForSearchReadyForTesting()
             await model.loadFolder(courseId: 11, folderId: nil)
-            let search = SearchSession()
+            let search = SearchSession(pauses: Self.noPauses)
             search.text = "Syllabus"
             _ = await search.runLocal(model)
             #expect(search.localHits.contains { $0.id == "material-11-learningtoolelement-702" })
@@ -305,7 +384,7 @@ struct SearchSessionSpecTests {
         }
         try await withCoursesLoaded(transport: transport) { model in
             await model.waitForSearchReadyForTesting()
-            let search = SearchSession()
+            let search = SearchSession(pauses: Self.noPauses)
             search.text = "zzzz offline"
             _ = await search.runLocal(model)
             await search.runOnline(model, enabled: true)
@@ -320,7 +399,7 @@ struct SearchSessionSpecTests {
     @Test func aNewQueryDropsOldOnlineResultsWhileItSearches() async throws {
         try await withCoursesLoaded { model in
             await model.waitForSearchReadyForTesting()
-            let search = SearchSession()
+            let search = SearchSession(pauses: Self.noPauses)
             search.text = "Syllabus"
             await search.runOnline(model, enabled: true)
             try #require(search.onlineHits.contains { $0.id == "material-11-learningtoolelement-799" })
@@ -341,7 +420,7 @@ struct SearchSessionSpecTests {
             await model.waitForSearchReadyForTesting()
             await model.loadFolder(courseId: 11, folderId: nil)
             let navigation = model.navigation
-            let search = SearchSession()
+            let search = SearchSession(pauses: Self.noPauses)
             search.scope = .course(11)
             search.kind = .material
             search.fileType = "pdf"
@@ -359,7 +438,7 @@ struct SearchSessionSpecTests {
             let state = try #require(navigation.paletteRestore)
             #expect(state.selectedID == chosen.id)
 
-            let restored = SearchSession(restoring: state)
+            let restored = SearchSession(restoring: state, pauses: Self.noPauses)
             #expect(restored.isRestored)
             #expect(restored.text == "Syllabus")
             #expect(restored.scope == .course(11))
@@ -382,12 +461,12 @@ struct SearchSessionSpecTests {
     @Test func backWithNoSelectedRowDoesNotTreatFirstRefreshAsANewQuery() async throws {
         try await withCoursesLoaded { model in
             await model.waitForSearchReadyForTesting()
-            let search = SearchSession()
+            let search = SearchSession(pauses: Self.noPauses)
             search.text = "Course"
             _ = await search.runLocal(model)
             try #require(!search.localHits.isEmpty)
 
-            let restored = SearchSession(restoring: search.returnState(selecting: nil))
+            let restored = SearchSession(restoring: search.returnState(selecting: nil), pauses: Self.noPauses)
             #expect(restored.isCurrent)
             let refreshed = try #require(await restored.runLocal(model))
             #expect(!refreshed.isNewQuery)

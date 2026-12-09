@@ -62,6 +62,7 @@ struct HistoryActionAvailability: Equatable {
 
 typealias RefreshAction = FocusedMenuActions<NoMenuActionAvailability, @MainActor () async -> Void>
 typealias PaletteAction = FocusedMenuActions<NoMenuActionAvailability, @MainActor () -> Void>
+typealias UpdateCheckAction = FocusedMenuActions<NoMenuActionAvailability, @MainActor () -> Void>
 typealias CourseTabAction = FocusedMenuActions<NoMenuActionAvailability, @MainActor (CourseTab) -> Void>
 typealias HistoryActions = FocusedMenuActions<HistoryActionAvailability, (
     back: @MainActor () -> Void,
@@ -73,12 +74,20 @@ typealias FileTabActions = FocusedMenuActions<Bool, (
     next: @MainActor () -> Void
 )>
 
+typealias ReaderFindActions = FocusedMenuActions<Bool, (
+    open: @MainActor () -> Void,
+    step: @MainActor (ReaderFind.Direction) -> Void
+)>
+
 extension FocusedValues {
     @Entry fileprivate(set) var refreshCurrent: RefreshAction?
     @Entry fileprivate(set) var openPalette: PaletteAction?
+    @Entry fileprivate(set) var checkForUpdate: UpdateCheckAction?
     @Entry fileprivate(set) var courseTab: CourseTabAction?
     @Entry fileprivate(set) var history: HistoryActions?
     @Entry fileprivate(set) var fileTabs: FileTabActions?
+    @Entry fileprivate(set) var readerFind: ReaderFindActions?
+    @Entry fileprivate(set) var pageFind: ReaderFindActions?
 }
 
 extension View {
@@ -88,6 +97,10 @@ extension View {
 
     func paletteAction(_ run: @escaping @MainActor () -> Void) -> some View {
         modifier(FocusedMenuPublisher(\.openPalette, availability: .init(), actions: run))
+    }
+
+    func updateCheckAction(isActive: Bool, _ run: @escaping @MainActor () -> Void) -> some View {
+        modifier(FocusedMenuPublisher(\.checkForUpdate, isActive: isActive, availability: .init(), actions: run))
     }
 
     func courseTabAction(isActive: Bool, _ select: @escaping @MainActor (CourseTab) -> Void) -> some View {
@@ -105,6 +118,20 @@ extension View {
             availability: .init(canGoBack: canGoBack, canGoForward: canGoForward),
             actions: (back: back, forward: forward)
         ))
+    }
+
+    func readerFindActions(
+        available: Bool, canStep: Bool, open: @escaping @MainActor () -> Void,
+        step: @escaping @MainActor (ReaderFind.Direction) -> Void
+    ) -> some View {
+        modifier(FocusedMenuPublisher(\.readerFind, isActive: available, availability: canStep, actions: (open, step)))
+    }
+
+    func pageFindActions(
+        available: Bool, canStep: Bool, open: @escaping @MainActor () -> Void,
+        step: @escaping @MainActor (ReaderFind.Direction) -> Void
+    ) -> some View {
+        modifier(FocusedMenuPublisher(\.pageFind, isActive: available, availability: canStep, actions: (open, step)))
     }
 
     func fileTabActions(

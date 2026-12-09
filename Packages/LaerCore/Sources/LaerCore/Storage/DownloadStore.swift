@@ -8,6 +8,7 @@ public struct LocalAsset: Codable, Sendable, Hashable, Identifiable {
     public var displayName: String
     public var byteCount: Int64
     public var contentType: String?
+    public var courseId: Int? = nil
     public var downloadedAt: Date
     /// Fetched ahead of time by Laer rather than saved by the person. Only these may be evicted
     /// to stay within a space limit; a file the person saved is never removed automatically.
@@ -16,7 +17,7 @@ public struct LocalAsset: Codable, Sendable, Hashable, Identifiable {
 
 extension LocalAsset {
     private enum CodingKeys: String, CodingKey {
-        case id, relativePath, displayName, byteCount, contentType, downloadedAt, isAutoPrefetched
+        case id, relativePath, displayName, byteCount, contentType, downloadedAt, isAutoPrefetched, courseId
     }
 
     /// Manifests written before `isAutoPrefetched` existed decode as person-saved files.
@@ -27,6 +28,7 @@ extension LocalAsset {
         displayName = try container.decode(String.self, forKey: .displayName)
         byteCount = try container.decode(Int64.self, forKey: .byteCount)
         contentType = try container.decodeIfPresent(String.self, forKey: .contentType)
+        courseId = try container.decodeIfPresent(Int.self, forKey: .courseId)
         downloadedAt = try container.decode(Date.self, forKey: .downloadedAt)
         isAutoPrefetched = try container.decodeIfPresent(Bool.self, forKey: .isAutoPrefetched) ?? false
     }
@@ -65,7 +67,7 @@ public actor DownloadStore {
     /// saved stays person-saved.
     public func commit(
         stagedFile: URL, resourceKey: String, suggestedName: String, contentType: String?, at date: Date,
-        isAutoPrefetched: Bool = false
+        isAutoPrefetched: Bool = false, courseId: Int? = nil
     ) throws -> LocalAsset {
         guard !isRetired else { throw CancellationError() }
         try Self.validate(fileAt: stagedFile, contentType: contentType)
@@ -88,7 +90,7 @@ public actor DownloadStore {
         let previous = current[resourceKey]
         let asset = LocalAsset(
             id: resourceKey, relativePath: relativePath, displayName: displayName,
-            byteCount: size, contentType: contentType, downloadedAt: date,
+            byteCount: size, contentType: contentType, courseId: courseId ?? previous?.courseId, downloadedAt: date,
             isAutoPrefetched: isAutoPrefetched && (previous?.isAutoPrefetched ?? true))
         current[resourceKey] = asset
         do {
@@ -146,16 +148,39 @@ public actor DownloadStore {
 
     /// Explicit user removal. The manifest is updated first so a failure leaves the file usable.
     public func remove(resourceKey: String) throws {
-        var current = loadEntries()
-        guard let asset = current.removeValue(forKey: resourceKey) else { return }
-        guard !manifestBlocked else { throw DownloadError.writeFailed }
+        _ = try removeEntry(resourceKey: resourceKey, matchingPath: nil)
+    }
+
+    /// The confirmation applies to the bytes the user saw, even when a newer copy arrived meanwhile.
+    public func remove(_ asset: LocalAsset) throws -> Bool {
+        try removeEntry(resourceKey: asset.id, matchingPath: asset.relativePath)
+    }
+
+    private func removeEntry(resourceKey: String, matchingPath: String?) throws -> Bool {
+        let previous = loadEntries()
+        var resourceKey = resourceKey
+        if previous[resourceKey] == nil, let matchingPath {
+            // The asset was rekeyed after the person saw it; the same file is under its new key.
+            guard let moved = previous.first(where: { $0.value.relativePath == matchingPath }) else { return false }
+            resourceKey = moved.key
+        }
+        guard let asset = previous[resourceKey] else { return true }
+        guard matchingPath == nil || asset.relativePath == matchingPath else { return false }
+        guard !isRetired, !manifestBlocked else { throw DownloadError.writeFailed }
+        var current = previous
+        current[resourceKey] = nil
+        try writeManifest(current)
+        entries = current
         do {
-            try writeManifest(current)
+            try FileManager.default.removeItem(at: fileURL(for: asset))
+        } catch let error as CocoaError where error.code == .fileNoSuchFile {
+            // The file was already removed outside Laer.
         } catch {
+            try writeManifest(previous)
+            entries = previous
             throw DownloadError.writeFailed
         }
-        entries = current
-        try? FileManager.default.removeItem(at: fileURL(for: asset))
+        return true
     }
 
     /// The person chose to keep a file Laer fetched ahead, so it is no longer evictable.
@@ -241,6 +266,13 @@ public actor DownloadStore {
 
     public static func canOpenDirectlyInDefaultApp(pathExtension: String) -> Bool {
         directlyOpenableExtensions.contains(pathExtension.lowercased())
+    }
+
+    /// Whether a file about to be saved under this name and content type would open in the app,
+    /// judged the way `commit` picks the saved extension.
+    public static func canOpenDirectlyInDefaultApp(name: String, contentType: String?) -> Bool {
+        guard let ext = safeExtension(name: name, contentType: contentType) else { return false }
+        return canOpenDirectlyInDefaultApp(pathExtension: ext)
     }
 
     /// Rejects web pages served in place of a file, judged by content type and leading bytes.

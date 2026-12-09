@@ -3,7 +3,6 @@ import LaerCore
 import LaerFixtures
 import SwiftUI
 import Testing
-import Vision
 @testable import Laer
 
 /// What the material reader shows for each kind of item and answer: the page natively, the
@@ -87,14 +86,22 @@ struct ReaderRouteSpecTests {
         let onSite = try await reader(Self.item("Note", url: Self.onSite), page: .json(Self.unsupportedMediaBody)) {
             $0.contains { $0.contains("type of embedded media") }
         }
-        #expect(onSite.contains { $0.contains("Open the site view in Laer") }, "\(onSite)")
-        #expect(!onSite.contains { $0.contains("Open on the website") }, "\(onSite)")
+        // The header keeps its own "Open on the website" icon; what the note offers follows its line.
+        let onSiteNote = Self.note(onSite)
+        #expect(onSiteNote.contains { $0.contains("Open the site view in Laer") }, "\(onSite)")
+        #expect(!onSiteNote.contains { $0.contains("Open on the website") }, "\(onSite)")
 
         let elsewhere = try await reader(Self.item("WebLink", url: Self.elsewhere), page: .json(Self.unsupportedMediaBody)) {
             $0.contains { $0.contains("type of embedded media") }
         }
-        #expect(elsewhere.contains { $0.contains("Open on the website") }, "\(elsewhere)")
-        #expect(!elsewhere.contains { $0.contains("site view in Laer") }, "\(elsewhere)")
+        let elsewhereNote = Self.note(elsewhere)
+        #expect(elsewhereNote.contains { $0.contains("Open on the website") }, "\(elsewhere)")
+        #expect(!elsewhereNote.contains { $0.contains("site view in Laer") }, "\(elsewhere)")
+    }
+
+    /// The media note's line and what follows it, in reading order.
+    private static func note(_ labels: [String]) -> [String] {
+        Array(labels.drop { !$0.contains("type of embedded media") })
     }
 
     private static func shows(_ labels: [String]) -> Shows {
@@ -140,25 +147,9 @@ struct ReaderRouteSpecTests {
             host.layoutSubtreeIfNeeded()
             let read = transport.requests.contains { $0.routeTemplate == "pages/{id}/v1" }
             guard read else { continue }
-            labels = try recognizedText(host)
+            labels = AccessibilityTree.texts(in: host)
             if settled(labels), step > 4 { break }
         }
         return labels
-    }
-
-    /// Hidden hosting windows have no accessibility tree, so the render is read back locally.
-    private func recognizedText(_ host: NSView) throws -> [String] {
-        let size = host.bounds.size
-        let bitmap = try #require(NSBitmapImageRep(
-            bitmapDataPlanes: nil, pixelsWide: Int(size.width) * 2, pixelsHigh: Int(size.height) * 2, bitsPerSample: 8,
-            samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
-        ))
-        bitmap.size = size
-        host.cacheDisplay(in: host.bounds, to: bitmap)
-        let image = try #require(bitmap.cgImage)
-        let request = VNRecognizeTextRequest()
-        request.recognitionLanguages = ["en-US"]
-        try VNImageRequestHandler(cgImage: image).perform([request])
-        return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
     }
 }

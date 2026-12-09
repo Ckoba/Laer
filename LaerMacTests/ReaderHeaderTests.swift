@@ -82,7 +82,13 @@ private struct ReaderOpening: View {
     let course: Course
 
     var body: some View {
-        ViewerSplit { CourseDetailView(course: course) }
+        let layout = ReaderSweepLayout(
+            windowWidth: 1000, sidebarWidth: 0,
+            preferredReaderWidth: model.viewerWidth, progress: 0
+        )
+        ViewerSplit(sweep: layout, dragStartWidth: .constant(nil), onToggleFull: {}) {
+            CourseDetailView(course: course)
+        }
             // Slow the same transition so offscreen renders can sample the overlap.
             .animation(Motion.base.speed(0.25), value: model.viewerItem == nil)
     }

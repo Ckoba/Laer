@@ -10,6 +10,112 @@ import Testing
 @Suite(.serialized)
 @MainActor
 struct AppModelSpecTests {
+    @Test func cancelledBrowserSignInIgnoresALateSuccess() async throws {
+        try await withTestModel { model in
+            await model.signOut()
+            let redirect = try #require(URL(string: "itsl-itslearning://login?state=fixture&code=fixture"))
+            var finished = false
+            let callback = model.beginBrowserSignInForTesting { _ in finished = true }
+            try #require(model.isWaitingForBrowser)
+
+            model.cancelBrowserSignIn()
+            await callback(redirect)
+
+            #expect(!finished)
+            #expect(model.authState == .signingIn)
+            #expect(!model.isWaitingForBrowser)
+            #expect(!model.isSigningIn)
+            #expect(model.snapshots == nil)
+            #expect(model.signInStatus == nil)
+            #expect(!model.showsSignInCompletion)
+        }
+    }
+
+    /// Owner, 8 Dec 2026: browser, spinner, green check, skeleton, Home. The check shows only for a
+    /// sign-in that opened the account, never for a launch that restores a saved one.
+    @Test func finishedBrowserSignInShowsTheCheckUntilHomeTakesOver() async throws {
+        try await withTestModel { model in
+            guard case .ready(let person) = model.authState else { throw TestFailure.notReady }
+            #expect(!model.showsSignInCompletion)
+            await model.signOut()
+            let redirect = try #require(URL(string: "itsl-itslearning://login?state=fixture&code=fixture"))
+            let callback = model.beginBrowserSignInForTesting { _ in
+                #expect(Self.isWaiting(SignInOverlay.Stage.current(model: model, search: NewSignInSearch()), canCancel: false))
+                await model.installWebsiteIdentityForTesting(person)
+            }
+            #expect(Self.isWaiting(SignInOverlay.Stage.current(model: model, search: NewSignInSearch()), canCancel: true))
+
+            await callback(redirect)
+
+            #expect(model.authState == .ready(person))
+            #expect(model.showsSignInCompletion)
+            guard case .signedIn = SignInOverlay.Stage.current(model: model, search: NewSignInSearch()) else {
+                throw TestFailure.wrongStage
+            }
+            model.finishSignInCompletion()
+            #expect(!model.showsSignInCompletion)
+        }
+    }
+
+    /// The real path: token exchange, Keychain save, identity check and the account opening,
+    /// here with the previous account's store still open, as after an expired session.
+    @Test func browserSignInThroughTheTokenExchangeEndsOnTheCheck() async throws {
+        try await withTestModel { model in
+            let oldStore = try #require(model.snapshots)
+            var saved = 0
+            let callback = model.beginBrowserSignInForTesting { _ in
+                await model.finishOAuthForTesting { _, _ in Self.freshTokens } save: { _ in
+                    saved += 1
+                    return true
+                }
+            }
+            await callback(try #require(URL(string: "itsl-itslearning://login?state=fixture&code=fixture")))
+
+            guard case .ready = model.authState else { throw TestFailure.notReady }
+            #expect(saved == 1)
+            #expect(model.snapshots !== oldStore)
+            #expect(model.showsSignInCompletion)
+            #expect(model.signInStatus == nil)
+        }
+    }
+
+    @Test func failedBrowserSignInShowsItsErrorWithNoCheck() async throws {
+        try await withTestModel { model in
+            await model.signOut()
+            await model.finishOAuthForTesting { _, _ in throw URLError(.badServerResponse) } save: { _ in true }
+
+            #expect(model.authState == .signingIn)
+            #expect(!model.showsSignInCompletion)
+            guard case .chosen(_, let notice) = SignInOverlay.Stage.current(model: model, search: NewSignInSearch()) else {
+                throw TestFailure.wrongStage
+            }
+            #expect(notice == "Sign-in couldn’t be completed. Try again.")
+        }
+    }
+
+    /// Reviewer, 8 Dec 2026: a fresh account offline must show Home the courses error, not
+    /// "Unavailable until the next refresh".
+    @Test func failedFirstCoursesReadIsTheErrorHomeShowsForLectures() async throws {
+        let transport = specTransport { request in
+            guard request.routeTemplate == "courses/v4" else { return nil }
+            throw URLError(.notConnectedToInternet)
+        }
+        try await withTestModel(transport: transport) { model in
+            await model.refreshCourses()
+            guard case .failed(let coursesError) = model.coursesState.phase else { throw TestFailure.wrongStage }
+            #expect(model.courses.isEmpty)
+            #expect(model.homeHasFirstRead)
+            #expect(model.upcomingPlansState.phase == .failed(coursesError))
+        }
+    }
+
+    private enum TestFailure: Error { case notReady, wrongStage }
+
+    private static func isWaiting(_ stage: SignInOverlay.Stage, canCancel expected: Bool) -> Bool {
+        if case .waiting(_, let canCancel) = stage { return canCancel == expected }
+        return false
+    }
+
     @Test func signOutDiscardsOAuthExchangeThatFinishesAfterwards() async throws {
         try await withTestModel { model in
             let delayed = SuspendedOperation()
@@ -83,62 +189,6 @@ struct AppModelSpecTests {
             #expect(model.authState == .ready(Person(personId: 2002)))
             #expect(model.courses.isEmpty)
             #expect(try await model.fetch(key: "identity-test") { _ in 2 } == 2)
-        }
-    }
-
-    @Test(arguments: [true, false])
-    func partialOrFailedPageZeroPreservesCompleteOfflineSnapshots(partial: Bool) async throws {
-        let degrade = OSAllocatedUnfairLock(initialState: false)
-        let transport = specTransport { request in
-            guard degrade.withLock({ $0 }) else { return nil }
-            let invalidPage = #"{"EntityArray":[],"Total":1,"CurrentPageIndex":1,"PageSize":100}"#
-            let json: String
-            switch request.routeTemplate {
-            case "courses/v4", "tasks/v1":
-                json = invalidPage
-            case "course/{id}/plans/all/v1":
-                json = #"{"entityArray":[],"total":1,"currentPageIndex":1,"pageSize":100}"#
-            case "courses/{id}/resources/v1":
-                json = #"{"Resources":\#(invalidPage)}"#
-            default: return nil
-            }
-            return .json(json, status: partial ? 200 : 403)
-        }
-        try await withTestModel(transport: transport) { model in
-            await model.waitForSearchReadyForTesting()
-            await model.refreshCourses()
-            await model.refreshTasks()
-            let store = try #require(model.snapshots)
-            let folder = AppModel.folderKey(courseId: 11, folderId: nil)
-            let courses = try #require(await store.load(Course.self, collection: "courses"))
-            let tasks = try #require(await store.load(StudyTask.self, collection: "tasks"))
-            let client = ItslearningClient(transport: FixtureTransport(), profileTimeZone: model.profileTimeZone)
-            let plans = try await client.plans(courseId: 11).items
-            let resources = try await client.rootResources(courseId: 11).items
-            try await store.save(plans, collection: "plans-11", coverage: .complete, checkpoint: nil, at: .distantPast)
-            try await store.save(resources, collection: folder, coverage: .complete, checkpoint: nil, at: .distantPast)
-
-            degrade.withLock { $0 = true }
-            await model.refreshCourses()
-            await model.refreshTasks()
-            await model.loadPlans(courseId: 11)
-            await model.loadFolder(courseId: 11, folderId: nil)
-
-            #expect(model.courses == courses.records)
-            #expect(model.tasks == tasks.records)
-            #expect(model.plans[11] == plans)
-            #expect(model.resources[folder] == resources)
-            #expect(!model.coursesState.isIncomplete)
-            #expect(!model.tasksState.isIncomplete)
-            #expect(model.plansState[11]?.isIncomplete == false)
-            if partial {
-                #expect(model.plansState[11]?.phase == .idle, "The plans response must decode as a partial read")
-            }
-            #expect(model.resourcesState[folder]?.isIncomplete == false)
-            #expect(await store.load(Course.self, collection: "courses")?.lastSuccess == courses.lastSuccess)
-            #expect(await store.load(StudyTask.self, collection: "tasks")?.lastSuccess == tasks.lastSuccess)
-            #expect(await store.load(PlanPreview.self, collection: "plans-11")?.lastSuccess == .distantPast)
-            #expect(await store.load(Resource.self, collection: folder)?.lastSuccess == .distantPast)
         }
     }
 
@@ -232,43 +282,41 @@ struct AppModelSpecTests {
         }
     }
 
-    @Test func websiteFallbackClearsStaleBearer() async throws {
+    @Test func localDataRemainsUntilDestructiveSignOutIsRequested() async throws {
         try await withTestModel { model in
-            let origin = FixtureTransport.site.baseURL
-            model.useOAuthForTesting(Self.tokens)
-            #expect(await model.avatarAuthorization(for: origin) != nil)
-            model.beginWebsiteSignIn()
-            #expect(model.usesWebsiteSignIn)
-            #expect(!model.hasBearerForTesting())
-            #expect(model.authState == .signingIn)
-            // End the attempt before it can open the embedded site.
+            guard case .ready(let person) = model.authState else {
+                Issue.record("The fixture account must be signed in")
+                return
+            }
+            let folder = model.localDataRoot
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let examPlan = folder.appending(path: "ExamPlan.pdf")
+            let fixture = Data("%PDF-fixture".utf8)
+            try fixture.write(to: examPlan)
+
             await model.signOut()
-            #expect(await model.avatarAuthorization(for: origin) == nil)
+            #expect(try Data(contentsOf: examPlan) == fixture)
+
+            await model.startIsolatedSession(person: person)
+            await model.signOut(removeLocalData: true)
+            #expect(model.signInStatus == nil)
+            #expect(!FileManager.default.fileExists(atPath: examPlan.path))
         }
     }
 
-    @Test func unverifiedWebsiteAccountsUseUniqueEphemeralStores() async throws {
-        try await withTestModel { model in
-            let shared = SnapshotStore(rootDirectory: model.localDataRoot, accountKey: "1-0")
-            try await shared.save([StoredId(99)], collection: "starred", coverage: .complete, checkpoint: nil, at: Date())
-            let unverified = Person(personId: 0)
-            await model.installWebsiteIdentityForTesting(unverified)
-            let first = model.examPlanRoot
-            let firstStore = try #require(model.snapshots)
-            await model.waitForSearchReadyForTesting()
-            #expect(first.lastPathComponent.hasPrefix("LaerEphemeral-"))
-            #expect(model.starredIds.isEmpty)
-            #expect(model.searchIndex != nil)
-            #expect(model.briefs.store != nil)
-            #expect(FileManager.default.fileExists(atPath: first.path))
-
-            await model.signOut()
-            #expect(!FileManager.default.fileExists(atPath: first.path))
-            await model.installWebsiteIdentityForTesting(unverified)
-            #expect(model.examPlanRoot != first)
-            #expect(model.snapshots !== firstStore)
-            #expect(await shared.load(StoredId.self, collection: "starred")?.records.map(\.value) == [99])
-        }
+    @Test func signOutClearsPerCourseAccountPreferences() throws {
+        let suite = "signout-prefs-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let keys = [
+            "recentFiles-1", NewCourseCollapsedTopics.key(courseId: 7), NewCoursePins.key(courseId: 7),
+            NewCourseHiddenResources.key(courseId: 7),
+        ]
+        for key in keys { defaults.set("Example topic", forKey: key) }
+        defaults.set("kept", forKey: "coursePlansOverviewOrder")
+        AppModel.removeAccountPreferences(from: defaults)
+        for key in keys { #expect(defaults.object(forKey: key) == nil, "\(key) survived") }
+        #expect(defaults.string(forKey: "coursePlansOverviewOrder") == "kept")
     }
 
     @Test func destructiveSignOutWipesAllOfflineData() async throws {
@@ -287,7 +335,7 @@ struct AppModelSpecTests {
             try await briefs.save(GeneratedBrief(planId: 601, courseId: 11, lectureTitle: nil, sourceKey: "example",
                                                   readingTitles: [], language: nil, generatedAt: Date(),
                                                   summary: "Example brief", keyQuestions: [], concepts: []))
-            let examPlan = model.examPlanRoot.appending(path: "ExamPlan.pdf")
+            let examPlan = model.localDataRoot.appending(path: "ExamPlan.pdf")
             try Data("%PDF-fixture".utf8).write(to: examPlan)
             let other = SnapshotStore(rootDirectory: model.localDataRoot, accountKey: "1-2002")
             try await other.save([StoredId(1)], collection: "starred", coverage: .complete, checkpoint: nil, at: Date())
@@ -466,6 +514,10 @@ struct AppModelSpecTests {
             #expect(FileManager.default.fileExists(atPath: keptFile.path))
         }
     }
+
+    private nonisolated static let freshTokens = OAuthTokens(
+        accessToken: "example-access", refreshToken: "example-refresh", expiresAt: .distantFuture
+    )
 
     private nonisolated static let tokens = OAuthTokens(
         accessToken: "example-access", refreshToken: "example-refresh", expiresAt: .distantPast
@@ -818,6 +870,65 @@ struct AppModelSpecTests {
         }
     }
 
+    @Test func unsupportedNotificationAttachmentIsNotSaved() async throws {
+        let transport = specTransport { request in
+            guard request.routeTemplate == "instantmessages/messagethreads/{id}/messages/v3" else { return nil }
+            return .json(#"""
+            {"Messages": {"EntityArray": [
+              {"MessageId": 12, "AttachmentName": "bundle.zip", "AttachmentUrl": "/file/archive"}
+            ]}, "HasMore": false}
+            """#)
+        }
+        try await withTestModel(transport: transport) { model in
+            let message = try JSONDecoder().decode(InstantMessage.self, from: Data(
+                #"{"MessageId": 12, "AttachmentName": "bundle.zip"}"#.utf8))
+            let website = FixtureTransport.site.baseURL.appending(path: "file/archive")
+            #expect(await model.openMessageAttachment(message, threadId: 300, fromNotification: true) == website)
+            #expect(model.downloadStates[AppModel.messageAttachmentKey(12)] == .websiteOnly)
+            #expect(await model.downloads?.allAssets().isEmpty == true)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func notificationAttachmentReusesWebsiteURLResolvedOnFirstOpen(hasSavedCopy: Bool) async throws {
+        let transport = specTransport { request in
+            guard request.routeTemplate == "instantmessages/messagethreads/{id}/messages/v3" else { return nil }
+            return .json(#"""
+            {"Messages": {"EntityArray": [
+              {"MessageId": 11, "AttachmentName": "outline.bin", "AttachmentUrl": "/file/11"}
+            ]}, "HasMore": false}
+            """#)
+        }
+        try await withTestModel(transport: transport) { model in
+            let message = try JSONDecoder().decode(InstantMessage.self, from: Data(
+                #"{"MessageId": 11, "AttachmentName": "outline.bin"}"#.utf8
+            ))
+            let key = AppModel.messageAttachmentKey(message.messageId)
+            let website = FixtureTransport.site.baseURL.appending(path: "file/11")
+            let store = try #require(model.downloads)
+            if hasSavedCopy {
+                var previousMessage = message
+                previousMessage.attachmentUrl = "/file/11"
+                await model.openMessageAttachment(previousMessage, threadId: 300)
+                try #require(await store.asset(for: key) != nil)
+                model.closeViewer()
+            }
+            #expect(model.messageAttachmentWebsiteURL(message) == nil)
+
+            let first = await model.openMessageAttachment(message, threadId: 300, fromNotification: true)
+            #expect(first == website)
+            #expect(model.downloadStates[key] == .websiteOnly)
+            #expect((await store.asset(for: key) != nil) == hasSavedCopy)
+            #expect(model.messageAttachmentWebsiteURL(message) == website)
+
+            let second = await model.openMessageAttachment(message, threadId: 300, fromNotification: true)
+            #expect(second == website)
+
+            await model.signOut()
+            #expect(model.messageAttachmentWebsiteURL(message) == nil)
+        }
+    }
+
     @Test func explicitWriteShowsSignedOutError() async throws {
         let transport = RecordingTransport(writes: ["instantmessages/v2": .json("{}", status: 401)], reads: FixtureWorld())
         try await withTestModel(transport: transport) { model in
@@ -890,7 +1001,7 @@ struct AppModelSpecTests {
         }
     }
 
-    @Test func sweepTemporarySessionFoldersRemovesOrphanedEphemeralAndOfficeDirectories() throws {
+    @Test func sweepTemporarySessionFoldersRemovesLegacyEphemeralAndOfficeDirectories() throws {
         let dir = FileManager.default.temporaryDirectory.appending(path: "LaerSweepTest-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -932,64 +1043,23 @@ struct AppModelSpecTests {
         }
     }
 
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["LAER_CAPTURE_README_SHOTS"] != nil))
-    func captureReadmeShowcaseScreenshots() async throws {
-        let outURL = FileManager.default.temporaryDirectory.appending(path: "laer-readme-shots", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: outURL, withIntermediateDirectories: true)
-
+    @Test func onboardingOnlyEnablesNewInterfaceWhenChosen() async throws {
         let defaults = UserDefaults.standard
-        let priorShowcase = defaults.object(forKey: "LaerFixtureShowcase")
-        defaults.set(true, forKey: "LaerFixtureShowcase")
+        let keys = [HomeInterface.preferenceKey, AppModel.optionalFeaturesAskedKey, AppModel.fetchesAheadKey]
+        let previous = keys.map { defaults.object(forKey: $0) }
+        for key in keys { defaults.removeObject(forKey: key) }
         defer {
-            if let priorShowcase { defaults.set(priorShowcase, forKey: "LaerFixtureShowcase") }
-            else { defaults.removeObject(forKey: "LaerFixtureShowcase") }
+            for (key, value) in zip(keys, previous) { defaults.set(value, forKey: key) }
         }
 
         try await withTestModel { model in
-            await model.refreshAll()
-            await model.waitForSearchReadyForTesting()
-            let updater = Updater()
-            for (appearanceName, fileName) in [(NSAppearance.Name.aqua, "screenshot-light.png"), (.darkAqua, "screenshot-dark.png")] {
-                let appearance = NSAppearance(named: appearanceName)
-                NSApp.appearance = appearance
-                let size = NSSize(width: 1200, height: 780)
-                let window = NSWindow(
-                    contentRect: NSRect(origin: .zero, size: size),
-                    styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-                    backing: .buffered,
-                    defer: false
-                )
-                window.titleVisibility = .hidden
-                window.titlebarAppearsTransparent = true
-                window.appearance = appearance
-                let hosting = NSHostingView(
-                    rootView: RootView()
-                        .environment(model)
-                        .environment(updater)
-                        .environment(\.colorScheme, appearanceName == .darkAqua ? .dark : .light)
-                        .frame(width: size.width, height: size.height)
-                )
-                hosting.appearance = appearance
-                window.contentView = hosting
-                window.layoutIfNeeded()
-                hosting.layoutSubtreeIfNeeded()
-                try await Task.sleep(for: .milliseconds(900))
-                hosting.layoutSubtreeIfNeeded()
-
-                let targetView = window.contentView?.superview ?? hosting
-                guard let rep = targetView.bitmapImageRepForCachingDisplay(in: targetView.bounds) else {
-                    Issue.record("Could not create bitmap rep for \(fileName)")
-                    continue
-                }
-                targetView.cacheDisplay(in: targetView.bounds, to: rep)
-                guard let png = rep.representation(using: .png, properties: [:]) else {
-                    Issue.record("Could not encode PNG for \(fileName)")
-                    continue
-                }
-                try png.write(to: outURL.appending(path: fileName))
-                window.close()
-            }
-            NSApp.appearance = nil
+            #expect(!defaults.bool(forKey: HomeInterface.preferenceKey))
+            await model.dismissOptionalFeaturesPrompt(fetchAhead: false, lectureBriefs: false, tryNewUI: false)
+            #expect(!defaults.bool(forKey: HomeInterface.preferenceKey))
+            await model.dismissOptionalFeaturesPrompt(fetchAhead: false, lectureBriefs: false, tryNewUI: true)
+            #expect(defaults.bool(forKey: HomeInterface.preferenceKey))
+            await model.dismissOptionalFeaturesPrompt(fetchAhead: false, lectureBriefs: false, tryNewUI: false)
+            #expect(defaults.bool(forKey: HomeInterface.preferenceKey))
         }
     }
 }

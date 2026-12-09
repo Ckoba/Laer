@@ -846,18 +846,7 @@ private struct MessageRow: View {
             HStack(spacing: 0) {
                 IconButton(Symbol.star, label: isStarred ? "Unstar" : "Star") { Task { await toggleStar() } }
                 if canDelete {
-                    Menu("Message actions", systemImage: Symbol.more) {
-                        deleteAction
-                    }
-                    .labelStyle(.iconOnly)
-                    .font(.system(size: 13, weight: .regular))
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .tint(Color.textMuted)
-                    .fixedSize()
-                    .frame(minWidth: Size.controlSmall, minHeight: Size.controlSmall)
-                    .help("Message actions")
-                    .accessibilityLabel("Message actions")
+                    IconButton(Symbol.trash, label: String(localized: "Delete…"), action: confirmDelete)
                 }
             }
             .background(Color.stage, in: RoundedRectangle(cornerRadius: Radius.s))
@@ -883,14 +872,12 @@ private struct MessageRow: View {
         Button(isStarred ? "Unstar" : "Star") { Task { await toggleStar() } }
         if canDelete {
             Divider()
-            deleteAction
+            Button("Delete…", role: .destructive, action: confirmDelete)
         }
     }
 
-    private var deleteAction: some View {
-        Button("Delete…", role: .destructive) {
-            withMotion(Motion.fast, reduceMotion: reduceMotion) { confirmingDelete = true }
-        }
+    private func confirmDelete() {
+        withMotion(Motion.fast, reduceMotion: reduceMotion) { confirmingDelete = true }
     }
 
     private func toggleStar() async {

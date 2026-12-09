@@ -247,6 +247,28 @@ public struct PlanPreview: Codable, Sendable, Hashable, Identifiable {
 
     public var id: Int { planId }
 
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        planId = try values.decode(Int.self, forKey: .planId)
+        name = try values.decodeIfPresent(String.self, forKey: .name).flatMap(Self.displayTitle)
+        planDescription = try values.decodeIfPresent(String.self, forKey: .planDescription)
+        start = try values.decodeIfPresent(Date.self, forKey: .start)
+        stop = try values.decodeIfPresent(Date.self, forKey: .stop)
+        courseId = try values.decodeIfPresent(Int.self, forKey: .courseId)
+        order = try values.decodeIfPresent(Int.self, forKey: .order)
+        url = try values.decodeIfPresent(String.self, forKey: .url)
+        isCurrentPlan = try values.decodeIfPresent(Bool.self, forKey: .isCurrentPlan)
+        topic = try values.decodeIfPresent(Topic.self, forKey: .topic)
+        elements = try values.decodeIfPresent([Element].self, forKey: .elements)
+    }
+
+    /// A plan title as it is shown: the words as written, with any intended line break kept as one.
+    /// itslearning sends titles with a trailing newline or blank lines, which draw as an empty line.
+    static func displayTitle(_ title: String) -> String? {
+        let lines = PlainText.trimmedLines(in: title).filter { !$0.isEmpty }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
+
     enum CodingKeys: String, CodingKey {
         case planId = "id"
         case name = "title"
@@ -289,5 +311,22 @@ public enum PlainText {
         return RichText.lines(RichText.blocks(fromHTML: source))
             .joined(separator: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Text for reading: edge spaces and breaks trimmed, and any run of blank lines kept as one blank
+    /// line, so stray `<br><br><br>` or empty paragraphs from itslearning leave no gaps. One line break stays.
+    public static func tidied(_ source: String) -> String {
+        var lines: [String] = []
+        for line in trimmedLines(in: from(source)) {
+            if line.isEmpty, lines.last?.isEmpty != false { continue }
+            lines.append(line)
+        }
+        if lines.last?.isEmpty == true { lines.removeLast() }
+        return lines.joined(separator: "\n")
+    }
+
+    fileprivate static func trimmedLines(in text: String) -> [String] {
+        text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
     }
 }

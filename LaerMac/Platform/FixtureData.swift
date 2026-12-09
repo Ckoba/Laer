@@ -13,6 +13,11 @@ enum FixtureSession {
         Perf.begin()
         let model = makeModel(signedOut: defaults.bool(forKey: "LaerFixtureSignedOut"))
         Task {
+            // `-LaerFixtureSignIn YES` opens at sign-in; Sign in then plays the browser hand-back.
+            if defaults.bool(forKey: "LaerFixtureSignIn") {
+                await model.startIsolatedSession(person: nil)
+                return
+            }
             await start(model)
             await model.refreshAll()
         }
@@ -20,16 +25,19 @@ enum FixtureSession {
     }
 
     fileprivate static func makeModel(
-        signedOut: Bool, transport: (any ReadTransport)? = nil, fileFetcher: FileOpen.Fetch? = nil
+        signedOut: Bool, transport: (any ReadTransport)? = nil, fileFetcher: FileOpen.Fetch? = nil,
+        quick: Bool = false
     ) -> AppModel {
         let sessionExpired = OSAllocatedUnfairLock(initialState: signedOut)
         let root = FileManager.default.temporaryDirectory.appending(path: "LaerFixture-\(UUID().uuidString)")
         return AppModel(
             site: FixtureTransport.site,
-            transport: transport ?? FixtureTransport(isSignedOut: { sessionExpired.withLock { $0 } }),
+            transport: transport ?? FixtureTransport(
+                isSignedOut: { sessionExpired.withLock { $0 } }, searchDelay: quick ? .milliseconds(1) : .milliseconds(900)),
             storageRoot: root, hostedNetwork: FixtureNetwork.session,
             courseFileFetch: fileFetcher ?? FixtureFiles.fetch,
-            restoreInjectedSession: { sessionExpired.withLock { $0 = false } }
+            restoreInjectedSession: { sessionExpired.withLock { $0 = false } },
+            retryDelay: quick ? .milliseconds(1) : nil
         )
     }
 
@@ -44,7 +52,9 @@ extension AppModel {
     static func forTesting(
         signedOut: Bool = false, transport: (any ReadTransport)? = nil, fileFetcher: FileOpen.Fetch? = nil
     ) async -> AppModel {
-        let model = FixtureSession.makeModel(signedOut: signedOut, transport: transport, fileFetcher: fileFetcher)
+        // Only waits shrink: failed reads retry as often and online search still takes a moment, but 1 ms.
+        let model = FixtureSession.makeModel(
+            signedOut: signedOut, transport: transport, fileFetcher: fileFetcher, quick: true)
         await FixtureSession.start(model)
         return model
     }
@@ -59,9 +69,12 @@ struct FixtureTransport: ReadTransport {
 
     /// Makes account reads answer as a lost session, for the signed-out recovery test.
     let isSignedOut: @Sendable () -> Bool
+    /// How long the online course search takes to answer, so the interface can show it searching.
+    let searchDelay: Duration
 
-    init(isSignedOut: @escaping @Sendable () -> Bool = { false }) {
+    init(isSignedOut: @escaping @Sendable () -> Bool = { false }, searchDelay: Duration = .milliseconds(900)) {
         self.isSignedOut = isSignedOut
+        self.searchDelay = searchDelay
     }
 
     func send(_ request: ReadRequest) async throws -> ReadResponse {
@@ -109,7 +122,7 @@ struct FixtureTransport: ReadTransport {
                 """)
         }
         if request.routeTemplate == "courses/{id}/resources/search/v1" {
-            try await Task.sleep(for: .milliseconds(900))
+            try await Task.sleep(for: searchDelay)
         }
         let world = FixtureWorld(
             responses, sentMessages: { writes.sentMessages },
@@ -123,7 +136,8 @@ struct FixtureTransport: ReadTransport {
             scheduledLectures: ScheduledLectureFixtures.isOn,
             showcase: defaults.bool(forKey: "LaerFixtureShowcase"),
             stress: defaults.bool(forKey: "LaerFixtureStress"),
-            paginatedMessages: defaults.bool(forKey: "LaerFixturePaginatedMessages")
+            paginatedMessages: defaults.bool(forKey: "LaerFixturePaginatedMessages"),
+            manyTopics: defaults.bool(forKey: "LaerFixtureManyTopics")
         )
     }
 }
@@ -277,6 +291,9 @@ final class FixtureNetwork: URLProtocol, @unchecked Sendable {
             case "/file/11":
                 data = FixtureFiles.pdf(title: "Outline")
                 headers = ["Content-Type": "application/pdf", "Content-Disposition": "attachment; filename=outline.pdf"]
+            case "/file/archive":
+                data = Data("PK\u{3}\u{4}synthetic".utf8)
+                headers = ["Content-Type": "application/zip", "Content-Disposition": "attachment; filename=archive.zip"]
             case "/file/clip":
                 let revision = URLComponents(url: url, resolvingAgainstBaseURL: false)?
                     .queryItems?.first(where: { $0.name == "revision" })?.value

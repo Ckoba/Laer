@@ -57,6 +57,22 @@ enum Size {
     static let palette: CGFloat = 560
 }
 
+enum ReaderChrome {
+    static let trailingInset: CGFloat = 14
+    static let actionHeight: CGFloat = 36
+    static let actionTarget: CGFloat = 26
+    static let findTop: CGFloat = 48
+    /// The row the floating actions occupy at the top of the reader. The document fills the reader
+    /// under it, and keeps this much clear at rest.
+    static let chromeHeight: CGFloat = 44
+    static let findHeight: CGFloat = 38
+    static let findWidth: CGFloat = 316
+    static let countWidth: CGFloat = 76
+    static let separatorHeight: CGFloat = 14
+    static let separatorWidth: CGFloat = 0.5
+    @MainActor static let queryFont = NSFont.systemFont(ofSize: 13, weight: .medium)
+}
+
 /// Interface text is 500, titles (15 and 17) 600, course text 400 (`body`).
 enum Type {
     static let courseMonogram: Font = .system(size: 11, weight: .semibold)
@@ -90,6 +106,9 @@ extension Color {
     static let borderStrong = dynamic(light: 0xCCCCCC, dark: 0x404040)
     static let text = dynamic(light: 0x1F1F1F, dark: 0xEDEDED)
     static let textMuted = dynamic(light: 0x6B6B6B, dark: 0x9E9E9E)
+    static let readerFindMatch = dynamic(light: 0x285EAB, dark: 0x87BAFF)
+    static let readerChromeSecondary = dynamic(light: 0x585858, dark: 0xB8B8B8)
+    static let readerChromeDisabled = dynamic(light: 0x777777, dark: 0x979797)
 
     static let hover = dynamic(light: (0x000000, 0.05), dark: (0xFFFFFF, 0.06))
     static let selected = dynamic(light: (0x000000, 0.08), dark: (0xFFFFFF, 0.10))
@@ -141,6 +160,8 @@ extension Color {
     static let shadowPopup = dynamic(light: (0x000000, 0.12), dark: (0x000000, 0.40))
 
     static let success = dynamic(light: 0x1E7F3C, dark: 0x4CC26B)
+    /// A filled success control under white ink: deep enough for 4:1 against white in both appearances.
+    static let successFill = dynamic(light: 0x1E7F3C, dark: 0x2A8C48)
     static let danger = dynamic(light: 0xC62828, dark: 0xFF6B60)
 
     private static func dynamic(light: UInt32, dark: UInt32) -> Color {
@@ -161,15 +182,36 @@ extension Color {
 }
 
 enum Motion {
+    static let press: Animation = .timingCurve(0.23, 1, 0.32, 1, duration: 0.14)
     static let fast: Animation = .timingCurve(0.2, 0, 0, 1, duration: 0.12)
     static let base: Animation = .timingCurve(0.2, 0, 0, 1, duration: 0.18)
     static let sidebarCollapse: Animation = .smooth(duration: 0.25)
     static let sidebarExpand: Animation = .smooth(duration: 0.32)
     static let slow: Animation = .timingCurve(0.2, 0, 0, 1, duration: 0.32)
+    /// Strong ease-out for a clicked disclosure: a chevron turns and what it shows settles in one beat.
+    static let disclosure: Animation = .timingCurve(0.23, 1, 0.32, 1, duration: 0.15)
+    /// The same curve for the sign-in field moving between its stages.
+    static let stage: Animation = .timingCurve(0.23, 1, 0.32, 1, duration: 0.22)
+    /// The same curve for Home fading in after a clicked sign-in.
+    static let revealSeconds: TimeInterval = 0.45
+    static let reveal: Animation = .timingCurve(0.23, 1, 0.32, 1, duration: revealSeconds)
+    /// A clicked swap of content in place: a filtered list, a settings pane, a confirmation.
+    static let crossfade: Animation = .easeOut(duration: 0.15)
+    /// The notification filter icons and the magnifier sliding as the search opens or closes. Gentle at
+    /// both ends so the travel reads as motion, not a cut.
+    static let searchSlide: Animation = .timingCurve(0.4, 0, 0.2, 1, duration: 0.45)
+    /// The search field easing in after that slide; it is started late, in `NewHomeNotifications`.
+    static let searchReveal: Animation = .timingCurve(0.2, 0, 0, 1, duration: 0.3).delay(0.25)
+    /// A small control appearing beside a field, with a hint of settle.
+    static let pop: Animation = .spring(duration: 0.2, bounce: 0.1)
     /// One spinner turn, in seconds. Linear; nothing else uses it.
     static let loopDuration: Double = 0.8
     /// How long a spinner waits before it shows.
     static let spinnerDelay: Duration = .milliseconds(180)
+    /// How long the sign-in check stays before Home takes over: one beat to read it.
+    static let signInCheckHold: Duration = .milliseconds(900)
+    /// The longest Home's skeleton waits for a first read after sign-in; Home's own loading shows after.
+    static let entrySkeletonLimit: Duration = .milliseconds(2500)
 }
 
 /// Runs `body` animated, or without animation when Reduce Motion is on.
@@ -192,7 +234,7 @@ func withSystemMotion(_ animation: Animation, _ body: () -> Void) {
 
 private struct MotionModifier<Value: Equatable>: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let animation: Animation
+    let animation: Animation?
     let value: Value
 
     func body(content: Content) -> some View {
@@ -213,7 +255,7 @@ extension View {
     }
 
     /// `.animation(_:value:)` that turns off under Reduce Motion.
-    func motion<Value: Equatable>(_ animation: Animation, value: Value) -> some View {
+    func motion<Value: Equatable>(_ animation: Animation?, value: Value) -> some View {
         modifier(MotionModifier(animation: animation, value: value))
     }
 

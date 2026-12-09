@@ -12,12 +12,17 @@ public struct FixtureResponses: Sendable {
     private let showcase: Bool
     private let stress: Bool
     private let paginatedMessages: Bool
+    private let manyTopics: Bool
 
-    public init(scheduledLectures: Bool = false, showcase: Bool = false, stress: Bool = false, paginatedMessages: Bool = false) {
+    public init(
+        scheduledLectures: Bool = false, showcase: Bool = false, stress: Bool = false, paginatedMessages: Bool = false,
+        manyTopics: Bool = false
+    ) {
         self.scheduledLectures = scheduledLectures
         self.showcase = showcase
         self.stress = stress
         self.paginatedMessages = paginatedMessages
+        self.manyTopics = manyTopics
     }
 
     public func readBody(
@@ -28,6 +33,7 @@ public struct FixtureResponses: Sendable {
         if scheduledLectures, let lectures = ScheduledLectureFixtures.body(for: request) { return lectures }
         if showcase, let body = ShowcaseFixtures.body(for: request, isStarred: isStarred) { return body }
         if stress, let stressed = StressFixtures.body(for: request) { return stressed }
+        if manyTopics, let body = ManyTopicsFixtures.body(for: request) { return body }
         switch request.routeTemplate {
         case "person/v1":
             return #"{"PersonId": 1001, "FullName": "Alex Example", "TimeZoneId": "\#(Self.profileZone.windowsId)"}"#

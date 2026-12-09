@@ -29,6 +29,7 @@ public struct Snapshot<Record: Codable & Sendable>: Codable, Sendable {
 public actor SnapshotStore {
     public static let schemaVersion = 1
 
+    public nonisolated let accountDirectory: URL
     private let accountKey: String
     private let directory: URL
     private var index: SearchDatabase?
@@ -37,7 +38,8 @@ public actor SnapshotStore {
 
     public init(rootDirectory: URL, accountKey: String) {
         self.accountKey = accountKey
-        self.directory = AccountDirectory.url(root: rootDirectory, accountKey: accountKey)
+        self.accountDirectory = AccountDirectory.url(root: rootDirectory, accountKey: accountKey)
+        self.directory = accountDirectory
             .appendingPathComponent("Snapshots", isDirectory: true)
     }
 

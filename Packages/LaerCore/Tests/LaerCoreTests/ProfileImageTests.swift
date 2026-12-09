@@ -27,12 +27,6 @@ import Testing
         #expect(blank.imageURLString == "/img/small.png")
     }
 
-    @Test func existingInitsStaySourceCompatible() {
-        #expect(ParityPerson(personId: 1, fullName: "A B").profileImageUrl == nil)
-        #expect(Person(personId: 1).profileImageUrl == nil)
-        #expect(Person(personId: 1, fullName: "A B", timeZoneId: "UTC").profileImageUrl == nil)
-    }
-
     @Test func currentPersonAndCourseUpdateAuthorDecode() throws {
         let me = try decode(Person.self, #"{"PersonId": 1, "FullName": "Alex Example", "ProfileImageUrl": "/img/1.png"}"#)
         #expect(me.profileImageUrl == "/img/1.png")

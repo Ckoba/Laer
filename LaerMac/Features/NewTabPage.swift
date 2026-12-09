@@ -1,12 +1,14 @@
 import LaerCore
 import SwiftUI
 
-/// What a New tab shows: search, the files opened most recently, and four ways into the rest of Laer.
+/// A New tab offers search and recently opened files. The classic interface also has destination tiles.
 /// A file picked here takes the New tab's place; a button that leads elsewhere closes it.
 struct NewTabPage: View {
     @Environment(AppModel.self) private var model
     @Environment(Navigation.self) private var navigation
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
     @State private var showsAllRecent = false
 
     private static let recentShown = 3
@@ -18,7 +20,7 @@ struct NewTabPage: View {
                     SearchFieldButton(size: .regular, identifier: "newTab.search") { navigation.openPalette() }
                     recent
                 }
-                tiles
+                if !usesNewUI { tiles }
             }
             .frame(maxWidth: 520)
             .padding(.horizontal, Space.s24)
@@ -59,9 +61,10 @@ struct NewTabPage: View {
                         subtitle: courseTitle(file.resource.courseId),
                         action: { Task { await model.open(file.resource) } },
                         leading: {
-                            Image(systemName: Symbol.file(extension: (file.resource.title as NSString).pathExtension))
+                            Image(systemName: Symbol.file(fileName: file.resource.title))
+                                .symbolRenderingMode(.hierarchical)
                                 .font(.system(size: 13))
-                                .foregroundStyle(Color.textMuted)
+                                .foregroundStyle(NewUITokens(scheme: scheme).fileKindColor(fileName: file.resource.title))
                         },
                         meta: { Text(file.openedAt, format: .relative(presentation: .named, unitsStyle: .abbreviated)) }
                     )

@@ -22,11 +22,6 @@ public enum ItslearningHosts {
         return sameOrigin(url, site) || ((url.port ?? 443) == 443 && host.hasSuffix(suffix))
     }
 
-    /// The hosts that hold the website session: the institution's own and the resource host.
-    public static func sessionHosts(site: URL) -> [String] {
-        [site.host()?.lowercased() ?? "", resource]
-    }
-
     /// Only the session hosts receive the website session's cookies, and only for an institution on HTTPS.
     public static func receivesSessionCookies(_ url: URL, site: URL) -> Bool {
         guard site.scheme == "https", isHostedFile(url, site: site), let host = url.host() else { return false }

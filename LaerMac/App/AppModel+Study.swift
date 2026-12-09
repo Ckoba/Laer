@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import LaerCore
+import SwiftUI
 
 extension AppModel {
     /// Starred courses are the active ones. With none starred, every course counts as active.
@@ -28,13 +29,15 @@ extension AppModel {
         }
     }
 
-    func toggleActive(_ course: Course) async {
+    func toggleActive(_ course: Course, animation: Animation? = nil) async {
         let session = CollectionSession(self)
         let id = course.courseId
         do {
             try await write { try await $0.toggleFavorite(courseId: id) }
             guard session.isCurrent(self) else { return }
-            if starredIds.contains(id) { starredIds.remove(id) } else { starredIds.insert(id) }
+            NewHomeInput.animate(animation) {
+                if starredIds.contains(id) { starredIds.remove(id) } else { starredIds.insert(id) }
+            }
             await refreshStarred()
         } catch {
             if session.isCurrent(self) { sessionNoticeIfNeeded(error) }
@@ -61,14 +64,17 @@ extension AppModel {
     func openSearchDocument(_ hit: SearchHit) {
         guard let document = hit.document else { return }
         let downloads = downloads
+        let focusSession = readerFocusForOpen
         Task {
             guard let downloads, let asset = await downloads.asset(for: document.resourceKey),
                   asset.relativePath == document.version, downloads === self.downloads else { return }
             await keepSavedAsset(asset.id, store: downloads)
             guard downloads === self.downloads, savedAssets[asset.id]?.relativePath == asset.relativePath,
                   let url = downloads.fileURLIfPresent(for: asset) else { return }
-            viewerItem = ViewerItem(id: asset.id, title: hit.title, fileURL: url, startPage: document.page,
-                                    searchMatch: document.recognizedText == true ? nil : hit.matchedText)
+            let item = ViewerItem(id: asset.id, title: hit.title, fileURL: url, startPage: document.page,
+                                  searchMatch: document.recognizedText == true ? nil : hit.matchedText,
+                                  courseId: hit.courseId ?? hit.resource?.courseId)
+            showOpenedFile(item, focusSession: focusSession)
             if let resource = hit.resource { noteRecent(resource) }
         }
     }

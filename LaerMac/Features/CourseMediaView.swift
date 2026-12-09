@@ -48,7 +48,7 @@ struct CourseMediaView: View {
             guard requested else { return }
             let account = CollectionSession(model)
             let result = await acquirePlayback(account: account)
-            guard account.isCurrent(model) else { return }
+            guard Self.canPublish(cancelled: Task.isCancelled, current: account.isCurrent(model)) else { return }
             playback = result
             failed = result == nil
         }
@@ -58,6 +58,9 @@ struct CourseMediaView: View {
             failed = false
         }
     }
+
+    /// A load cancelled by scrolling away must not leave a failure behind for the next appearance.
+    static func canPublish(cancelled: Bool, current: Bool) -> Bool { !cancelled && current }
 
     private func acquirePlayback(account: CollectionSession) async -> Playback? {
         switch media {

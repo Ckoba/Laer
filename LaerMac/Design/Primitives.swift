@@ -4,27 +4,21 @@ import SwiftUI
 
 // MARK: - Spinner
 
-/// 12pt, one turn per 800ms, linear. Shows only after 180ms so fast loads never flash it.
+/// Native mini progress indicator. Shows only after 180ms so fast loads never flash it.
 struct Spinner: View {
     @State private var isVisible = false
 
     var body: some View {
-        TimelineView(.animation(paused: !isVisible)) { context in
-            let turn = context.date.timeIntervalSinceReferenceDate
-                .truncatingRemainder(dividingBy: Motion.loopDuration) / Motion.loopDuration
-            Circle()
-                .trim(from: 0, to: 0.75)
-                .stroke(Color.textMuted, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-                .rotationEffect(.degrees(turn * 360))
-        }
-        .frame(width: Size.iconSmall, height: Size.iconSmall)
-        .opacity(isVisible ? 1 : 0)
-        .task {
-            try? await Task.sleep(for: Motion.spinnerDelay)
-            isVisible = true
-        }
-        .accessibilityElement()
-        .accessibilityLabel("Loading")
+        ProgressView()
+            .controlSize(.mini)
+            .frame(width: Size.iconSmall, height: Size.iconSmall)
+            .opacity(isVisible ? 1 : 0)
+            .task {
+                try? await Task.sleep(for: Motion.spinnerDelay)
+                isVisible = true
+            }
+            .accessibilityElement()
+            .accessibilityLabel("Loading")
     }
 }
 
@@ -33,22 +27,25 @@ struct Spinner: View {
 /// An icon for common actions with a known shape, optionally with a count. The
 /// tooltip is `help` when given (a longer or fuller phrase), else the label.
 struct IconButton: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let symbol: String
     private let label: String
     private let help: String?
     private let symbolSize: CGFloat
     private let count: Int
+    private let rotateValue: Int
     private let action: () -> Void
 
     init(
         _ symbol: String, label: String, help: String? = nil, symbolSize: CGFloat = 13,
-        count: Int = 0, action: @escaping () -> Void
+        count: Int = 0, rotateValue: Int = 0, action: @escaping () -> Void
     ) {
         self.symbol = symbol
         self.label = label
         self.help = help
         self.symbolSize = symbolSize
         self.count = count
+        self.rotateValue = rotateValue
         self.action = action
     }
 
@@ -56,6 +53,8 @@ struct IconButton: View {
         Button(action: action) {
             HStack(spacing: Space.s2) {
                 Image(systemName: symbol)
+                    .symbolRenderingMode(.hierarchical)
+                    .symbolRotateEffect(value: rotateValue, reduceMotion: reduceMotion)
                     .font(.system(size: symbolSize, weight: .regular))
                     .frame(width: max(Size.icon, symbolSize + 6), height: max(Size.icon, symbolSize + 2))
                 if count > 0 {
@@ -163,6 +162,18 @@ struct WebsiteLink: View {
     }
 }
 
+/// The website as a fallback inside a ⋯ menu (owner, 8 Dec 2026): one label and one symbol wherever a menu offers it.
+struct OpenOnWebsiteItem: View {
+    @Environment(\.openURL) private var openURL
+    let url: URL
+
+    var body: some View {
+        Button { openURL(url) } label: {
+            Label("Open on the website", systemImage: Symbol.website)
+        }
+    }
+}
+
 /// A word, for actions that commit, destroy, or have no shape that says them.
 struct TextButton: View {
     enum Role { case normal, primary, danger }
@@ -218,6 +229,8 @@ private struct TextButtonStyle: ButtonStyle {
 
 /// Shared hover, pressed, focus and disabled treatment for buttons.
 private struct ControlChrome<Label: View>: View {
+    @Environment(\.usesRedesignedFocus) private var usesRedesignedFocus
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.isFocused) private var isFocused
     @State private var isHovering = false
@@ -232,6 +245,7 @@ private struct ControlChrome<Label: View>: View {
     var isPrimary = false
     var isSelected = false
     var outset: CGFloat = 0
+    var fillInset: CGFloat = 0
     var cornerRadius: CGFloat = Radius.m
     @ViewBuilder let label: () -> Label
 
@@ -243,17 +257,17 @@ private struct ControlChrome<Label: View>: View {
             .foregroundStyle(isDisabledPrimary ? Color.disabledLabel : foreground ?? (isSelected || isHovering || isPressed ? Color.text : Color.textMuted))
             .padding(.horizontal, outset)
             .padding(.vertical, outset / 2)
-            .background(ZStack { shape.fill(isDisabledPrimary ? Color.disabledFill : idle); shape.fill(overlay) })
+            .background(ZStack { shape.fill(isDisabledPrimary ? Color.disabledFill : idle); shape.fill(overlay) }.padding(fillInset))
             .overlay(edged ? shape.strokeBorder(Color.border, lineWidth: 1) : nil)
             .overlay(
-                isFocused
+                isFocused && !usesRedesignedFocus
                     ? RoundedRectangle(cornerRadius: cornerRadius + 2, style: .continuous)
                         .strokeBorder(Color.accent, lineWidth: 2)
                         .padding(-4)
                         .allowsHitTesting(false)
                     : nil
             )
-            .contentShape(shape)
+            .contentShape(fillInset > 0 ? AnyShape(Rectangle()) : AnyShape(shape))
             .highlightOnHover { isHovering = $0 }
             // Keep the label's layout edges when the chrome extends past them.
             .padding(.horizontal, -outset)
@@ -264,6 +278,7 @@ private struct ControlChrome<Label: View>: View {
     private var overlay: Color {
         if isEnabled, isPressed { return .pressed }
         if isSelected { return .selected }
+        if isFocused && usesRedesignedFocus { return NewUITokens(scheme: scheme).focus }
         return isEnabled && isHovering ? .hover : .clear
     }
 }
@@ -437,6 +452,8 @@ private struct RowButtonStyle: ButtonStyle {
 }
 
 private struct RowChrome<Label: View>: View {
+    @Environment(\.usesRedesignedFocus) private var usesRedesignedFocus
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.isFocused) private var isFocused
     @Environment(\.rowSelectedFill) private var selectedFill
     @Environment(\.rowHoverFill) private var hoverFill
@@ -453,6 +470,7 @@ private struct RowChrome<Label: View>: View {
     private var fill: Color? {
         if isPressed { return .pressed }
         if selected { return selectedFill }
+        if isFocused && usesRedesignedFocus { return NewUITokens(scheme: scheme).focus }
         return isHovering ? hoverFill : nil
     }
 }
@@ -460,6 +478,7 @@ private struct RowChrome<Label: View>: View {
 /// The shared row body. In a divided list (`dividedRows()`) a hairline runs under each row and
 /// a filled row grows over the line above and its own, so a rounded fill never sits on a line.
 private struct RowSurface<Label: View>: View {
+    @Environment(\.usesRedesignedFocus) private var usesRedesignedFocus
     @Environment(\.rowsDivided) private var divided
     @Environment(\.rowDividerHidden) private var dividerHidden
     @Environment(\.rowSurface) private var surface
@@ -493,7 +512,7 @@ private struct RowSurface<Label: View>: View {
                     Rectangle().fill(Color.border).frame(height: 1).padding(.horizontal, Space.s8)
                 }
             }
-            .overlay(isFocused ? shape.strokeBorder(Color.accent, lineWidth: 2) : nil)
+            .overlay(isFocused && !usesRedesignedFocus ? shape.strokeBorder(Color.accent, lineWidth: 2) : nil)
             .contentShape(shape)
     }
 }
@@ -521,6 +540,7 @@ extension View {
 }
 
 extension EnvironmentValues {
+    @Entry var usesRedesignedFocus = false
     @Entry var rowsDivided = false
     /// Source-list density: with a 16pt symbol and a 13pt label a row is 28pt tall.
     @Entry var rowsCompact = false
@@ -538,6 +558,8 @@ extension EnvironmentValues {
     @Entry var listGroupActive = false
     /// The space above a page's first content. A course page sets 20 so every tab starts the same distance under the tab bar.
     @Entry var pageTopInset: CGFloat = Size.contentInset
+    /// What a `PageScroll` sits on. The redesigned course sets its canvas, so a tab not yet redesigned has no seam under the head.
+    @Entry var pageBackground: Color = .stage
 }
 
 // MARK: - List rows and groups
@@ -669,6 +691,7 @@ struct RowTrailing: View {
 struct SavedMark: View {
     var body: some View {
         Image(systemName: Symbol.saved)
+            .symbolRenderingMode(.hierarchical)
             .font(.system(size: 12, weight: .regular))
             .foregroundStyle(Color.textMuted)
             .frame(width: Size.icon)
@@ -989,17 +1012,19 @@ extension View {
 }
 
 /// No fill at rest. Use `outset` for controls whose labels align with a text edge.
+/// `fillInset` draws the fill that far inside the label, for a small control with a 24 pt target.
 /// Pair with `.focusEffectDisabled()` so the system ring never shows.
 struct QuietButtonStyle: ButtonStyle {
     var isSelected = false
     var foreground: Color? = nil
     var outset: CGFloat = 0
+    var fillInset: CGFloat = 0
     var cornerRadius: CGFloat = Radius.m
 
     func makeBody(configuration: Configuration) -> some View {
         ControlChrome(
             isPressed: configuration.isPressed, idle: .clear, foreground: foreground, isSelected: isSelected,
-            outset: outset, cornerRadius: cornerRadius
+            outset: outset, fillInset: fillInset, cornerRadius: cornerRadius
         ) { configuration.label }
     }
 }

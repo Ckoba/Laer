@@ -27,7 +27,7 @@ swift test --package-path Packages/LaerCore
 
 `LaerMacUITests` drives the real screen, so only run it when you can leave the Mac alone.
 
-CI builds with `SWIFT_TREAT_WARNINGS_AS_ERRORS=YES`, so pull requests must build without warnings.
+CI treats Swift warnings in Laer's code as errors. To use the same setting for the Xcode targets locally, pass `LAER_SWIFT_TREAT_WARNINGS_AS_ERRORS=YES` to `xcodebuild`. SwiftPM dependencies use their own compiler settings.
 
 ## Layout
 

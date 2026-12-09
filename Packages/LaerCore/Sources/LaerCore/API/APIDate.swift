@@ -11,7 +11,7 @@ public enum APIDate {
         /// whether they ever send zoneless times.
         case macZone
         /// `Z` and offsets are instants; a time without a zone is wall clock in the profile's zone.
-        case profileZone(TimeZone?)
+        case profileZone(TimeZone)
         /// Wall clock in the profile's zone, labelled `+00:00` or with no zone (`parseWallClock`).
         case profileWallClock(TimeZone)
 
@@ -71,11 +71,11 @@ public enum APIDate {
         return calendar.date(from: fields)
     }
 
-    static func decoding(zonelessIn timeZone: TimeZone?) -> JSONDecoder.DateDecodingStrategy {
+    static func decoding(zonelessIn timeZone: TimeZone) -> JSONDecoder.DateDecodingStrategy {
         .custom { decoder in
             let container = try decoder.singleValueContainer()
             let string = try container.decode(String.self)
-            guard let date = parseInstant(string) ?? timeZone.flatMap({ parseLocalWallClock(string, timeZone: $0) }) else {
+            guard let date = parse(string, zonelessIn: timeZone) else {
                 throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unrecognized date format")
             }
             return date

@@ -69,8 +69,8 @@ enum StableHash {
 }
 
 /// Per-account storage root shared by the snapshot and download stores.
-enum AccountDirectory {
-    static func url(root: URL, accountKey: String) -> URL {
+public enum AccountDirectory {
+    public static func url(root: URL, accountKey: String) -> URL {
         root.appendingPathComponent("Accounts", isDirectory: true)
             .appendingPathComponent(StableHash.hex("account:" + accountKey, length: 32), isDirectory: true)
     }

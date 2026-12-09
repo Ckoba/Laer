@@ -47,16 +47,22 @@ struct ParticipantsView: View {
 /// A material rendered natively from its content blocks. Shown in place of the materials list.
 struct PageReaderView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.courseTabActive) private var courseTabActive
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
     let resource: Resource
     let onClose: () -> Void
     @State private var loader: CollectionLoader<PageContent>
     @State private var activity: ActivityRead?
     @State private var triedActivity = false
     @State private var showSite = false
+    @State private var finishedFirstLoad = false
+    @State private var find: PageTextFind
+    @State private var findFocusRequest = 0
 
-    init(resource: Resource, onClose: @escaping () -> Void) {
+    init(resource: Resource, find: PageTextFind = PageTextFind(), onClose: @escaping () -> Void) {
         self.resource = resource
         self.onClose = onClose
+        _find = State(initialValue: find)
         _loader = State(initialValue: CollectionLoader(.page(for: resource)))
     }
 
@@ -69,54 +75,113 @@ struct PageReaderView: View {
             siteViewRequested: showSite, hasActivity: activity != nil, triedActivity: triedActivity,
             hasPage: !loader.records.isEmpty, pageError: loader.lastError as? APIError
         )
-        let openSiteViewer = route.siteView.map { _ in { showSite = true } }
-        PageScroll {
-            // Above the title, as on an assignment, so the title and body keep one leading edge.
-            IconButton(Symbol.back, label: "Back", action: onClose)
-                // The chevron itself, not its hover square, starts on the page's edge.
-                .padding(.leading, -Space.s6)
-                .padding(.bottom, Space.s4)
-            PageHeader(title: loader.records.first?.title ?? resource.title) {
-                if let website = route.website {
-                    IconButton(Symbol.open, label: "Open on the website") { NSWorkspace.shared.open(website) }
+        let content = route.content(progress)
+        let openSiteViewer = usesNewUI ? nil : route.siteView.map { _ in { showSite = true } }
+        let title = loader.records.first?.title ?? resource.title
+        let headerID = "material.page.header"
+        Group {
+            if usesNewUI {
+                let fallback = websiteFallback(for: content)
+                let host = fallback?.host()
+                let canFind = content == .page || content == .activity
+                NewMaterialReader(title: title, headingID: headerID, website: fallback ?? route.website,
+                                  websiteOnly: fallback != nil,
+                                  websiteHost: host == model.site?.baseURL.host() ? nil : host,
+                                  showsFind: canFind && find.isOpen, onBack: onClose) {
+                    pageContent(content, website: route.website, openSiteViewer: openSiteViewer)
+                }
+                .environment(\.pageTextFind, canFind ? find : nil)
+                .overlay(alignment: .top) {
+                    if canFind, find.isOpen {
+                        ReaderFindBar(query: find.query, countText: find.countText, canStep: find.matchCount > 0,
+                                      focusRequest: findFocusRequest, search: find.search, step: find.step, close: find.close)
+                            .frame(maxWidth: Size.readingMax, alignment: .trailing)
+                            .padding(.horizontal, NewUITokens.inset)
+                            .padding(.top, ReaderChrome.findTop)
+                    }
+                }
+                .pageFindActions(
+                    available: canFind && courseTabActive && !model.viewerIsFull, canStep: find.matchCount > 0,
+                    open: {
+                        find.open()
+                        findFocusRequest += 1
+                    }, step: find.step
+                )
+                .onChange(of: canFind) { _, available in
+                    if !available { find.close() }
+                }
+            } else {
+                PageScroll {
+                    // Above the title so the title and body keep one leading edge.
+                    IconButton(Symbol.back, label: "Back", action: onClose)
+                        .padding(.leading, -Space.s6)
+                        .padding(.bottom, Space.s4)
+                    PageHeader(title: title) {
+                        if let website = route.website {
+                            IconButton(Symbol.open, label: "Open on the website") { NSWorkspace.shared.open(website) }
+                        }
+                    }
+                    .accessibilityIdentifier(headerID)
+                    pageContent(content, website: route.website, openSiteViewer: openSiteViewer)
                 }
             }
-            .accessibilityIdentifier("material.page.header")
-            switch route.content(progress) {
-            case .siteView(let target):
-                SiteMaterialViewer(target: target, resourceID: resource.id)
-            case .activity:
-                if let activity {
-                    RichTextView(html: activity.html, mediaBase: activity.url, mediaWebsite: route.website,
-                                 openSiteViewer: openSiteViewer)
-                        .frame(maxWidth: Size.readingMax, alignment: .leading)
+        }
+        .task(id: resource) {
+            await load()
+            if !Task.isCancelled { finishedFirstLoad = true }
+        }
+        .courseRefresh { await load(refresh: true) }
+        .onExitCommand {
+            if usesNewUI, find.isOpen { find.close() }
+            else { onClose() }
+        }
+    }
+
+    private func websiteFallback(for content: ReaderRoute.Content) -> URL? {
+        switch content {
+        case .website(let url), .siteView(let url): url
+        case .activity, .page, .loading, .status: nil
+        }
+    }
+
+    @ViewBuilder private func pageContent(_ content: ReaderRoute.Content, website: URL?, openSiteViewer: (() -> Void)?) -> some View {
+        switch content {
+        case .siteView(let target):
+            SiteMaterialViewer(target: target, resourceID: resource.id)
+        case .activity:
+            if let activity {
+                RichTextView(html: activity.html, tone: usesNewUI ? .reader : .page,
+                             mediaBase: activity.url, mediaWebsite: website, openSiteViewer: openSiteViewer)
+                    .frame(maxWidth: Size.readingMax, alignment: .leading)
+            }
+        case .page:
+            if let page = loader.records.first {
+                FreshnessLine(state: loader.state)
+                let blocks = page.orderedBlocks
+                if blocks.isEmpty {
+                    EmptyLine("This page is empty")
                 }
-            case .page:
-                if let page = loader.records.first {
-                    FreshnessLine(state: loader.state)
-                    let blocks = page.orderedBlocks
-                    if blocks.isEmpty {
-                        EmptyLine("This page is empty")
-                    }
-                    ForEach(blocks) { block in
-                        ContentBlockView(block: block, page: resource, pageURL: route.website, openSiteViewer: openSiteViewer)
-                    }
+                ForEach(Array(blocks.enumerated()), id: \.element.id) { index, block in
+                    ContentBlockView(block: block, page: resource, pageURL: website,
+                                     openSiteViewer: openSiteViewer, usesNewUI: usesNewUI)
+                        .environment(\.pageTextOrder, [index])
                 }
-            case .loading:
+            }
+        case .loading:
+            Spinner()
+        case .website(let url):
+            VStack(alignment: .leading, spacing: Space.s8) {
+                EmptyLine("This item needs an external website to open.")
+                TextButton("Open on the website", role: .primary) { NSWorkspace.shared.open(url) }
+            }
+            .padding(.vertical, Space.s8)
+        case .status:
+            if usesNewUI, !finishedFirstLoad, loader.state.lastSuccess == nil, loader.state.phase == .idle {
                 Spinner()
-            case .website(let website):
-                VStack(alignment: .leading, spacing: Space.s8) {
-                    EmptyLine("This item needs an external website to open.")
-                    TextButton("Open on the website", role: .primary) { NSWorkspace.shared.open(website) }
-                }
-                .padding(.vertical, Space.s8)
-            case .status:
+            } else {
                 EmptyState(state: loader.state, empty: "This page is empty")
             }
         }
-        .task(id: resource) { await load() }
-        .courseRefresh { await load(refresh: true) }
-        .onExitCommand(perform: onClose)
     }
 
     private func load(refresh: Bool = false) async {
@@ -163,27 +228,35 @@ struct PageReaderView: View {
 
 private struct ContentBlockView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.pageTextOrder) private var pageTextOrder
     let block: ContentBlock
     let page: Resource
     /// Where the page lives, for a file Laer can't fetch itself.
     let pageURL: URL?
     let openSiteViewer: (() -> Void)?
+    let usesNewUI: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s8) {
             if let title = block.title, !title.isEmpty {
-                Text(title)
-                    .font(Type.t15)
-                    .foregroundStyle(Color.text)
-                    .accessibilityAddTraits(.isHeader)
+                if usesNewUI {
+                    RichTextBody(blocks: [.heading(level: 2, runs: [RichRun(text: title)])],
+                                 tone: .reader, hugsWidth: false, open: { _ in })
+                        .environment(\.pageTextOrder, pageTextOrder + [0])
+                        .accessibilityAddTraits(.isHeader)
+                } else {
+                    Text(title).font(Type.t15).foregroundStyle(Color.text).accessibilityAddTraits(.isHeader)
+                }
             }
             if let html = block.html, !html.isEmpty {
-                RichTextView(html: html, mediaBase: pageURL, mediaWebsite: pageURL, openSiteViewer: openSiteViewer,
+                RichTextView(html: html, tone: usesNewUI ? .reader : .page,
+                             mediaBase: pageURL, mediaWebsite: pageURL, openSiteViewer: openSiteViewer,
                              refreshSignedLink: { link in
                                  await model.freshPageLink(link, resource: page, blockId: block.id,
                                                            base: pageURL ?? model.site?.baseURL)
                              })
                     .frame(maxWidth: Size.readingMax, alignment: .leading)
+                    .environment(\.pageTextOrder, pageTextOrder + [1])
             }
             ForEach(Array((block.files ?? []).enumerated()), id: \.offset) { _, file in
                 if let site = model.site?.baseURL, let source = file.url,
@@ -196,22 +269,37 @@ private struct ContentBlockView: View {
                 }
             }
         }
-        .padding(.vertical, Space.s8)
+        .padding(.vertical, usesNewUI ? 0 : Space.s8)
     }
 
     /// A file opens in the reader; one Laer can't fetch opens on the website, with the arrow that says so.
-    private func fileRow(_ file: ContentFile) -> some View {
+    @ViewBuilder private func fileRow(_ file: ContentFile) -> some View {
         let key = AppModel.contentFileKey(file, blockId: block.id)
         let state = model.downloadStates[key]
         let inLaer = model.canOpenContentFile(file, blockId: block.id) && state != .websiteOnly
         let website = model.absoluteURL(file.url) ?? pageURL
-        return RowButton(action: {
+        let open: () -> Void = {
             if inLaer {
                 Task { await model.openContentFile(file, blockId: block.id) }
             } else if let website {
                 NSWorkspace.shared.open(website)
             }
-        }) {
+        }
+        if usesNewUI {
+            let failure: String? = if case .failed(let message) = state { message } else { nil }
+            NewMaterialFileRow(name: file.name ?? "File", size: file.size, saved: model.savedAssets[key] != nil,
+                               websiteOnly: !inLaer && website != nil, downloading: state == .downloading,
+                               failure: failure, action: open)
+                .disabled(!inLaer && website == nil)
+        } else {
+            classicFileRow(file, state: state, inLaer: inLaer, website: website, open: open)
+        }
+    }
+
+    private func classicFileRow(
+        _ file: ContentFile, state: AppModel.DownloadState?, inLaer: Bool, website: URL?, open: @escaping () -> Void
+    ) -> some View {
+        RowButton(action: open) {
             HStack(spacing: Space.s8) {
                 Image(systemName: Symbol.file(extension: ((file.name ?? "") as NSString).pathExtension))
                     .font(.system(size: 13, weight: .regular))

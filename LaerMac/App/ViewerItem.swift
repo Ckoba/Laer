@@ -1,11 +1,11 @@
 import Foundation
 import LaerCore
 
-/// A saved file open in the right panel.
+/// A file, website fallback, or New tab in the reader.
 struct ViewerItem: Identifiable, Hashable {
     var id: String
     var title: String
-    /// Nil while the file is on its way, so the tab can open at once.
+    /// Nil while downloading, or for a tab without a local file.
     var fileURL: URL?
     /// A PDF page to show first, zero-based, such as a course's rows in an exam plan.
     var startPage: Int?
@@ -13,6 +13,11 @@ struct ViewerItem: Identifiable, Hashable {
     /// Identifies this open while the preview gives way to the downloaded file.
     var openingID: UUID? = nil
     var firstPDFPage: Data? = nil
+    var websiteURL: URL? = nil
+    var pagesRequest: UUID? = nil
+    var courseId: Int? = nil
+    var planReadings: [Resource] = []
+    var pageRequest: UUID? = nil
 
     /// A New tab page rather than a file.
     var isNewTab: Bool { id.hasPrefix(Self.newTabPrefix) }
@@ -28,7 +33,8 @@ struct ViewerItem: Identifiable, Hashable {
 
     /// Such as "PDF · 567 KB".
     var typeAndSize: String {
-        guard let fileURL else { return "Opening" }
+        if websiteURL != nil { return String(localized: "Website") }
+        guard let fileURL else { return String(localized: "Opening") }
         let kind = fileURL.pathExtension.uppercased()
         let bytes = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         return "\(kind) · \(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))"

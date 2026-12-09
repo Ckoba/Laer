@@ -17,6 +17,7 @@ struct SearchReturnState {
     var onlineHits: [SearchHit]
     var onlineSummary: OnlineSearchSummary?
     var expandedDocuments: Set<String>
+    var onlineOverride: Bool? = nil
 }
 
 /// Where someone is inside a course's Materials: the folders they opened and the page they read.
@@ -90,13 +91,90 @@ final class Navigation {
     private var courseTabs: [Int: CourseTab] = [:]
     var expandedCourses: Set<Int> = []
     private var folders: [Int: FolderPlace] = [:]
-    /// The assignment or page open on Assignments.
+    /// The assignment or page open in Assignments or Course Updates.
     private(set) var openTask: StudyTask?
     private(set) var selectedThread: Int?
-    /// Unsent reply text per conversation, so checking another thread never loses what was typed.
-    /// Kept for the window, not in history, and cleared with the account.
+    /// The classic window's reply text.
     var replyDrafts: [Int: String] = [:]
+    private(set) var redesignedReplyDrafts: [Int: String] = [:]
+    private(set) var replyDraftSaveFailed = false
+    @ObservationIgnored private var replyDraftsURL: URL?
     @ObservationIgnored private var assignmentDrafts: [Int: AssignmentDraft] = [:]
+    /// Each conversation's reply files and send, kept for the session (never on disk) so a send in
+    /// flight, its failure and the attached files outlive the open conversation view.
+    @ObservationIgnored private var replyComposes: [Int: NewMessagesCompose] = [:]
+
+    func replyCompose(for threadId: Int) -> NewMessagesCompose {
+        if let compose = replyComposes[threadId] { return compose }
+        let compose = NewMessagesCompose()
+        compose.replyText = redesignedReplyDrafts[threadId] ?? ""
+        replyComposes[threadId] = compose
+        return compose
+    }
+
+    /// How a draft file is written; a spec swaps it to count writes.
+    @ObservationIgnored var replyDraftWriter: (Data, URL) throws -> Void = { data, url in
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+    }
+    @ObservationIgnored var replyDraftSaveDelay: Duration = .seconds(1)
+    @ObservationIgnored private var replyDraftSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var replyDraftsDirty = false
+
+    func restoreRedesignedReplyDrafts(from url: URL?) {
+        replyDraftSaveTask?.cancel()
+        replyDraftsDirty = false
+        replyDraftsURL = url
+        let data = url.flatMap { try? Data(contentsOf: $0) }
+        redesignedReplyDrafts = data.flatMap { try? JSONDecoder().decode([Int: String].self, from: $0) } ?? [:]
+        for (id, compose) in replyComposes { compose.replyText = redesignedReplyDrafts[id] ?? "" }
+        replyDraftSaveFailed = false
+    }
+
+    /// Records the live text on the conversation's own compose. The shared drafts dictionary, which the
+    /// thread list reads, changes only when a draft appears or disappears; the file is written after a
+    /// short idle, when the conversation changes and when the app resigns active.
+    func setRedesignedReplyDraft(_ text: String, threadId: Int) {
+        let compose = replyCompose(for: threadId)
+        let hadDraft = redesignedReplyDrafts[threadId] != nil
+        if compose.replyText == text, hadDraft == !text.isEmpty, !replyDraftSaveFailed { return }
+        compose.replyText = text
+        replyDraftsDirty = true
+        if text.isEmpty {
+            redesignedReplyDrafts[threadId] = nil
+            flushReplyDrafts()
+            return
+        }
+        if !hadDraft { redesignedReplyDrafts[threadId] = text }
+        replyDraftSaveTask?.cancel()
+        let delay = replyDraftSaveDelay
+        replyDraftSaveTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            self?.flushReplyDrafts()
+        }
+    }
+
+    /// Writes the live drafts now, if anything changed since the last write.
+    func flushReplyDrafts() {
+        replyDraftSaveTask?.cancel()
+        replyDraftSaveTask = nil
+        guard replyDraftsDirty || replyDraftSaveFailed else { return }
+        replyDraftsDirty = false
+        var current: [Int: String] = [:]
+        for id in redesignedReplyDrafts.keys {
+            let text = replyComposes[id]?.replyText ?? redesignedReplyDrafts[id] ?? ""
+            if !text.isEmpty { current[id] = text }
+        }
+        if current != redesignedReplyDrafts { redesignedReplyDrafts = current }
+        guard let url = replyDraftsURL else { return }
+        do {
+            try replyDraftWriter(JSONEncoder().encode(current), url)
+            replyDraftSaveFailed = false
+        } catch {
+            replyDraftSaveFailed = true
+        }
+    }
 
     func assignmentDraft(for elementId: Int) -> AssignmentDraft {
         if let draft = assignmentDrafts[elementId] { return draft }
@@ -120,7 +198,11 @@ final class Navigation {
     /// A kind the palette starts filtered to, such as materials from the New tab's Resources. Read once.
     private var paletteKind: SearchKind?
     private(set) var searchTarget: SearchHit?
-    private var openedPlan: PlanDestination?
+    private var openedPlan: PlanDestination? {
+        didSet { if openedPlan != nil { planOpenCount += 1 } }
+    }
+    /// Counts each time a plan is opened, so opening the plan already open still reads as a new request.
+    private var planOpenCount = 0
     /// New each time a search result opens. Screens that finish opening a result themselves, such
     /// as Assignments, wait for it; history never restores it, so Back never reopens anything.
     private(set) var searchArrival: UUID?
@@ -176,11 +258,20 @@ final class Navigation {
         await GradesAvailability.shared.probe(courseId: courseId, using: model)
     }
 
-    /// Shell destinations keep the reader as it is and remember each course's last tab.
+    /// Shell destinations keep the file open and remember each course's last tab. A maximised reader
+    /// steps back to the split, so the destination shows.
     func show(_ destination: AppModel.Selection, tab: CourseTab? = nil) {
         if case .course(let courseId) = destination, let tab { courseTabs[courseId] = tab }
+        model?.setReaderFull(false)
         selection = destination
         record()
+    }
+
+    /// A history entry for the opt-in feed can be restored after the setting is turned off.
+    func showClassicUpdatesFromFeed() {
+        guard selection == .updates else { return }
+        settle { selection = .home }
+        requestsHomeUpdates = true
     }
 
     func moveCourse(by offset: Int) {
@@ -215,6 +306,16 @@ final class Navigation {
 
     func openedPlanId(in courseId: Int) -> Int? {
         openedPlan.flatMap { $0.courseId == courseId ? $0.planId : nil }
+    }
+
+    /// The plan opened in a course, with a count that changes each time it is opened, also for the same plan.
+    func planRequest(in courseId: Int) -> PlanRequest? {
+        openedPlanId(in: courseId).map { PlanRequest(planId: $0, count: planOpenCount) }
+    }
+
+    struct PlanRequest: Equatable {
+        let planId: Int
+        let count: Int
     }
 
     /// Drops search results that came from recognized text once that text is removed, so going back to search
@@ -280,7 +381,11 @@ final class Navigation {
 
     /// Nothing from another account stays open or reachable with Back.
     func resetForAccount() {
+        // Typed text still belongs to the account it was typed in, so it is saved there first.
+        flushReplyDrafts()
         assignmentDrafts = [:]
+        replyComposes = [:]
+        restoreRedesignedReplyDrafts(from: nil)
         selection = .home
         courseTabs = [:]
         expandedCourses = []
@@ -351,9 +456,28 @@ final class Navigation {
         resultFileUntil = Date().addingTimeInterval(10)
     }
 
+    /// Opens a course on its Plans tab, showing the list rather than a plan opened earlier.
+    func openPlans(courseId: Int) {
+        visit(.course(courseId), tab: .plans) {}
+    }
+
     /// Opens one plan on its course's Plans tab.
     func open(_ plan: PlanPreview, courseId: Int) {
         visit(.course(courseId), tab: .plans, planId: plan.planId) {}
+    }
+
+    func openCalendarEvent(_ event: CalendarEvent, courseId: Int?) {
+        cancelScheduledEventOpening()
+        visit(.calendar, target: calendarEventTarget(event, courseId: courseId)) {}
+    }
+
+    private func calendarEventTarget(_ event: CalendarEvent, courseId: Int?) -> SearchHit {
+        var target = SearchHit(
+            id: "event-\(event.eventId)", kind: .event, title: event.title ?? "Event",
+            courseId: courseId, date: event.fromDate, destination: .event(event.eventId)
+        )
+        target.calendarEvent = event
+        return target
     }
 
     @discardableResult
@@ -426,12 +550,7 @@ final class Navigation {
             selection = .calendar
             tab = nil
             planId = nil
-            var target = SearchHit(
-                id: "event-\(event.eventId)", kind: .event, title: event.title ?? "Event",
-                courseId: course, date: event.fromDate, destination: .event(event.eventId)
-            )
-            target.calendarEvent = event
-            hit = target
+            hit = calendarEventTarget(event, courseId: course)
         }
         if let search {
             arrive(at: hit, from: search) {
@@ -560,7 +679,10 @@ final class Navigation {
         if resource.isFolder, courseId != nil { return .folder }
         if !resource.isFolder {
             if model.savedAssets[resource.id] != nil { return .file }
-            if permitsFile, FileOpen.Classification(resource).opensAsFile, model.downloadStates[resource.id] != .websiteOnly {
+            let classification = FileOpen.Classification(resource)
+            let usesWebsiteTab = FileOpen.currentInterface == .redesigned && classification.showsFileActions
+                && (model.absoluteURL(resource.url) ?? model.absoluteURL(resource.contentUrl)) != nil
+            if permitsFile, classification.opensAsFile, model.downloadStates[resource.id] != .websiteOnly || usesWebsiteTab {
                 return .file
             }
             if courseId != nil, ParityGate.pages { return .reader }
@@ -569,17 +691,31 @@ final class Navigation {
         return .unavailable
     }
 
-    @discardableResult
-    func openPlanElement(_ element: PlanPreview.Element, courseId: Int) -> Task<Void, Never>? {
-        guard let model else { return nil }
+    func resource(for element: PlanPreview.Element, courseId: Int?) -> Resource {
         var resource = Resource(planElement: element, courseId: courseId)
-        if !resource.isFolder,
+        if !resource.isFolder, let model, let courseId,
            let match = linkedResource(element.id, type: resource.elementType.lowercased(), courseId: courseId, model: model) {
             resource = match
             resource.url = element.url ?? match.url
             resource.courseId = courseId
         }
-        return openMaterial(resource, courseId: courseId, appendFolder: false, permitsFile: element.isResource != false)
+        return resource
+    }
+
+    @discardableResult
+    func openPlanElement(_ element: PlanPreview.Element, courseId: Int, plan: PlanPreview? = nil) -> Task<Void, Never>? {
+        let resource = resource(for: element, courseId: courseId)
+        let attached = plan?.elements ?? []
+        let readings = attached.contains(element) ? attached.compactMap { attachment -> Resource? in
+            guard attachment.id != element.id, attachment.isResource != false, attachment.isFolder != true,
+                  let title = attachment.title, (title as NSString).pathExtension.lowercased() == "pdf" else { return nil }
+            var reading = self.resource(for: attachment, courseId: courseId)
+            guard FileOpen.Classification(reading).opensAsFile else { return nil }
+            reading.title = title
+            return reading
+        } : []
+        return openMaterial(resource, courseId: courseId, appendFolder: false,
+                            permitsFile: element.isResource != false, planReadings: readings)
     }
 
     @discardableResult
@@ -587,7 +723,7 @@ final class Navigation {
         let courseId = lecture.course.courseId
         open(lecture.plan, courseId: courseId)
         guard let reading else { return nil }
-        return openPlanElement(reading, courseId: courseId)
+        return openPlanElement(reading, courseId: courseId, plan: lecture.plan)
     }
 
     func openFilesRow(_ resource: Resource, courseId: Int) {
@@ -597,7 +733,8 @@ final class Navigation {
 
     @discardableResult
     private func openMaterial(
-        _ item: Resource, courseId: Int?, appendFolder: Bool, permitsFile: Bool = true, followSiteLink: Bool = true
+        _ item: Resource, courseId: Int?, appendFolder: Bool, permitsFile: Bool = true, followSiteLink: Bool = true,
+        planReadings: [Resource] = []
     ) -> Task<Void, Never>? {
         guard let model else { return nil }
         var resource = item
@@ -614,7 +751,7 @@ final class Navigation {
             let origin = place(model)
             let arrival = isArrivingFromSearch ? searchArrival : nil
             return Task {
-                let outcome = await model.open(resource)
+                let outcome = await model.open(resource, planReadings: planReadings)
                 guard outcome == .websiteOnly, session.isCurrent(model), place(model) == origin else { return }
                 if let arrival {
                     guard searchArrival == arrival else { return }
@@ -932,7 +1069,9 @@ final class Navigation {
         openedPlan = nil
         searchArrival = nil
         switch place.selection {
-        case .course(let id): folders[id] = nil
+        case .course(let id):
+            folders[id] = nil
+            if place.tab == .updates { openTask = nil }
         case .upcoming: openTask = nil
         case .messages: selectedThread = nil
         default: break
@@ -1168,6 +1307,7 @@ struct HistoryEventMonitor: NSViewRepresentable {
         }
 
         private func isHorizontallyScrollableTarget(at locationInWindow: NSPoint, in window: NSWindow) -> Bool {
+            if NewHomeNotificationSwipe.Area.contains(locationInWindow, in: window) { return true }
             guard let contentView = window.contentView else { return false }
             let hitPoint = contentView.superview?.convert(locationInWindow, from: nil) ?? locationInWindow
             var current = contentView.hitTest(hitPoint)
@@ -1253,15 +1393,16 @@ struct HistorySwipeShift: ViewModifier {
     }
 }
 
-/// Shown above Archived while a new version is out. One click starts the update; the popover shows its progress.
+/// Shown above Archived while a new version is out or an update is in progress.
 struct UpdateRailButton: View {
     @Environment(Updater.self) private var updater
-    @State private var isOpen = false
+    let usesNewUI: Bool
+    @Binding var isOpen: Bool
 
     var body: some View {
         IconButton(Symbol.appUpdate, label: label) {
             isOpen = true
-            updater.update()
+            if !usesNewUI { updater.update() }
         }
         .frame(width: Size.control + Space.s4, height: Size.control + Space.s4)
         .overlay { ring }
@@ -1272,51 +1413,80 @@ struct UpdateRailButton: View {
         }
         .accessibilityIdentifier("rail.update")
         .popover(isPresented: $isOpen, arrowEdge: .trailing) {
-            UpdateProgressView()
+            UpdateProgressView(usesNewUI: usesNewUI)
         }
     }
 
     private var label: String {
-        switch updater.phase {
+        if usesNewUI { return String(localized: "App update") }
+        return switch updater.phase {
         case .available(let version): "Update to Laer \(version)"
         case .failed: "Update failed"
         default: "Updating Laer"
         }
     }
 
-    /// Progress drawn round the icon, so it reads even with the popover closed.
+    /// Native progress gauge round the icon, so it reads even with the popover closed.
     @ViewBuilder private var ring: some View {
         if let fraction = UpdateProgressView.fraction(updater.phase) {
-            Circle()
-                .trim(from: 0, to: fraction)
-                .stroke(Color.accentFill, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                .rotationEffect(.degrees(-90))
-                .padding(3)
+            Gauge(value: fraction) { EmptyView() }
+                .gaugeStyle(.accessoryCircularCapacity)
+                .tint(Color.accentFill)
+                // The gauge draws its line in proportion to its size, so 26 pt keeps it near 2 pt
+                // and inside the button, clear of the update dot at its corner.
+                .frame(width: 26, height: 26)
                 .motion(Motion.base, value: fraction)
                 .allowsHitTesting(false)
+                .accessibilityHidden(true)
         }
     }
 }
 
-private struct UpdateProgressView: View {
+struct UpdateProgressView: View {
     @Environment(Updater.self) private var updater
+    @Environment(\.colorScheme) private var scheme
+    let usesNewUI: Bool
+
+    private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s8) {
+            if usesNewUI {
+                Text("App update")
+                    .font(NewUITokens.font(.content, .semibold))
+                    .foregroundStyle(tokens.text)
+                    .padding(.bottom, Space.s4)
+            }
             Text(title)
-                .font(Type.t13.weight(.semibold))
-                .foregroundStyle(Color.text)
+                .font(usesNewUI ? .system(size: 16, weight: .semibold) : Type.t13.weight(.semibold))
+                .foregroundStyle(usesNewUI ? tokens.text : Color.text)
                 .accessibilityAddTraits(.isHeader)
             switch updater.phase {
             case .available:
-                Text("Laer downloads the update, installs it and restarts.")
-                    .font(Type.t12)
-                    .foregroundStyle(Color.textMuted)
-                    .fixedSize(horizontal: false, vertical: true)
-                TextButton("Update now", role: .primary) { updater.update() }
+                if usesNewUI {
+                    if let notes = updater.releaseNotes { releaseNotes(notes) }
+                    action("Update now") { updater.update() }
+                } else {
+                    Text("Laer downloads the update, installs it and restarts.")
+                        .font(Type.t12)
+                        .foregroundStyle(Color.textMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    TextButton("Update now", role: .primary) { updater.update() }
+                }
             case .failed(let message):
                 ErrorLine(message)
-                TextButton("Try again", role: .primary) { updater.update() }
+                if usesNewUI {
+                    action("Try again") { updater.update() }
+                } else {
+                    TextButton("Try again", role: .primary) { updater.update() }
+                }
+            case .idle where usesNewUI:
+                if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+                    Text("Laer \(version)")
+                        .font(NewUITokens.font(.secondary))
+                        .foregroundStyle(tokens.muted)
+                }
+                action("Check again", primary: false) { updater.checkNow() }
             default:
                 if let fraction = Self.fraction(updater.phase) {
                     ProgressView(value: fraction)
@@ -1331,7 +1501,7 @@ private struct UpdateProgressView: View {
                         .accessibilityLabel("Update progress")
                 }
                 HStack {
-                    Text(detail)
+                    if !usesNewUI || !detail.isEmpty { Text(detail) }
                     Spacer(minLength: Space.s8)
                     if let fraction = Self.fraction(updater.phase) {
                         Text(fraction, format: .percent.precision(.fractionLength(0)))
@@ -1342,8 +1512,58 @@ private struct UpdateProgressView: View {
                 .foregroundStyle(Color.textMuted)
             }
         }
-        .padding(Space.s12)
-        .frame(width: 280, alignment: .leading)
+        .padding(usesNewUI ? Space.s16 : Space.s12)
+        .frame(width: usesNewUI ? 344 : 280, alignment: .leading)
+    }
+
+    private func releaseNotes(_ notes: String) -> some View {
+        let lines = notes.split(whereSeparator: \.isNewline).map {
+            $0.trimmingCharacters(in: .whitespaces)
+        }.filter { !$0.isEmpty }
+        return ViewThatFits(in: .vertical) {
+            releaseNoteLines(lines)
+            ScrollView { releaseNoteLines(lines) }.frame(height: 180)
+        }
+        .frame(maxHeight: 180, alignment: .topLeading)
+    }
+
+    private func releaseNoteLines(_ lines: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(lines.indices, id: \.self) { index in
+                let line = lines[index]
+                let heading = line.hasPrefix("### ")
+                let bullet = line.hasPrefix("- ")
+                let content = if heading { String(line.dropFirst(4)) } else if bullet { String(line.dropFirst(2)) } else { line }
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if bullet { Text("•").accessibilityHidden(true) }
+                    Text(content)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .font(NewUITokens.font(.content, heading ? .semibold : .regular))
+                .foregroundStyle(heading ? tokens.text : tokens.muted)
+                .accessibilityAddTraits(heading ? .isHeader : [])
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func action(_ title: LocalizedStringKey, primary: Bool = true, perform: @escaping () -> Void) -> some View {
+        HStack {
+            Spacer(minLength: 0)
+            NewHomeButton(radius: 8, focusAppearance: primary ? .init(
+                ink: tokens.canvas, fill: tokens.canvas.opacity(0.18), pressedFill: tokens.canvas.opacity(0.26)
+            ) : nil, action: perform) {
+                Group {
+                    if primary { Text(title) }
+                    else { Label(title, systemImage: Symbol.refresh) }
+                }
+                    .font(NewUITokens.font(.menu, .semibold))
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 28)
+            }
+            .foregroundStyle(primary ? tokens.canvas : tokens.text)
+            .background(primary ? tokens.text : .clear, in: .rect(cornerRadius: 8))
+        }
     }
 
     private var title: String {
@@ -1362,8 +1582,8 @@ private struct UpdateProgressView: View {
             guard updater.expectedBytes > 0 else { return "Downloading…" }
             let style = ByteCountFormatStyle(style: .file)
             return "Downloading \(Int64(updater.receivedBytes).formatted(style)) of \(Int64(updater.expectedBytes).formatted(style))"
-        case .extracting: return "Preparing the update…"
-        case .installing: return "Installing. Laer restarts in a moment."
+        case .extracting: return String(localized: "Preparing the update…")
+        case .installing: return usesNewUI ? String(localized: "Restarting Laer…") : "Installing. Laer restarts in a moment."
         default: return ""
         }
     }

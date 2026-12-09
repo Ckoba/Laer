@@ -252,6 +252,7 @@ struct RichTextView: View {
     }
 
     private let content: Content
+    private var courseID: Int?
     private var mediaBase: URL?
     private var mediaWebsite: URL?
     private var openSiteViewer: (() -> Void)?
@@ -273,8 +274,10 @@ struct RichTextView: View {
         self.refreshSignedLink = refreshSignedLink
     }
 
-    init(blocks: [RichBlock]) {
+    init(blocks: [RichBlock], tone: RichTextTone = .page, courseID: Int? = nil) {
         content = .blocks(blocks)
+        self.tone = tone
+        self.courseID = courseID
     }
 
     var body: some View {
@@ -321,7 +324,7 @@ struct RichTextView: View {
     }
 
     private func openResolvedLink(_ link: String) {
-        if let url = resolve(link), !navigation.openSiteLink(url) { NSWorkspace.shared.open(url) }
+        if let url = resolve(link), !navigation.openSiteLink(url, courseId: courseID) { NSWorkspace.shared.open(url) }
     }
 
     private func resolve(_ link: String) -> URL? {

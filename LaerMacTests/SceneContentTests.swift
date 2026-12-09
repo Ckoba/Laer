@@ -4,7 +4,6 @@ import LaerFixtures
 import os
 import SwiftUI
 import Testing
-import Vision
 @testable import Laer
 
 @MainActor
@@ -57,6 +56,101 @@ struct SceneContentTests {
         try await update(host)
         #expect(calls == 3)
         #expect(!window.isVisible)
+    }
+
+    @Test func calendarLoadsTheSharedNotificationsBeforeTheBellOpens() async throws {
+        let transport = specTransport { _ in nil }
+        try await withTestModel(transport: transport) { model in
+            let suite = "LaerCalendarBell-\(UUID())"
+            let defaults = try #require(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            defaults.set(true, forKey: HomeInterface.preferenceKey)
+            model.navigation.show(.calendar)
+            let previousReads = transport.requests.count { $0.routeTemplate == "instantmessages/messagethreads/v4" }
+            let host = NSHostingView(rootView: MainView()
+                .environment(model).environment(Updater()).defaultAppStorage(defaults))
+            let window = offscreenWindow(host)
+            defer { window.contentView = nil }
+            try await update(host)
+
+            for _ in 0..<50 where transport.requests.count(where: {
+                $0.routeTemplate == "instantmessages/messagethreads/v4"
+            }) == previousReads {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(transport.requests.count { $0.routeTemplate == "instantmessages/messagethreads/v4" } > previousReads)
+            #expect(!window.isVisible)
+        }
+    }
+
+    @Test func returningToHomeRefreshesNotificationsOnceAndKeepsCachedRowsOnFailure() async throws {
+        let firstRead = OSAllocatedUnfairLock(initialState: true)
+        let transport = specTransport { request in
+            guard request.routeTemplate == "notifications/v2" else { return nil }
+            return firstRead.withLock { first in
+                defer { first = false }
+                if first {
+                    return .json(FixtureResponses.page(#"{"NotificationId":71,"Text":"Reading posted"}"#, count: 1))
+                }
+                return .json("{}", status: 400)
+            }
+        }
+        try await withTestModel(transport: transport) { model in
+            let suite = "LaerHomeBell-\(UUID())"
+            let defaults = try #require(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            defaults.set(true, forKey: HomeInterface.preferenceKey)
+            let activity = NewHomeActivity()
+            let host = NSHostingView(rootView: MainView(homeActivity: activity)
+                .environment(model).environment(Updater()).defaultAppStorage(defaults))
+            let window = offscreenWindow(host)
+            defer { window.contentView = nil }
+            try await update(host)
+            for _ in 0..<50 where !activity.hasLoaded { try await Task.sleep(for: .milliseconds(20)) }
+            try #require(activity.hasLoaded)
+            let cached = activity.items(in: model).map(\.id)
+            try #require(cached.contains("notification/71"))
+
+            for _ in 0..<3 {
+                NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+            }
+            for _ in 0..<50 where activity.loadProblem(in: model) == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(activity.loadProblem(in: model) != nil)
+            #expect(activity.items(in: model).map(\.id) == cached)
+
+            NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(transport.requests.count { $0.routeTemplate == "notifications/v2" } == 2)
+        }
+    }
+
+    @Test func missingCourseOffersAHomeButtonInTheNewInterface() async throws {
+        try await withTestModel { model in
+            let suite = "LaerMissingCourse-\(UUID())"
+            let defaults = try #require(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            defaults.set(true, forKey: HomeInterface.preferenceKey)
+            model.navigation.show(.course(9001))
+
+            let host = NSHostingView(rootView: MainView()
+                .environment(model).environment(Updater()).defaultAppStorage(defaults))
+            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 900, height: 600),
+                                  styleMask: .titled, backing: .buffered, defer: false)
+            window.contentView = host
+            defer { window.contentView = nil }
+            try await update(host)
+
+            func homeButton(in element: AnyObject) -> AnyObject? {
+                if element.accessibilityIdentifier?() == "missing-course.home" { return element }
+                return (element.accessibilityChildren?() ?? []).lazy.compactMap { homeButton(in: $0 as AnyObject) }.first
+            }
+            let button = try #require(homeButton(in: host), "The missing-course page has no Home action")
+            #expect(button.accessibilityPerformPress?() == true)
+            #expect(model.selection == .home)
+            #expect(!window.isVisible)
+        }
     }
 
     private func checkSceneContent(model: AppModel, renameCourse: () -> Void) async throws {
@@ -128,6 +222,18 @@ struct SceneContentTests {
         #expect(writeBackRedraws == 0, "Unrelated preference writes must not redraw the menu bar content")
         #expect(renders.menuBar - beforeNoise.menuBar == 0)
         #expect(renders.commands - beforeNoise.commands == 0)
+
+        defaults.set(true, forKey: LaerScenePreferences.showsMenuBarKey)
+        defaults.set(true, forKey: HomeInterface.preferenceKey)
+        try await settle(host, renders: renders)
+        let hiddenClassic = try #require(renders.insertion)
+        #expect(!hiddenClassic.wrappedValue)
+        hiddenClassic.wrappedValue = false
+        #expect(defaults.bool(forKey: LaerScenePreferences.showsMenuBarKey))
+
+        defaults.set(false, forKey: HomeInterface.preferenceKey)
+        try await settle(host, renders: renders)
+        #expect(renders.insertion?.wrappedValue == true)
         #expect(!window.isVisible)
         #expect(!window.isKeyWindow)
     }
@@ -143,19 +249,7 @@ struct SceneContentTests {
         let window = offscreenWindow(host, size: NSSize(width: 340, height: 300))
         defer { window.contentView = nil }
         try await settle(host, renders: renders)
-        let bitmap = try #require(NSBitmapImageRep(
-            bitmapDataPlanes: nil, pixelsWide: 680, pixelsHigh: 600, bitsPerSample: 8, samplesPerPixel: 4,
-            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
-        ))
-        bitmap.size = host.bounds.size
-        host.cacheDisplay(in: host.bounds, to: bitmap)
-        let image = try #require(bitmap.cgImage)
-
-        // Hidden hosting windows have no accessibility tree. Read the actual fixture render locally.
-        let request = VNRecognizeTextRequest()
-        request.recognitionLanguages = ["en-US"]
-        try VNImageRequestHandler(cgImage: image).perform([request])
-        let labels = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+        let labels = AccessibilityTree.texts(in: host)
         for lecture in ["Map reading", "Field notes"] {
             #expect(labels.contains { $0.localizedCaseInsensitiveContains(lecture) },
                     "Missing lecture in the menu bar panel: \(lecture)")
@@ -214,6 +308,7 @@ private struct CommandReader: View {
         ScrollView {
             VStack {
                 content.newItem
+                content.closeItem
                 content.windowArrangement
                 content.toolbar
                 content.go

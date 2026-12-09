@@ -21,6 +21,7 @@ final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate
             var url: URL
             /// Present for plain HTTP links, scoped to the link's host.
             var cookies: [HTTPCookie]?
+            var byteCount: Int64? = nil
         }
 
         private static let linkLifetime: Duration = .seconds(600)
@@ -156,12 +157,7 @@ final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         }
 
         let signedRevision = session.fileSessionRevision
-        async let signedLink = client.ssoURL(for: element)
-        let view = await takeResolver()
-        let link = try await signedLink
-        Perf.mark("file sign-in link ready")
-        usingExistingSession = false
-        guard let url = try await resolveFileURL(viewer: link, in: view, timeout: .seconds(20)),
+        guard let url = try await signedFileURL(for: element),
               let staged = try await fetchCourseFile(url) else { throw FileAcquirerError.websiteOnly }
         session.noteFileSession(ifCurrent: signedRevision)
         return staged
@@ -183,7 +179,7 @@ final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     /// True when the whole chain ran uncancelled, whether or not it found a link. A lookup that lands on
     /// the sign-in page ends the file session, so the next click signs in straight away.
     @discardableResult
-    func resolveAhead(_ resource: Resource) async -> Bool {
+    func resolveAhead(_ resource: Resource, readsWebKitFileHeaders: Bool = false) async -> Bool {
         guard Self.canResolveAhead(resource, in: session),
               let element = Self.elementURL(for: resource, on: session.site) else { return false }
         let revision = session.fileSessionRevision
@@ -203,11 +199,58 @@ final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate
             if sawSignInPage { session.invalidateFileSession(ifCurrent: revision) }
             return true
         }
-        if session.fileSessionRevision == revision {
-            session.fileLookup.storeLink(.init(url: link, cookies: nil), for: resource.id)
+        let target = readsWebKitFileHeaders ? await fileHeaders(at: link) : nil
+        if !Task.isCancelled, session.fileSessionRevision == revision {
+            session.fileLookup.storeLink(target ?? .init(url: link, cookies: nil), for: resource.id)
         }
         Perf.mark("file link resolved ahead of click")
         return true
+    }
+
+    /// The batch preview reads response headers and caches the resolved link for a confirmed save.
+    func estimatedSize(_ resource: Resource) async -> Int64? {
+        guard !Task.isCancelled else { return nil }
+        let revision = session.fileSessionRevision
+        if let link = session.fileLookup.resolvedLink(for: resource.id) {
+            if let count = link.byteCount { return count }
+            let target = await fileHeaders(at: link.url, cookies: link.cookies)
+            if let target, !Task.isCancelled, session.fileSessionRevision == revision {
+                session.fileLookup.storeLink(target, for: resource.id)
+                return target.byteCount
+            }
+            return nil
+        }
+        await resolveAhead(resource, readsWebKitFileHeaders: true)
+        if let link = session.fileLookup.resolvedLink(for: resource.id) { return link.byteCount }
+
+        guard !Task.isCancelled, !session.hasFileSession, Self.canAttempt(resource),
+              let element = Self.elementURL(for: resource, on: session.site) else { return nil }
+        let signedRevision = session.fileSessionRevision
+        guard let url = try? await signedFileURL(for: element), !Task.isCancelled,
+              let target = await fileHeaders(at: url), !Task.isCancelled,
+              session.fileSessionRevision == signedRevision else { return nil }
+        session.noteFileSession(ifCurrent: signedRevision)
+        session.fileLookup.storeLink(target, for: resource.id)
+        return target.byteCount
+    }
+
+    private func signedFileURL(for element: URL) async throws -> URL? {
+        async let signedLink = client.ssoURL(for: element)
+        let view = await takeResolver()
+        let link = try await signedLink
+        Perf.mark("file sign-in link ready")
+        usingExistingSession = false
+        return try await resolveFileURL(viewer: link, in: view, timeout: .seconds(20))
+    }
+
+    private func fileHeaders(at url: URL, cookies: [HTTPCookie]? = nil) async -> Lookup.Link? {
+        let scoped: [HTTPCookie]
+        if let cookies {
+            scoped = cookies
+        } else {
+            scoped = CookieScope.filter(await session.allCookies(), forHosts: [url.host() ?? ""])
+        }
+        return await Self.followToFile(url, cookies: scoped, origin: session.site.baseURL)
     }
 
     /// Inside the existing website session: a freshly signed viewer frame read from the element page,
@@ -243,7 +286,8 @@ final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate
               http.value(forHTTPHeaderField: "Content-Type")?.lowercased().hasPrefix("text/html") == false,
               let target = http.url, ItslearningHosts.isHostedFile(target, site: origin) else { return nil }
         let sameHost = ItslearningHosts.sameOrigin(target, link)
-        return .init(url: target, cookies: sameHost ? cookies : [])
+        let length = http.expectedContentLength
+        return .init(url: target, cookies: sameHost ? cookies : [], byteCount: length >= 0 ? length : nil)
     }
 
     private static func elementURL(for resource: Resource, on site: Site) -> URL? {

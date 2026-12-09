@@ -27,23 +27,30 @@ enum CourseTab: Hashable, CaseIterable {
         }
     }
 
-    var symbol: String {
+    var symbol: String { symbol(selected: false) }
+
+    func symbol(selected: Bool) -> String {
         switch self {
-        case .updates: Symbol.update
-        case .materials: Symbol.folder
-        case .plans: Symbol.brief
+        case .updates: selected ? Symbol.updateFilled : Symbol.update
+        case .materials: selected ? Symbol.folderFilled : Symbol.folder
+        case .plans: selected ? Symbol.plansFilled : Symbol.plans
         case .calendar: Symbol.plan
-        case .grades: Symbol.grades
-        case .participants: Symbol.account
+        case .grades: selected ? Symbol.gradesFilled : Symbol.grades
+        case .participants: selected ? Symbol.accountFilled : Symbol.account
         }
     }
 }
 
 struct CourseDetailView: View {
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
     let course: Course
 
     var body: some View {
-        CourseDetailContent(course: course).id(course.courseId)
+        if usesNewUI {
+            NewCourseView(course: course).id(course.courseId)
+        } else {
+            CourseDetailContent(course: course).id(course.courseId)
+        }
     }
 }
 
@@ -313,7 +320,7 @@ private struct CourseTabButton: View {
 }
 
 extension EnvironmentValues {
-    @Entry fileprivate var courseTabActive = true
+    @Entry var courseTabActive = true
 }
 
 /// Only the selected pane in a course supplies the window's Refresh action.
@@ -355,7 +362,7 @@ struct UpdatesView: View {
 }
 
 /// One update: author, a line of it and the date; the chevron opens the whole text.
-private struct UpdateRow: View {
+struct UpdateRow: View {
     @Environment(AppModel.self) private var model
     let update: CourseUpdate
     /// The course this list belongs to, so a line never repeats it.

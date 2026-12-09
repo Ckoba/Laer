@@ -10,6 +10,8 @@
 		B596F22402FE03D1BE496DE7 /* LaerCore in Frameworks */ = {isa = PBXBuildFile; productRef = E275BD78ADB7CA550B6F259D /* LaerCore */; };
 		057EE6C5C80943D985ABD741 /* LaerFixtures in Frameworks */ = {isa = PBXBuildFile; productRef = 447AFF3116C14618AE63A47E /* LaerFixtures */; };
 		A1C0DE5A1E0000000000F001 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = A1C0DE5A1E0000000000F003 /* Sparkle */; };
+		A1C0DE5A1E0000000000F00B /* Shimmer in Frameworks */ = {isa = PBXBuildFile; productRef = A1C0DE5A1E0000000000F00D /* Shimmer */; };
+		A1C0DE5A1E0000000000F007 /* SnapshotTesting in Frameworks */ = {isa = PBXBuildFile; productRef = A1C0DE5A1E0000000000F009 /* SnapshotTesting */; };
 		F1C56CFAC75702D2A3DD367D /* LaerQuickLookService.xpc in CopyFiles */ = {isa = PBXBuildFile; fileRef = 26FBB5F076122400EF8D5E19 /* LaerQuickLookService.xpc */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
@@ -74,6 +76,7 @@
 			explicitFileTypes = {
 			};
 			explicitFolders = (
+				ScreenReferences,
 			);
 			path = LaerMacTests;
 			sourceTree = "<group>";
@@ -99,6 +102,14 @@
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
+		A1C0DE5A1E0000000000F00A /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A1C0DE5A1E0000000000F007 /* SnapshotTesting in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		D68CE0D0376ED46E6C9F8800 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
@@ -106,6 +117,7 @@
 				B596F22402FE03D1BE496DE7 /* LaerCore in Frameworks */,
 				057EE6C5C80943D985ABD741 /* LaerFixtures in Frameworks */,
 				A1C0DE5A1E0000000000F001 /* Sparkle in Frameworks */,
+				A1C0DE5A1E0000000000F00B /* Shimmer in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -204,6 +216,7 @@
 			buildPhases = (
 				A10000010000000000000004 /* Sources */,
 				A10000010000000000000005 /* Resources */,
+				A1C0DE5A1E0000000000F00A /* Frameworks */,
 			);
 			buildRules = (
 			);
@@ -215,6 +228,7 @@
 			);
 			name = LaerMacTests;
 			packageProductDependencies = (
+				A1C0DE5A1E0000000000F009 /* SnapshotTesting */,
 			);
 			productName = LaerMacTests;
 			productReference = A10000010000000000000002 /* LaerMacTests.xctest */;
@@ -242,6 +256,7 @@
 				E275BD78ADB7CA550B6F259D /* LaerCore */,
 				447AFF3116C14618AE63A47E /* LaerFixtures */,
 				A1C0DE5A1E0000000000F003 /* Sparkle */,
+				A1C0DE5A1E0000000000F00D /* Shimmer */,
 			);
 			productName = Laer;
 			productReference = 17873333EE835274E8FB8E88 /* Laer.app */;
@@ -284,6 +299,8 @@
 			packageReferences = (
 				B9DBCFBAA7E99ED1EAC35A03 /* XCLocalSwiftPackageReference "Packages/LaerCore" */,
 				A1C0DE5A1E0000000000F002 /* XCRemoteSwiftPackageReference "Sparkle" */,
+				A1C0DE5A1E0000000000F00C /* XCRemoteSwiftPackageReference "SwiftUI-Shimmer" */,
+				A1C0DE5A1E0000000000F008 /* XCRemoteSwiftPackageReference "swift-snapshot-testing" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 4C1F2CF4356BD3815A50CE63 /* Products */;
@@ -609,6 +626,7 @@
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				COMBINE_HIDPI_IMAGES = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSPrincipalClass = LaerMacTestsSetup;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
@@ -626,6 +644,7 @@
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				COMBINE_HIDPI_IMAGES = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSPrincipalClass = LaerMacTestsSetup;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
@@ -703,6 +722,22 @@
 				minimumVersion = 2.6.0;
 			};
 		};
+		A1C0DE5A1E0000000000F008 /* XCRemoteSwiftPackageReference "swift-snapshot-testing" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/pointfreeco/swift-snapshot-testing";
+			requirement = {
+				kind = exactVersion;
+				version = 1.19.7;
+			};
+		};
+		A1C0DE5A1E0000000000F00C /* XCRemoteSwiftPackageReference "SwiftUI-Shimmer" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/markiv/SwiftUI-Shimmer";
+			requirement = {
+				kind = exactVersion;
+				version = 1.5.1;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -718,6 +753,16 @@
 			isa = XCSwiftPackageProductDependency;
 			package = A1C0DE5A1E0000000000F002 /* XCRemoteSwiftPackageReference "Sparkle" */;
 			productName = Sparkle;
+		};
+		A1C0DE5A1E0000000000F009 /* SnapshotTesting */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A1C0DE5A1E0000000000F008 /* XCRemoteSwiftPackageReference "swift-snapshot-testing" */;
+			productName = SnapshotTesting;
+		};
+		A1C0DE5A1E0000000000F00D /* Shimmer */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A1C0DE5A1E0000000000F00C /* XCRemoteSwiftPackageReference "SwiftUI-Shimmer" */;
+			productName = Shimmer;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

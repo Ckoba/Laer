@@ -76,11 +76,11 @@ final class AttachmentDraft {
         self.files = files
     }
 
-    func pick() async {
+    func pick(animation: Animation? = nil) async {
         guard !isLoading else { return }
         error = nil
-        isLoading = true
-        defer { isLoading = false }
+        NewHomeInput.animate(animation) { isLoading = true }
+        defer { NewHomeInput.animate(animation) { isLoading = false } }
 
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
@@ -97,7 +97,7 @@ final class AttachmentDraft {
                 read.cancel()
             }
             try Task.checkCancellation()
-            files += picked
+            NewHomeInput.animate(animation) { files += picked }
         } catch is CancellationError {
             return
         } catch {
@@ -294,6 +294,44 @@ struct MessageComposerBar: View {
 
 // MARK: - New conversation
 
+/// Debounced people search for the To field. Only people who can receive messages are kept.
+@MainActor
+@Observable
+final class RecipientSearch {
+    private(set) var results: [Recipient] = []
+    private(set) var state = CollectionState()
+
+    func clear() {
+        results = []
+    }
+
+    @discardableResult
+    func run(for text: String, using model: AppModel) async -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else {
+            results = []
+            state = CollectionState()
+            return false
+        }
+        try? await Task.sleep(for: .milliseconds(300))
+        guard !Task.isCancelled else { return false }
+        state.phase = .loading
+        do {
+            let found = try await model.fetch(key: "recipients-\(trimmed)") { try await $0.searchRecipients(trimmed) }
+            guard !Task.isCancelled else { return false }
+            results = found.filter { $0.isPerson && $0.canReceive != false }
+            state = CollectionState(phase: .idle, lastSuccess: Date())
+            return true
+        } catch is CancellationError {
+            state.phase = .idle
+            return false
+        } catch {
+            state.phase = .failed(model.message(for: error))
+            return false
+        }
+    }
+}
+
 /// Starts a conversation with one or more people. Recipients come from the site's search,
 /// which returns at most 100 matches, so it runs as the user types.
 struct NewMessageView: View {
@@ -301,8 +339,7 @@ struct NewMessageView: View {
     let onClose: () -> Void
     let onSent: (Int) async -> Void
     @State private var query = ""
-    @State private var results: [Recipient] = []
-    @State private var searchState = CollectionState()
+    @State private var recipientSearch = RecipientSearch()
     @State private var recipients: [Recipient] = []
     @State private var text = ""
     @State private var attachments = AttachmentDraft()
@@ -353,7 +390,7 @@ struct NewMessageView: View {
             }
         }
         .background(Color.stage)
-        .task(id: query) { await search(query) }
+        .task(id: query) { await recipientSearch.run(for: query, using: model) }
         .unsentDraft(!text.isBlank || !attachments.files.isEmpty)
     }
 
@@ -380,13 +417,13 @@ struct NewMessageView: View {
                 .padding(.horizontal, Space.s8)
                 .frame(height: Size.control)
                 .accessibilityLabel("To")
-            if searchState.phase == .loading { Spinner().padding(.horizontal, Space.s8) }
-            if case .failed(let message) = searchState.phase { ErrorLine(message).padding(.horizontal, Space.s8) }
-            ForEach(results.filter { r in !recipients.contains { $0.id == r.id } }) { person in
+            if recipientSearch.state.phase == .loading { Spinner().padding(.horizontal, Space.s8) }
+            if case .failed(let message) = recipientSearch.state.phase { ErrorLine(message).padding(.horizontal, Space.s8) }
+            ForEach(recipientSearch.results.filter { r in !recipients.contains { $0.id == r.id } }) { person in
                 RowButton(action: {
                     recipients.append(person)
                     query = ""
-                    results = []
+                    recipientSearch.clear()
                 }) {
                     VStack(alignment: .leading, spacing: Space.s2) {
                         Text(person.label ?? "Unknown name")
@@ -403,32 +440,10 @@ struct NewMessageView: View {
                 }
                 .accessibilityElement(children: .combine)
             }
-            if !query.isEmpty, query.count >= 2, results.isEmpty, searchState.phase == .idle, searchState.lastSuccess != nil {
+            if !query.isEmpty, query.count >= 2, recipientSearch.results.isEmpty,
+               recipientSearch.state.phase == .idle, recipientSearch.state.lastSuccess != nil {
                 EmptyLine("No one matches").padding(.horizontal, Space.s8)
             }
-        }
-    }
-
-    /// Waits for typing to pause, then searches. Only people can be messaged from here.
-    private func search(_ text: String) async {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 2 else {
-            results = []
-            searchState = CollectionState()
-            return
-        }
-        try? await Task.sleep(for: .milliseconds(300))
-        guard !Task.isCancelled else { return }
-        searchState.phase = .loading
-        do {
-            let found = try await model.fetch(key: "recipients-\(trimmed)") { try await $0.searchRecipients(trimmed) }
-            guard !Task.isCancelled else { return }
-            results = found.filter { $0.isPerson && $0.canReceive != false }
-            searchState = CollectionState(phase: .idle, lastSuccess: Date())
-        } catch is CancellationError {
-            searchState.phase = .idle
-        } catch {
-            searchState.phase = .failed(model.message(for: error))
         }
     }
 
@@ -594,11 +609,13 @@ final class AssignmentDraft {
 struct AssignmentView: View {
     @Environment(AppModel.self) private var model
     @Environment(Navigation.self) private var navigation
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
     let elementId: Int
     let fallbackTitle: String
     let onClose: () -> Void
     @State private var loader: CollectionLoader<Assignment>
     let draft: AssignmentDraft
+    let allowsSubmission: Bool
     /// Where the person asked to go while an answer was unsent, held until they confirm.
     @State private var pendingLeave: Leave?
     @State private var attachmentSaveFailed = false
@@ -612,70 +629,47 @@ struct AssignmentView: View {
         }
     }
 
-    init(elementId: Int, title: String, draft: AssignmentDraft, onClose: @escaping () -> Void) {
+    init(
+        elementId: Int, title: String, draft: AssignmentDraft, allowsSubmission: Bool = true, onClose: @escaping () -> Void
+    ) {
         self.elementId = elementId
         self.fallbackTitle = title
         self.draft = draft
+        self.allowsSubmission = allowsSubmission
         self.onClose = onClose
         _loader = State(initialValue: CollectionLoader(.assignment(elementId: elementId)))
     }
 
     var body: some View {
         let assignment = loader.records.first { $0.elementId == elementId }
-        PageScroll {
-            // Above the title, so the title, course line and body keep one leading edge.
-            IconButton(Symbol.back, label: "Back") { leave(.close) }
-                // The chevron itself, not its hover square, starts on the page's edge.
-                .padding(.leading, -Space.s6)
-                .padding(.bottom, Space.s4)
-            PageHeader(title: assignment?.title ?? fallbackTitle)
-                .accessibilityIdentifier("assignment.header.\(elementId)")
-            courseLine(deadline: assignment?.deadline)
-                .padding(.top, -Space.s12)
-                .padding(.bottom, Space.s8)
-            FreshnessLine(state: loader.state)
-            if let assignment {
-                if let html = assignment.text, !html.isEmpty {
-                    RichTextView(html: html)
-                        .frame(maxWidth: Size.readingMax, alignment: .leading)
-                        .padding(.vertical, Space.s8)
-                }
-                ForEach(assignment.files ?? []) { file in
-                    // No route fetches an assignment's file by its id, so it opens where the assignment lives.
-                    let address = attachmentURL
-                    RowButton(action: { openAttachment(file, at: address) }) {
-                        HStack(spacing: Space.s8) {
-                            Image(systemName: Symbol.file(extension: ((file.name ?? "") as NSString).pathExtension))
-                                .font(.system(size: 13, weight: .regular))
-                                .frame(width: Size.icon)
-                                .foregroundStyle(Color.textMuted)
-                                .accessibilityHidden(true)
-                            Text(file.name ?? "File")
-                                .font(Type.t13)
-                                .foregroundStyle(Color.text)
-                                .lineLimit(1)
-                            Spacer(minLength: Space.s8)
-                            if address != nil { WebsiteMark() }
-                        }
-                        .contentShape(Rectangle())
+        let title = assignment?.title ?? fallbackTitle
+        let headerID = "assignment.header.\(elementId)"
+        Group {
+            if usesNewUI {
+                NewMaterialReader(title: title, headingID: headerID, website: attachmentURL, onBack: { leave(.close) }) {
+                    VStack(alignment: .leading, spacing: Space.s8) {
+                        courseLine(deadline: assignment?.deadline)
+                        assignmentContent(assignment)
                     }
-                    .disabled(address == nil)
-                    // The row's own inset is cancelled, so the file starts on the title's and body's edge.
-                    .padding(.horizontal, -Space.s8)
                 }
-                submitForm(for: assignment)
             } else {
-                if case APIError.forbidden? = loader.lastError {
-                    EmptyLine("This task has no assignment details")
-                } else {
-                    EmptyState(state: loader.state, empty: "This assignment is unavailable")
+                PageScroll {
+                    // Above the title, so the title, course line and body keep one leading edge.
+                    IconButton(Symbol.back, label: "Back") { leave(.close) }
+                        .padding(.leading, -Space.s6)
+                        .padding(.bottom, Space.s4)
+                    PageHeader(title: title)
+                        .accessibilityIdentifier(headerID)
+                    courseLine(deadline: assignment?.deadline)
+                        .padding(.top, -Space.s12)
+                        .padding(.bottom, Space.s8)
+                    assignmentContent(assignment)
                 }
-                recoverableDraft
             }
         }
-        .task { await loader.load(using: model) { _ in draft.hasInput } }
+        .task { await loader.load(using: model) { _ in allowsSubmission && draft.hasInput } }
         .refreshAction { await loader.refresh(using: model) }
-        .unsentDraft(draft.hasInput)
+        .unsentDraft(allowsSubmission && draft.hasInput)
         .onExitCommand { leave(.close) }
         // The same question Back asks before it drops a draft.
         .alert(
@@ -697,9 +691,56 @@ struct AssignmentView: View {
         }
     }
 
+    @ViewBuilder private func assignmentContent(_ assignment: Assignment?) -> some View {
+        FreshnessLine(state: loader.state)
+        if let assignment {
+            if let html = assignment.text, !html.isEmpty {
+                RichTextView(html: html, tone: usesNewUI ? .reader : .page)
+                    .frame(maxWidth: Size.readingMax, alignment: .leading)
+                    .padding(.vertical, Space.s8)
+            }
+            ForEach(assignment.files ?? []) { file in
+                // The assignment's page can open its attachments when Laer has no file route.
+                let address = attachmentURL
+                let open = { openAttachment(file, at: address) }
+                if usesNewUI {
+                    NewMaterialFileRow(name: file.name ?? "File", websiteOnly: address != nil, action: open)
+                        .disabled(address == nil)
+                } else {
+                    RowButton(action: open) {
+                        HStack(spacing: Space.s8) {
+                            Image(systemName: Symbol.file(extension: ((file.name ?? "") as NSString).pathExtension))
+                                .font(.system(size: 13, weight: .regular))
+                                .frame(width: Size.icon)
+                                .foregroundStyle(Color.textMuted)
+                                .accessibilityHidden(true)
+                            Text(file.name ?? "File")
+                                .font(Type.t13)
+                                .foregroundStyle(Color.text)
+                                .lineLimit(1)
+                            Spacer(minLength: Space.s8)
+                            if address != nil { WebsiteMark() }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .disabled(address == nil)
+                    .padding(.horizontal, -Space.s8)
+                }
+            }
+            if allowsSubmission { submitForm(for: assignment) }
+        } else {
+            if case APIError.forbidden? = loader.lastError {
+                EmptyLine("This task has no assignment details")
+            } else {
+                EmptyState(state: loader.state, empty: "This assignment is unavailable")
+            }
+            if allowsSubmission { recoverableDraft }
+        }
+    }
+
     /// Leaves at once, or asks first when an answer is unsent.
     private func leave(_ leave: Leave) {
-        if draft.hasInput { pendingLeave = leave } else { perform(leave) }
+        if allowsSubmission && draft.hasInput { pendingLeave = leave } else { perform(leave) }
     }
 
     private func perform(_ leave: Leave) {
@@ -742,7 +783,7 @@ struct AssignmentView: View {
                         .frame(width: 8, height: 8)
                         .accessibilityHidden(true)
                 }
-                if let name, let course {
+                if let name, let course, model.selection != .course(course.courseId) {
                     Button { leave(.course(course.courseId)) } label: { Text(name).lineLimit(1) }
                         .buttonStyle(QuietButtonStyle(outset: Space.s4))
                         .focusEffectDisabled()

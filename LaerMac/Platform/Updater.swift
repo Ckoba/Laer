@@ -1,4 +1,5 @@
 import Foundation
+import LaerCore
 import Observation
 import Sparkle
 
@@ -20,6 +21,7 @@ final class Updater {
     }
 
     private(set) var phase: Phase = .idle
+    private(set) var releaseNotes: String?
     /// Set while Sparkle waits for the person to choose the update it found.
     private var pendingChoice: ((SPUUserUpdateChoice) -> Void)?
     private(set) var expectedBytes: UInt64 = 0
@@ -70,7 +72,7 @@ final class Updater {
     /// False in Debug builds and tests, where no updater runs.
     var canCheck: Bool { updater != nil }
 
-    /// One click: installs an update already found, or checks for one and installs what it finds.
+    /// Installs the offered update or retries the check after a failure.
     func update() {
         switch phase {
         case .available:
@@ -99,8 +101,16 @@ final class Updater {
 
     // MARK: - Sparkle callbacks, already on the main actor
 
-    fileprivate func found(version: String, reply: @escaping (SPUUserUpdateChoice) -> Void) {
+    func found(version: String, notes: String?, format: String?, reply: @escaping (SPUUserUpdateChoice) -> Void) {
         self.version = version
+        releaseNotes = notes.flatMap { notes in
+            let text = if format == nil || format == "html" {
+                PlainText.from(notes)
+            } else {
+                notes.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return text.nonEmpty
+        }
         pendingChoice = reply
         isUserCheck = false
         phase = .available(version: version)
@@ -194,7 +204,9 @@ private final class Driver: NSObject, SPUUserDriver {
 
     func showUpdateFound(with appcastItem: SUAppcastItem, state: SPUUserUpdateState, reply: @escaping (SPUUserUpdateChoice) -> Void) {
         let version = appcastItem.displayVersionString
-        onOwner { $0.found(version: version, reply: reply) }
+        let notes = appcastItem.itemDescription
+        let format = appcastItem.itemDescriptionFormat
+        onOwner { $0.found(version: version, notes: notes, format: format, reply: reply) }
     }
 
     func showUpdateReleaseNotes(with downloadData: SPUDownloadData) {}

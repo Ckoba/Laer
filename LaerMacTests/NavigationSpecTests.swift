@@ -625,6 +625,39 @@ struct NavigationSpecTests {
         }
     }
 
+    /// A sidebar row, shortcut or menu item chosen while the reader fills the window brings the split back,
+    /// so the destination shows. The file stays open beside it.
+    @Test func choosingADestinationWhileTheReaderIsMaximisedRestoresTheSplit() async throws {
+        try await withTestNavigation { model, navigation in
+            let file = ViewerItem(id: "file-1", title: "Reading", fileURL: nil)
+            model.viewerItem = file
+            model.viewerIsFull = true
+            navigation.viewerDidChange()
+
+            navigation.show(.course(11), tab: .materials)
+            #expect(model.selection == .course(11))
+            #expect(!model.viewerIsFull)
+            #expect(model.viewerItem?.id == file.id)
+
+            model.viewerIsFull = true
+            navigation.show(.messages)
+            #expect(model.selection == .messages)
+            #expect(!model.viewerIsFull)
+        }
+    }
+
+    @Test func openingAnotherFileKeepsTheReaderMaximised() async throws {
+        try await withTestNavigation { model, navigation in
+            model.viewerItem = ViewerItem(id: "file-1", title: "Reading", fileURL: nil)
+            model.viewerIsFull = true
+            navigation.viewerDidChange()
+
+            model.viewerItem = ViewerItem(id: "file-2", title: "Slides", fileURL: nil)
+            navigation.viewerDidChange()
+            #expect(model.viewerIsFull)
+        }
+    }
+
     @Test func unsupportedBellItemOpensCourseUpdates() async throws {
         try await withTestNavigation { model, navigation in
             await model.refreshCourses()

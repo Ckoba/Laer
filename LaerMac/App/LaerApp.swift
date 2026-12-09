@@ -32,21 +32,25 @@ private struct TestHostApp: App {
 
 struct LaerApp: App {
     @State private var model: AppModel
+    @State private var newMenuBar: NewMenuBar
     @State private var updater = Updater()
     private var menuBarInsertion = MenuBarInsertion()
 
     init() {
         #if DEBUG
-        _model = State(initialValue: FixtureSession.launchIfRequested() ?? AppModel())
+        let model = FixtureSession.launchIfRequested() ?? AppModel()
         #else
-        _model = State(initialValue: AppModel())
+        let model = AppModel()
         #endif
+        _model = State(initialValue: model)
+        _newMenuBar = State(initialValue: NewMenuBar(model: model))
         LaerScenePreferences.migrate()
     }
 
     var body: some Scene {
         Window("Laer", id: "main") {
             LaerWindowContent(model: model, updater: updater)
+                .modifier(ConnectNewMenuBar(menuBar: newMenuBar))
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1180, height: 760)
@@ -72,12 +76,37 @@ struct LaerApp: App {
 struct LaerWindowContent: View {
     let model: AppModel
     let updater: Updater
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
+
+    static func minimumWidth(
+        usesNewUI: Bool, authState: AppModel.AuthState, selection: AppModel.Selection?,
+        showsSignInCompletion: Bool = false
+    ) -> CGFloat {
+        // The sign-in is the redesigned one in both interfaces, so the window stays narrow through its check.
+        switch authState {
+        case .choosingSite, .signingIn: return 640
+        case .ready where showsSignInCompletion: return 640
+        default: break
+        }
+        if usesNewUI {
+            switch authState {
+            case .launching, .choosingSite, .signingIn: return 640
+            case .ready where selection == .home || selection == nil || selection == .updates || selection == .messages: return 640
+            case .ready: break
+            }
+        }
+        return 860
+    }
 
     var body: some View {
+        let minimumWidth = Self.minimumWidth(
+            usesNewUI: usesNewUI, authState: model.authState, selection: model.selection,
+            showsSignInCompletion: model.showsSignInCompletion
+        )
         RootView()
             .environment(model)
             .environment(updater)
-            .frame(minWidth: 860, minHeight: 520)
+            .frame(minWidth: minimumWidth, minHeight: 520)
             .background(UITestWindowSize())
             .modifier(RefreshOnActivation(refresh: model.refreshIfStale))
     }
@@ -99,6 +128,7 @@ struct RefreshOnActivation: ViewModifier {
 
 enum LaerScenePreferences {
     static let showsMenuBarKey = "showsMenuBarExtra"
+    static let showsReaderControlsKey = "showsReaderControls"
 
     /// Migrate the older dotted key once, before building the window.
     @MainActor
@@ -113,11 +143,15 @@ enum LaerScenePreferences {
 @MainActor
 struct MenuBarInsertion: DynamicProperty {
     @AppStorage(LaerScenePreferences.showsMenuBarKey) private var isInserted = true
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
 
     // AppKit writes back through `isInserted` on scene and focus updates. An unchanged write
     // would post UserDefaults.didChangeNotification and can cause another redraw.
     var binding: Binding<Bool> {
-        Binding(get: { isInserted }, set: { if isInserted != $0 { isInserted = $0 } })
+        Binding(
+            get: { !usesNewUI && isInserted },
+            set: { if !usesNewUI, isInserted != $0 { isInserted = $0 } }
+        )
     }
 }
 

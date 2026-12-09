@@ -81,31 +81,6 @@ final class RouteProbe {
         }
     }
 
-    /// Viewer and identity checks on an untouched session, with no native reads before them.
-    func run() async {
-        add("F6", "session restored from vault", outcome: UserDefaults.standard.bool(forKey: "LaerVaultRestored") ? "yes" : "no")
-        let web = wrap(WebKitTransport(session: session), "webkit")
-        let courses = (try? await web.allCourses().items) ?? []
-        add("F6", "courses after relaunch", outcome: "\(courses.count)")
-        let cookies = await session.allCookies()
-        for name in ["DebugPersonId", "DebugCustomerId", "login", "CUI"] {
-            if let cookie = cookies.first(where: { $0.name == name }) {
-                let digits = cookie.value.allSatisfy(\.isNumber)
-                add("S", "cookie \(name)", outcome: "digits \(digits), length \(cookie.value.count), session \(cookie.isSessionOnly)")
-            }
-        }
-        await checkIdentityInPages()
-        await write()
-        var candidates: [Resource] = []
-        for course in courses.prefix(8) {
-            candidates += await surveyOne(client: web, course: course)
-        }
-        await checkFiles(candidates: candidates)
-        await write()
-        add("S", "finished", outcome: "yes")
-        await write()
-    }
-
     private func surveyOne(client: ItslearningClient, course: Course) async -> [Resource] {
         var found: [Resource] = []
         var queue: [Int?] = [nil]
@@ -470,7 +445,6 @@ final class RouteProbe {
         await checkPagination(client: web, courses: webReads.courses)
         let candidates = await surveyResources(client: web, courses: webReads.courses)
         await write()
-        add("F6", "session restored from vault", outcome: UserDefaults.standard.bool(forKey: "LaerVaultRestored") ? "yes" : "no")
         let accepted = await surveyRoutes(courseId: webReads.courseIds[0], candidates: candidates, native: nativeTransport)
         add("S", "routes accepting the session", outcome: "\(accepted)")
         await checkIdentityInPages()

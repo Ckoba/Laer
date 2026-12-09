@@ -54,7 +54,6 @@ import Testing
         for address in Self.hostile + ["https://other.itslearning.com/file", "https://itslearning.com/file"] {
             #expect(!ItslearningHosts.receivesSessionCookies(url(address), site: Self.site), "\(address)")
         }
-        #expect(ItslearningHosts.sessionHosts(site: Self.site) == ["example.itslearning.com", "resource.itslearning.com"])
     }
 
     @Test func aSiteNotOnHTTPSGivesNoSessionCookiesToFiles() {

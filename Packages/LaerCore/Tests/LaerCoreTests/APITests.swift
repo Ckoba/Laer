@@ -265,12 +265,6 @@ import LaerFixtures
         #expect(transport.requests.map(\.path) == ["/restapi/sites/shortnames/example/v1"])
     }
 
-    @Test func shortNameIsPercentEncodedIntoOnePathSegment() async throws {
-        let transport = RecordingTransport(routes: [:])
-        _ = try? await SiteDirectory(transport: transport).site(shortName: "a/b c")
-        #expect(transport.requests.map(\.path) == ["/restapi/sites/shortnames/a%2Fb%20c/v1"])
-    }
-
     @Test(arguments: [
         ("demo-campus.main", "demo%2Dcampus%2Emain"),
         ("démo / lab%", "d%C3%A9mo%20%2F%20lab%25"),

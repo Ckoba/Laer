@@ -12,7 +12,7 @@ final class LaerSmokeUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments += ["-ApplePersistenceIgnoreState", "YES", "-LaerUITestReset", "YES"]
         app.launch()
-        XCTAssertTrue(app.textFields["Institution"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.textFields["redesigned-institution-search"].waitForExistence(timeout: 10))
     }
 
     func testHomeScheduleOpensEachLecturesOwnPlan() {

@@ -48,6 +48,14 @@ enum RichTextTone: Hashable {
     case page
     /// The accent fill of a message the signed-in person sent.
     case onAccent
+    case updates
+    /// The redesigned material reader.
+    case reader
+    /// White on the fixed blue of a message the signed-in person sent in the redesigned Messages page.
+    case sentMessage
+
+    /// Redesigned screens set text at 14 and show no focus ring.
+    var usesRedesignedTypography: Bool { self == .updates || self == .reader || self == .sentMessage }
 }
 
 enum RichImagePresentation: Equatable {
@@ -62,6 +70,7 @@ enum RichImagePresentation: Equatable {
 @MainActor
 enum RichTextLayout {
     static let bodySize: CGFloat = 13
+    static let headingSize: CGFloat = 15
     /// The indent per list level, and the column a list marker sits in.
     static let listIndent: CGFloat = 18
     static let markerColumn: CGFloat = 20
@@ -74,11 +83,16 @@ enum RichTextLayout {
 
         init(_ tone: RichTextTone) {
             switch tone {
-            case .page:
+            case .page, .updates, .reader:
                 text = NSColor(Color.text)
                 muted = NSColor(Color.textMuted)
                 fill = NSColor(Color.raised)
                 rule = NSColor(Color.borderStrong)
+            case .sentMessage:
+                text = .white
+                muted = NSColor.white.withAlphaComponent(0.8)
+                fill = NSColor.white.withAlphaComponent(0.14)
+                rule = NSColor.white.withAlphaComponent(0.45)
             case .onAccent:
                 let ink = accentInkIsDark ? NSColor(white: 0.08, alpha: 1) : NSColor.white
                 text = ink
@@ -100,6 +114,8 @@ enum RichTextLayout {
 
     static func attributed(_ blocks: [RichBlock], tone: RichTextTone, images: [String: RichImagePresentation] = [:]) -> NSAttributedString {
         let colors = Colors(tone)
+        let bodySize = tone.usesRedesignedTypography ? NewUITokens.TextSize.content.rawValue : Self.bodySize
+        let body = NSFont.systemFont(ofSize: bodySize)
         let output = NSMutableAttributedString()
         var quoteBlock: NSTextBlock?
         for (index, block) in blocks.enumerated() {
@@ -108,7 +124,7 @@ enum RichTextLayout {
             if case .quote = block {} else { quoteBlock = nil }
             switch block {
             case .heading(let level, let runs):
-                let size: CGFloat = level <= 2 ? 15 : bodySize
+                let size: CGFloat = level <= 2 ? headingSize : bodySize
                 let style = paragraph(after: block, next: next)
                 if index > 0 { style.paragraphSpacingBefore = Space.s4 }
                 output.append(text(runs, base: .systemFont(ofSize: size, weight: .semibold), colors: colors, style: style))
@@ -164,7 +180,7 @@ enum RichTextLayout {
             case .media:
                 break
             case .table(let rows):
-                output.append(table(rows, colors: colors, images: images, isLast: isLast))
+                output.append(table(rows, body: body, colors: colors, images: images, isLast: isLast))
                 continue
             case .rule:
                 let block = fullWidthBlock()
@@ -244,7 +260,7 @@ enum RichTextLayout {
     private static func font(for run: RichRun, base: NSFont) -> NSFont {
         if run.code { return .monospacedSystemFont(ofSize: base.pointSize - 1, weight: .regular) }
         var font = base
-        if run.bold { font = .systemFont(ofSize: base.pointSize, weight: base.pointSize > bodySize ? .bold : .semibold) }
+        if run.bold { font = .systemFont(ofSize: base.pointSize, weight: base.pointSize >= headingSize ? .bold : .semibold) }
         if run.italic {
             font = NSFont(descriptor: font.fontDescriptor.withSymbolicTraits(.italic), size: font.pointSize) ?? font
         }
@@ -294,7 +310,8 @@ enum RichTextLayout {
         return line
     }
 
-    private static func table(_ rows: [[RichTableCell]], colors: Colors, images: [String: RichImagePresentation], isLast: Bool) -> NSAttributedString {
+    private static func table(_ rows: [[RichTableCell]], body: NSFont, colors: Colors,
+                              images: [String: RichImagePresentation], isLast: Bool) -> NSAttributedString {
         let columns = rows.map(\.count).max() ?? 1
         let table = NSTextTable()
         table.numberOfColumns = columns
@@ -314,7 +331,7 @@ enum RichTextLayout {
                 let style = NSMutableParagraphStyle()
                 style.lineSpacing = Type.bodyLineSpacing
                 style.textBlocks = [block]
-                let base: NSFont = cell.isHeader ? .systemFont(ofSize: bodySize, weight: .semibold) : body
+                let base: NSFont = cell.isHeader ? .systemFont(ofSize: body.pointSize, weight: .semibold) : body
                 output.append(text(cell.runs, base: base, colors: colors, style: style, images: images))
                 // Every cell is its own paragraph.
                 output.append(NSAttributedString(string: "\n", attributes: [.font: base, .paragraphStyle: style]))
@@ -355,6 +372,82 @@ final class RichImageAttachmentCell: NSTextAttachmentCell {
 
 /// A read-only text view that holds a whole body of course text.
 final class RichNSTextView: NSTextView {
+    /// True where links are tab stops of their own, drawn with the redesign's grey focus fill
+    /// instead of a ring around the whole body.
+    var focusesLinks = false
+    private(set) var focusedLinkRange: NSRange?
+
+    /// The link runs in reading order, one range per link.
+    private var linkRanges: [NSRange] {
+        guard let storage = textStorage else { return [] }
+        var ranges: [NSRange] = []
+        storage.enumerateAttribute(.link, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+            if value != nil { ranges.append(range) }
+        }
+        return ranges
+    }
+
+    func setFocusedLink(_ range: NSRange?) {
+        if let old = focusedLinkRange {
+            layoutManager?.removeTemporaryAttribute(.backgroundColor, forCharacterRange: old)
+        }
+        focusedLinkRange = range
+        guard let range, let layoutManager else { return }
+        let scheme: ColorScheme = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .dark : .light
+        layoutManager.addTemporaryAttribute(.backgroundColor, value: NSColor(NewUITokens(scheme: scheme).focus),
+                                            forCharacterRange: range)
+        scrollRangeToVisible(range)
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        guard super.becomeFirstResponder() else { return false }
+        guard focusesLinks else { return true }
+        switch window?.keyViewSelectionDirection {
+        case .selectingNext: setFocusedLink(linkRanges.first)
+        case .selectingPrevious: setFocusedLink(linkRanges.last)
+        default: break
+        }
+        return true
+    }
+
+    override func resignFirstResponder() -> Bool {
+        setFocusedLink(nil)
+        return super.resignFirstResponder()
+    }
+
+    /// Moves to the next or previous link, or reports false when the body has none left in that direction.
+    private func moveLinkFocus(forward: Bool) -> Bool {
+        guard focusesLinks else { return false }
+        let ranges = linkRanges
+        let next: NSRange?
+        if let current = focusedLinkRange, let index = ranges.firstIndex(of: current) {
+            next = forward ? ranges.dropFirst(index + 1).first : ranges.prefix(index).last
+        } else {
+            next = forward ? ranges.first : ranges.last
+        }
+        guard let next else { return false }
+        setFocusedLink(next)
+        return true
+    }
+
+    override func insertTab(_ sender: Any?) {
+        if !moveLinkFocus(forward: true) { window?.selectNextKeyView(self) }
+    }
+
+    override func insertBacktab(_ sender: Any?) {
+        if !moveLinkFocus(forward: false) { window?.selectPreviousKeyView(self) }
+    }
+
+    override func keyDown(with event: NSEvent) {
+        let isActivation = event.charactersIgnoringModifiers == " " || event.keyCode == 36 || event.keyCode == 76
+        if focusesLinks, isActivation, event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+           let range = focusedLinkRange, let link = textStorage?.attribute(.link, at: range.location, effectiveRange: nil) {
+            _ = delegate?.textView?(self, clickedOnLink: link, at: range.location)
+            return
+        }
+        super.keyDown(with: event)
+    }
+
     /// The scroll view around the page scrolls; this view never does.
     override func scrollWheel(with event: NSEvent) {
         nextResponder?.scrollWheel(with: event)
@@ -397,6 +490,7 @@ final class RichNSTextView: NSTextView {
 /// One `RichNSTextView` sized to its text for the width SwiftUI offers.
 struct CourseRichTextBody: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.pageTextOrder) private var pageTextOrder
     @State private var loaded: [URL: RichImagePresentation] = [:]
     @State private var loadedRequest: ImageRequest?
     @State private var contentMemo = Memo<ContentKey, (sources: [String: URL], parts: [Part])>()
@@ -446,9 +540,11 @@ struct CourseRichTextBody: View {
             RichTextBody(blocks: text, tone: tone, hugsWidth: hugsWidth, images: images, open: open)
         } else {
             VStack(alignment: .leading, spacing: Space.s12) {
-                ForEach(Array(parts.enumerated()), id: \.offset) { _, part in
+                ForEach(Array(parts.enumerated()), id: \.offset) { offset, part in
                     switch part {
-                    case .text(let text): RichTextBody(blocks: text, tone: tone, hugsWidth: hugsWidth, images: images, open: open)
+                    case .text(let text):
+                        RichTextBody(blocks: text, tone: tone, hugsWidth: hugsWidth, images: images, open: open)
+                            .environment(\.pageTextOrder, pageTextOrder + [offset])
                     case .media(let media, let website, let title):
                         CourseMediaView(media: media, website: website, title: title, openSiteViewer: openSiteViewer,
                                         refreshSignedLink: refreshSignedLink)
@@ -550,6 +646,8 @@ struct CourseRichTextBody: View {
 }
 
 struct RichTextBody: NSViewRepresentable {
+    @Environment(\.pageTextFind) private var pageTextFind
+    @Environment(\.pageTextOrder) private var pageTextOrder
     let blocks: [RichBlock]
     let tone: RichTextTone
     /// True to take only as much width as the longest line, as a message bubble does.
@@ -583,10 +681,15 @@ struct RichTextBody: NSViewRepresentable {
         let coordinator = context.coordinator
         coordinator.open = open
         let key = Coordinator.Key(blocks: blocks, images: images, tone: tone, darkInk: tone == .onAccent && RichTextLayout.accentInkIsDark)
+        if coordinator.key != key || coordinator.find !== pageTextFind || coordinator.findOrder != pageTextOrder {
+            coordinator.updateFind(pageTextFind, order: pageTextOrder, view: view)
+        }
         guard coordinator.key != key else { return }
         coordinator.key = key
         let text = RichTextLayout.attributed(blocks, tone: tone, images: images)
         let selection = view.string == text.string ? view.selectedRanges : []
+        view.setFocusedLink(nil)
+        view.focusesLinks = tone.usesRedesignedTypography
         view.textStorage?.setAttributedString(text)
         if !selection.isEmpty { view.selectedRanges = selection }
         coordinator.measure.setAttributedString(text)
@@ -599,9 +702,19 @@ struct RichTextBody: NSViewRepresentable {
             .cursor: NSCursor.pointingHand,
         ]
         // The system highlight would vanish on the accent fill.
-        view.selectedTextAttributes = tone == .onAccent
-            ? [.backgroundColor: colors.text.withAlphaComponent(0.3)]
-            : [.backgroundColor: NSColor.selectedTextBackgroundColor]
+        switch tone {
+        case .page:
+            view.selectedTextAttributes = [.backgroundColor: NSColor.selectedTextBackgroundColor]
+        case .onAccent, .sentMessage:
+            view.selectedTextAttributes = [.backgroundColor: colors.text.withAlphaComponent(0.3)]
+        case .updates, .reader:
+            view.selectedTextAttributes = [.backgroundColor: colors.text.withAlphaComponent(0.18)]
+        }
+        view.focusRingType = tone.usesRedesignedTypography ? .none : .default
+    }
+
+    static func dismantleNSView(_ view: RichNSTextView, coordinator: Coordinator) {
+        coordinator.updateFind(nil, order: [], view: view)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: RichNSTextView, context: Context) -> CGSize? {
@@ -614,6 +727,23 @@ struct RichTextBody: NSViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
+        private(set) weak var find: PageTextFind?
+        private(set) var findOrder: [Int] = []
+        private var findUpdate: Task<Void, Never>?
+
+        func updateFind(_ find: PageTextFind?, order: [Int], view: RichNSTextView) {
+            findUpdate?.cancel()
+            let previous = self.find
+            self.find = find
+            findOrder = order
+            guard previous != nil || find != nil else { return }
+            let id = ObjectIdentifier(view)
+            findUpdate = Task { [weak view, weak find, weak previous] in
+                guard !Task.isCancelled else { return }
+                if previous !== find { previous?.removeSection(id) }
+                if let view { find?.updateSection(view, order: order) }
+            }
+        }
         struct Key: Equatable {
             var blocks: [RichBlock]
             var images: [String: RichImagePresentation]

@@ -2,7 +2,7 @@ import LaerCore
 import SwiftUI
 
 /// Search over everything Laer has read, opened from the toolbar or ⌘K.
-/// Arrow keys move, Return opens, Esc closes, ⌘1 to ⌘6 pick a tab along the bottom.
+/// Arrow keys move, Return opens, Esc closes, ⌘1 to ⌘6 pick a tab under the field.
 struct CommandPalette: View {
     @Environment(AppModel.self) private var model
     @Environment(Navigation.self) private var navigation
@@ -10,12 +10,15 @@ struct CommandPalette: View {
     @State private var search: SearchSession
     @State private var highlighted: String?
     @State private var contentHeight: CGFloat = 0
+    @State private var resultsViewportHeight: CGFloat = .infinity
+    @State private var scrollEdges = NewPaletteScrollEdges.Visibility()
     @FocusState private var isFieldFocused: Bool
+    // The redesigned palette floats as glass with results as rows; the classic one keeps its panel.
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
+    @Environment(\.colorScheme) private var scheme
     // Changed in Settings; read here for the status lines and online search.
-    @AppStorage("LaerSearchOnline") private var onlineEnabled = false
+    @AppStorage("LaerSearchOnline") private var onlinePreference = false
     @AppStorage(AppModel.searchOCRPreference) private var recognizesScans = false
-    /// Return pressed before the current query's results arrived opens the first of them.
-    @State private var opensWhenCurrent = false
     /// Tracks the pointer so only an actual movement selects a row; a stationary pointer over
     /// the list when the palette opens or returns from Back leaves the selection alone.
     @State private var pointer = PalettePointer()
@@ -34,7 +37,13 @@ struct CommandPalette: View {
         return nil
     }
 
-    private var sections: [SearchSession.Section] { search.sections(courses: model.courses) }
+    private var onlineEnabled: Bool {
+        usesNewUI ? search.onlineEnabled(default: onlinePreference) : onlinePreference
+    }
+
+    private var sections: [SearchSession.Section] {
+        search.sections(courses: model.courses, forNewPalette: usesNewUI)
+    }
     /// Every row in the order shown, which is the order the arrow keys walk.
     private var hits: [SearchHit] { sections.flatMap(\.rows).map(\.hit) }
 
@@ -42,31 +51,14 @@ struct CommandPalette: View {
         GeometryReader { geo in
         ZStack(alignment: .top) {
             // Dims the whole window, toolbar included, so no strip of the top bar is left bright.
-            Color.scrim.opacity(0.5)
+            (usesNewUI ? NewUITokens(scheme: scheme).paletteScrim : Color.scrim.opacity(0.5))
                 .ignoresSafeArea()
                 .onTapGesture(perform: close)
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 0) {
-                field
-                Rectangle().fill(Color.border).frame(height: 1)
-                // The filters stay under the field whether or not there are results.
-                tabBar
-                if !search.query.isEmpty || model.searchIndexFailed {
-                    Rectangle().fill(Color.border).frame(height: 1)
-                    results
-                    status
-                }
-            }
-            .frame(width: Size.palette)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: Radius.panel, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: Radius.panel, style: .continuous).strokeBorder(Color.borderStrong, lineWidth: 1))
-            .floatShadow()
-            // The whole panel fits the window with 80pt to spare; the results scroll inside.
-            .frame(maxHeight: max(geo.size.height - Self.topOffset - 80, 160), alignment: .top)
-            .padding(.top, Self.topOffset)
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel("Search")
-            .accessibilityIdentifier("palette")
+            panel(in: geo.size)
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Search")
+                .accessibilityIdentifier("palette")
         }
         .onContinuousHover(coordinateSpace: .global) { pointer.seed($0) }
         }
@@ -85,14 +77,130 @@ struct CommandPalette: View {
             guard let arrival = await search.runLocal(model) else { return }
             if arrival.isNewQuery { highlighted = nil }
             if highlighted == nil { highlighted = arrival.firstID }
-            if opensWhenCurrent {
-                opensWhenCurrent = false
+            if search.opensWhenCurrent {
+                search.opensWhenCurrent = false
                 openHighlighted()
             }
         }
         .task(id: search.onlineRequest(model, enabled: onlineEnabled)) {
             await search.runOnline(model, enabled: onlineEnabled)
         }
+    }
+
+    @ViewBuilder private func panel(in size: CGSize) -> some View {
+        let showsResults = !search.query.isEmpty || model.searchIndexFailed
+        if usesNewUI {
+            let tokens = NewUITokens(scheme: scheme)
+            VStack(alignment: .leading, spacing: 0) {
+                redesignedField
+                redesignedTabs
+                // The field and filters stay put; results and errors grow downward from here.
+                if showsResults {
+                    Rectangle().fill(tokens.hairline).frame(height: 0.5)
+                    results
+                    status
+                }
+            }
+            .frame(width: min(NewSearchPalette.width, max(size.width - 32, 320)))
+            .modifier(NewPaletteSurface())
+            .frame(maxHeight: max(size.height - NewSearchPalette.topOffset - 36, 160), alignment: .top)
+            .padding(.top, NewSearchPalette.topOffset)
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                field
+                Rectangle().fill(Color.border).frame(height: 1)
+                // The filters stay under the field whether or not there are results.
+                tabBar
+                if showsResults {
+                    Rectangle().fill(Color.border).frame(height: 1)
+                    results
+                    status
+                }
+            }
+            .frame(width: Size.palette)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: Radius.panel, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Radius.panel, style: .continuous).strokeBorder(Color.borderStrong, lineWidth: 1))
+            .floatShadow()
+            // The whole panel fits the window with 80pt to spare; the results scroll inside.
+            .frame(maxHeight: max(size.height - Self.topOffset - 80, 160), alignment: .top)
+            .padding(.top, Self.topOffset)
+        }
+    }
+
+    private var redesignedField: some View {
+        @Bindable var search = search
+        return NewPaletteField(
+            text: $search.text,
+            placeholder: search.scopedCourse == nil ? String(localized: "Search courses, plans, files and messages") : String(localized: "Search this course"),
+            scope: search.scopedCourse.map { ($0, courseTitle($0) ?? String(localized: "This course")) },
+            isBusy: search.isBusy(model),
+            focus: $isFieldFocused,
+            onSubmit: openHighlighted,
+            onMove: move,
+            onEscape: close,
+            onClearScope: { chooseScope(.everywhere) }
+        )
+    }
+
+    private var redesignedTabs: some View {
+        NewPaletteTabs(tabs: SearchSession.tabs, selected: search.kind, select: choose) {
+            if search.kind == .material { fileTypeMenu }
+            scopeMenu
+            onlineToggle
+        }
+    }
+
+    private var onlineToggle: some View {
+        let tokens = NewUITokens(scheme: scheme)
+        return NewHomeButton(selected: onlineEnabled, radius: 13, action: { setOnline(!onlineEnabled) }) {
+            Image(systemName: Symbol.schoolLinks)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(onlineEnabled ? NewSearchPalette.glyphColor(.folder) : tokens.muted)
+                .frame(width: 30, height: 26)
+        }
+        .help("Also search your institution’s itslearning site")
+        .accessibilityLabel("Search itslearning online")
+        .accessibilityValue(onlineEnabled ? Text("On") : Text("Off"))
+        .accessibilityIdentifier("search.online")
+    }
+
+    private func setOnline(_ enabled: Bool) {
+        search.setOnlineEnabled(enabled)
+        isFieldFocused = true
+    }
+
+    private var scopeMenu: some View {
+        let tokens = NewUITokens(scheme: scheme)
+        let scoped = search.scopedCourse != nil
+        return Menu {
+            Picker("Course scope", selection: Binding(get: { search.scope }, set: { chooseScope($0) })) {
+                Text("All courses").tag(SearchSession.Scope.everywhere)
+                Divider()
+                ForEach(model.courses, id: \.courseId) { course in
+                    Text(course.displayTitle).tag(SearchSession.Scope.course(course.courseId))
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Image(systemName: scoped ? Symbol.coursesFilled : Symbol.courses)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(scoped ? NewSearchPalette.glyphColor(.folder) : tokens.muted)
+                .frame(width: 30, height: 26)
+                .background(scoped ? tokens.tint : .clear, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .focusEffectDisabled()
+        .help("Limit search to one course")
+        .accessibilityLabel("Course scope")
+        .accessibilityValue(courseTitle(search.scopedCourse) ?? String(localized: "All courses"))
+        .accessibilityIdentifier("search.scope.menu")
+    }
+
+    private func chooseScope(_ scope: SearchSession.Scope) {
+        search.scope = scope
+        isFieldFocused = true
     }
 
     private var field: some View {
@@ -138,10 +246,9 @@ struct CommandPalette: View {
                 .foregroundStyle(Color.text)
                 .lineLimit(1)
             Button {
-                search.scope = .everywhere
-                isFieldFocused = true
+                chooseScope(.everywhere)
             } label: {
-                Image(systemName: "xmark")
+                Image(systemName: Symbol.close)
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(Color.textMuted)
                     .frame(width: 14, height: 14)
@@ -162,7 +269,7 @@ struct CommandPalette: View {
         .accessibilityIdentifier("search.scope")
     }
 
-    /// Kinds along the bottom edge; the file type menu joins them under Files.
+    /// Kind tabs under the field; the file type menu joins them under Files.
     private var tabBar: some View {
         HStack(spacing: Space.s2) {
             ForEach(Array(SearchSession.tabs.enumerated()), id: \.offset) { index, item in
@@ -228,38 +335,23 @@ struct CommandPalette: View {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if rows.isEmpty {
                         emptyState
-                            .padding(Space.s8)
+                            .padding(usesNewUI ? 0 : Space.s8)
                     }
                     ForEach(groups) { group in
                         if let title = group.title {
-                            Text(title)
-                                .font(Type.t11)
-                                .foregroundStyle(Color.textMuted)
-                                .padding(.horizontal, Space.s8)
-                                .padding(.top, group.id == groups.first?.id ? Space.s4 : Space.s12)
-                                .padding(.bottom, Space.s4)
-                                .accessibilityAddTraits(.isHeader)
+                            sectionHeader(title, isFirst: group.id == groups.first?.id)
                         }
                         ForEach(group.rows) { row in
                             self.row(row, selected: row.id == selectedID)
                             if let document = row.document {
-                                Button(document.isExpanded ? "Hide other matches" : "Show \(document.count) matches in this document") {
+                                link(document.isExpanded ? String(localized: "Hide other matches") : String(localized: "Show \(document.count) matches in this document"),
+                                     symbol: document.isExpanded ? "chevron.up" : "chevron.down", padsTop: false) {
                                     search.toggleDocument(document.key)
                                 }
-                                .buttonStyle(.plain)
-                                .font(Type.t11)
-                                .foregroundStyle(Color.accent)
-                                .padding(.leading, Size.icon + Space.s12)
-                                .padding(.bottom, Space.s4)
                             }
                         }
                         if let more = group.more {
-                            Button("All \(SearchSession.title(for: more).lowercased())") { choose(more) }
-                                .buttonStyle(.plain)
-                                .font(Type.t11)
-                                .foregroundStyle(Color.accent)
-                                .padding(.leading, Size.icon + Space.s12)
-                                .padding(.vertical, Space.s4)
+                            link(String(localized: "All \(SearchSession.title(for: more).lowercased())"), symbol: "chevron.right") { choose(more) }
                                 .accessibilityIdentifier("search.more.\(more.rawValue)")
                         }
                     }
@@ -267,33 +359,86 @@ struct CommandPalette: View {
                     case .complete:
                         EmptyView()
                     case .more:
-                        Button("Show more results") { search.showMore() }
-                            .padding(Space.s8)
+                        if usesNewUI {
+                            NewPaletteLink(title: String(localized: "Show more results"), symbol: "chevron.down") { search.showMore() }
+                        } else {
+                            Button("Show more results") { search.showMore() }
+                                .padding(Space.s8)
+                        }
                     case .capped:
                         EmptyLine("Showing the first 500 matches. Narrow the search to see different matches.")
                             .padding(Space.s8)
                     }
                 }
-                .padding(.horizontal, Space.s4)
-                .padding(.vertical, Space.s4)
+                .padding(.horizontal, usesNewUI ? NewSearchPalette.inset : Space.s4)
+                .padding(.top, usesNewUI ? 6 : Space.s4)
+                .padding(.bottom, usesNewUI ? Self.resultsBottomPadding : Space.s4)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
+                .onGeometryChange(for: NewPaletteScrollEdges.Visibility.self) { [usesNewUI, resultsViewportHeight] proxy in
+                    guard usesNewUI else { return .init() }
+                    let bounds = proxy.frame(in: .named(Self.resultsSpace))
+                    // Padding after the last row can scroll into view without hiding another result.
+                    let lastRowBottom = bounds.maxY - Self.resultsBottomPadding
+                    return .init(top: bounds.minY < -3, bottom: lastRowBottom > resultsViewportHeight + 4)
+                } action: { scrollEdges = $0 }
             }
-            // Hug the rows up to a whole number of rows; past that the scrollbar says there is more.
+            .coordinateSpace(name: Self.resultsSpace)
+            // Classic hugs the rows up to a whole number of rows; the redesign scrolls plainly.
             .frame(idealHeight: resultsHeight, maxHeight: resultsHeight)
-            .scrollIndicators(.visible)
+            .scrollIndicators(usesNewUI ? .automatic : .visible)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+                if usesNewUI { resultsViewportHeight = $0 }
+            }
+            .modifier(NewPaletteScrollEdges(enabled: usesNewUI, edges: scrollEdges))
             // Scrolling to a hovered row would fight the trackpad.
             .onChange(of: keyboardTarget, initial: true) { _, id in if let id { proxy.scrollTo(id) } }
         }
     }
 
-    private func row(_ row: SearchSession.Row, selected: Bool) -> some View {
-        let hit = row.hit
-        return RowButton(selected: selected, action: { open(hit) }) {
-            HitRow(hit: hit, subtitle: row.subtitle, showsCourseDot: search.scopedCourse == nil)
+    @ViewBuilder private func sectionHeader(_ title: String, isFirst: Bool) -> some View {
+        if usesNewUI {
+            NewPaletteSectionHeader(title: title)
+        } else {
+            Text(title)
+                .font(Type.t11)
+                .foregroundStyle(Color.textMuted)
+                .padding(.horizontal, Space.s8)
+                .padding(.top, isFirst ? Space.s4 : Space.s12)
+                .padding(.bottom, Space.s4)
+                .accessibilityAddTraits(.isHeader)
         }
-        // The selection is the row's own background, behind its text.
-        .environment(\.rowSelectedFill, Color.accent.opacity(0.15))
-        .environment(\.rowSurface, .clear)
+    }
+
+    /// The small action under a section or a document's first page.
+    @ViewBuilder private func link(_ title: String, symbol: String, padsTop: Bool = true, action: @escaping () -> Void) -> some View {
+        if usesNewUI {
+            NewPaletteLink(title: title, symbol: symbol, action: action)
+        } else {
+            Button(title, action: action)
+                .buttonStyle(.plain)
+                .font(Type.t11)
+                .foregroundStyle(Color.accent)
+                .padding(.leading, Size.icon + Space.s12)
+                .padding(.top, padsTop ? Space.s4 : 0)
+                .padding(.bottom, Space.s4)
+        }
+    }
+
+    @ViewBuilder private func row(_ row: SearchSession.Row, selected: Bool) -> some View {
+        let hit = row.hit
+        Group {
+            if usesNewUI {
+                NewPaletteRow(hit: hit, subtitle: row.subtitle, showsCourseDot: search.scopedCourse == nil,
+                              selected: selected) { open(hit) }
+            } else {
+                RowButton(selected: selected, action: { open(hit) }) {
+                    HitRow(hit: hit, subtitle: row.subtitle, showsCourseDot: search.scopedCourse == nil)
+                }
+                // The selection is the row's own background, behind its text.
+                .environment(\.rowSelectedFill, Color.accent.opacity(0.15))
+                .environment(\.rowSurface, .clear)
+            }
+        }
         .accessibilityIdentifier("search.result.\(hit.id)")
         .id(hit.id)
         // Only a moving pointer selects: a still pointer over the list on open or scroll leaves the selection alone.
@@ -304,32 +449,46 @@ struct CommandPalette: View {
 
     /// Nothing found inside one course offers the same search everywhere.
     @ViewBuilder private var emptyState: some View {
-        VStack(alignment: .leading, spacing: Space.s4) {
-            if search.showsSearchingSpinner(model) {
-                Spinner()
-            } else {
-                EmptyLine(search.emptyText(model))
-            }
-            if search.hasSearched, search.scopedCourse != nil, !search.isBusy(model) {
-                Button("Search all courses") {
-                    search.scope = .everywhere
-                    isFieldFocused = true
+        let offersEverywhere = search.hasSearched && search.scopedCourse != nil && !search.isBusy(model)
+        if usesNewUI {
+            NewPaletteEmpty(
+                line: search.isCurrent || model.searchIndexFailed ? search.emptyText(model) : "",
+                showsSpinner: search.showsSearchingSpinner(model),
+                action: offersEverywhere && search.isCurrent ? (String(localized: "Search all courses"), {
+                    chooseScope(.everywhere)
+                }) : nil,
+                tryOnline: search.offersTryOnline(model, enabled: onlineEnabled) ? { setOnline(true) } : nil
+            )
+        } else {
+            VStack(alignment: .leading, spacing: Space.s4) {
+                if search.showsSearchingSpinner(model) {
+                    Spinner()
+                } else {
+                    EmptyLine(search.emptyText(model))
                 }
-                .buttonStyle(.plain)
-                .font(Type.t12)
-                .foregroundStyle(Color.accent)
-                .padding(.horizontal, Space.s8)
+                if offersEverywhere {
+                    Button("Search all courses") {
+                        chooseScope(.everywhere)
+                    }
+                    .buttonStyle(.plain)
+                    .font(Type.t12)
+                    .foregroundStyle(Color.accent)
+                    .padding(.horizontal, Space.s8)
+                }
             }
         }
     }
 
     /// Capped on a row boundary, so no result is ever cut through its text.
     private var resultsHeight: CGFloat {
+        if usesNewUI { return min(contentHeight, NewSearchPalette.maxResultsHeight) }
         guard contentHeight > Self.maxResultsHeight else { return contentHeight }
         let rows = ((Self.maxResultsHeight - Space.s8) / Self.rowHeight).rounded(.down)
         return rows * Self.rowHeight + Space.s8
     }
 
+    private nonisolated static let resultsBottomPadding: CGFloat = 10
+    private nonisolated static let resultsSpace = "commandPaletteResults"
     private static let rowHeight: CGFloat = 44
     private static let maxResultsHeight: CGFloat = 400
 
@@ -339,9 +498,9 @@ struct CommandPalette: View {
             VStack(alignment: .leading, spacing: Space.s4) {
                 ForEach(lines, id: \.self) { Text($0) }
             }
-            .font(Type.t11)
-            .foregroundStyle(Color.textMuted)
-            .padding(.horizontal, Space.s12)
+            .font(usesNewUI ? .system(size: 11.5) : Type.t11)
+            .foregroundStyle(usesNewUI ? NewUITokens(scheme: scheme).muted : Color.textMuted)
+            .padding(.horizontal, usesNewUI ? NewSearchPalette.inset * 2 : Space.s12)
             .padding(.vertical, Space.s6)
             .accessibilityElement(children: .combine)
         }
@@ -358,7 +517,7 @@ struct CommandPalette: View {
     /// Return on results from an earlier keystroke waits for the current query's results.
     private func openHighlighted() {
         guard search.isCurrent else {
-            opensWhenCurrent = true
+            search.opensWhenCurrent = true
             return
         }
         let hits = hits
@@ -376,7 +535,7 @@ struct CommandPalette: View {
 
     private static let topOffset: CGFloat = 72
 
-    static func isLink(_ hit: SearchHit) -> Bool {
+    nonisolated static func isLink(_ hit: SearchHit) -> Bool {
         guard hit.kind == .material, let resource = hit.resource else { return false }
         return FileOpen.Classification(resource).isSearchLink(fileExtension: hit.fileExtension)
     }
@@ -386,7 +545,17 @@ struct CommandPalette: View {
         return model.courses.first { $0.courseId == id }?.shortTitle
     }
 
-    static func symbol(for kind: SearchKind) -> String {
+    /// Folders, links (no file behind them) and files each get their own icon, as in Files.
+    nonisolated static func symbol(for hit: SearchHit) -> String {
+        if hit.document != nil { return Symbol.file(extension: hit.fileExtension ?? "") }
+        guard hit.kind == .material, let resource = hit.resource else { return symbol(for: hit.kind) }
+        if resource.isFolder { return Symbol.folder }
+        if isLink(hit) { return Symbol.link }
+        let ext = hit.fileExtension ?? (hit.title as NSString).pathExtension
+        return Symbol.file(extension: ext)
+    }
+
+    nonisolated static func symbol(for kind: SearchKind) -> String {
         switch kind {
         case .course: Symbol.course
         case .plan: Symbol.plan
@@ -404,15 +573,7 @@ private struct HitRow: View {
     let subtitle: String?
     var showsCourseDot = true
 
-    /// Folders, links (no file behind them) and files each get their own icon, as in Files.
-    private var symbol: String {
-        if hit.document != nil { return Symbol.file(extension: hit.fileExtension ?? "") }
-        guard hit.kind == .material, let resource = hit.resource else { return CommandPalette.symbol(for: hit.kind) }
-        if resource.isFolder { return Symbol.folder }
-        if CommandPalette.isLink(hit) { return Symbol.link }
-        let ext = hit.fileExtension ?? (hit.title as NSString).pathExtension
-        return Symbol.file(extension: ext)
-    }
+    private var symbol: String { CommandPalette.symbol(for: hit) }
 
     private func highlightedExcerpt(_ excerpt: String) -> Text {
         guard let match = hit.matchedText, let range = excerpt.range(of: match) else { return Text(verbatim: excerpt) }
