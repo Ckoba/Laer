@@ -609,6 +609,7 @@ final class AssignmentDraft {
 struct AssignmentView: View {
     @Environment(AppModel.self) private var model
     @Environment(Navigation.self) private var navigation
+    @Environment(\.colorScheme) private var scheme
     @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
     let elementId: Int
     let fallbackTitle: String
@@ -648,7 +649,7 @@ struct AssignmentView: View {
             if usesNewUI {
                 NewMaterialReader(title: title, headingID: headerID, website: attachmentURL, onBack: { leave(.close) }) {
                     VStack(alignment: .leading, spacing: Space.s8) {
-                        courseLine(deadline: assignment?.deadline)
+                        courseLine(deadline: assignment?.deadline, isForGroup: assignment?.isForGroup == true)
                         assignmentContent(assignment)
                     }
                 }
@@ -660,7 +661,7 @@ struct AssignmentView: View {
                         .padding(.bottom, Space.s4)
                     PageHeader(title: title)
                         .accessibilityIdentifier(headerID)
-                    courseLine(deadline: assignment?.deadline)
+                    courseLine(deadline: assignment?.deadline, isForGroup: assignment?.isForGroup == true)
                         .padding(.top, -Space.s12)
                         .padding(.bottom, Space.s8)
                     assignmentContent(assignment)
@@ -768,14 +769,14 @@ struct AssignmentView: View {
         return model.absoluteURL(task?.url ?? task?.contentUrl)
     }
 
-    /// The course's dot and name, then when it is due, as list rows say it.
-    @ViewBuilder private func courseLine(deadline: Date?) -> some View {
+    /// The course's dot and name, then when it is due, as list rows say it, and whether a group hands it in.
+    @ViewBuilder private func courseLine(deadline: Date?, isForGroup: Bool) -> some View {
         let task = model.tasks.first { $0.elementId == elementId }
         let courseId = task?.courseId
         let course = courseId.flatMap { id in model.courses.first { $0.courseId == id } }
         let name = course?.shortTitle ?? task?.courseTitle
         let due = StudyDates.usable(deadline ?? task?.deadline)
-        if name != nil || due != nil {
+        if name != nil || due != nil || isForGroup {
             HStack(spacing: Space.s6) {
                 if let courseId {
                     Circle()
@@ -800,6 +801,10 @@ struct AssignmentView: View {
                         .lineLimit(1)
                         .fixedSize()
                 }
+                if isForGroup {
+                    if name != nil || due != nil { Text("·").accessibilityHidden(true) }
+                    Text("Group assignment").lineLimit(1).fixedSize()
+                }
             }
             .font(Type.t12)
             .foregroundStyle(Color.textMuted)
@@ -810,16 +815,17 @@ struct AssignmentView: View {
         @Bindable var draft = draft
         let submit = draft.submit
         let attachments = draft.attachments
+        let tokens = NewUITokens(scheme: scheme)
         VStack(alignment: .leading, spacing: Space.s8) {
             Text("Your answer")
-                .font(Type.t15)
-                .foregroundStyle(Color.text)
-                .padding(.top, Space.s24)
+                .font(usesNewUI ? NewUITokens.font(.subheading, .semibold) : Type.t15)
+                .foregroundStyle(usesNewUI ? tokens.text : Color.text)
+                .padding(.top, usesNewUI ? Space.s8 : Space.s24)
                 .accessibilityAddTraits(.isHeader)
             if let answerId = draft.submittedAnswer ?? assignment.answerId {
                 Text(draft.submittedAnswer != nil || answerId == 0 ? "Submitted" : "An answer is on file. Submitting again adds a new one.")
-                    .font(Type.t12)
-                    .foregroundStyle(Color.textMuted)
+                    .font(usesNewUI ? NewUITokens.font(.secondary) : Type.t12)
+                    .foregroundStyle(usesNewUI ? tokens.cardMuted : Color.textMuted)
             }
             if let reason = ItslearningWriter.assignmentSubmissionUnavailableReason(for: assignment) {
                 EmptyLine(reason)
@@ -853,28 +859,48 @@ struct AssignmentView: View {
 
     @ViewBuilder private var recoverableDraft: some View {
         if draft.hasInput {
+            let tokens = NewUITokens(scheme: scheme)
             VStack(alignment: .leading, spacing: Space.s8) {
-                Text("Draft")
-                    .font(Type.t13)
-                    .foregroundStyle(Color.textMuted)
+                Text(usesNewUI ? "Your draft" : "Draft")
+                    .font(usesNewUI ? NewUITokens.font(.subheading, .semibold) : Type.t13)
+                    .foregroundStyle(usesNewUI ? tokens.text : Color.textMuted)
                     .accessibilityAddTraits(.isHeader)
                 if !draft.text.isEmpty {
                     Text(draft.text)
-                        .font(Type.body)
-                        .foregroundStyle(Color.text)
+                        .font(usesNewUI ? NewUITokens.font(.content) : Type.body)
+                        .foregroundStyle(usesNewUI ? tokens.text : Color.text)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 ForEach(draft.attachments.files) { file in
-                    HStack(spacing: Space.s8) {
-                        Image(systemName: Symbol.material)
-                            .foregroundStyle(Color.textMuted)
-                            .accessibilityHidden(true)
-                        Text(file.name)
-                            .font(Type.t13)
-                            .foregroundStyle(Color.text)
-                        TextButton("Save Copy…") { saveDraftAttachment(file) }
-                            .accessibilityLabel("Save a copy of \(file.name)")
+                    if usesNewUI {
+                        HStack(spacing: Space.s8) {
+                            Image(systemName: Symbol.file(fileName: file.name))
+                                .symbolRenderingMode(.hierarchical)
+                                .foregroundStyle(tokens.fileKindColor(fileName: file.name))
+                                .frame(width: Size.icon)
+                                .accessibilityHidden(true)
+                            Text(NewMaterialFileRow.displayName(file.name))
+                                .foregroundStyle(tokens.text)
+                                .lineLimit(2)
+                                .truncationMode(.middle)
+                                .help(file.name)
+                            NewUIEmptyAction(title: "Save Copy…", small: true) { saveDraftAttachment(file) }
+                                .fixedSize()
+                                .accessibilityLabel("Save a copy of \(file.name)")
+                        }
+                        .font(NewUITokens.font(.content))
+                    } else {
+                        HStack(spacing: Space.s8) {
+                            Image(systemName: Symbol.material)
+                                .foregroundStyle(Color.textMuted)
+                                .accessibilityHidden(true)
+                            Text(file.name)
+                                .font(Type.t13)
+                                .foregroundStyle(Color.text)
+                            TextButton("Save Copy…") { saveDraftAttachment(file) }
+                                .accessibilityLabel("Save a copy of \(file.name)")
+                        }
                     }
                 }
                 if attachmentSaveFailed { ErrorLine("The draft attachment couldn’t be saved.") }

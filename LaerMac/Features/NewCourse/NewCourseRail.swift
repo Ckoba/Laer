@@ -13,6 +13,7 @@ struct NewCourseRail: View {
     @Environment(\.locale) private var locale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    let courseId: Int
     let layout: NewCoursePlansLayout
     /// Read here, not passed in, so the plan in view changing redraws the rail alone.
     let positions: NewCoursePlanPositions
@@ -25,9 +26,10 @@ struct NewCourseRail: View {
     @State private var hovered: Int?
 
     init(
-        layout: NewCoursePlansLayout, positions: NewCoursePlanPositions, hue: NewUITokens.CourseColors,
+        courseId: Int, layout: NewCoursePlansLayout, positions: NewCoursePlanPositions, hue: NewUITokens.CourseColors,
         availableHeight: CGFloat, open: @escaping () -> Void, select: @escaping (Int) -> Void
     ) {
+        self.courseId = courseId
         self.layout = layout
         self.positions = positions
         self.hue = hue
@@ -46,7 +48,9 @@ struct NewCourseRail: View {
 
     private typealias Geometry = NewCourseRailGeometry
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
-    private var current: Int? { positions.current }
+    private var current: Int? {
+        layout.markedPlanID(openFile: model.viewerItem?.id, courseId: courseId, inView: positions.current)
+    }
 
     var body: some View {
         let marks = layout.railMarks
@@ -63,13 +67,13 @@ struct NewCourseRail: View {
     }
 
     private var header: some View {
-        NewHomeButton(radius: 6, action: open) {
+        NewHomeButton(radius: Radius.small, action: open) {
             Image(systemName: Symbol.overview)
-                .font(.system(size: 12))
+                .font(.system(size: GlyphSize.control))
                 .foregroundStyle(tokens.muted)
-                .frame(width: NewCourseMetrics.railWidth, height: 24)
+                .frame(width: NewCourseMetrics.railWidth, height: Size.controlSmall)
         }
-        .padding(.top, 2)
+        .padding(.top, Space.s2)
         .frame(height: Geometry.headerHeight, alignment: .top)
         .accessibilityLabel("Plan overview")
         .help("Plan overview")
@@ -187,39 +191,39 @@ struct NewCourseRailPreviewCard: View {
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        VStack(alignment: .leading, spacing: 3) {
+        let shape = RoundedRectangle(cornerRadius: Radius.popover, style: .continuous)
+        VStack(alignment: .leading, spacing: Space.s2) {
             Text(verbatim: content.title)
-                .font(NewUITokens.font(.menu, .semibold))
+                .font(NewUITokens.font(.control, .semibold))
                 .foregroundStyle(isCancelled ? tokens.muted : tokens.text)
                 .lineLimit(2)
             if let when = content.when {
                 Text(verbatim: when)
-                    .font(NewUITokens.font(.secondary))
+                    .font(NewUITokens.font(.caption))
                     .foregroundStyle(tokens.muted)
                     .lineLimit(1)
             }
             if !content.lines.isEmpty {
                 // A note runs on over its three lines; each file keeps one.
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: Space.s2) {
                     ForEach(Array((content.isNote ? [content.lines.joined(separator: "\n")] : content.lines).enumerated()), id: \.offset) { _, line in
                         Text(verbatim: line)
-                            .font(NewUITokens.font(.secondary))
+                            .font(NewUITokens.font(.caption))
                             .foregroundStyle(tokens.text)
                             .lineLimit(content.isNote ? NewCourseRailPreview.maxLines : 1)
                             .truncationMode(.tail)
                     }
                 }
-                .padding(.top, 3)
+                .padding(.top, Space.s4)
             }
         }
         .multilineTextAlignment(.leading)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.horizontal, Space.cardPad)
+        .padding(.vertical, Space.s8)
         .frame(width: Self.width, alignment: .leading)
-        // Plan text scrolls beneath it: a light tint under the glass keeps its text readable.
+        // A light tint under the glass keeps the text legible over the plans scrolling beneath.
         .background(shape.fill(tokens.glassPanelTint))
-        .courseGlass(in: shape)
+        .newUIGlass(in: shape, edged: false)
         .overlay { shape.strokeBorder(tokens.glassHairline, lineWidth: 0.5) }
         .shadow(color: .black.opacity(scheme == .dark ? 0.35 : 0.12), radius: 14, y: 6)
     }

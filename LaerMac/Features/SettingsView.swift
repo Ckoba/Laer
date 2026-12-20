@@ -66,11 +66,22 @@ extension View {
     func confirmsLocalDataRemoval(isPresented: Binding<Bool>, model: AppModel) -> some View {
         alert("Sign out and remove local data?", isPresented: isPresented) {
             Button("Cancel", role: .cancel) {}
-            Button("Sign out and remove local data", role: .destructive) {
+            Button("Sign Out and Remove Local Data", role: .destructive) {
                 Task { await model.signOut(removeLocalData: true) }
             }
         } message: {
             Text("This deletes saved files, course data, search indexes, lecture briefs, and the exam plan from this Mac.")
+        }
+    }
+
+    /// The menu's Change Institution… asks with Settings' own words before signing out.
+    func confirmsInstitutionChange(isPresented: Binding<Bool>, model: AppModel) -> some View {
+        let request = SettingsConfirmation.institution
+        return alert(Text(request.title), isPresented: isPresented) {
+            Button("Cancel", role: .cancel) {}
+            Button(request.action) { Task { await model.changeInstitution() } }
+        } message: {
+            Text(request.message)
         }
     }
 }

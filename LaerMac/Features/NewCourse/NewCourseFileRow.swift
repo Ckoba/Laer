@@ -11,6 +11,18 @@ struct NewCourseFile: Equatable {
     var web: URL?
 
     var isHomework: Bool { element?.isHomework == true }
+
+    @MainActor func open(courseId: Int, plan: PlanPreview?, navigation: Navigation, openURL: OpenURLAction) {
+        if let web {
+            openURL(web)
+        } else if let element {
+            _ = navigation.openPlanElement(element, courseId: courseId, plan: plan)
+        } else {
+            var resource = resource
+            resource.courseId = courseId
+            navigation.openFilesRow(resource, courseId: courseId)
+        }
+    }
 }
 
 /// What the Hide item in a Resources row's menu does. Nil for rows that cannot be hidden.
@@ -18,6 +30,55 @@ struct NewCourseHideAction {
     /// The person hid it and it is shown only because hidden items are shown again.
     var isHidden: Bool
     var toggle: () -> Void
+}
+
+/// Files, links and plain readings share the same layout. Only actionable rows wrap it in a button.
+struct NewCourseMaterialLabel: View {
+    @Environment(\.colorScheme) private var scheme
+    let title: String
+    let symbol: String
+    let tint: Color
+    /// Nil shows the whole title: a teacher's citation, whose page range is at its end.
+    let titleLines: Int?
+    var leading: CGFloat = Space.rowInset
+    var markers: [(symbol: String, label: String)] = []
+    var downloading = false
+    var isPast = false
+
+    var body: some View {
+        HStack(alignment: .top, spacing: Space.s8) {
+            Image(systemName: symbol)
+                .font(.system(size: GlyphSize.row))
+                .foregroundStyle(tint)
+                .frame(width: 18, height: 20)
+                .accessibilityHidden(true)
+            name
+            if downloading {
+                ProgressView().controlSize(.mini).accessibilityLabel("Downloading")
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: Size.listRowCompact - Space.s4, alignment: .leading)
+        .padding(.leading, leading)
+        .padding(.trailing, Space.rowInset)
+        .padding(.vertical, Space.s2)
+    }
+
+    private var name: some View {
+        let tokens = NewUITokens(scheme: scheme)
+        // Past plans keep their files in full ink: they are still the readings students come for.
+        let ink = tokens.text
+        let glyphInk = isPast ? tokens.coursePastMuted : tokens.muted
+        return markers.reduce(Text(title)) { text, marker in
+            let glyph = Text(Image(systemName: marker.symbol)).font(.system(size: GlyphSize.micro)).foregroundColor(glyphInk)
+            return Text("\(text)  \(glyph)")
+        }
+        .font(NewUITokens.font(.body))
+        .foregroundStyle(ink)
+        .lineLimit(titleLines)
+        .truncationMode(.middle)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityLabel(([title] + markers.map(\.label)).joined(separator: ", "))
+    }
 }
 
 /// A file in a plan or in Resources: kind icon, name without extension and markers right after the name.
@@ -35,10 +96,14 @@ struct NewCourseFileRow: View {
     let courseId: Int
     var plan: PlanPreview?
     var isPast = false
+    /// A very narrow Plans pane beside the reader needs extra lines for filenames.
+    var titleLines: Int? = 2
     /// Resources rows sit one icon column in per level, in the row's own leading padding.
-    var leading: CGFloat = 10
+    var leading: CGFloat = Space.rowInset
     /// Set on top-level Resources rows, which the person may hide.
     var hide: NewCourseHideAction?
+    /// The row's place in a list the arrow keys move through.
+    var keys: (cursor: NewCourseListCursor, id: String)?
 
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
     private var resource: Resource {
@@ -95,57 +160,23 @@ struct NewCourseFileRow: View {
     }
 
     private func openButton(local: URL?) -> some View {
-        NewCourseFileOpenButton(resourceID: file.web == nil ? resource.id : nil, action: open(using:)) {
-            HStack(alignment: .top, spacing: 10) {
-                // The same icon and hue Home, Calendar and Search give this file.
-                let linked = isLink(local: local)
-                Image(systemName: Symbol.file(fileName: resource.title, isFolder: resource.isFolder, isLink: linked))
-                    .font(.system(size: 15))
-                    .foregroundStyle(tokens.fileKindColor(fileName: resource.title, isFolder: resource.isFolder,
-                                                          isLink: linked, past: isPast))
-                    .frame(width: 18, height: 20)
-                    .accessibilityHidden(true)
-                name(local: local)
-                if model.downloadStates[resource.id] == .downloading, model.fileSaves[resource.id] == nil {
-                    ProgressView().controlSize(.mini).accessibilityLabel("Downloading")
-                }
-            }
-            .frame(maxWidth: .infinity, minHeight: 20, alignment: .leading)
-            .padding(.leading, leading)
-            .padding(.trailing, 10)
-            .padding(.vertical, 4)
+        NewCourseFileOpenButton(resourceID: file.web == nil ? resource.id : nil, keys: keys, action: { openURL in
+            if let keys { keys.cursor.move(to: keys.id, reveals: false) }
+            file.open(courseId: courseId, plan: plan, navigation: navigation, openURL: openURL)
+        }) {
+            let linked = isLink(local: local)
+            NewCourseMaterialLabel(
+                title: title(local: local),
+                symbol: Symbol.file(fileName: resource.title, isFolder: resource.isFolder, isLink: linked),
+                tint: tokens.fileKindColor(fileName: resource.title, isFolder: resource.isFolder, isLink: linked, past: isPast),
+                titleLines: titleLines, leading: leading, markers: markers(local: local),
+                downloading: model.downloadStates[resource.id] == .downloading && model.fileSaves[resource.id] == nil,
+                isPast: isPast
+            )
         }
         .help(resource.title)
         .contextMenu { actions(local: local) }
         .accessibilityIdentifier("course.file.\(resource.id)")
-    }
-
-    private func name(local: URL?) -> some View {
-        let title = title(local: local)
-        let markers = markers(local: local)
-        // Past plans keep their files in full ink: they are still the readings students come for.
-        let ink = tokens.text
-        let glyphInk = isPast ? tokens.coursePastMuted : tokens.muted
-        return markers.reduce(Text(title)) { text, marker in
-            let glyph = Text(Image(systemName: marker.symbol)).font(.system(size: 11)).foregroundColor(glyphInk)
-            return Text("\(text)  \(glyph)")
-        }
-        .font(NewUITokens.font(.content))
-        .foregroundStyle(ink)
-        .lineLimit(2)
-        .truncationMode(.middle)
-        .fixedSize(horizontal: false, vertical: true)
-        .accessibilityLabel(([title] + markers.map(\.label)).joined(separator: ", "))
-    }
-
-    private func open(using openURL: OpenURLAction) {
-        if let web = file.web {
-            openURL(web)
-        } else if let element = file.element {
-            _ = navigation.openPlanElement(element, courseId: courseId, plan: plan)
-        } else {
-            navigation.openFilesRow(resource, courseId: courseId)
-        }
     }
 
     // MARK: Menu
@@ -208,13 +239,19 @@ private struct NewCourseFileOpenButton<Label: View>: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openURL) private var openURL
     let resourceID: String?
+    let keys: (cursor: NewCourseListCursor, id: String)?
     let action: (OpenURLAction) -> Void
     @ViewBuilder let label: Label
 
     var body: some View {
-        NewHomeButton(selected: resourceID != nil && model.viewerItem?.id == resourceID, radius: 8, action: { action(openURL) }) {
+        let isOn = keys.map { $0.cursor.mark(for: $0.id).isOn } ?? false
+        NewHomeButton(
+            selected: resourceID != nil && model.viewerItem?.id == resourceID, keyboardFocused: isOn, radius: Radius.m,
+            action: { action(openURL) }
+        ) {
             label
         }
+        .background { if isOn, let keys { NewCourseRowReveal(cursor: keys.cursor, id: keys.id) } }
     }
 }
 

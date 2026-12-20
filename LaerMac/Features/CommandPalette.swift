@@ -344,7 +344,7 @@ struct CommandPalette: View {
                         ForEach(group.rows) { row in
                             self.row(row, selected: row.id == selectedID)
                             if let document = row.document {
-                                link(document.isExpanded ? String(localized: "Hide other matches") : String(localized: "Show \(document.count) matches in this document"),
+                                link(Self.matchesLabel(document),
                                      symbol: document.isExpanded ? "chevron.up" : "chevron.down", padsTop: false) {
                                     search.toggleDocument(document.key)
                                 }
@@ -409,6 +409,12 @@ struct CommandPalette: View {
         }
     }
 
+    private static func matchesLabel(_ document: SearchSession.DocumentMatches) -> String {
+        if document.isExpanded { return String(localized: "Hide other matches") }
+        return document.count == 1 ? String(localized: "Show 1 match in this document")
+            : String(localized: "Show \(document.count) matches in this document")
+    }
+
     /// The small action under a section or a document's first page.
     @ViewBuilder private func link(_ title: String, symbol: String, padsTop: Bool = true, action: @escaping () -> Void) -> some View {
         if usesNewUI {
@@ -452,7 +458,7 @@ struct CommandPalette: View {
         let offersEverywhere = search.hasSearched && search.scopedCourse != nil && !search.isBusy(model)
         if usesNewUI {
             NewPaletteEmpty(
-                line: search.isCurrent || model.searchIndexFailed ? search.emptyText(model) : "",
+                line: search.isCurrent || model.searchIndexFailed ? search.emptyText(model, quotingQuery: true) : "",
                 showsSpinner: search.showsSearchingSpinner(model),
                 action: offersEverywhere && search.isCurrent ? (String(localized: "Search all courses"), {
                     chooseScope(.everywhere)
@@ -487,7 +493,7 @@ struct CommandPalette: View {
         return rows * Self.rowHeight + Space.s8
     }
 
-    private nonisolated static let resultsBottomPadding: CGFloat = 10
+    private nonisolated static let resultsBottomPadding: CGFloat = Space.s12
     private nonisolated static let resultsSpace = "commandPaletteResults"
     private static let rowHeight: CGFloat = 44
     private static let maxResultsHeight: CGFloat = 400
@@ -530,7 +536,7 @@ struct CommandPalette: View {
     }
 
     private func close() {
-        navigation.closePalette()
+        navigation.dismissPalette()
     }
 
     private static let topOffset: CGFloat = 72

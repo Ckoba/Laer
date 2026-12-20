@@ -97,14 +97,18 @@ struct FilterSegmentStyle: ButtonStyle {
     let tokens: NewUITokens
     let selected: Bool
     let focused: Bool
+    /// The ink at rest when the bar sits on glass that needs another than the usual one.
+    var restingInk: Color?
     @State private var hovered = false
 
     func makeBody(configuration: Configuration) -> some View {
         let shape = Capsule()
+        let atRest = !selected && !focused && !hovered
         let fill = selected ? .clear : tokens.notificationFilterFill(selected: false, focused: focused,
                                                                      pressed: configuration.isPressed, hovered: hovered)
         configuration.label
-            .foregroundStyle(tokens.notificationFilterInk(selected: selected, focused: focused, hovered: hovered))
+            .foregroundStyle((atRest ? restingInk : nil)
+                ?? tokens.notificationFilterInk(selected: selected, focused: focused, hovered: hovered))
             .background(shape.fill(fill))
             .contentShape(shape)
             .highlightOnHover { hovered = $0 }

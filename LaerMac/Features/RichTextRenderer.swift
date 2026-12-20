@@ -292,6 +292,7 @@ enum RichTextLayout {
     ) -> NSAttributedString {
         let title = alt.flatMap { $0.isEmpty ? nil : $0 } ?? String(localized: "Image")
         let image: NSImage
+        var border: NSColor?
         switch presentation {
         case .link:
             return linkLine(title: title, source: source, symbol: Symbol.photo, colors: colors, style: style)
@@ -302,9 +303,10 @@ enum RichTextLayout {
             image = placeholder
         case .inline(let picture):
             image = picture
+            border = colors.rule
         }
         let attachment = NSTextAttachment()
-        attachment.attachmentCell = RichImageAttachmentCell(image, label: title)
+        attachment.attachmentCell = RichImageAttachmentCell(image, label: title, border: border)
         let line = NSMutableAttributedString(attachment: attachment)
         line.addAttributes([.paragraphStyle: style, .font: body, .toolTip: title], range: NSRange(location: 0, length: line.length))
         return line
@@ -345,10 +347,14 @@ enum RichTextLayout {
 final class RichImageAttachmentCell: NSTextAttachmentCell {
     private let intrinsicSize: CGSize
     private let label: String
+    /// A picture from the post gets rounded corners and this hairline, so a white one on a dark page does not
+    /// look pasted on. The placeholder symbol has none.
+    private let border: NSColor?
 
-    init(_ image: NSImage, label: String) {
+    init(_ image: NSImage, label: String, border: NSColor? = nil) {
         intrinsicSize = image.size
         self.label = label
+        self.border = border
         super.init(imageCell: image)
     }
 
@@ -366,7 +372,18 @@ final class RichImageAttachmentCell: NSTextAttachmentCell {
     }
 
     override func draw(withFrame frame: NSRect, in controlView: NSView?) {
+        guard let border else {
+            image?.draw(in: frame, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            return
+        }
+        let outline = NSBezierPath(roundedRect: frame.insetBy(dx: 0.5, dy: 0.5), xRadius: Radius.m, yRadius: Radius.m)
+        NSGraphicsContext.saveGraphicsState()
+        NSBezierPath(roundedRect: frame, xRadius: Radius.m, yRadius: Radius.m).addClip()
         image?.draw(in: frame, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        NSGraphicsContext.restoreGraphicsState()
+        border.setStroke()
+        outline.lineWidth = 1
+        outline.stroke()
     }
 }
 

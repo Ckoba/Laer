@@ -73,6 +73,29 @@ import Testing
         #expect(current.first?.detail == "Room 4 · Exam at nine")
     }
 
+    @Test func equallyGoodResultsComeNearestInTimeFirst() async throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try await SnapshotStore(rootDirectory: root, accountKey: "a").searchDatabase()
+        let now = Date(timeIntervalSince1970: 1_790_000_000)
+        func plan(_ number: Int, weeks: Int) -> SearchHit {
+            SearchHit(id: "plan-\(number)", kind: .plan, title: "Session \(number) - Topic",
+                      detail: "Hale, S. (20\(10 + number)), The Price of Everything", courseId: 12,
+                      date: now.addingTimeInterval(Double(weeks) * 7 * 86_400))
+        }
+        // Another lecture between them in the index, about the author by name.
+        let named = SearchHit(id: "plan-99", kind: .plan, title: "Hale", detail: "", courseId: 12,
+                              date: now.addingTimeInterval(-90 * 86_400))
+        try await db.update(group: "plans", hits: [plan(1, weeks: -9), plan(11, weeks: 3), plan(10, weeks: 1), named, plan(9, weeks: -2)],
+                            complete: true)
+
+        let byAuthor = try await db.search("hale", scope: .everywhere, activeCourseIds: [], now: now)
+        #expect(byAuthor.map(\.id) == ["plan-99", "plan-10", "plan-9", "plan-11", "plan-1"])
+        // A number typed in full wins over a nearer lecture whose number only starts with it.
+        let byNumber = try await db.search("session 1", scope: .everywhere, activeCourseIds: [], now: now)
+        #expect(byNumber.map(\.id) == ["plan-1", "plan-10", "plan-11"])
+    }
+
     @Test func phrasesMatchWholeWordsAndOperatorInputIsLiteral() async throws {
         let root = temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -85,6 +108,29 @@ import Testing
         #expect(try await db.search("\"lineær regression\"", scope: .everywhere, activeCourseIds: []).map(\.id) == ["1"])
         #expect(try await db.search("lineær OR regression*", scope: .everywhere, activeCourseIds: []).isEmpty)
         #expect(try await db.count() == 3)
+    }
+
+    @Test func aMatchPastTheVisibleLineShowsItsPassage() async throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try await SnapshotStore(rootDirectory: root, accountKey: "a").searchDatabase()
+        let note = "We look at ageing cities with one simple model, and at who pays for it.\nRead Harbour Textbook 10.1-10.6\nWinther, S. (2020), The Price of Everything"
+        var post = SearchHit(id: "post", kind: .announcement, title: "Dear all, the reading is online", detail: "Dear all, the reading is online. Winther replies on Monday.")
+        post.author = "Ingrid Example"
+        try await db.update(group: "plans", hits: [
+            SearchHit(id: "plan", kind: .plan, title: "Session 10", detail: "Economy › Lectures › " + note), post,
+        ], complete: true)
+        func hit(_ id: String, _ query: String) async throws -> SearchHit? {
+            try await db.search(query, scope: .everywhere, activeCourseIds: []).first { $0.id == id }
+        }
+        let reading = try await hit("plan", "session winther")
+        #expect(reading?.matchedText == "Winther")
+        #expect(reading?.excerpt?.contains("10.1-10.6 Winther, S. (2020)") == true)
+        #expect(try await hit("post", "winther")?.excerpt?.contains("Winther replies") == true)
+        // Already on the row: the title, or the start of the detail.
+        #expect(try await hit("plan", "session")?.excerpt == nil)
+        #expect(try await hit("plan", "economy")?.excerpt == nil)
+        #expect(try await hit("post", "reading")?.excerpt == nil)
     }
 
     @Test func savedDocumentVersionsReplaceTheirTextAndRetainPagePositions() async throws {
@@ -217,6 +263,34 @@ import Testing
         try await reopened.appendOCRBatch(first, asset: original, resource: nil)
         #expect(try await reopened.nextOCRPage(resourceKey: asset.id, version: asset.relativePath) == 0)
         #expect(try await reopened.search("field observations", scope: .everywhere, activeCourseIds: []).isEmpty)
+    }
+
+    @Test func launchCheckListsOnlySavedFilesWhoseTextOrScanIsMissingOrOld() async throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let index = try await SnapshotStore(rootDirectory: root, accountKey: "a").searchDatabase()
+        func asset(_ id: String, _ path: String) -> LocalAsset {
+            LocalAsset(id: id, relativePath: path, displayName: path, byteCount: 1, contentType: nil, downloadedAt: .distantPast)
+        }
+        let done = asset("done", "v1.pdf"), scanning = asset("scanning", "v1.pdf"), unscanned = asset("unscanned", "v1.pdf")
+        let notes = asset("notes", "v1.txt"), missing = asset("missing", "v1.pdf")
+        let older = asset("older", "v1.pdf"), scannedOlder = asset("scanned-older", "v1.pdf")
+        for saved in [done, scanning, unscanned, notes, older, scannedOlder] {
+            try await index.replaceDocument(asset: saved, resource: nil, pages: [])
+        }
+        try await index.appendOCRBatch(DocumentOCRBatch(startPage: 0, pages: [], nextPage: nil), asset: done, resource: nil)
+        try await index.appendOCRBatch(DocumentOCRBatch(startPage: 0, pages: [], nextPage: 3), asset: scanning, resource: nil)
+        try await index.appendOCRBatch(DocumentOCRBatch(startPage: 0, pages: [], nextPage: nil), asset: scannedOlder, resource: nil)
+        var redownloaded = older
+        redownloaded.relativePath = "v2.pdf"
+        var rescanned = scannedOlder
+        rescanned.relativePath = "v2.pdf"
+        try await index.replaceDocument(asset: rescanned, resource: nil, pages: [])
+
+        let saved = [done, scanning, unscanned, notes, missing, redownloaded, rescanned]
+        #expect(try await index.documentKeysNeedingIndex(saved, includeOCR: true)
+            == ["scanning", "unscanned", "missing", "older", "scanned-older"])
+        #expect(try await index.documentKeysNeedingIndex(saved, includeOCR: false) == ["missing", "older"])
     }
 
     @Test func addingOCRToTheExistingSchemaPreservesIndexedText() async throws {

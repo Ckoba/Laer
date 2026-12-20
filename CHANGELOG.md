@@ -4,6 +4,30 @@ Notable changes to Laer are listed here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-20
+
+Focus mode and dark pages in the reader, your own shortcuts, and a faster, steadier new interface.
+
+### Added
+- Focus mode in the reader, as in Preview.
+- Dark PDF pages: Light, Dark or Match Appearance in the reader's ⋯ menu.
+- Settings ▸ Keyboard to change shortcuts.
+- A short welcome after the first sign-in, and a note about the new interface after updating.
+- Search shows the matching passage in plans, updates, events and messages.
+
+### Changed
+- ⌘1–9 switches file tabs; course tabs move to ⌃⌘1–4.
+- New interface: one type and spacing scale, a new course Calendar, and Plans with a docked lecture index and readings beside files.
+- Home fits a narrow column beside the reader.
+- The new interface follows Increase Contrast and Reduce Transparency.
+- Faster launch, refresh and search.
+
+### Fixed
+- A list that fails to load says so and offers Retry instead of spinning.
+- Overdue tasks are labelled, not only shown in red.
+- Links in PDFs open only web and mail addresses.
+- A pasted school address lists every institution on that host.
+
 ## [0.1.8] - 2026-12-09
 
 An optional new interface, a new sign-in and Settings, and Intel Mac support.

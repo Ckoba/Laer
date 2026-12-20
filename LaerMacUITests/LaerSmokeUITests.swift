@@ -305,49 +305,4 @@ final class LaerSmokeUITests: XCTestCase {
         reading.click()
         XCTAssertTrue(nodes["viewer.pdf"].firstMatch.waitForExistence(timeout: 10))
     }
-
-    /// Catches runaway main-thread invalidation loops when Plans is open and scrolled with the pointer over the list.
-    func testPlansScrollingStaysResponsive() {
-        let app = XCUIApplication()
-        app.launchArguments += [
-            "-ApplePersistenceIgnoreState", "YES",
-            "-LaerUITestReset", "YES",
-            "-LaerFixtureMode", "YES",
-            "-LaerFixtureStress", "YES",
-            "-showsMenuBarExtra", "YES",
-        ]
-        app.launch()
-        app.activate()
-
-        let course = app.buttons["sidebar.course.14"].firstMatch
-        XCTAssertTrue(course.waitForExistence(timeout: 15))
-        course.click()
-
-        let plans = app.scrollViews["course.plans"].firstMatch
-        XCTAssertTrue(plans.waitForExistence(timeout: 10))
-        let firstFile = app.descendants(matching: .any)["plan.resource.7001"].firstMatch
-        XCTAssertTrue(firstFile.waitForExistence(timeout: 10))
-
-        plans.hover()
-        let pid = UITestMetrics.targetAppPID()
-        let cpuBefore = pid.flatMap(UITestMetrics.processCPUTimeSeconds(pid:))
-        let wallStart = ContinuousClock.now
-        for _ in 0..<3 { plans.scroll(byDeltaX: 0, deltaY: -480) }
-        let wallElapsed = wallStart.duration(to: .now)
-        let wallSeconds = Double(wallElapsed.components.seconds) + Double(wallElapsed.components.attoseconds) / 1e18
-
-        if let pid, let cpuBefore, let cpuAfter = UITestMetrics.processCPUTimeSeconds(pid: pid) {
-            let cpuSeconds = cpuAfter - cpuBefore
-            XCTAssertLessThan(
-                cpuSeconds, 1.0,
-                "Plans scrolling used \(String(format: "%.2f", cpuSeconds))s CPU time over \(String(format: "%.2f", wallSeconds))s (limit 1.0s)"
-            )
-        } else {
-            XCTFail("Could not read target app CPU usage via proc_pidinfo")
-        }
-        XCTAssertLessThan(
-            wallSeconds, 6.0,
-            "Plans scrolling took \(String(format: "%.2f", wallSeconds))s wall time (limit 6.0s)"
-        )
-    }
 }

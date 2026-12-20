@@ -70,6 +70,23 @@ extension Trait where Self == SerializedCourseRendersTrait {
     return nil
 }
 
+/// Waits until three layout passes in a row draw and report nothing, so counts taken after it start from a list
+/// that has finished landing rather than from a guess at how long landing takes.
+@MainActor func quietRenders(in host: NSView) async throws {
+    var last = -1
+    var still = 0
+    for _ in 0..<300 {
+        host.layoutSubtreeIfNeeded()
+        await Task.yield()
+        let total = NewCourseRenders.counts.values.reduce(0, +)
+        still = total == last ? still + 1 : 0
+        if still == 3 { return }
+        last = total
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    Issue.record("the Plans list kept drawing: \(NewCourseRenders.counts)")
+}
+
 /// Headless: scrolling a long course's Plans list.
 @MainActor
 @Suite(.serialized, .serializedCourseRenders)
@@ -253,8 +270,7 @@ struct NewCoursePlansScrollTests {
             try await Task.sleep(for: .milliseconds(50))
         }
         if waitsForLanding { _ = try #require(try await landedPlans(in: host), "the list did not land") }
-        try await Task.sleep(for: .milliseconds(200))
-        host.layoutSubtreeIfNeeded()
+        try await quietRenders(in: host)
         return (host, window)
     }
 

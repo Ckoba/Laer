@@ -85,11 +85,11 @@ struct NewSignInSearch {
 
     func matches(in sites: [Site]) -> [Site] {
         let nameMatches = SiteDirectory.search(trimmed, in: sites)
-        // A pasted address still offers the first institution on that host.
-        guard let addressHost,
-              let addressMatch = sites.first(where: { $0.baseURL.host()?.lowercased() == addressHost })
-        else { return nameMatches }
-        return [addressMatch] + nameMatches.filter { $0 != addressMatch }
+        // A pasted address offers every institution on that host first, so a host shared by several
+        // institutions shows each of them rather than silently picking one.
+        guard let addressHost else { return nameMatches }
+        let addressMatches = sites.filter { $0.baseURL.host()?.lowercased() == addressHost }
+        return addressMatches + nameMatches.filter { !addressMatches.contains($0) }
     }
 
     func selectedSite(in matches: [Site]) -> Site? {

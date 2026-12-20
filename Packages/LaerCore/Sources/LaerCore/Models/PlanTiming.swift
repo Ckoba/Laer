@@ -89,6 +89,18 @@ public enum PlanOrder {
         return .starts(start)
     }
 
+    /// Teaching weeks without a plan that still count as teaching: a holiday break, or a course that
+    /// posts its plans a week or two ahead.
+    static let longestTeachingGap: TimeInterval = 21 * 24 * 3600
+
+    /// Whether `event` starts so long after the course's last dated plan that teaching is over, as a room
+    /// that stays booked into the exams does. A course with no dated plans never says when teaching ended.
+    public static func isAfterTeaching(_ event: CalendarEvent, plans: [PlanPreview]) -> Bool {
+        guard let start = realDate(event.fromDate),
+              let last = plans.compactMap({ realDate($0.stop) ?? realDate($0.start) }).max() else { return false }
+        return start.timeIntervalSince(last) > longestTeachingGap
+    }
+
     public enum Match {
         case plan(PlanPreview)
         case ambiguous

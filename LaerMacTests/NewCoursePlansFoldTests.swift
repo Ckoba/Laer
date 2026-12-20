@@ -88,7 +88,8 @@ struct NewCoursePlansFoldTests {
             try #require(stuck < NewCoursePlanPositions.landingLine - 100, "the header is not stuck: \(stuck)")
 
             try press(topic, in: host)
-            try await settle(host, steps: animated ? 18 : 10)
+            try await waitForFold(of: try planIDs(ofTopic: topic, in: model), folded: true, in: host)
+            try await settle(host)
             for _ in 0..<50 where NewCourseRenders.positions?.pendingJump != nil {
                 try await settle(host, steps: 1)
             }
@@ -304,7 +305,9 @@ struct NewCoursePlansFoldTests {
         try #require(done(), "the list never finished \(folded ? "folding" : "unfolding") the topic")
     }
 
-    private func settle(_ host: NSView, steps: Int = 10) async throws {
+    /// With no step count, waits until the list stops drawing (a fold's animation included) instead of for a while.
+    private func settle(_ host: NSView, steps: Int? = nil) async throws {
+        guard let steps else { return try await quietRenders(in: host) }
         for _ in 0..<steps {
             host.layoutSubtreeIfNeeded()
             try await Task.sleep(for: .milliseconds(20))

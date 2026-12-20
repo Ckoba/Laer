@@ -233,6 +233,44 @@ public struct PlanPreview: Codable, Sendable, Hashable, Identifiable {
         public var isHomework: Bool?
     }
 
+    /// One of the plan's own text columns, such as a reading list a teacher keeps in a column named
+    /// "Læringselementer". The plans list leaves these out; the plan's own route has them.
+    public struct Column: Codable, Sendable, Hashable {
+        /// The column's heading as the course names it.
+        public var heading: String?
+        /// The text as sent: plain text, or HTML when `isPlainText` is false.
+        public var text: String?
+        public var isPlainText: Bool?
+        /// The column kind. 0 is a teacher's text column; the plan's built-in columns have other kinds.
+        public var type: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case heading = "headingText"
+            case text
+            case isPlainText
+            case type
+        }
+
+        public init(heading: String?, text: String?, isPlainText: Bool? = true, type: Int? = 0) {
+            self.heading = heading
+            self.text = text
+            self.isPlainText = isPlainText
+            self.type = type
+        }
+
+        /// The text as plain lines, tidied for reading.
+        public var plainText: String {
+            guard let text else { return "" }
+            return isPlainText == true ? PlainText.tidiedLines(text) : PlainText.tidied(text)
+        }
+
+        /// Columns the plan already shows in its own way: thumbnail, title, description, date, materials.
+        static let builtInTypes: Set<Int> = [3, 4, 5, 8, 9, 12, 13]
+
+        /// A column worth showing: a text column, not a built-in one, with words in it.
+        var isShown: Bool { !Self.builtInTypes.contains(type ?? 0) && !plainText.isEmpty }
+    }
+
     public var planId: Int
     public var name: String?
     public var planDescription: String?
@@ -244,8 +282,26 @@ public struct PlanPreview: Codable, Sendable, Hashable, Identifiable {
     public var isCurrentPlan: Bool?
     public var topic: Topic?
     public var elements: [Element]?
+    /// The plan's own text columns with something in them, in the course's column order.
+    public var columns: [Column]?
 
     public var id: Int { planId }
+
+    /// The description and the plan's text columns as plain text, each column under its heading:
+    /// what the plan says to read or do, as one note.
+    public var notePlainText: String {
+        let description = planDescription.map(PlainText.tidied) ?? ""
+        return [description, columnsPlainText].filter { !$0.isEmpty }.joined(separator: "\n\n")
+    }
+
+    /// The teacher's additional fields stay readable even when the description is collapsed.
+    public var columnsPlainText: String {
+        (columns ?? []).filter(\.isShown).map { column in
+            [column.heading.map(PlainText.tidiedLines), column.plainText]
+                .compactMap { $0?.isEmpty == false ? $0 : nil }
+                .joined(separator: "\n")
+        }.joined(separator: "\n\n")
+    }
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -260,6 +316,7 @@ public struct PlanPreview: Codable, Sendable, Hashable, Identifiable {
         isCurrentPlan = try values.decodeIfPresent(Bool.self, forKey: .isCurrentPlan)
         topic = try values.decodeIfPresent(Topic.self, forKey: .topic)
         elements = try values.decodeIfPresent([Element].self, forKey: .elements)
+        columns = try values.decodeIfPresent([Column].self, forKey: .columns)?.filter(\.isShown)
     }
 
     /// A plan title as it is shown: the words as written, with any intended line break kept as one.
@@ -281,6 +338,7 @@ public struct PlanPreview: Codable, Sendable, Hashable, Identifiable {
         case isCurrentPlan
         case topic
         case elements
+        case columns = "fields"
     }
 }
 
@@ -316,8 +374,13 @@ public enum PlainText {
     /// Text for reading: edge spaces and breaks trimmed, and any run of blank lines kept as one blank
     /// line, so stray `<br><br><br>` or empty paragraphs from itslearning leave no gaps. One line break stays.
     public static func tidied(_ source: String) -> String {
+        tidiedLines(from(source))
+    }
+
+    /// Plain text tidied like `tidied(_:)`, without reading it as HTML: an ampersand stays an ampersand.
+    public static func tidiedLines(_ text: String) -> String {
         var lines: [String] = []
-        for line in trimmedLines(in: from(source)) {
+        for line in trimmedLines(in: text) {
             if line.isEmpty, lines.last?.isEmpty != false { continue }
             lines.append(line)
         }

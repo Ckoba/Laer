@@ -63,7 +63,7 @@ struct SceneContentTests {
         try await withTestModel(transport: transport) { model in
             let suite = "LaerCalendarBell-\(UUID())"
             let defaults = try #require(UserDefaults(suiteName: suite))
-            defer { defaults.removePersistentDomain(forName: suite) }
+            defer { discardTestDefaults(defaults, suite: suite) }
             defaults.set(true, forKey: HomeInterface.preferenceKey)
             model.navigation.show(.calendar)
             let previousReads = transport.requests.count { $0.routeTemplate == "instantmessages/messagethreads/v4" }
@@ -98,7 +98,7 @@ struct SceneContentTests {
         try await withTestModel(transport: transport) { model in
             let suite = "LaerHomeBell-\(UUID())"
             let defaults = try #require(UserDefaults(suiteName: suite))
-            defer { defaults.removePersistentDomain(forName: suite) }
+            defer { discardTestDefaults(defaults, suite: suite) }
             defaults.set(true, forKey: HomeInterface.preferenceKey)
             let activity = NewHomeActivity()
             let host = NSHostingView(rootView: MainView(homeActivity: activity)
@@ -121,8 +121,9 @@ struct SceneContentTests {
             #expect(activity.items(in: model).map(\.id) == cached)
 
             NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
-            try await Task.sleep(for: .milliseconds(100))
-            #expect(transport.requests.count { $0.routeTemplate == "notifications/v2" } == 2)
+            let reads = { transport.requests.count { $0.routeTemplate == "notifications/v2" } }
+            for _ in 0..<50 where reads() < 2 { try await Task.sleep(for: .milliseconds(20)) }
+            #expect(reads() == 2)
         }
     }
 
@@ -130,7 +131,7 @@ struct SceneContentTests {
         try await withTestModel { model in
             let suite = "LaerMissingCourse-\(UUID())"
             let defaults = try #require(UserDefaults(suiteName: suite))
-            defer { defaults.removePersistentDomain(forName: suite) }
+            defer { discardTestDefaults(defaults, suite: suite) }
             defaults.set(true, forKey: HomeInterface.preferenceKey)
             model.navigation.show(.course(9001))
 
@@ -164,7 +165,7 @@ struct SceneContentTests {
         let suite = "LaerSceneContent.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defaults.set(true, forKey: LaerScenePreferences.showsMenuBarKey)
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { discardTestDefaults(defaults, suite: suite) }
 
         let renders = SceneRenders()
         let menuBarObserver = MenuBarBodyObserver { renders.menuBar += 1 }

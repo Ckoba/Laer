@@ -52,6 +52,46 @@ import LaerFixtures
         #expect(plan.stop == event.toDate)
     }
 
+    @Test func planTextColumnsJoinTheDescription() async throws {
+        let plans = try await Self.signedIn(Self.client()).plans(courseId: 11).items
+        let week = try #require(plans.first { $0.planId == 601 })
+        // The list leaves the columns out; the plan's own route adds the teacher's text column only.
+        #expect(week.columns?.map(\.heading) == ["Readings"])
+        #expect(week.notePlainText == """
+            Introduction and reading.
+
+            Readings
+            Author, A. (2020), Example Book, pp. 1-10
+            Author, B. & C. (2021), Example Article (text uploaded)
+            """)
+        #expect(plans.first { $0.planId == 602 }?.columns == [])
+
+        // Saved and restored, the columns stay.
+        let store = try Self.store()
+        try await store.save(plans, collection: "plans-11", coverage: .complete, checkpoint: nil, at: Date())
+        let saved = try #require(await store.saved(.plans(courseId: 11)))
+        #expect(saved.records.first { $0.planId == 601 }?.notePlainText == week.notePlainText)
+    }
+
+    @Test func failedPlanRouteFailsTheRead() async throws {
+        let list = #"{"entityArray":[{"id":1,"title":"One"},{"id":2,"title":"Two"}],"total":2}"#
+        func client(detail status: Int) -> ItslearningClient {
+            ItslearningClient(transport: RecordingTransport(fallback: nil) { request in
+                switch request.routeTemplate {
+                case "course/{id}/plans/all/v1": .json(list)
+                case "course/{id}/plans/{planId}/v2" where request.path.hasSuffix("/2/v2"):
+                    ReadResponse(status: status, contentType: "application/json", body: Data("{}".utf8))
+                default: .json(#"{"fields":null}"#)
+                }
+            })
+        }
+        // A plan the route does not find has no columns; the others still show.
+        let plans = try await client(detail: 404).plans(courseId: 11).items
+        #expect(plans.map(\.planId) == [1, 2])
+        // A server failure fails the whole read, so saved plans keep their columns.
+        await #expect(throws: APIError.server(status: 500)) { try await client(detail: 500).plans(courseId: 11) }
+    }
+
     @Test func springForwardCannotInvertPlanTimes() async throws {
         let zone = try #require(TimeZone(identifier: "Europe/Berlin"))
         let transport = RecordingTransport(routes: ["course/{id}/plans/all/v1": """

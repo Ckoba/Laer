@@ -13,16 +13,18 @@ public struct FixtureResponses: Sendable {
     private let stress: Bool
     private let paginatedMessages: Bool
     private let manyTopics: Bool
+    private let semester: SemesterFixtures?
 
     public init(
         scheduledLectures: Bool = false, showcase: Bool = false, stress: Bool = false, paginatedMessages: Bool = false,
-        manyTopics: Bool = false
+        manyTopics: Bool = false, semester: SemesterFixtures? = nil
     ) {
         self.scheduledLectures = scheduledLectures
         self.showcase = showcase
         self.stress = stress
         self.paginatedMessages = paginatedMessages
         self.manyTopics = manyTopics
+        self.semester = semester
     }
 
     public func readBody(
@@ -30,6 +32,7 @@ public struct FixtureResponses: Sendable {
         sentMessages: () -> [String] = { [] },
         isStarred: (Int, Bool) -> Bool = { _, initially in initially }
     ) -> String? {
+        if let body = semester?.body(for: request, isStarred: isStarred) { return body }
         if scheduledLectures, let lectures = ScheduledLectureFixtures.body(for: request) { return lectures }
         if showcase, let body = ShowcaseFixtures.body(for: request, isStarred: isStarred) { return body }
         if stress, let stressed = StressFixtures.body(for: request) { return stressed }
@@ -95,6 +98,20 @@ public struct FixtureResponses: Sendable {
              "start": "\#(Self.planDate(Self.lectureStart))", "stop": "\#(Self.planDate(Self.lectureEnd))"}
             """#
             return Self.plansPage(request.path.contains("/11/") ? [weekOne, lecture] : [weekOne])
+        case "course/{id}/plans/{planId}/v2":
+            // The plan's own route: every column the course shows, the built-in ones empty, and a
+            // teacher's text column holding the reading list.
+            guard request.path.hasSuffix("/plans/601/v2") else { return #"{"id": 0, "fields": null}"# }
+            return #"""
+            {"id": 601, "courseId": 0, "fields": [
+              {"columnId": 1, "headingText": "Title", "text": null, "isPlainText": false, "type": 3, "order": 1},
+              {"columnId": 2, "headingText": "Description", "text": null, "isPlainText": false, "type": 4, "order": 2},
+              {"columnId": 3, "headingText": "Resources", "text": null, "isPlainText": false, "type": 8, "order": 3},
+              {"columnId": 4, "headingText": "Readings", "text": "Author, A. (2020), Example Book, pp. 1-10\nAuthor, B. & C. (2021), Example Article (text uploaded)\n",
+               "isPlainText": true, "type": 0, "order": 4},
+              {"columnId": 5, "headingText": "Notes", "text": " ", "isPlainText": true, "type": 0, "order": 5}
+            ]}
+            """#
         case "courses/{id}/topics/v1":
             return Self.page("", count: 0)
         default:

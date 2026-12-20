@@ -110,13 +110,15 @@ struct NewMaterialFileRow: View {
     let action: () -> Void
 
     /// The name as the teacher uploaded it, before the file extension.
-    /// Only a short, plain extension goes; "Chapter 3. Coastal change" keeps its dot.
+    /// Only a short, plain extension with a letter in it goes; "Chapter 3. Coastal change" and
+    /// "Week 3.1" keep their dots.
     /// `nonisolated`: the view type is main-actor isolated, and the closure below
     /// trapped on its executor check when called from off the main actor.
     nonisolated static func displayName(_ name: String) -> String {
         let ext = (name as NSString).pathExtension
         let base = (name as NSString).deletingPathExtension
         let plain = (1...5).contains(ext.count) && ext.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) }
+            && ext.contains { $0.isLetter }
         return plain && !base.isEmpty ? base : name
     }
 

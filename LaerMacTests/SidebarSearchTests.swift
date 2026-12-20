@@ -10,7 +10,7 @@ struct SidebarSearchTests {
     func globalSearchOpensThePalette(usesNewUI: Bool, showsSidebar: Bool) async throws {
         let suite = "SidebarSearch-\(UUID().uuidString)"
         let preferences = try #require(UserDefaults(suiteName: suite))
-        defer { preferences.removePersistentDomain(forName: suite) }
+        defer { discardTestDefaults(preferences, suite: suite) }
         preferences.set(usesNewUI, forKey: HomeInterface.preferenceKey)
         preferences.set(showsSidebar, forKey: "showsSidebar")
 

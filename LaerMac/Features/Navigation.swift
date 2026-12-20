@@ -60,10 +60,18 @@ private struct PlanDestination: Equatable {
     let planId: Int
 }
 
+/// Where a course's Plans list is scrolled: a plan on screen and how far its start sits below the list's top edge.
+struct PlansPlace: Equatable {
+    var planID: Int
+    var top: CGFloat
+}
+
 /// One step of history: the place, plus what is put back with it but never counts as a move.
 private struct HistoryEntry {
     var place: Place
     var expandedCourses: Set<Int>
+    /// Where Plans was scrolled when it was left.
+    var plans: PlansPlace?
     /// Set when a search result was opened from here; going back reopens the palette as it was.
     var search: SearchReturnState?
 }
@@ -87,7 +95,10 @@ struct SwipeFeedback: Equatable {
 @MainActor
 @Observable
 final class Navigation {
-    private(set) var selection: AppModel.Selection? = .home
+    private(set) var selection: AppModel.Selection? = .home {
+        // Another screen shows, so the reader stops filling the window.
+        didSet { if selection != oldValue { model?.setReaderFocused(false) } }
+    }
     private var courseTabs: [Int: CourseTab] = [:]
     var expandedCourses: Set<Int> = []
     private var folders: [Int: FolderPlace] = [:]
@@ -195,6 +206,8 @@ final class Navigation {
     var requestsHomeUpdates = false
     var isArchiveOpen = false
     private(set) var isPaletteOpen = false
+    /// Counts the times the palette was dismissed without opening a result (see `dismissPalette`).
+    private(set) var paletteDismissals = 0
     /// A kind the palette starts filtered to, such as materials from the New tab's Resources. Read once.
     private var paletteKind: SearchKind?
     private(set) var searchTarget: SearchHit?
@@ -225,6 +238,11 @@ final class Navigation {
     @ObservationIgnored private var resultFileUntil = Date.distantPast
     @ObservationIgnored private var scheduledEventRequest: UUID?
     @ObservationIgnored private var isArrivingFromSearch = false
+    /// The Plans list on screen, asked where it is scrolled only as the person leaves it.
+    @ObservationIgnored private weak var plansOnScreen: NewCoursePlanPositions?
+    @ObservationIgnored private var plansOnScreenCourse: Int?
+    /// Where the Plans list Back or Forward is about to build opens. Any other move drops it.
+    @ObservationIgnored private var returningPlans: (courseId: Int, place: PlansPlace)?
 
     init(model: AppModel? = nil) {
         self.model = model
@@ -237,6 +255,13 @@ final class Navigation {
     func tab(for courseId: Int) -> CourseTab { courseTabs[courseId] ?? .plans }
 
     /// The Go menu has a fixed set of shortcuts. Course screens additionally show grades when available.
+    /// The course tabs ⌃⌘1, ⌃⌘2… choose, in the order and with the names of the head on screen.
+    func menuCourseTabs(redesigned: Bool) -> [(tab: CourseTab, title: String)] {
+        let available = availableCourseTabs()
+        guard redesigned else { return available.map { ($0, $0.title) } }
+        return CourseTab.redesigned.filter(available.contains).map { ($0, $0.redesignedTitle) }
+    }
+
     func availableCourseTabs(for courseId: Int? = nil) -> [CourseTab] {
         let grades = if let courseId, let model {
             GradesAvailability.shared.isAvailable(courseId: courseId, model: model)
@@ -274,12 +299,12 @@ final class Navigation {
         requestsHomeUpdates = true
     }
 
-    func moveCourse(by offset: Int) {
+    func moveCourse(by offset: Int, redesigned: Bool) {
         guard let model else { return }
         let active = Set(model.activeCourses.map(\.courseId))
         let archived = Set(model.archivedCourses.map(\.courseId))
         let visible = model.activeCourses + model.courses.filter { !active.contains($0.courseId) && !archived.contains($0.courseId) }
-        let order = AppModel.Selection.sidebarOrder(courses: visible)
+        let order = AppModel.Selection.sidebarOrder(courses: visible, redesigned: redesigned)
         let index = selection.flatMap { order.firstIndex(of: $0) } ?? 0
         show(order[min(max(index + offset, 0), order.count - 1)])
     }
@@ -421,8 +446,8 @@ final class Navigation {
             current?.place = place
             return
         }
-        leaving.expandedCourses = expandedCourses
-        leaving.place.file = withShownPage(leaving.place.file)
+        leaving = asLeft(leaving)
+        returningPlans = nil
         history.push(leaving)
         if place.screen != leaving.place.screen || place.tab != leaving.place.tab {
             leave(leaving.place)
@@ -439,8 +464,7 @@ final class Navigation {
     /// Opens a search result as one entry. Back from it reopens the palette in `search`.
     private func arrive(at hit: SearchHit?, from search: SearchReturnState, _ change: () -> Void) {
         if var leaving = current {
-            leaving.expandedCourses = expandedCourses
-            leaving.place.file = withShownPage(leaving.place.file)
+            leaving = asLeft(leaving)
             leaving.search = search
             history.push(leaving)
         }
@@ -522,11 +546,8 @@ final class Navigation {
         guard isCurrent() else { return }
         var resolution = model.planMatch(for: event, courseId: course, calendar: calendar)
         if let course, case .none = resolution {
+            // Returns once the course's plans have settled, even when a course tab or Home's batch owns the read.
             await model.loadPlans(courseId: course)
-            // A course tab may already be loading its plans independently of Home's batch.
-            while isCurrent(), model.plansState[course]?.phase == .loading {
-                try? await Task.sleep(for: .milliseconds(100))
-            }
             resolution = model.planMatch(for: event, courseId: course, calendar: calendar)
         }
         guard isCurrent() else { return }
@@ -827,6 +848,14 @@ final class Navigation {
         record()
     }
 
+    /// The open task's own Back. The new interface has no assignments list to fall back to, so there it returns to
+    /// where the task was opened from (Home, Calendar, Search), as the toolbar's Back does. The task has already asked
+    /// about an unsent answer, so the move does not ask again, and it keeps the draft: the task discarded it if the
+    /// person chose that, and anything it did not ask about (an attachment still loading) stays for when it reopens.
+    func leaveTask(inNewInterface: Bool) {
+        if inNewInterface, canGoBack { move(.back, confirmed: true, keepingDraft: true) } else { closeTask() }
+    }
+
     func finishOpeningSearchTask() async {
         guard let model, searchArrival != nil, case .task(let id) = searchTarget?.destination else { return }
         settle { openTask = nil }
@@ -940,8 +969,8 @@ final class Navigation {
         let previous = place(model)
         var leaving = current ?? HistoryEntry(place: previous, expandedCourses: expandedCourses)
         leaving.place = previous
-        leaving.place.file = withShownPage(previous.file)
-        leaving.expandedCourses = expandedCourses
+        leaving = asLeft(leaving)
+        returningPlans = nil
         if !isArrivingFromSearch && (previous.screen != selection || previous.tab != tab) { leave(previous) }
         self.selection = selection
         openedPlan = nil
@@ -990,13 +1019,20 @@ final class Navigation {
         current?.search = nil
     }
 
+    /// Esc or a click on the scrim: closing the palette with nothing opened, as opposed to `openSearchResult`,
+    /// which also closes it but moves on. A screen that lost the keyboard to the palette takes it back on this.
+    func dismissPalette() {
+        closePalette()
+        paletteDismissals += 1
+    }
+
     // MARK: Moving
 
     func goBack() { move(.back) }
     func goForward() { move(.forward) }
 
     /// A draft on screen is never dropped silently: the person confirms first, then `confirmed` moves.
-    func move(_ direction: HistoryMove, confirmed: Bool = false) {
+    func move(_ direction: HistoryMove, confirmed: Bool = false, keepingDraft: Bool = false) {
         guard let model, var leaving = current else { return }
         guard direction == .back ? canGoBack : canGoForward else { return }
         if hasDraft && !confirmed {
@@ -1006,10 +1042,9 @@ final class Navigation {
         pendingMove = nil
         scheduledEventRequest = nil
         leaving.place = place(model)
-        leaving.place.file = withShownPage(leaving.place.file)
-        leaving.expandedCourses = expandedCourses
+        leaving = asLeft(leaving)
         guard let target = direction == .back ? history.goBack(from: leaving) : history.goForward(from: leaving) else { return }
-        if confirmed, let task = leaving.place.openTask, task.opensAssignment, let elementId = task.elementId {
+        if confirmed, !keepingDraft, let task = leaving.place.openTask, task.opensAssignment, let elementId = task.elementId {
             discardAssignmentDraft(for: elementId)
         }
         var transaction = Transaction()
@@ -1019,7 +1054,11 @@ final class Navigation {
 
     private func apply(_ entry: HistoryEntry, model: AppModel) {
         let place = entry.place
+        let previous = self.place(model)
         searchArrival = nil
+        // A list still on screen stays where it is; one built again opens where it was.
+        returningPlans = if case .course(let id) = place.selection, let plans = entry.plans,
+                            place.screen != previous.screen || place.tab != previous.tab { (id, plans) } else { nil }
         selection = place.selection
         courseTabs = place.courseTabs
         folders = place.folders
@@ -1081,12 +1120,37 @@ final class Navigation {
     private func reset() {
         requestsHomeUpdates = false
         history.reset()
+        returningPlans = nil
         pendingMove = nil
         swipeFeedback = nil
         paletteRestore = nil
         settlesUntil = .distantPast
         resultFileUntil = .distantPast
         current = model.map { HistoryEntry(place: place($0), expandedCourses: expandedCourses) }
+    }
+
+    /// The entry as the person leaves it: what is put back with it but never counts as a move.
+    private func asLeft(_ entry: HistoryEntry) -> HistoryEntry {
+        var entry = entry
+        entry.expandedCourses = expandedCourses
+        entry.place.file = withShownPage(entry.place.file)
+        if case .course(let id) = entry.place.selection, entry.place.tab == .plans, plansOnScreenCourse == id {
+            entry.plans = plansOnScreen?.place
+        } else {
+            entry.plans = nil
+        }
+        return entry
+    }
+
+    func showsPlans(_ positions: NewCoursePlanPositions, courseId: Int) {
+        plansOnScreen = positions
+        plansOnScreenCourse = courseId
+    }
+
+    /// Where a Plans list built by Back or Forward opens, once; nil for a course opened any other way.
+    func takeReturningPlans(courseId: Int) -> PlansPlace? {
+        defer { returningPlans = nil }
+        return returningPlans.flatMap { $0.courseId == courseId ? $0.place : nil }
     }
 
     private func withShownPage(_ file: ViewerItem?) -> ViewerItem? {
@@ -1451,12 +1515,6 @@ struct UpdateProgressView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s8) {
-            if usesNewUI {
-                Text("App update")
-                    .font(NewUITokens.font(.content, .semibold))
-                    .foregroundStyle(tokens.text)
-                    .padding(.bottom, Space.s4)
-            }
             Text(title)
                 .font(usesNewUI ? .system(size: 16, weight: .semibold) : Type.t13.weight(.semibold))
                 .foregroundStyle(usesNewUI ? tokens.text : Color.text)
@@ -1481,12 +1539,13 @@ struct UpdateProgressView: View {
                     TextButton("Try again", role: .primary) { updater.update() }
                 }
             case .idle where usesNewUI:
-                if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
-                    Text("Laer \(version)")
+                HStack(alignment: .center, spacing: Space.s8) {
+                    Text("Laer \(LaunchHistory.appVersion)")
                         .font(NewUITokens.font(.secondary))
                         .foregroundStyle(tokens.muted)
+                    action("Check again", primary: false) { updater.checkNow() }
                 }
-                action("Check again", primary: false) { updater.checkNow() }
+                .padding(.top, Space.s4)
             default:
                 if let fraction = Self.fraction(updater.phase) {
                     ProgressView(value: fraction)
@@ -1562,7 +1621,14 @@ struct UpdateProgressView: View {
                     .frame(minHeight: 28)
             }
             .foregroundStyle(primary ? tokens.canvas : tokens.text)
-            .background(primary ? tokens.text : .clear, in: .rect(cornerRadius: 8))
+            .background(primary ? tokens.text : tokens.tint, in: .rect(cornerRadius: Radius.m))
+            .overlay {
+                if !primary {
+                    RoundedRectangle(cornerRadius: Radius.m, style: .continuous)
+                        .strokeBorder(tokens.glassHairline, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+            }
         }
     }
 

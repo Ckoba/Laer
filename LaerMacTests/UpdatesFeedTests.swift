@@ -350,18 +350,4 @@ struct UpdatesFeedTests {
             #expect(model.takeReaderFocusRequest(request))
         }
     }
-
-    @Test
-    func updatesWindowFitsHalfScreenWithTheRedesignEnabled() async throws {
-        try await withTestModel { model in
-            let redesigned = LaerWindowContent.minimumWidth(
-                usesNewUI: true, authState: model.authState, selection: .updates
-            )
-            let classic = LaerWindowContent.minimumWidth(
-                usesNewUI: false, authState: model.authState, selection: .updates
-            )
-            #expect(redesigned <= 720)
-            #expect(classic == 860)
-        }
-    }
 }

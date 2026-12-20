@@ -213,14 +213,33 @@ struct NewMessagesTextTests {
         #expect(stamp("2026-12-03T10:00:00Z").hasPrefix("Thursday "))
         #expect(stamp("2026-11-20T10:00:00Z").hasPrefix("Nov 20"))
         #expect(stamp("2025-11-20T10:00:00Z").contains("2025"))
+        // The conversation list uses the same locale and calendar: the time alone today, else the day alone.
+        func listStamp(_ iso: String) -> String {
+            NewMessagesText.listStamp(try! Date(iso, strategy: .iso8601), now: now, calendar: calendar, locale: locale)
+        }
+        #expect(listStamp("2026-12-07T07:01:00Z") == time("7:01 AM"))
+        #expect(listStamp("2026-12-06T16:02:00Z") == "Yesterday")
+        #expect(listStamp("2026-11-20T10:00:00Z") == "Nov 20")
+    }
+
+    @Test func todayAndYesterdayFollowTheLocaleNotEnglish() {
+        let locale = Locale(identifier: "da_DK")
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        let now = try! Date("2026-12-07T09:42:00Z", strategy: .iso8601)
+        let yesterday = try! Date("2026-12-06T16:02:00Z", strategy: .iso8601)
+        let today = try! Date("2026-12-07T07:01:00Z", strategy: .iso8601)
+        #expect(NewMessagesText.listStamp(yesterday, now: now, calendar: calendar, locale: locale).lowercased() == "i går")
+        #expect(NewMessagesText.stamp(yesterday, now: now, calendar: calendar, locale: locale).lowercased().hasPrefix("i går "))
+        #expect(NewMessagesText.stamp(today, now: now, calendar: calendar, locale: locale).lowercased().hasPrefix("i dag "))
+        // The clock matches Home's and Calendar's, which keep the hour's leading zero.
+        #expect(NewMessagesText.listStamp(today, now: now, calendar: calendar, locale: locale)
+            == today.formatted(Date.FormatStyle(locale: locale, calendar: calendar, timeZone: .gmt).hour().minute()))
+        // An older day still takes its weekday in the locale's language.
+        let thursday = try! Date("2026-12-03T10:00:00Z", strategy: .iso8601)
+        #expect(NewMessagesText.listStamp(thursday, now: now, calendar: calendar, locale: locale).lowercased() == "torsdag")
     }
 
     /// The system's time format uses a narrow no-break space before AM and PM.
     private func time(_ text: String) -> String { text.replacingOccurrences(of: " ", with: "\u{202F}") }
-
-    @Test func theMessagesWindowFitsHalfScreenWithTheRedesignEnabled() {
-        let authState = AppModel.AuthState.ready(Person(personId: 1))
-        #expect(LaerWindowContent.minimumWidth(usesNewUI: true, authState: authState, selection: .messages) <= 720)
-        #expect(LaerWindowContent.minimumWidth(usesNewUI: false, authState: authState, selection: .messages) == 860)
-    }
 }

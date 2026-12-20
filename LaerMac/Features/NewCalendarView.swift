@@ -20,6 +20,15 @@ enum NewCalendarMode: String, CaseIterable {
         }
     }
 
+    /// The command that shows this mode from the keyboard, ⌃⌘1 to ⌃⌘3 until the person changes them.
+    var shortcutCommand: ShortcutCommand {
+        switch self {
+        case .day: .calendarDay
+        case .week: .calendarWeek
+        case .month: .calendarMonth
+        }
+    }
+
     var component: Calendar.Component {
         switch self {
         case .day: .day
@@ -42,6 +51,12 @@ struct NewCalendarPosition {
     var selection: Selection = .nextLecture
     var searchArrival: String?
     var scrollToSelection = 0
+    var details: NewCalendarDetails?
+
+    /// Esc closes an open details popover first and leaves the selection; with none open it clears the selection.
+    mutating func escape() {
+        if details != nil { details = nil } else { selection = .none }
+    }
 
     func anchor(now: Date) -> Date {
         date ?? now
@@ -70,6 +85,9 @@ struct NewCalendarView: View {
     @Binding var position: NewCalendarPosition
     @State private var scale: NewHomeScheduleScale?
     @State private var showsAgenda = false
+    /// The task picked in What's due, shown once the popover has closed: moving the calendar to its day rebuilds
+    /// the button the popover hangs from, and a popover losing its button while it closes stays on screen.
+    @State private var agendaPick: StudyTask?
 
     var fixedNow: Date?
 
@@ -108,41 +126,26 @@ struct NewCalendarView: View {
         let session = CollectionSession(model)
 
         return GeometryReader { geometry in
-            let wide = geometry.size.width >= 950
-            let inspectorWidth: CGFloat = 306
-            let gap: CGFloat = 16
             let margin: CGFloat = geometry.size.width < 600 ? 12 : 20
-            let width = geometry.size.width - margin * 2 - (wide ? inspectorWidth + gap : 0)
-            let height = geometry.size.height - margin * 2 - (wide ? 0 : 44)
-            HStack(alignment: .top, spacing: gap) {
-                VStack(alignment: .trailing, spacing: 8) {
-                    if !wide {
-                        HStack(spacing: 8) {
-                            modeControls(now: now, selectedDay: selectedEvent?.start ?? selectedTask?.deadline)
-                            NewHomeIcon(symbol: "list.bullet", title: String(localized: "What’s due"),
-                                        selected: showsAgenda) { showsAgenda.toggle() }
-                                .popover(isPresented: $showsAgenda, arrowEdge: .bottom) {
-                                    inspector(event: nil, task: nil, now: now)
-                                        .frame(width: 300, height: 380)
-                                        .padding(12)
-                                }
-                        }
-                    }
-                    grid(
-                        weeks: weeks, deadlines: deadlines, anchor: anchor, now: now,
-                        selection: selectedEvent, width: width, height: max(1, height), wide: wide
-                    )
-                    .overlay(alignment: .bottomLeading) {
-                        freshness(weeks, requests: requests)
-                            .padding(12)
-                    }
-                }
-                if wide {
-                    VStack(alignment: .leading, spacing: 14) {
-                        modeControls(now: now, selectedDay: selectedEvent?.start ?? selectedTask?.deadline)
-                        inspector(event: selectedEvent, task: selectedTask, now: now, usesEventCard: true)
-                    }
-                    .frame(width: inspectorWidth)
+            let width = geometry.size.width - margin * 2
+            // The view switch and What's due share the period's row where there is room; beside a file at the
+            // narrowest window they take a row of their own above it.
+            let shares = geometry.size.width >= 560
+            let controls = AnyView(accessory(
+                now: now, selectedDay: selectedEvent?.start ?? selectedTask?.deadline,
+                showsTitles: geometry.size.width >= 760
+            ))
+            let height = geometry.size.height - margin * 2 - (shares ? 0 : 44)
+            VStack(alignment: .trailing, spacing: Space.s8) {
+                if !shares { controls }
+                grid(
+                    weeks: weeks, deadlines: deadlines, anchor: anchor, now: now,
+                    selection: selectedEvent, width: width, height: max(1, height),
+                    accessory: shares ? controls : nil
+                )
+                .overlay(alignment: .bottomLeading) {
+                    freshness(weeks, requests: requests)
+                        .padding(Space.cardPad)
                 }
             }
             .padding(margin)
@@ -167,13 +170,14 @@ struct NewCalendarView: View {
             position.date = date
             position.mode = .week
             position.selection = .event(event.id)
+            position.details = nil
             position.scrollToSelection += 1
         }
         .refreshAction {
             await model.scheduleWeeks.loadCalendar(requests, using: model)
             await model.refreshTasks()
         }
-        .onExitCommand { clearSelection() }
+        .onExitCommand { escape() }
         .onKeyPress(.pageUp) {
             movePeriod(-1, now: now)
             return .handled
@@ -186,7 +190,7 @@ struct NewCalendarView: View {
 
     @ViewBuilder private func grid(
         weeks: [ScheduleWeek], deadlines: [Date: [StudyTask]], anchor: Date, now: Date,
-        selection: ScheduleBlock?, width: CGFloat, height: CGFloat, wide: Bool
+        selection: ScheduleBlock?, width: CGFloat, height: CGFloat, accessory: AnyView?
     ) -> some View {
         let controls = NewHomeSchedule.WeekControls(
             previous: { PeriodSlide.change(.schedule, reduceMotion: reduceMotion) { movePeriod(-1, now: now) } },
@@ -196,6 +200,7 @@ struct NewCalendarView: View {
         let today = calendar.isDate(anchor, equalTo: now, toGranularity: position.mode.component)
             && position.selection == .nextLecture
         let actions = NewCalendarGridActions(
+            details: $position.details,
             openDay: { show(.day, on: $0) }, openWeek: { show(.week, on: $0) },
             selectEvent: selectEvent,
             selectTask: { task in
@@ -204,12 +209,11 @@ struct NewCalendarView: View {
             },
             openTask: { navigation.openTask($0, fromHome: true) },
             clear: clearSelection,
-            narrowDetails: !wide,
             eventDetails: { block in AnyView(detailPopover(event: block, task: nil, now: now)) },
             taskDetails: { task in AnyView(detailPopover(event: nil, task: task, now: now)) }
         )
-        let gridWidth = max(1, width - 12)
-        let gridHeight = max(1, height - 20)
+        let gridWidth = max(1, width)
+        let gridHeight = max(1, height)
         Group {
             if position.mode == .month {
                 NewCalendarMonth(
@@ -217,7 +221,7 @@ struct NewCalendarView: View {
                     // The default next-lecture selection resolves to an event, as in Week and Day.
                     height: gridHeight, selected: selection.map { .event($0.event.id) } ?? position.selection,
                     actions: actions,
-                    navigation: controls, isToday: today
+                    navigation: controls, isToday: today, accessory: accessory
                 )
             } else if let week = weeks.first {
                 let day = position.mode == .day ? anchor : nil
@@ -228,13 +232,11 @@ struct NewCalendarView: View {
                     todayScroll: position.scrollToSelection, select: actions.selectEvent, weekControls: controls,
                     calendarPage: .init(
                         days: days, mode: position.mode, isToday: today, deadlines: deadlines,
-                        selectedTaskID: selectedTaskID, actions: actions
+                        selectedTaskID: selectedTaskID, actions: actions, accessory: accessory
                     )
                 )
             }
         }
-        .padding(.horizontal, 6)
-        .padding(.top, 12)
         .frame(width: max(1, width), height: height, alignment: .topLeading)
     }
 
@@ -243,39 +245,61 @@ struct NewCalendarView: View {
         return id
     }
 
-    private func modeControls(now: Date, selectedDay: Date?) -> some View {
-        let buttons = HStack(spacing: 2) {
-            ForEach(Array(NewCalendarMode.allCases.enumerated()), id: \.element) { index, mode in
+    /// The view switch and What's due beside it: the one control cluster of the page, as the toolbar of a calendar.
+    private func accessory(now: Date, selectedDay: Date?, showsTitles: Bool) -> some View {
+        HStack(spacing: Space.s8) {
+            modeControls(now: now, selectedDay: selectedDay, showsTitles: showsTitles)
+            NewHomeIcon(symbol: Symbol.agenda, title: String(localized: "What’s due"), selected: showsAgenda) {
+                showsAgenda.toggle()
+            }
+            .popover(isPresented: $showsAgenda, arrowEdge: .bottom) {
+                inspector(event: nil, task: nil, now: now, maxHeight: 380)
+                    .frame(width: 300)
+                    .padding(Space.cardPad)
+                    .onDisappear(perform: showAgendaPick)
+            }
+        }
+    }
+
+    private func modeControls(now: Date, selectedDay: Date?, showsTitles: Bool) -> some View {
+        // Beside a file at the narrowest window the names give way to their glyphs; the names stay in the
+        // tooltip and for VoiceOver.
+        let buttons = modeButtons(now: now, selectedDay: selectedDay, showsTitles: showsTitles)
+            .segmentPill(selection: position.mode) {
+                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(tokens.selection)
+            }
+            .padding(3)
+        return buttons.newUIGlass(in: Capsule())
+            .fixedSize()
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Calendar view")
+    }
+
+    @ViewBuilder private func modeLabel(_ mode: NewCalendarMode, showsTitle: Bool) -> some View {
+        let label = Label { Text(mode.title) } icon: { Image(systemName: mode.symbol) }
+        if showsTitle { label.labelStyle(.titleAndIcon) } else { label.labelStyle(.iconOnly) }
+    }
+
+    private func modeButtons(now: Date, selectedDay: Date?, showsTitles: Bool) -> some View {
+        HStack(spacing: 2) {
+            ForEach(NewCalendarMode.allCases, id: \.self) { mode in
                 NewHomeButton(selected: mode == position.mode, selectionIsPill: true, radius: 12) {
                     SegmentSlide.change(reduceMotion: reduceMotion) {
                         switchMode(mode, date: selectedDay, now: now)
                     }
                 } label: {
-                    Label { Text(mode.title) } icon: { Image(systemName: mode.symbol) }
+                    modeLabel(mode, showsTitle: showsTitles)
                         .font(NewUITokens.font(.menu, .medium))
-                        .labelStyle(.titleAndIcon)
                         .padding(.horizontal, 8)
                         .frame(maxWidth: .infinity, minHeight: 28)
                 }
-                .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command)
+                .shortcut(mode.shortcutCommand)
                 .segmentPillAnchor(mode == position.mode)
+                .accessibilityLabel(Text(mode.title))
+                .help(mode.title)
                 .accessibilityIdentifier("calendar.mode.\(mode.rawValue)")
             }
         }
-        .segmentPill(selection: position.mode) {
-            RoundedRectangle(cornerRadius: 12, style: .continuous).fill(tokens.selection)
-        }
-        .padding(3)
-        return Group {
-            if #available(macOS 26, *) {
-                buttons.glassEffect(.regular, in: .capsule)
-            } else {
-                buttons.background(.regularMaterial, in: Capsule())
-            }
-        }
-        .frame(maxWidth: 306)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Calendar view")
     }
 
     @ViewBuilder private func freshness(_ weeks: [ScheduleWeek], requests: [ScheduleWeeks.Request]) -> some View {
@@ -285,7 +309,7 @@ struct NewCalendarView: View {
         }.first
         let incomplete = weeks.contains { $0.state.isIncomplete }
         if error != nil || incomplete {
-            HStack(spacing: 8) {
+            HStack(spacing: Space.s8) {
                 Text(error ?? String(localized: "Some calendar events couldn’t be loaded."))
                     .font(NewUITokens.font(.secondary))
                 NewHomeButton(action: {
@@ -298,31 +322,36 @@ struct NewCalendarView: View {
             .padding(.leading, 10)
             .padding(.trailing, 4)
             .padding(.vertical, 4)
-            .background(.regularMaterial, in: .capsule)
+            .newUIGlass(in: Capsule(), liquid: false)
         } else if weeks.contains(where: { $0.state.phase == .loading && !$0.hasResult }) {
             Spinner()
                 .padding(8)
-                .background(.regularMaterial, in: .capsule)
+                .newUIGlass(in: Capsule(), liquid: false)
         }
     }
 
     private func inspector(
         event: ScheduleBlock?, task: StudyTask?, now: Date, showsEventActions: Bool = false,
-        usesEventCard: Bool = false
+        maxHeight: CGFloat? = nil
     ) -> some View {
         NewCalendarInspector(event: event, task: task, now: now, findTask: { task in
-            guard let date = realDate(task.deadline) else { return }
-            position.date = date
-            position.selection = .task(task.id)
-            position.mode = .day
+            agendaPick = task
             showsAgenda = false
-        }, showsEventActions: showsEventActions, usesEventCard: usesEventCard)
+        }, showsEventActions: showsEventActions, maxHeight: maxHeight)
+    }
+
+    private func showAgendaPick() {
+        guard let task = agendaPick, let date = realDate(task.deadline) else { return }
+        agendaPick = nil
+        position.date = date
+        position.selection = .task(task.id)
+        position.mode = .day
     }
 
     private func detailPopover(event: ScheduleBlock?, task: StudyTask?, now: Date) -> some View {
-        inspector(event: event, task: task, now: now, showsEventActions: event != nil)
-            .frame(width: 306, height: 384)
-            .padding(12)
+        inspector(event: event, task: task, now: now, showsEventActions: event != nil, maxHeight: 384)
+            .frame(width: 306)
+            .padding(Space.cardPad)
     }
 
     private func selectedEvent(in days: [ScheduleDay], now: Date) -> ScheduleBlock? {
@@ -354,11 +383,18 @@ struct NewCalendarView: View {
     private func clearSelection() {
         navigation.cancelScheduledEventOpening()
         position.selection = .none
+        position.details = nil
+    }
+
+    private func escape() {
+        navigation.cancelScheduledEventOpening()
+        position.escape()
     }
 
     private func switchMode(_ mode: NewCalendarMode, date: Date?, now: Date) {
         guard mode != position.mode else { return }
         navigation.cancelScheduledEventOpening()
+        position.details = nil
         let anchor = position.anchor(now: now)
         let samePeriod = calendar.isDate(anchor, equalTo: now, toGranularity: position.mode.component)
         position.date = date ?? (samePeriod ? now : anchor)
@@ -381,6 +417,7 @@ struct NewCalendarView: View {
 
     private func goToToday(_ now: Date) {
         navigation.cancelScheduledEventOpening()
+        position.details = nil
         position.date = now
         position.selection = .nextLecture
         position.scrollToSelection += 1

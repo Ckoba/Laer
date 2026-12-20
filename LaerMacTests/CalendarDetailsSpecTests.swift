@@ -69,4 +69,53 @@ struct CalendarDetailsSpecTests {
             }
         }
     }
+
+    /// The inspector's same-day range is the one the Week and Day blocks draw: both ends through the user's
+    /// clock format, so a locale whose time separator differs from the interval formatter's (a regional
+    /// override such as "en_US@rg=dkzzzz" writes "8.30 AM" for one time but "8:30" for a range) and one
+    /// that writes AM/PM once still agree.
+    @Test(arguments: ["en_US", "en_GB", "da_DK", "de_DE", "en_US@rg=dkzzzz"])
+    func sameDayRangeMatchesTheBlocksClockFormat(localeID: String) async throws {
+        let locale = Locale(identifier: localeID)
+        var calendar = CalendarDetailsFixture.calendar
+        calendar.locale = locale
+        try await withTestModel(transport: CalendarDetailsFixture.transport()) { model in
+            let event = try #require(CalendarDetailsFixture.block(room: nil))
+            let format = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone).hour().minute()
+            let expected = "\(CalendarDetailsFixture.start.formatted(format))–\(CalendarDetailsFixture.end.formatted(format))"
+
+            let time = NewCalendarEventPresentation(event, model: model).exactTime(calendar: calendar, locale: locale)
+
+            #expect(time.hasSuffix(" · \(expected)"), "\(time)")
+            #expect(StudyDates.timeRange(
+                CalendarDetailsFixture.start, CalendarDetailsFixture.end, calendar: calendar, locale: locale
+            ) == expected)
+        }
+    }
+
+    @Test func rangeUsesTheCalendarsTimeZoneAndAnEmptyRangeGivesTheStartAlone() {
+        var calendar = CalendarDetailsFixture.calendar
+        calendar.timeZone = TimeZone(secondsFromGMT: 2 * 3600) ?? .gmt
+        let locale = CalendarDetailsFixture.locale
+        let start = CalendarDetailsFixture.start
+
+        #expect(StudyDates.timeRange(start, start.addingTimeInterval(5400), calendar: calendar, locale: locale)
+            == "10:30–12:00")
+        #expect(StudyDates.timeRange(start, start, calendar: calendar, locale: locale) == "10:30")
+    }
+
+    @Test func blockRangeKeepsTheFullRangeAndShortensItOnTheHour() {
+        let calendar = CalendarDetailsFixture.calendar
+        let locale = Locale(identifier: "en_US")
+        let start = CalendarDetailsFixture.start.addingTimeInterval(-30 * 60)
+
+        let onHour = StudyDates.blockRange(start, start.addingTimeInterval(7200), calendar: calendar, locale: locale)
+        let offHour = StudyDates.blockRange(
+            CalendarDetailsFixture.start, CalendarDetailsFixture.end, calendar: calendar, locale: locale
+        )
+
+        #expect(onHour.full == StudyDates.timeRange(start, start.addingTimeInterval(7200), calendar: calendar, locale: locale))
+        #expect(onHour.compact == "8–10")
+        #expect(offHour.compact == "8:30")
+    }
 }

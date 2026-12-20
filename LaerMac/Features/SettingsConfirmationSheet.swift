@@ -62,29 +62,29 @@ struct SettingsConfirmationSheet: View {
 
     var body: some View {
         let colors = SettingsColors(scheme: scheme)
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: Space.s8) {
             Image(systemName: request.icon)
-                .font(.system(size: 17))
-                .frame(width: 36, height: 36)
-                .background(colors.ui.tint, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .font(.system(size: GlyphSize.hero))
+                .frame(width: 32, height: 32)
+                .background(colors.ui.tint, in: RoundedRectangle(cornerRadius: Radius.m, style: .continuous))
                 .accessibilityHidden(true)
             Text(request.title)
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(size: TypeScale.subheading, weight: .semibold))
                 .accessibilityAddTraits(.isHeader)
             Text(request.message)
-                .font(.system(size: 13))
+                .font(.system(size: TypeScale.control))
                 .foregroundStyle(colors.ui.muted)
                 .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 8) {
+            HStack(spacing: Space.s8) {
                 SettingsButton(
-                    fill: colors.button, edge: colors.edge, radius: 15, focus: $cancelFocused, role: .cancel, action: cancel
+                    fill: colors.button, edge: colors.edge, radius: Size.control / 2, focus: $cancelFocused, role: .cancel, action: cancel
                 ) {
                     buttonLabel("Cancel")
                 }
                 .keyboardShortcut(.cancelAction)
                 SettingsButton(
                     fill: request.isDestructive ? colors.button : colors.ui.text,
-                    edge: request.isDestructive ? colors.edge : .clear, radius: 15,
+                    edge: request.isDestructive ? colors.edge : .clear, radius: Size.control / 2,
                     focusFill: request.isDestructive ? nil : colors.onPrimary.opacity(0.18),
                     role: request.isDestructive ? .destructive : nil, action: confirm
                 ) {
@@ -92,19 +92,20 @@ struct SettingsConfirmationSheet: View {
                         .foregroundStyle(request.isDestructive ? colors.ui.courseOverdue : colors.onPrimary)
                 }
             }
-            .padding(.top, 4)
+            .padding(.top, Space.s4)
         }
-        .padding(18)
+        .padding(Space.s16)
         .frame(width: 344)
         .foregroundStyle(colors.ui.text)
         .defaultFocus($cancelFocused, true)
-        .presentationBackground(.regularMaterial)
+        .presentationBackground(NewUIAccessibility.shared.reduceTransparency
+                                ? AnyShapeStyle(colors.ui.glassSolid) : AnyShapeStyle(.regularMaterial))
     }
 
     private func buttonLabel(_ title: LocalizedStringKey) -> some View {
         Text(title)
-            .font(.system(size: 13, weight: .medium))
-            .padding(.horizontal, 9)
-            .frame(maxWidth: .infinity, minHeight: 30)
+            .font(.system(size: TypeScale.control, weight: .medium))
+            .padding(.horizontal, Space.s8)
+            .frame(maxWidth: .infinity, minHeight: Size.control)
     }
 }

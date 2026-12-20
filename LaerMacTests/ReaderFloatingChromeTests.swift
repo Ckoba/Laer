@@ -11,8 +11,7 @@ struct ReaderFloatingChromeTests {
     private let size = CGSize(width: 680, height: 760)
 
     @Test func pdfViewScrollsUnderTheTopAndKeepsTheFirstPageClearAtRest() async throws {
-        let url = FileManager.default.temporaryDirectory.appending(component: "\(UUID()).pdf")
-        try readerFindFixture(pages: 5).write(to: url)
+        let url = try writeFindFixturePDF(pages: 5)
         defer { try? FileManager.default.removeItem(at: url) }
 
         let inset = ReaderChrome.chromeHeight + Space.s12
@@ -53,15 +52,14 @@ struct ReaderFloatingChromeTests {
 
     @Test func redesignedReaderFillsToTheTopWhileClassicKeepsItsBar() async throws {
         try await withTestModel { model in
-            let url = FileManager.default.temporaryDirectory.appending(component: "\(UUID()).pdf")
-            try readerFindFixture(pages: 5).write(to: url)
+            let url = try writeFindFixturePDF(pages: 5)
             defer { try? FileManager.default.removeItem(at: url) }
             model.viewerItem = ViewerItem(id: "floating-reader", title: "Estuary field notes.pdf", fileURL: url)
 
             for usesNewUI in [true, false] {
                 let suite = "laer.floating-chrome.\(UUID())"
                 let preferences = try #require(UserDefaults(suiteName: suite))
-                defer { preferences.removePersistentDomain(forName: suite) }
+                defer { discardTestDefaults(preferences, suite: suite) }
                 preferences.set(usesNewUI, forKey: HomeInterface.preferenceKey)
                 if !usesNewUI { preferences.set(false, forKey: LaerScenePreferences.showsReaderControlsKey) }
 
@@ -100,14 +98,13 @@ struct ReaderFloatingChromeTests {
 
     @Test func readerControlsToggleReclaimsSpaceAndPreservesThePDFAndFind() async throws {
         try await withTestModel { model in
-            let url = FileManager.default.temporaryDirectory.appending(component: "\(UUID()).pdf")
-            try readerFindFixture().write(to: url)
+            let url = try writeFindFixturePDF()
             defer { try? FileManager.default.removeItem(at: url) }
             model.viewerItem = ViewerItem(id: "fixture-find", title: "Estuary.pdf", fileURL: url)
 
             let suite = "LaerReaderControls-\(UUID())"
             let preferences = try #require(UserDefaults(suiteName: suite))
-            defer { preferences.removePersistentDomain(forName: suite) }
+            defer { discardTestDefaults(preferences, suite: suite) }
             preferences.set(true, forKey: HomeInterface.preferenceKey)
 
             let find = ReaderFind()
@@ -135,9 +132,9 @@ struct ReaderFloatingChromeTests {
             let pdf = try #require(firstPDFView(in: host))
             try await waitUntil {
                 accessibilityElement("Expand reader", in: host) != nil
-                    && accessibilityElement("Show Reader Controls", in: host) != nil
+                    && accessibilityElement("Hide Reader Controls", in: host) != nil
             }
-            let toggle = try #require(accessibilityElement("Show Reader Controls", in: host))
+            let toggle = try #require(accessibilityElement("Hide Reader Controls", in: host))
             pdf.autoScales = false
             pdf.scaleFactor *= 1.15
             let zoom = pdf.scaleFactor
@@ -160,7 +157,7 @@ struct ReaderFloatingChromeTests {
             #expect(pdf.scaleFactor == zoom)
             #expect(window.firstResponder === pdf)
 
-            let hideAgain = try #require(accessibilityElement("Show Reader Controls", in: host))
+            let hideAgain = try #require(accessibilityElement("Hide Reader Controls", in: host))
             #expect(hideAgain.accessibilityPerformPress?() == true)
             try await waitUntil { pdf.documentScrollView?.contentInsets.top == 0 }
             find.open(in: pdf.document)
@@ -178,13 +175,13 @@ struct ReaderFloatingChromeTests {
         try await withTestModel { model in
             let suite = "LaerReaderControlsShortcut-\(UUID())"
             let preferences = try #require(UserDefaults(suiteName: suite))
-            defer { preferences.removePersistentDomain(forName: suite) }
+            defer { discardTestDefaults(preferences, suite: suite) }
             preferences.set(true, forKey: HomeInterface.preferenceKey)
             let menu = NSHostingMenu(rootView: ReaderViewMenu(
                 commands: LaerCommandContent(model: model, updater: Updater())
             ).defaultAppStorage(preferences))
             menu.update()
-            let item = try #require(menu.item(withTitle: "Show Reader Controls"))
+            let item = try #require(menu.item(withTitle: "Hide Reader Controls"))
             #expect(item.keyEquivalent == "r")
             #expect(item.keyEquivalentModifierMask == [.control, .command])
             let shortcut = try #require(NSEvent.keyEvent(
@@ -195,6 +192,11 @@ struct ReaderFloatingChromeTests {
             #expect(menu.performKeyEquivalent(with: shortcut))
             #expect(preferences.object(forKey: LaerScenePreferences.showsReaderControlsKey) as? Bool == false)
             menu.update()
+            let shown = NSHostingMenu(rootView: ReaderViewMenu(
+                commands: LaerCommandContent(model: model, updater: Updater())
+            ).defaultAppStorage(preferences))
+            shown.update()
+            #expect(shown.item(withTitle: "Show Reader Controls") != nil)
             #expect(menu.performKeyEquivalent(with: shortcut))
             #expect(preferences.object(forKey: LaerScenePreferences.showsReaderControlsKey) as? Bool == true)
         }
@@ -203,13 +205,12 @@ struct ReaderFloatingChromeTests {
     @Test func fileActionsCanHideReaderControls() async throws {
         guard #available(macOS 14.4, *) else { return }
         try await withTestModel { model in
-            let url = FileManager.default.temporaryDirectory.appending(component: "\(UUID()).pdf")
-            try readerFindFixture().write(to: url)
+            let url = try writeFindFixturePDF()
             defer { try? FileManager.default.removeItem(at: url) }
             let file = ViewerItem(id: "fixture-file-menu", title: "Estuary.pdf", fileURL: url)
             let suite = "LaerFileMenuHideAction-\(UUID())"
             let preferences = try #require(UserDefaults(suiteName: suite))
-            defer { preferences.removePersistentDomain(forName: suite) }
+            defer { discardTestDefaults(preferences, suite: suite) }
 
             let menu = NSHostingMenu(rootView: FileMenu(item: file, onToggleFull: {}, usesNewUI: true, controller: nil)
                 .environment(model).defaultAppStorage(preferences))
@@ -222,12 +223,30 @@ struct ReaderFloatingChromeTests {
         }
     }
 
+    @Test func viewMenuShowsPDFPageAppearancesInline() async throws {
+        guard #available(macOS 14.4, *) else { return }
+        try await withTestModel { model in
+            let suite = "LaerReaderPageAppearance-\(UUID())"
+            let preferences = try #require(UserDefaults(suiteName: suite))
+            defer { preferences.removePersistentDomain(forName: suite) }
+            let commands = LaerCommandContent(model: model, updater: Updater())
+            let menu = NSHostingMenu(rootView: ReaderViewMenu(commands: commands).defaultAppStorage(preferences))
+            menu.update()
+            for title in ["Match Appearance", "Dark", "Light"] {
+                #expect(menu.item(withTitle: title)?.isEnabled == true)
+            }
+            let dark = try #require(menu.item(withTitle: "Dark"))
+            menu.performActionForItem(at: menu.index(of: dark))
+            #expect(preferences.string(forKey: ReaderPageAppearance.key) == ReaderPageAppearance.dark.rawValue)
+        }
+    }
+
     @Test func viewMenuTogglesReaderSizeWithControlsHiddenOrShown() async throws {
         guard #available(macOS 14.4, *) else { return }
         try await withTestModel { model in
             let suite = "LaerReaderSizeShortcut-\(UUID())"
             let preferences = try #require(UserDefaults(suiteName: suite))
-            defer { preferences.removePersistentDomain(forName: suite) }
+            defer { discardTestDefaults(preferences, suite: suite) }
             preferences.set(true, forKey: HomeInterface.preferenceKey)
             let commands = LaerCommandContent(model: model, updater: Updater())
             func makeMenu() -> NSMenu {
@@ -240,7 +259,8 @@ struct ReaderFloatingChromeTests {
                 windowNumber: 0, context: nil, characters: "F", charactersIgnoringModifiers: "f",
                 isARepeat: false, keyCode: 0x03
             ))
-            #expect(!makeMenu().performKeyEquivalent(with: shortcut))
+            let dimmed = try #require(makeMenu().item(withTitle: "Expand Reader"))
+            #expect(!dimmed.isEnabled)
             model.openNewTab()
             for showsControls in [true, false] {
                 preferences.set(showsControls, forKey: LaerScenePreferences.showsReaderControlsKey)
@@ -258,12 +278,24 @@ struct ReaderFloatingChromeTests {
         }
     }
 
+    @Test func findStaysInTheEditMenuAndDimsWithNoDocument() async throws {
+        guard #available(macOS 14.4, *) else { return }
+        try await withTestModel { model in
+            let commands = LaerCommandContent(model: model, updater: Updater())
+            let menu = NSHostingMenu(rootView: Group { commands.readerFindMenu })
+            menu.update()
+            let find = try #require(menu.item(withTitle: "Find"))
+            #expect(find.submenu?.items.map(\.title) == ["Find…", "Find Next", "Find Previous"])
+            #expect(find.submenu?.items.allSatisfy { !$0.isEnabled && $0.keyEquivalent.isEmpty } == true)
+        }
+    }
+
     @Test func readerCanHideItsControlsWhenNoFileIsLoaded() async throws {
         try await withTestModel { model in
             model.openNewTab()
             let suite = "LaerReaderHideAction-\(UUID())"
             let preferences = try #require(UserDefaults(suiteName: suite))
-            defer { preferences.removePersistentDomain(forName: suite) }
+            defer { discardTestDefaults(preferences, suite: suite) }
             preferences.set(true, forKey: HomeInterface.preferenceKey)
             let host = NSHostingView(rootView: FileViewerHost(onToggleFull: {})
                 .environment(model)

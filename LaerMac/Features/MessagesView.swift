@@ -77,7 +77,7 @@ struct MessagesView: View {
                         navigation.selectThread(nil)
                     }
                     .help("New message")
-                    .keyboardShortcut("n", modifiers: .command)
+                    .shortcut(.newMessage)
                 }
             }
             .padding(.top, Size.contentInset)

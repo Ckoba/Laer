@@ -13,6 +13,10 @@ enum Symbol {
     static let refresh = "arrow.clockwise"
     static let settings = "gearshape"
     static let settingsFilled = "gearshape.fill"
+    static let keyboard = "keyboard"
+    static let keyboardFilled = "keyboard.fill"
+    /// Reset a shortcut to its default.
+    static let resetShortcut = "arrow.counterclockwise"
     static let search = "magnifyingglass"
     static let save = "arrow.down.circle"
     static let stop = "stop.circle"
@@ -23,6 +27,10 @@ enum Symbol {
     static var copy: String {
         if #available(macOS 15, *) { "document.on.document" } else { "doc.on.doc" }
     }
+    /// Reader page appearance (View and the reader's ⋯ menu): follow the app, dark pages, light pages.
+    static let appearanceMatch = "circle.lefthalf.filled"
+    static let appearanceDark = "moon"
+    static let appearanceLight = "sun.max"
     static let hide = "eye.slash"
     static let unhide = "eye"
     static let back = "chevron.backward"
@@ -51,6 +59,8 @@ enum Symbol {
     static let collapse = "chevron.up"
     static let readerExpand = "arrow.up.left.and.arrow.down.right"
     static let readerContract = "arrow.down.right.and.arrow.up.left"
+    /// Focus mode: the file fills the window, as Preview with its toolbar hidden.
+    static let readerFocus = "eyeglasses"
     static let archive = "archivebox"
     static let archiveFilled = "archivebox.fill"
     static let grades = "chart.bar"
@@ -58,6 +68,8 @@ enum Symbol {
     static let pin = "pin"
     static let pinFilled = "pin.fill"
     static let unpin = "pin.slash"
+    static let moveDrawerLeft = "arrow.left.to.line"
+    static let moveDrawerRight = "arrow.right.to.line"
     /// Plans' pin beside a plan title: a round badge reads as a button and sits on the title's line better
     /// than the bare slanted pin (owner, 8 Dec 2026: "very ugly icon").
     static let planPin = "pin.circle"
@@ -134,9 +146,12 @@ enum Symbol {
     static let error = "exclamationmark.circle.fill"
     static let saved = "checkmark.circle.fill"
     static let savedOutline = "checkmark.circle"
+    static let unchecked = "circle"
     /// Sign-in finished, before Home takes over.
     static let signedIn = "checkmark.circle.fill"
     static let brief = "list.bullet.rectangle"
+    /// Calendar's list of what is due.
+    static let agenda = "list.bullet"
     static let appUpdate = "arrow.down.to.line.circle"
     static let rotate = "rotate.right"
     static let newTab = add

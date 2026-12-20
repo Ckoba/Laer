@@ -1,5 +1,7 @@
 import AppKit
+import XCTest
 import ApplicationServices
+@testable import Laer
 
 /// SwiftUI's `NSHostingView` only builds its accessibility children once AppKit has received an
 /// accessibility request. On a Mac where an assistive client (a window manager, an automation bridge)
@@ -113,10 +115,22 @@ enum AccessibilityTree {
 final class LaerMacTestsSetup: NSObject {
     override init() {
         super.init()
+        XCTestObservationCenter.shared.addTestObserver(TestRunCleanup.shared)
         MainActor.assumeIsolated {
             AccessibilityTree.activate()
             DisplaySettings.pinReduceMotion(false)
         }
+        StoredPreferences.clearStoredInterface()
+    }
+}
+
+/// What a live run of the `.tests` app chose stays in the test container it shares with the specs. Specs build on the
+/// classic default and give a view its own defaults suite when they want the new interface, so the run clears a
+/// stored choice. (Pinning it in the argument domain would override those suites too.)
+enum StoredPreferences {
+    static func clearStoredInterface() {
+        guard Bundle.main.bundleIdentifier?.hasSuffix(".tests") == true else { return }
+        UserDefaults.standard.removeObject(forKey: HomeInterface.preferenceKey)
     }
 }
 

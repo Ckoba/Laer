@@ -29,16 +29,8 @@ struct OfficePDFConverterTests {
         #expect(offMain)
     }
 
-    /// WebKit refuses the whole list over one unsupported pattern, and the converter then fails every file.
-    @Test @MainActor func localOnlyRulesCompile() async throws {
-        let store = try #require(WKContentRuleListStore.default())
-        let identifier = "LaerOfficeLocalOnlySpec-\(UUID().uuidString)"
-        defer { store.removeContentRuleList(forIdentifier: identifier) { _ in } }
-        _ = try await store.compileContentRuleList(
-            forIdentifier: identifier, encodedContentRuleList: OfficePDFConverter.localOnlyRuleSource)
-    }
-
     /// With the rules, a page cannot fetch anything that is not local; without them the same page does.
+    /// WebKit refuses the whole list over one unsupported pattern, so the compile here also guards that.
     @Test(.timeLimit(.minutes(1)), arguments: [true, false]) @MainActor
     func localOnlyRulesBlockOtherSchemes(withRules: Bool) async throws {
         let store = try #require(WKContentRuleListStore.default())

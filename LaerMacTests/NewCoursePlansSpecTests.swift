@@ -108,6 +108,43 @@ enum CoursePlanFixture {
         #expect(video?.showsEmptyLine == false)
     }
 
+    @Test func readingListsStayVisibleBesideALinkAndSearchFindsTheWholePlan() throws {
+        var plan = F.plan(1, "Seminar", note: "https://example.itslearning.com/week", files: ["Notes.pdf"])
+        plan.columns = [.init(heading: "Reading list", text: "Chapter seven\nChapter eight")]
+        let entry = try #require(F.layout([plan], query: "chapter").undated.first)
+        #expect(entry.noteLink?.host() == "example.itslearning.com")
+        #expect(entry.note == "Chapter seven\nChapter eight")
+        #expect(entry.readings.map(\.title) == ["Chapter seven", "Chapter eight"])
+        #expect(entry.elements.map(\.title) == ["Notes.pdf"])
+    }
+
+    @Test func readingsKeepSeparateDestinationsAndHideBareAddresses() throws {
+        var plan = F.plan(1, "Seminar")
+        plan.columns = [
+            .init(heading: "Workbook", text: "https://example.itslearning.com/week/1?part=2&view=full"),
+            .init(heading: nil, text: #"<a href="/a">Part <b>A</b></a> · <a href="/b">Part B</a>"#, isPlainText: false),
+            .init(heading: nil, text: "Practice www.example.itslearning.com/exercises"),
+            .init(heading: nil, text: "Compare A < B & C.\n\nRead the last chapter.")
+        ]
+        let layout = NewCoursePlansLayout.make(plans: [plan], now: F.now, query: "chapter", site: URL(string: "https://example.itslearning.com"))
+        let entry = try #require(layout.undated.first)
+        #expect(entry.readings.map(\.title) == [String(localized: "Open link"), "Part A", "Part B", "Practice", "Compare A < B & C.", "Read the last chapter."])
+        #expect(entry.readings.compactMap { $0.link?.path } == ["/week/1", "/a", "/b", "/exercises"])
+        #expect(entry.readings.first?.link?.query == "part=2&view=full")
+        #expect(!entry.note.contains("example.itslearning.com"))
+    }
+
+    @Test func descriptionSearchRevealsTheMatchEvenAcrossFields() throws {
+        var plan = F.plan(1, "Seminar", note: "Bring a calculator.")
+        plan.columns = [.init(heading: "Reading", text: "Chapter seven")]
+        let entry = try #require(F.layout([plan]).undated.first)
+        #expect(entry.descriptionText == "Bring a calculator.")
+        #expect(!entry.revealsDescription)
+        #expect(!entry.showsEmptyLine)
+        #expect(F.layout([plan], query: "seminar calculator").undated.first?.revealsDescription == true)
+        #expect(F.layout([plan], query: "chapter").undated.first?.revealsDescription == false)
+    }
+
     @Test func theNextPlanIsTheOneRaisedCard() {
         let layout = F.layout()
         #expect(layout.nextPlanID == 20)
@@ -167,6 +204,21 @@ enum CoursePlanFixture {
         #expect(F.layout().sections.first { $0.name == "Growth" }?.range == "Oct 20")
     }
 
+    /// A topic header writes its dates as its plans do: one order, the year only outside this one.
+    @Test func aTopicSpanNamesTheYearOnlyOutsideThisOneInThePlansDateOrder() {
+        let plans = [
+            F.plan(30, "Last of the year", start: "2026-12-29T10:00:00Z", stop: "2026-12-29T12:00:00Z", topic: (5, "Winter")),
+            F.plan(31, "First of the next", start: "2027-01-05T10:00:00Z", stop: "2027-01-05T12:00:00Z", topic: (5, "Winter")),
+            F.plan(32, "Presentations", start: "2027-01-12T10:00:00Z", stop: "2027-01-12T12:00:00Z", topic: (6, "Talks")),
+            F.plan(33, "Workshop", start: "2027-02-02T10:00:00Z", stop: "2027-02-02T12:00:00Z", topic: (7, "Spring")),
+            F.plan(34, "Closing", start: "2027-02-16T10:00:00Z", stop: "2027-02-16T12:00:00Z", topic: (7, "Spring")),
+        ]
+        let sections = F.layout(plans).sections
+        #expect(sections.first { $0.name == "Winter" }?.range == "Dec 29–Jan 5, 2027")
+        #expect(sections.first { $0.name == "Talks" }?.range == "Jan 12, 2027")
+        #expect(sections.first { $0.name == "Spring" }?.range == "Feb 2–Feb 16, 2027", "One shared year is named once")
+    }
+
     @Test func pinnedPlansAlsoStayInTheirTopic() {
         let layout = F.layout(pinned: [2, 21])
         #expect(layout.pinned.map(\.id) == [2, 21])
@@ -188,6 +240,34 @@ enum CoursePlanFixture {
         let byFile = F.layout(query: "evans").entriesInOrder
         #expect(byFile.map(\.id) == [20])
         #expect(byFile.first?.elements.map(\.title) == ["Evans 1995.pdf"])
+    }
+
+    @Test func aFileOnlyMatchShowsJustTheMatchingFilesNotTheUnrelatedReadingsOrLink() throws {
+        var plan = F.plan(1, "Session 7", note: "https://example.itslearning.com/week", files: ["Slides.pptx", "Evans 1995.pdf", "Wade 1990.pdf"])
+        plan.columns = [
+            .init(heading: "Reading list", text: "Handbook chapter four\nField studies in habitats"),
+            .init(heading: nil, text: #"<a href="/a">Workbook exercise two</a>"#, isPlainText: false)
+        ]
+        let site = URL(string: "https://example.itslearning.com")
+        let make = { (query: String) in
+            NewCoursePlansLayout.make(plans: [plan], now: F.now, query: query, site: site).undated.first
+        }
+        let byFile = try #require(make("evans"))
+        #expect(byFile.elements.map(\.title) == ["Evans 1995.pdf"])
+        #expect(byFile.readings.isEmpty)
+        #expect(byFile.noteLink == nil)
+        #expect(byFile.note.isEmpty)
+        #expect(!byFile.showsEmptyLine)
+        // A match in a reading, the title or the description still shows the plan's readings and link.
+        let byReading = try #require(make("handbook"))
+        #expect(byReading.readings.count == 3)
+        #expect(byReading.noteLink != nil)
+        #expect(try #require(make("session")).readings.count == 3)
+        // Browsing without a query is unchanged.
+        let browsing = try #require(make(""))
+        #expect(browsing.readings.count == 3)
+        #expect(browsing.noteLink != nil)
+        #expect(browsing.elements.count == 3)
     }
 
     @Test func examDoesNotMatchExample() {
@@ -227,6 +307,40 @@ enum CoursePlanFixture {
         // Untitled and cancelled plans are dimmed; the untitled one is still named.
         #expect(date.first { $0.planID == 10 }?.title == "Untitled plan")
         #expect(date.first { $0.planID == 10 }?.kind == .plan(isPast: true, isDim: true))
+    }
+
+    /// With a file open the index marks the plan that holds it, wherever the list is scrolled.
+    @Test func indexMarksThePlanHoldingTheOpenFile() throws {
+        let layout = F.layout([
+            F.plan(1, "Session 1", start: "2026-09-01T08:00:00Z", files: ["Problem Set 1"]),
+            F.plan(2, "Session 2", start: "2026-09-08T08:00:00Z", files: ["Problem Set 2"]),
+            F.plan(3, "Session 3", start: "2026-09-15T08:00:00Z"),
+        ])
+        let element = try #require(layout.entriesInOrder.first { $0.id == 1 }?.elements.first)
+        let file = Resource(planElement: element, courseId: 1).id
+        #expect(layout.markedPlanID(openFile: file, courseId: 1, inView: 3) == 1)
+        #expect(layout.markedPlanID(openFile: nil, courseId: 1, inView: 3) == 3)
+        // A file from Resources, or another course's, is in none of these plans.
+        #expect(layout.markedPlanID(openFile: "LearningToolElement-999999", courseId: 1, inView: 3) == 3)
+    }
+
+    /// A course where every session is a topic named after it lists each title once. One topic that adds
+    /// something brings every heading back, or its neighbours would read as part of the topic above them.
+    @Test func overviewLeavesOutTopicsThatOnlyRepeatTheirOnePlan() {
+        func session(_ id: Int, _ title: String, _ topic: String, day: Int) -> PlanPreview {
+            F.plan(id, title, start: "2026-09-0\(day)T08:00:00Z", stop: "2026-09-0\(day)T10:00:00Z", topic: (id, topic))
+        }
+        func headings(_ rows: [NewCourseOverviewRow]) -> [String] {
+            rows.filter { if case .heading = $0.kind { true } else { false } }.map(\.title)
+        }
+        let repeating = [session(1, "1. gang: Observation", "Observation", day: 1), session(2, "2. gang: Feltnoter", "Feltnoter", day: 8)]
+        let layout = F.layout(repeating)
+        #expect(headings(layout.overviewRows(order: .topic)).isEmpty)
+        #expect(layout.overviewRows(order: .topic).compactMap(\.planID) == [1, 2])
+        #expect(layout.overviewRows(order: .topic, compact: true).allSatisfy { $0.topic == nil })
+
+        let mixed = F.layout(repeating + [session(3, "Guest lecture", "Ethics", day: 9)])
+        #expect(headings(mixed.overviewRows(order: .topic)) == ["Observation", "Feltnoter", "Ethics"])
     }
 
     @Test func railHasOneTickPerPlanAndOneRedMark() {

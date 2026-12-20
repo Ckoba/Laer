@@ -25,22 +25,33 @@ struct NewMessagesTranscriptTests {
         items.compactMap { if case .message(let entry) = $0 { entry } else { nil } }
     }
 
+    // Row frames are in the scroll view's space: y 0 is the content margin's edge, just below the header fade.
+
     @Test func aMessageCutByTheHeaderIsHiddenAsAWhole() {
         let frame = CGRect(x: 0, y: -8, width: 200, height: 50)
-        #expect(NewMessagesTranscript.rowOpacity(frame: frame, viewportHeight: 300) == 0)
+        #expect(NewMessagesTranscript.rowOpacity(frame: frame, visibleHeight: 300) == 0)
     }
 
     @Test func aMessageEnteringBelowTheHeaderFadesAsAWhole() {
-        let frame = CGRect(x: 0, y: 20, width: 200, height: 50)
-        let opacity = NewMessagesTranscript.rowOpacity(frame: frame, viewportHeight: 300)
-        #expect(opacity > 0 && opacity < 1)
+        let frame = CGRect(x: 0, y: -4, width: 200, height: 50)
+        #expect(NewMessagesTranscript.rowOpacity(frame: frame, visibleHeight: 300) == 0.5)
     }
 
-    @Test func wholeMessagesAndMessagesTallerThanTheTranscriptStayVisible() {
-        let whole = CGRect(x: 0, y: 24, width: 200, height: 50)
-        let tall = CGRect(x: 0, y: -8, width: 200, height: 290)
-        #expect(NewMessagesTranscript.rowOpacity(frame: whole, viewportHeight: 300) == 1)
-        #expect(NewMessagesTranscript.rowOpacity(frame: tall, viewportHeight: 300) == 1)
+    @Test func aTimeStampClearOfTheHeaderIsNotFaded() {
+        // The Yesterday stamp of the half-width Messages snapshot: 19.5 pt below the margin edge, so well clear of
+        // the 16 pt header fade, yet it used to be drawn at 43% because the margin was counted twice.
+        let stamp = CGRect(x: 20, y: 19.466, width: 624, height: 39)
+        #expect(NewMessagesTranscript.rowOpacity(frame: stamp, visibleHeight: 752, bottomClearance: 60) == 1)
+        let atTheEdge = CGRect(x: 20, y: 0, width: 624, height: 39)
+        #expect(NewMessagesTranscript.rowOpacity(frame: atTheEdge, visibleHeight: 752, bottomClearance: 60) == 1)
+    }
+
+    @Test func messagesTallerThanTheRoomAboveTheComposerStayVisible() {
+        let room: CGFloat = 300 - 62
+        let fits = CGRect(x: 0, y: -8, width: 200, height: room)
+        let tall = CGRect(x: 0, y: -8, width: 200, height: room + 1)
+        #expect(NewMessagesTranscript.rowOpacity(frame: fits, visibleHeight: 300, bottomClearance: 62) == 0)
+        #expect(NewMessagesTranscript.rowOpacity(frame: tall, visibleHeight: 300, bottomClearance: 62) == 1)
     }
 
     @Test func aTranscriptThatFitsBelowTheHeaderHasNothingToFade() {
@@ -52,13 +63,13 @@ struct NewMessagesTranscriptTests {
         #expect(!NewMessagesTranscript.overflows(contentHeight: 0, viewportHeight: 0, insetsHeight: insets))
     }
 
-    @Test(arguments: [232.0, 218.0])
+    @Test(arguments: [238.0, 218.0])
     func aTallFinalMessageStaysVisibleAboveTheComposerAtTheBottom(height: CGFloat) {
-        let viewportHeight: CGFloat = 300
+        let visibleHeight: CGFloat = 300
         let bottomClearance: CGFloat = 62
-        let frame = CGRect(x: 0, y: viewportHeight - bottomClearance - height, width: 200, height: height)
+        let frame = CGRect(x: 0, y: visibleHeight - bottomClearance - height, width: 200, height: height)
         #expect(NewMessagesTranscript.rowOpacity(
-            frame: frame, viewportHeight: viewportHeight, bottomClearance: bottomClearance
+            frame: frame, visibleHeight: visibleHeight, bottomClearance: bottomClearance
         ) == 1)
     }
 

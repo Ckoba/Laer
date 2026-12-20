@@ -102,13 +102,32 @@ struct NewHomeNotification: Identifiable {
 
     func due(now: Date, calendar: Calendar, locale: Locale) -> String? {
         guard let deadline else { return nil }
+        return Self.dueLine(deadline, overdue: isOverdue(now: now), now: now, calendar: calendar, locale: locale)
+    }
+
+    /// "Overdue · Wed 23:59" or "Due 16 Dec 22:00": a deadline worded alike in the bell and the Calendar, overdue
+    /// said and not only red.
+    static func dueLine(_ deadline: Date, overdue: Bool, now: Date, calendar: Calendar, locale: Locale) -> String {
+        let date = Self.deadline(deadline, now: now, calendar: calendar, locale: locale)
+        return overdue ? String(localized: "Overdue · \(date)") : String(localized: "Due \(date)")
+    }
+
+    /// Unfinished work past its deadline, worded and marked red as the course's Updates show the same task.
+    func isOverdue(now: Date) -> Bool {
+        guard let deadline, deadline < now, case .task(let task)? = destination else { return false }
+        return !NewCourseTasks.Row.isFinished(task)
+    }
+
+    /// When a task is due, as Home and a course's Updates both show it: the weekday and time this week,
+    /// otherwise the day, month and time, with the year only outside the current one.
+    static func deadline(_ deadline: Date, now: Date, calendar: Calendar, locale: Locale) -> String {
         let style = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
         if calendar.isDate(deadline, equalTo: now, toGranularity: .weekOfYear) {
-            return String(localized: "Due \(deadline.formatted(style.weekday(.abbreviated).hour().minute()))")
+            return deadline.formatted(style.weekday(.abbreviated).hour().minute())
         }
-        let day = deadline.formatted(style.day().month(.abbreviated))
-        let time = deadline.formatted(style.hour().minute())
-        return String(localized: "Due \(day) \(time)")
+        let sameYear = calendar.isDate(deadline, equalTo: now, toGranularity: .year)
+        let dayStyle = sameYear ? style.day().month(.abbreviated) : style.day().month(.abbreviated).year()
+        return "\(deadline.formatted(dayStyle)) \(deadline.formatted(style.hour().minute()))"
     }
 
     struct Stack: Identifiable {
@@ -167,6 +186,9 @@ final class NewHomeActivity {
     private(set) var hasLoaded = false
     private(set) var settled: Set<String> = []
     private(set) var undoIDs: Set<String> = []
+    /// When the running Undo countdown ends. It lives here rather than in the list view, so closing the bell
+    /// popover or leaving Home does not stop the clock and leave Undo armed for the next open.
+    @ObservationIgnored private var undoDeadline: Date?
     private(set) var saveFailed = false
     /// Incremented once when a refresh increases the unread count; never on launch, settle or undo.
     private(set) var bellBounceCount = 0
@@ -224,6 +246,7 @@ final class NewHomeActivity {
             settled = loadSettledIDs(at: model.homeActivityURL)
             seen = savedIDs(at: model.homeSeenActivityURL)
             undoIDs = []
+            undoDeadline = nil
             saveFailed = false
             selectedID = nil
             openStacks = []
@@ -264,36 +287,70 @@ final class NewHomeActivity {
         }
     }
 
+    /// Loads the posts of courses that arrived after the list loaded, as on a first launch, when the
+    /// course list comes in after Home has appeared. Courses already loaded are not read again.
+    func coursesChanged(using model: AppModel) async {
+        guard session?.matches(model) == true else { return }
+        await model.loadActiveUpdates()
+    }
+
     func unreadCount(in model: AppModel) -> Int {
         items(in: model).count { $0.appearsOnHome && $0.isUnread }
     }
 
+    /// "X added Y in Course" notices: a file (`LearningToolElement`) or any other resource whose
+    /// link leads to the course's Resources. Teacher posts carry a light bulletin. The text is in the
+    /// institution's language, so it is never read.
+    static func isMaterialNotice(_ update: CourseUpdate) -> Bool {
+        guard update.lightBulletin == nil else { return false }
+        if update.elementType?.caseInsensitiveCompare("LearningToolElement") == .orderedSame { return true }
+        guard let link = update.contentUrl, let path = URLComponents(string: link)?.path.lowercased() else { return false }
+        return path == "/resources" || path.hasPrefix("/resources/")
+    }
+
     func items(in model: AppModel) -> [NewHomeNotification] {
         guard session?.matches(model) == true else { return [] }
-        var unmatchedNotifications = siteNotifications.records
+        let siteRecords = siteNotifications.records
+        // Different posts can share a course link, so a match needs the same publication time too.
+        // Index once by time, and claim each notice for the first update that matches it.
+        var siteByPublished: [Date: [(offset: Int, urls: [URL])]] = [:]
+        for (offset, notice) in siteRecords.enumerated() {
+            guard let published = notice.published else { continue }
+            siteByPublished[published, default: []].append((offset, [notice.url, notice.contentUrl].compactMap(model.absoluteURL)))
+        }
+        var matchedSite = Set<Int>()
+        var shortTitles: [Int: String] = [:]
         let updates = model.recentAnnouncements(limit: Int.max).compactMap { course, update -> NewHomeNotification? in
+            let shortTitle = shortTitles[course.id] ?? course.shortTitle
+            shortTitles[course.id] = shortTitle
             let headline = update.text.map(PlainText.from)?.nonEmpty
             let details = update.lightBulletin?.text.map(PlainText.from)?.nonEmpty
-            guard let title = headline ?? details else { return nil }
-            let isMaterial = update.lightBulletin == nil
-                && update.elementType?.caseInsensitiveCompare("LearningToolElement") == .orderedSame
+            // A post's headline is the site's own "X posted in <full course title>"; name the
+            // author and the course as the sidebar does instead.
+            let author = update.publishedBy?.fullName?.trimmingCharacters(in: .whitespaces).nonEmpty
+            let postTitle = details != nil ? author.map { String(localized: "\($0) in \(shortTitle)") } : nil
+            guard let title = postTitle ?? headline ?? details else { return nil }
+            let isMaterial = Self.isMaterialNotice(update)
             let id = "update/\(course.id)/\(update.id)"
-            let urls = [update.url, update.contentUrl].compactMap(model.absoluteURL)
-            // Different posts can share a course link. Also match publication time.
-            let siteNotification = unmatchedNotifications.firstIndex {
-                update.published != nil && $0.published == update.published &&
-                    [$0.url, $0.contentUrl].compactMap(model.absoluteURL).contains(where: urls.contains)
-            }.map { unmatchedNotifications.remove(at: $0) }
+            var siteNotification: ParityNotification?
+            if let published = update.published, let candidates = siteByPublished[published] {
+                let urls = [update.url, update.contentUrl].compactMap(model.absoluteURL)
+                if let match = candidates.first(where: { !matchedSite.contains($0.offset) && $0.urls.contains(where: urls.contains) }) {
+                    matchedSite.insert(match.offset)
+                    siteNotification = siteRecords[match.offset]
+                }
+            }
             let notificationID = siteNotification.map { "notification/\($0.id)" }
             return NewHomeNotification(
                 id: id, kind: isMaterial ? .file : .announcement, title: title,
                 body: details == title ? "" : details ?? "", date: update.published,
-                courseId: course.id, courseTitle: course.shortTitle,
+                courseId: course.id, courseTitle: shortTitle,
                 isUnread: siteNotification?.isRead == false && !seen.contains(notificationID ?? id) && !seen.contains(id),
                 siteReadID: notificationID,
                 destination: .update(update, courseId: course.id)
             )
         }
+        let unmatchedNotifications = siteRecords.enumerated().filter { !matchedSite.contains($0.offset) }.map(\.element)
         let courses = Dictionary(model.activeCourses.map { ($0.id, $0.shortTitle) }, uniquingKeysWith: { first, _ in first })
         let eligibleTasks = model.tasks.filter { isEligible($0, courses: courses) }
         var taskNotifications: [Int: ParityNotification] = [:]
@@ -397,6 +454,7 @@ final class NewHomeActivity {
         guard save(updated, to: model.homeActivityURL) else { return }
         settled = updated
         undoIDs = ids
+        undoDeadline = nil
         if let selectedID, ids.contains(selectedID) { self.selectedID = nil }
     }
 
@@ -405,9 +463,30 @@ final class NewHomeActivity {
         guard session?.matches(model) == true, !undoIDs.isEmpty, save(updated, to: model.homeActivityURL) else { return }
         settled = updated
         undoIDs = []
+        undoDeadline = nil
     }
 
-    func expireUndo() { undoIDs = [] }
+    func expireUndo() {
+        undoIDs = []
+        undoDeadline = nil
+    }
+
+    /// Starts the Undo countdown unless one is already running, and returns when it ends. A list that closes
+    /// and opens again gets the deadline it started, not a fresh one.
+    func startUndoCountdown(at now: Date, duration: TimeInterval) -> Date {
+        if let undoDeadline { return undoDeadline }
+        let deadline = now.addingTimeInterval(duration)
+        undoDeadline = deadline
+        return deadline
+    }
+
+    /// Hovering or focusing Undo holds the offer; the countdown restarts in full once the pointer or focus leaves.
+    func pauseUndoCountdown() { undoDeadline = nil }
+
+    /// Ends an Undo offer whose time ran out while no list was showing, before the reopened list draws it.
+    func expireUndoIfDue(at now: Date) {
+        if let undoDeadline, now >= undoDeadline { expireUndo() }
+    }
 
     private func loadSettledIDs(at url: URL?) -> Set<String> {
         settledFileProtected = false

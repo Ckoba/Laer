@@ -7,8 +7,6 @@ enum NewCourseMetrics {
     static let half: CGFloat = 600
     /// The Plans column at full width.
     static let planColumn: CGFloat = 660
-    /// Resources rows stop here so the hover actions stay near the names.
-    static let resourcesMax: CGFloat = 760
     static let spineWidth: CGFloat = 64
     /// The text edge to the spine's right edge: the raised card's bleed (18 pt at full width, where the spine
     /// shows) plus 16 pt clear of the card's edge, so the next plan's date has the room every other date has.
@@ -23,23 +21,41 @@ enum NewCourseMetrics {
     static let railClearance: CGFloat = railInset + max(railWidth, NewCourseRailGeometry.widest) + 4 + 24
 
     /// Where the plans' text starts below the full width, clear of the rail and its chevrons.
-    static func plansLeading(for width: CGFloat) -> CGFloat { max(edge(for: width), railClearance) }
+    /// Below half screen, a search with no rail and no chevrons gives the gutter back: the text starts where the
+    /// trailing side's does, so the card's edges sit on the head's edge on both sides.
+    static func plansLeading(for width: CGFloat, railless: Bool = false) -> CGFloat {
+        railless && width < half ? plansTrailing(for: width) : max(edge(for: width), railClearance)
+    }
 
     /// Space after the plans' text below the full width: at half screen as much as before it, so the card
     /// sits centred with the same space either side.
-    static func plansTrailing(for width: CGFloat) -> CGFloat { width >= half ? railClearance : edge(for: width) }
+    /// Below half screen the raised card, which reaches `cardBleed` past the text, ends at the page edge
+    /// instead of 6 pt from the window's.
+    static func plansTrailing(for width: CGFloat) -> CGFloat {
+        width >= half ? railClearance : edge(for: width) + cardBleed(for: width)
+    }
 
     /// The one leading edge of the head and of the text beside the reader.
     static func edge(for width: CGFloat) -> CGFloat {
-        width >= wide ? 28 : width >= half ? 42 : 28
+        Space.pageEdge
     }
 
     /// How far a raised card reaches past its text on each side.
     static func cardBleed(for width: CGFloat) -> CGFloat { width < half ? 14 : 18 }
 
-    /// Space after the text on the trailing side, which keeps the card clear of the rail.
+    /// Space after the text on the trailing side, matching the leading page edge.
     static func trailingInset(for width: CGFloat) -> CGFloat {
-        width >= wide ? 28 : width >= half ? 42 : 44
+        Space.pageEdge
+    }
+}
+
+extension View {
+    /// The column of a list tab (Updates, Tasks, Calendar): from the head's leading edge to the window's trailing
+    /// margin, like Finder and Mail lists, so dates and actions sit at the right edge (owner, 16 Dec 2026).
+    func newCourseListColumn(width: CGFloat) -> some View {
+        padding(.leading, NewCourseMetrics.edge(for: width))
+            .padding(.trailing, NewCourseMetrics.trailingInset(for: width))
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -95,4 +111,77 @@ enum NewCourseMetrics {
         if let item = item() { itemCounts[part, default: [:]][item, default: 0] += 1 }
         #endif
     }
+}
+
+/// In a narrow column a title keeps whole words when possible. A sticky topic needs its entire line.
+/// Cache measurements by text and font so dragging the divider reuses them.
+@MainActor enum NewCoursePlanType {
+    enum Role { case next, plan, topic }
+
+    /// Largest first. The next plan keeps clear of the plan titles under it (16) and a topic keeps clear of
+    /// the 14 pt content, so the hierarchy holds at the smallest step.
+    static func steps(_ role: Role) -> [CGFloat] {
+        switch role {
+        case .next: Array(stride(from: TypeScale.display, through: TypeScale.display - 8, by: -2))
+        case .plan: [TypeScale.subheading, TypeScale.subheading - 1]
+        case .topic: [TypeScale.heading, TypeScale.heading - 2, TypeScale.heading - 3]
+        }
+    }
+
+    /// Below this width of text the Plans list packs tighter: the pin sits flush against the title and a time
+    /// and date that do not share a line take one each.
+    static let narrow: CGFloat = 300
+
+    /// Measured text can come out a hair wider on screen than in AppKit, so a word needs this much slack.
+    private static let slack: CGFloat = 2
+
+    /// The step for `title` in a line `room` wide.
+    static func size(
+        _ role: Role, title: String, weight: NSFont.Weight, tracking: CGFloat = 0, room: CGFloat
+    ) -> CGFloat {
+        let steps = steps(role)
+        for step in steps where need(role, title: title, size: step, weight: weight, tracking: tracking) + slack <= room {
+            return step
+        }
+        return steps[steps.count - 1]
+    }
+
+    /// The width the title needs at `size`: its whole line for a topic, otherwise its longest unbreakable word.
+    static func need(_ role: Role, title: String, size: CGFloat, weight: NSFont.Weight, tracking: CGFloat) -> CGFloat {
+        let key = "\(role)|\(size)|\(weight.rawValue)|\(tracking)|\(title)" as NSString
+        if let hit = cache.object(forKey: key) { return CGFloat(hit.doubleValue) }
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: size, weight: weight), .kern: tracking,
+        ]
+        let width: CGFloat
+        if role == .topic {
+            width = (title as NSString).size(withAttributes: attributes).width
+        } else {
+            width = pieces(title).map { ($0 as NSString).size(withAttributes: attributes).width }.max() ?? 0
+        }
+        cache.setObject(NSNumber(value: Double(width)), forKey: key)
+        return width
+    }
+
+    /// Where a line can break: after a space or a hyphen or dash, which stays with the piece before it.
+    static func pieces(_ title: String) -> [String] {
+        var result: [String] = [], current = ""
+        for character in title {
+            if character.isWhitespace {
+                if !current.isEmpty { result.append(current) }
+                current = ""
+            } else {
+                current.append(character)
+                if "-–—".contains(character) { result.append(current); current = "" }
+            }
+        }
+        if !current.isEmpty { result.append(current) }
+        return result
+    }
+
+    private static let cache: NSCache<NSString, NSNumber> = {
+        let cache = NSCache<NSString, NSNumber>()
+        cache.countLimit = 1024
+        return cache
+    }()
 }

@@ -16,11 +16,14 @@ enum NewMessagesTranscript {
 
     /// Fade whole rows only if they fit between the header fade and the floating composer.
     /// Taller rows stay opaque while the reader scrolls through them.
-    static func rowOpacity(frame: CGRect, viewportHeight: CGFloat, bottomClearance: CGFloat = 0) -> Double {
-        let visibleHeight = viewportHeight - headerFadeHeight - rowFadeDistance - bottomClearance
-        guard frame.height <= visibleHeight else { return 1 }
-        let distance = frame.minY - headerFadeHeight
-        return Double(min(1, max(0, distance / rowFadeDistance)))
+    ///
+    /// `frame` and `visibleHeight` are in the scroll view's own space, which starts below the content margin
+    /// (`headerFadeHeight + rowFadeDistance`), not at the view's top edge. A row at `minY == 0` is therefore already
+    /// clear of the header fade and fully opaque; it ramps to nothing over `rowFadeDistance` as its top crosses
+    /// that line, which is where the header fade ends. The margin is already out of `visibleHeight` too.
+    static func rowOpacity(frame: CGRect, visibleHeight: CGFloat, bottomClearance: CGFloat = 0) -> Double {
+        guard frame.height <= visibleHeight - bottomClearance else { return 1 }
+        return Double(min(1, max(0, (frame.minY + rowFadeDistance) / rowFadeDistance)))
     }
 
     /// Where a bubble sits in its run; its corners tighten where it meets a neighbour.

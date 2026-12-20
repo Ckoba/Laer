@@ -4,6 +4,7 @@ import SwiftUI
 struct OfflineFilesControl: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.isEnabled) private var isEnabled
     @State private var showsPlan = false
     @State private var removal: Removal?
     @State private var removalFailed = false
@@ -26,8 +27,9 @@ struct OfflineFilesControl: View {
         let record = model.offlineFileSaves.record(for: scope)
         let assets = model.offlineFileSaves.savedCopies(for: scope, using: model)
         let ready = record?.isReady(with: assets) == true
+        let saving = model.offlineFileSaves.progress != nil
         let shown = scope.folderId == nil || folderHovered || focused != nil || showsPlan || removal != nil
-        HStack(spacing: 4) {
+        HStack(spacing: Space.s4) {
             if let progress = model.offlineFileSaves.progress, progress.scope == scope {
                 let count = assets.count { !$0.isAutoPrefetched }
                 ProgressView(value: Double(count), total: Double(progress.total))
@@ -40,7 +42,7 @@ struct OfflineFilesControl: View {
                 NewHomeButton {
                     model.offlineFileSaves.stop(scope)
                 } label: {
-                    Text("Stop").padding(.horizontal, 6).frame(minHeight: 24)
+                    Text("Stop").padding(.horizontal, Space.s6).frame(minHeight: Size.controlSmall)
                 }
                 .accessibilityLabel("Stop saving files")
             } else {
@@ -54,13 +56,15 @@ struct OfflineFilesControl: View {
                         Image(systemName: ready ? Symbol.saved : Symbol.save)
                             .foregroundStyle(ready ? Color.success : tokens.text)
                     }
-                    .padding(.horizontal, 6)
-                    .frame(minHeight: 24)
+                    .padding(.horizontal, Space.s6)
+                    .frame(minHeight: Size.controlSmall)
                 }
                 .help(ready ? String(localized: "Check for more files") : scope.saveTitle)
                 .focused($focused, equals: .save)
+                // Keep the saved status readable during another transfer, but dim unavailable save actions.
                 .opacity(shown || ready ? 1 : 0)
-                .disabled(model.offlineFileSaves.progress != nil)
+                .opacity((saving && !ready) || !isEnabled ? 0.4 : 1)
+                .disabled(saving)
                 .popover(isPresented: $showsPlan, arrowEdge: .bottom) {
                     OfflineFilesPreview(scope: scope) { plan in
                         _ = model.offlineFileSaves.start(plan, using: model)
@@ -76,7 +80,7 @@ struct OfflineFilesControl: View {
                     }
                     .focused($focused, equals: .remove)
                     .opacity(shown ? 1 : 0)
-                    .disabled(model.offlineFileSaves.progress != nil)
+                    .disabled(saving)
                 }
                 if removalFailed || (!ready && model.offlineFileSaves.incomplete.contains(scope)) {
                     Image(systemName: Symbol.error)
@@ -86,14 +90,15 @@ struct OfflineFilesControl: View {
                 }
             }
         }
-        .font(NewUITokens.font(.menu))
+        .font(NewUITokens.font(.control, .medium))
         .foregroundStyle(tokens.text)
         .fixedSize(horizontal: true, vertical: false)
         .popover(item: $removal, arrowEdge: .bottom) { request in
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Remove saved files?").font(.headline)
+            VStack(alignment: .leading, spacing: Space.s12) {
+                Text("Remove saved files?").font(NewUITokens.font(.subheading, .semibold))
                 Text(SavedFileStorage.size(request.assets.reduce(0) { $0 + $1.byteCount }))
-                    .foregroundStyle(.secondary)
+                    .font(NewUITokens.font(.control))
+                    .foregroundStyle(tokens.muted)
                 HStack {
                     Spacer()
                     Button("Cancel") { removal = nil }
@@ -107,7 +112,7 @@ struct OfflineFilesControl: View {
                     }
                 }
             }
-            .padding(16)
+            .padding(Space.s16)
             .frame(width: 250)
         }
     }
@@ -115,6 +120,7 @@ struct OfflineFilesControl: View {
 
 private struct OfflineFilesPreview: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
     @State private var plan: OfflineFilePlan?
     @State private var failed = false
 
@@ -122,25 +128,27 @@ private struct OfflineFilesPreview: View {
     let save: (OfflineFilePlan) -> Void
     let cancel: () -> Void
 
+    private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(scope.saveTitle).font(.headline)
+        VStack(alignment: .leading, spacing: Space.s12) {
+            Text(scope.saveTitle).font(NewUITokens.font(.subheading, .semibold))
             if let plan {
                 if plan.files.isEmpty {
-                    Text("No files available to save.").foregroundStyle(.secondary)
+                    Text("No files available to save").foregroundStyle(tokens.muted)
                 } else {
-                    Text("\(plan.files.count.formatted()) files · \(plan.totalSize)")
+                    Text(plan.filesLine)
                     if plan.downloadCount < plan.files.count {
-                        Text("\(plan.downloadCount.formatted()) to download · \(plan.downloadSize)")
-                            .foregroundStyle(.secondary)
+                        Text(plan.downloadLine)
+                            .foregroundStyle(tokens.muted)
                     }
                 }
                 if plan.skipped > 0 {
                     Text("\(plan.skipped.formatted()) website-only items skipped")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(tokens.muted)
                 }
             } else if failed {
-                Text("Couldn’t read the file list.").foregroundStyle(.secondary)
+                Text("Couldn’t read the file list").foregroundStyle(tokens.muted)
             } else {
                 ProgressView("Checking files…").controlSize(.small)
             }
@@ -153,7 +161,7 @@ private struct OfflineFilesPreview: View {
                     .disabled(plan?.files.isEmpty != false || model.offlineFileSaves.progress != nil)
             }
         }
-        .padding(16)
+        .padding(Space.s16)
         .frame(width: 300)
         .task {
             do {

@@ -53,6 +53,12 @@ struct FreshnessLine: View {
 struct EmptyState: View {
     let state: CollectionState
     let empty: String
+    /// The new interface's narrow sidebar wraps the line; the classic one keeps it on one line.
+    var wraps = false
+    /// The redesigned interface says "Unavailable" nowhere while the session banner is up: the banner is
+    /// the one cue, and each list repeating it only crowds a narrow column.
+    var quietUnderSessionBanner = false
+    @Environment(AppModel.self) private var model
 
     var body: some View {
         Group {
@@ -60,13 +66,13 @@ struct EmptyState: View {
             case .loading: Spinner()
             case .failed(AppModel.signedOutMessage):
                 // The session banner says it; show what the list would show with its saved copy.
-                if state.lastSuccess != nil { EmptyLine(empty) }
+                if state.lastSuccess != nil { EmptyLine(empty, wraps: wraps) }
             case .failed(let message): ErrorLine(message)
             case .idle:
                 if state.lastSuccess != nil {
-                    EmptyLine(empty)
-                } else {
-                    EmptyLine("Unavailable until the next refresh")
+                    EmptyLine(empty, wraps: wraps)
+                } else if !(quietUnderSessionBanner && model.sessionNotice != nil) {
+                    EmptyLine("Unavailable until the next refresh", wraps: wraps)
                 }
             }
         }
@@ -136,23 +142,54 @@ extension PageHeader where Trailing == EmptyView {
 struct SessionBanner: View {
     @Environment(AppModel.self) private var model
     let message: String
+    /// The redesigned interface offers Sign in as the system's neutral bordered button and puts it under
+    /// the message when the pane is too narrow for both on one line. The classic banner is unchanged.
+    var usesNewUI = false
 
     var body: some View {
-        HStack(spacing: Space.s8) {
-            // A narrow pane, such as Home beside the reader, wraps the message rather than cutting it.
-            Text(message)
-                .font(Type.t13)
-                .foregroundStyle(Color.text)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: Space.s8)
-            TextButton("Sign in", role: .primary) { model.beginSignIn() }
-                .fixedSize()
+        Group {
+            if usesNewUI {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: Space.s8) {
+                        messageText.lineLimit(1)
+                        Spacer(minLength: Space.s8)
+                        signIn
+                    }
+                    VStack(alignment: .leading, spacing: Space.s6) {
+                        messageText
+                        signIn
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else {
+                HStack(spacing: Space.s8) {
+                    // A narrow pane, such as Home beside the reader, wraps the message rather than cutting it.
+                    messageText
+                    Spacer(minLength: Space.s8)
+                    TextButton("Sign in", role: .primary) { model.beginSignIn() }
+                        .fixedSize()
+                }
+            }
         }
         .padding(.horizontal, Size.contentInset)
-        .padding(.vertical, Space.s6)
+        .padding(.vertical, usesNewUI ? Space.s8 : Space.s6)
         .background(Color.raised)
         .overlay(alignment: .bottom) { Rectangle().fill(Color.borderStrong).frame(height: 1) }
         .accessibilityElement(children: .contain)
+    }
+
+    private var messageText: some View {
+        Text(message)
+            .font(Type.t13)
+            .foregroundStyle(Color.text)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var signIn: some View {
+        Button("Sign in") { model.beginSignIn() }
+            .buttonStyle(.bordered)
+            .fixedSize()
+            .accessibilityHint("Opens your browser to sign in again")
     }
 }
 
@@ -231,6 +268,31 @@ enum StudyDates {
     static func timeRange(_ start: Date, _ end: Date) -> String {
         guard end > start else { return time(start) }
         return "\(time(start))–\(time(end))"
+    }
+
+    /// `time(_:)` in a given calendar's time zone and locale, as the Calendar draws its clock times.
+    static func time(_ date: Date, calendar: Calendar, locale: Locale) -> String {
+        date.formatted(Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone).hour().minute())
+    }
+
+    /// `timeRange(_:_:)` in a given calendar's time zone and locale: every Calendar surface that names a
+    /// same-day range (Week and Day blocks, the inspector) writes it through here, so they never disagree.
+    static func timeRange(_ start: Date, _ end: Date, calendar: Calendar, locale: Locale) -> String {
+        guard end > start else { return time(start, calendar: calendar, locale: locale) }
+        return "\(time(start, calendar: calendar, locale: locale))–\(time(end, calendar: calendar, locale: locale))"
+    }
+
+    /// A Calendar block's time range and its shorter form for a narrow block: "10–12" when both ends are on the
+    /// hour (AM/PM left to the block's tooltip), otherwise the start alone. Both follow the locale's clock.
+    static func blockRange(_ start: Date, _ end: Date, calendar: Calendar, locale: Locale) -> (full: String, compact: String) {
+        let full = timeRange(start, end, calendar: calendar, locale: locale)
+        let onHour = [start, end].allSatisfy { calendar.component(.minute, from: $0) == 0 }
+        let hours = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
+            .hour(.defaultDigits(amPM: .omitted))
+        let compact = onHour
+            ? "\(start.formatted(hours))–\(end.formatted(hours))"
+            : start.formatted(hours.minute())
+        return (full, compact)
     }
 
     /// Tasks with a deadline come first, soonest first. A missing deadline stays missing.

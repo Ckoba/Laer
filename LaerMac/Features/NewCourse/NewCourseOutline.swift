@@ -80,7 +80,8 @@ enum NewCourseOutline {
                     rows.append(.init(id: rowID, resource: item, depth: depth, kind: .folder(isOpen: isOpen), isHiddenByPerson: isHidden))
                     guard isOpen else { continue }
                     guard let kids = children[item.id] else {
-                        rows.append(.init(id: "\(rowID)#loading", resource: nil, depth: depth + 1, kind: .loading))
+                        // Carries the folder, so the line can say when its listing failed.
+                        rows.append(.init(id: "\(rowID)#loading", resource: item, depth: depth + 1, kind: .loading))
                         continue
                     }
                     if kids.isEmpty {

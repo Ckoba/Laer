@@ -37,7 +37,7 @@ Everything below lives in Laer's sandbox container (`~/Library/Containers/app.la
 | Course data snapshots | JSON files under Application Support, per account | Courses, updates, plans, tasks, messages and resources, so Laer works offline. A failed refresh never replaces them. |
 | Search index | `search.sqlite` (SQLite FTS5), per account | Titles and text of cached items and of saved PDF and text files. Text recognized from scanned PDFs and images with Apple Vision is added only if you turn on text recognition in Settings. |
 | Saved files | `Downloads` under Application Support, per account | Removed only when you ask. |
-| Files fetched before you open them | `Downloads` under Application Support, per account | Off by default. Only used if you turn on *Get files before you open them*. Laer evicts these files once they pass 300 MiB. Opening or saving a file keeps it for offline use. |
+| Files fetched before you open them | `Downloads` under Application Support, per account | Off by default. Only used if you turn on *Get files early*. Laer evicts these files once they pass 300 MiB. Opening or saving a file keeps it for offline use. |
 | Lecture briefs | Under Application Support, per account | Only if you agree when asked. Made on your Mac with Apple Intelligence from readings you saved. |
 | Exam-plan PDF | Under Application Support | Only if you add an exam-plan address. |
 | Derived viewer caches | Caches (`Caches/`) and `URLCache` | Office files converted to PDF, named temporary copies used to open or export files (`NamedFiles`), inline images from verified accounts (`CourseImages`), and cached HTTP responses for the exam-plan URL. |

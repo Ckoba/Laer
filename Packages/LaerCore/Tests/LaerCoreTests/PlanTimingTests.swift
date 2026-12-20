@@ -6,6 +6,19 @@ import Testing
 @Suite struct PlanOrderTests {
     let now = date("2030-03-10T12:00:00Z")
 
+    /// A room booked into the exams comes long after the last plan. A break, or a lecture whose plan is not
+    /// posted yet, does not, and a course without dates never says that teaching ended.
+    @Test func onlyALongGapAfterTheLastPlanMeansTeachingIsOver() async throws {
+        let plans = try await planList([
+            plan(1, start: "2030-03-01T10:00:00Z", stop: "2030-03-01T12:00:00Z"), plan(2, start: nil, stop: nil),
+        ])
+        func event(_ start: String) -> CalendarEvent { CalendarEvent(eventId: 9, title: "Lecture", fromDate: date(start)) }
+        #expect(PlanOrder.isAfterTeaching(event("2030-03-25T10:00:00Z"), plans: plans))
+        #expect(!PlanOrder.isAfterTeaching(event("2030-03-15T10:00:00Z"), plans: plans))
+        #expect(!PlanOrder.isAfterTeaching(event("2030-02-01T10:00:00Z"), plans: plans))
+        #expect(!PlanOrder.isAfterTeaching(event("2030-06-01T10:00:00Z"), plans: plans.filter { $0.planId == 2 }))
+    }
+
     @Test(arguments: [
         ("Europe/Copenhagen", "2026-03-29", 23.0),
         ("America/New_York", "2026-11-01", 25.0),

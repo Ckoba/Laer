@@ -183,26 +183,48 @@ enum NewMessagesText {
 
     /// A time stamp between messages: the day, then the time. "Today 7:01", "Yesterday 16:02".
     static func stamp(_ date: Date, now: Date = .now, calendar: Calendar = .current, locale: Locale = .current) -> String {
+        let (day, time) = dayAndTime(date, now: now, calendar: calendar, locale: locale)
+        return "\(day ?? relativeDay(0, calendar: calendar, locale: locale)) \(time)"
+    }
+
+    /// "Today" or "Yesterday" in the locale's own language (`offset` 0 or -1), capitalised as a lead word.
+    private static func relativeDay(_ offset: Int, calendar: Calendar, locale: Locale) -> String {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.dateTimeStyle = .named
+        formatter.formattingContext = .beginningOfSentence
+        formatter.locale = locale
+        formatter.calendar = calendar
+        return formatter.localizedString(from: DateComponents(day: offset))
+    }
+
+    /// A conversation row's stamp, in the same locale and calendar as `stamp`: the time today, else the day
+    /// alone ("Yesterday", the weekday within six days, a short date).
+    static func listStamp(_ date: Date, now: Date = .now, calendar: Calendar = .current, locale: Locale = .current) -> String {
+        let (day, time) = dayAndTime(date, now: now, calendar: calendar, locale: locale)
+        return day ?? time
+    }
+
+    /// The day word (nil for today) and the clock time.
+    private static func dayAndTime(_ date: Date, now: Date, calendar: Calendar, locale: Locale) -> (String?, String) {
         var calendar = calendar
         calendar.locale = locale
-        let time = date.formatted(Date.FormatStyle(date: .omitted, time: .shortened, locale: locale, calendar: calendar,
-                                                   timeZone: calendar.timeZone))
+        // The same clock as Home, Calendar and Updates: `.shortened` drops the hour's leading zero in some locales.
+        let time = date.formatted(Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
+            .hour().minute())
         let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: date), to: calendar.startOfDay(for: now)).day ?? 0
-        let day: String
         switch days {
         case 0:
-            day = String(localized: "Today")
+            return (nil, time)
         case 1:
-            day = String(localized: "Yesterday")
+            return (relativeDay(-1, calendar: calendar, locale: locale), time)
         case 2...6:
-            day = date.formatted(Date.FormatStyle(date: .omitted, time: .omitted, locale: locale, calendar: calendar,
-                                                  timeZone: calendar.timeZone).weekday(.wide))
+            return (date.formatted(Date.FormatStyle(date: .omitted, time: .omitted, locale: locale, calendar: calendar,
+                                                    timeZone: calendar.timeZone).weekday(.wide)), time)
         default:
             var style = Date.FormatStyle(date: .omitted, time: .omitted, locale: locale, calendar: calendar,
                                          timeZone: calendar.timeZone).day().month(.abbreviated)
             if !calendar.isDate(date, equalTo: now, toGranularity: .year) { style = style.year() }
-            day = date.formatted(style)
+            return (date.formatted(style), time)
         }
-        return "\(day) \(time)"
     }
 }

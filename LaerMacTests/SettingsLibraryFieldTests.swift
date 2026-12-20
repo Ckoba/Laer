@@ -11,7 +11,7 @@ struct SettingsLibraryFieldTests {
         let key = LibrarySearchAddress.preferenceKey
         let saved = "https://example.itslearning.com/catalog?q={query}"
         defaults.set(saved, forKey: key)
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { discardTestDefaults(defaults, suite: suite) }
 
         try await withTestModel { model in
             let host = NSHostingView(rootView: RedesignedSettingsView(initialPane: .search)

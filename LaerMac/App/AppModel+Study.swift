@@ -45,18 +45,38 @@ extension AppModel {
     }
 
     /// Loads what a course opens to, so switching between active courses is instant.
+    /// Home's plans go first as foreground reads; the rest follows as background work, a few courses at a time,
+    /// so a course opened during launch never waits behind a background read already holding its key.
     func prefetchActiveCourses() async {
         let store = snapshots
-        async let activePlans: Void = loadActivePlans()
-        for (index, course) in activeCourses.enumerated() {
-            guard !Task.isCancelled, store === snapshots else { return }
-            let id = course.courseId
-            async let topics: Void = loadTopics(courseId: id)
-            async let folder: Void = loadFolder(courseId: id, folderId: nil)
-            if index >= Self.activePlanLoadLimit { await loadPlans(courseId: id) }
-            _ = await (topics, folder)
+        await loadActivePlans()
+        guard !Task.isCancelled, store === snapshots else { return }
+        await RequestLane.$current.withValue(.background) {
+            await withTaskGroup(of: Void.self) { group in
+                var running = 0
+                for (index, course) in activeCourses.enumerated() {
+                    if running == Self.prefetchCourseWidth {
+                        await group.next()
+                        running -= 1
+                    }
+                    guard !Task.isCancelled, store === snapshots else {
+                        group.cancelAll()
+                        break
+                    }
+                    group.addTask { await self.prefetchCourse(course.courseId, loadsPlans: index >= Self.activePlanLoadLimit) }
+                    running += 1
+                }
+            }
         }
-        await activePlans
+    }
+
+    static let prefetchCourseWidth = 4
+
+    private func prefetchCourse(_ id: Int, loadsPlans: Bool) async {
+        async let topics: Void = loadTopics(courseId: id)
+        async let folder: Void = loadFolder(courseId: id, folderId: nil)
+        if loadsPlans { await loadPlans(courseId: id) }
+        _ = await (topics, folder)
     }
 
     // MARK: - Viewer

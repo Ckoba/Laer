@@ -11,6 +11,8 @@ struct NewHomeView: View {
     @State private var weekNavigation = NewHomeScheduleNavigation()
     @State private var selection: ScheduleBlock?
     @State private var scheduleTop: CGFloat?
+    /// The day the narrow column lists; nil follows the lecture shown, or today.
+    @State private var companionDay: Date?
     @State private var hasLoaded = false
 
     let activity: NewHomeActivity
@@ -43,7 +45,16 @@ struct NewHomeView: View {
                 : ScheduleWeeks.Request(weekContaining: displayedWeek, model: model)
             let lectureWeek = model.scheduleWeeks.week(defaultRequest, on: .home)
             let week = browseRequest.map { model.scheduleWeeks.week($0, on: .homeBrowse) } ?? lectureWeek
-            let lecture = featuredLecture(in: lectureWeek, upcoming: upcoming, now: now)
+            // With no plan coming and nothing left in the week Home opens on (a Friday evening), the card looks
+            // into the following week rather than standing empty until the schedule advances.
+            let lookAheadRequest = Self.lookAheadWeek(
+                from: defaultWeek, hasUpcomingPlan: upcoming != nil, weekLoaded: lectureWeek.hasResult,
+                hasLectureLeft: Self.nextLectureBlock(in: lectureWeek.days, now: now, isCourse: isCourseBlock) != nil,
+                calendar: calendar
+            ).map { ScheduleWeeks.Request(weekContaining: $0, model: model) }
+            let lookAhead = lookAheadRequest.map { model.scheduleWeeks.week($0, on: .homeLookAhead) }
+            let lecture = featuredLecture(in: lectureWeek, lookAhead: lookAhead?.days, upcoming: upcoming, now: now)
+            let weeksAreRead = lectureWeek.hasResult && lookAhead?.hasResult != false
             let scale = NewHomeScheduleScale(days: lectureWeek.hasResult ? lectureWeek.days : week.days, calendar: calendar)
             GeometryReader { geometry in
                 let insets = NewUITokens.inset * 2
@@ -52,32 +63,56 @@ struct NewHomeView: View {
                 let wide = listWidth != nil
                 let leftWidth = contentWidth - (listWidth.map { $0 + NewHomeNotificationLayout.gap } ?? 0)
                 let heights = columnHeights(for: week, in: geometry.size.height)
+                let compact = listWidth == nil && NewHomeCompanion.isCompact(width: leftWidth)
+                let retry: () -> Void = {
+                    Task { await loadSchedule(browseRequest ?? defaultRequest, on: browseRequest == nil ? .home : .homeBrowse) }
+                }
+                let columnHeight = geometry.size.height - Self.verticalInset - Self.bottomInset
+                let sessionEnded = lecture == nil && !week.hasResult && week.state.lastSuccess == nil && model.sessionNotice != nil
+                let companionSplit = NewHomeColumnHeights.split(
+                    space: columnHeight - NewHomeCompanion.gap, scheduleNeed: NewHomeCompanion.agendaNeed)
                 HStack(alignment: .top, spacing: NewHomeNotificationLayout.gap) {
-                    ScrollViewReader { scroll in
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: Self.cardScheduleGap) {
-                                lectureCard(lecture, now: now, height: heights.card)
-                                    .frame(width: leftWidth)
-                                if ParityGate.personalCalendar {
-                                    // With no lecture the card is a placeholder of its own height: measure what is left.
-                                    let remaining = scheduleTop.map { geometry.size.height - Self.verticalInset - Self.bottomInset - $0 } ?? 0
-                                    schedule(week, scale: scale, lecture: lecture, defaultWeek: defaultWeek,
-                                             now: now, width: leftWidth,
-                                             availableHeight: lecture == nil ? remaining : heights.schedule) { target in
-                                        NewHomeInput.animate(nil) { scroll.scrollTo(target) }
-                                    }
-                                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("new-home-content")).minY } action: {
-                                        scheduleTop = $0
+                    if compact && sessionEnded {
+                        // The session has ended and nothing is saved: the banner above is the one cue, and a date
+                        // over blank rows would read as an empty day, so the column says what is missing instead.
+                        NewHomeCompanionUnsaved().frame(width: leftWidth, height: columnHeight, alignment: .top)
+                    } else {
+                        // One ScrollView and one VStack for both widths, with the card first in it: narrowing the
+                        // column swaps only what lies under the card, so an open Brief, the card's scroll position
+                        // and its focus survive opening and closing the reader. The column scrolls only in the
+                        // wide layout; the narrow one fits the window, and the card and the day list scroll alone.
+                        ScrollViewReader { scroll in
+                            ScrollView(compact ? [] : .vertical) {
+                                VStack(alignment: .leading, spacing: compact ? NewHomeCompanion.gap : Self.cardScheduleGap) {
+                                    lectureCard(lecture, weekIsRead: weeksAreRead, now: now, height: compact ? companionSplit.card : heights.card, compact: compact)
+                                        .frame(width: leftWidth)
+                                    if compact {
+                                        companionAgenda(
+                                            lecture, week: week, defaultWeek: defaultWeek, now: now,
+                                            height: companionSplit.schedule, retry: retry
+                                        )
+                                    } else if ParityGate.personalCalendar {
+                                        // With no lecture the card is a placeholder of its own height: measure what is left.
+                                        let remaining = scheduleTop.map { geometry.size.height - Self.verticalInset - Self.bottomInset - $0 } ?? 0
+                                        schedule(week, scale: scale, lecture: lecture, defaultWeek: defaultWeek,
+                                                 now: now, width: leftWidth,
+                                                 availableHeight: lecture == nil ? remaining : heights.schedule) { target in
+                                            NewHomeInput.animate(nil) { scroll.scrollTo(target) }
+                                        }
+                                        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("new-home-content")).minY } action: {
+                                            scheduleTop = $0
+                                        }
                                     }
                                 }
+                                .frame(width: leftWidth, height: compact ? columnHeight : nil, alignment: .top)
+                                .coordinateSpace(name: "new-home-content")
+                                .padding(.bottom, compact ? 0 : Self.bottomInset)
                             }
-                            .coordinateSpace(name: "new-home-content")
-                            .padding(.bottom, Self.bottomInset)
+                            .scrollIndicators(.never)
+                            .scrollClipDisabled()
                         }
-                        .scrollIndicators(.never)
-                        .scrollClipDisabled()
+                        .frame(width: leftWidth, height: compact ? columnHeight : nil, alignment: .top)
                     }
-                    .frame(width: leftWidth)
                     if let listWidth {
                         NewHomeNotifications(activity: activity, now: now, inPopover: false, showUpdates: showUpdates)
                             .frame(width: listWidth)
@@ -86,6 +121,10 @@ struct NewHomeView: View {
                 }
                 .padding(.top, Self.verticalInset)
                 .padding(.horizontal, NewUITokens.inset)
+                .onChange(of: sessionEnded && model.viewerItem != nil, initial: true) { _, empty in
+                    model.homeColumnIsEmpty = empty
+                }
+                .onDisappear { model.homeColumnIsEmpty = false }
                 .onChange(of: wide, initial: true) { _, isWide in
                     activity.isWide = isWide
                     if isWide { activity.popoverIsOpen = false }
@@ -103,8 +142,12 @@ struct NewHomeView: View {
             .task(id: browseRequest) {
                 if let browseRequest { await loadSchedule(browseRequest, on: .homeBrowse) }
             }
+            .task(id: lookAheadRequest) {
+                if let lookAheadRequest { await loadSchedule(lookAheadRequest, on: .homeLookAhead) }
+            }
             .refreshAction {
                 weekNavigation.displayedWeek = nil
+                companionDay = nil
                 selection = nil
                 async let notifications: Void = activity.load(using: model, refreshing: true)
                 await model.loadActivePlans()
@@ -131,6 +174,17 @@ struct NewHomeView: View {
     private func showToday(now: Date) {
         PeriodSlide.change(.schedule, reduceMotion: reduceMotion) {
             weekNavigation.showToday(now: now, calendar: calendar)
+            // The narrow column lists today too, as the week grid scrolls to it.
+            companionDay = calendar.startOfDay(for: now)
+        }
+    }
+
+    /// Chooses a lecture from the grid or the day list. The narrow column's day follows it, so narrowing
+    /// again lists the chosen lecture's day, not a day last browsed with the arrows.
+    private func choose(_ block: ScheduleBlock) {
+        PeriodSlide.change(.lecture, reduceMotion: reduceMotion) {
+            selection = block
+            companionDay = calendar.startOfDay(for: block.start)
         }
     }
 
@@ -154,9 +208,7 @@ struct NewHomeView: View {
         return NewHomeSchedule(
             week: week, scale: scale,
             now: now, selected: focusedEvent, width: width, availableHeight: availableHeight,
-            todayScroll: weekNavigation.todayScroll, select: { block in
-                PeriodSlide.change(.lecture, reduceMotion: reduceMotion) { selection = block }
-            }, revealInHome: revealInHome,
+            todayScroll: weekNavigation.todayScroll, select: choose, revealInHome: revealInHome,
             weekControls: .init(
                 previous: { moveWeek(-1, from: week, defaultWeek: defaultWeek) },
                 today: { showToday(now: now) },
@@ -177,12 +229,59 @@ struct NewHomeView: View {
         return NewHomeColumnHeights.split(space: space, scheduleNeed: need)
     }
 
-    private func lectureCard(_ lecture: NewHomeLecture?, now: Date, height: CGFloat) -> some View {
-        NewHomeLectureCard(
-            lecture: lecture, now: now,
-            empty: (HomeContent.displayState(model.upcomingPlansState, hasLoaded: hasLoaded), "No upcoming lectures"),
-            height: height
+    /// The lecture card, or the courses once it is known that no lecture is ahead, as in the exams.
+    @ViewBuilder private func lectureCard(
+        _ lecture: NewHomeLecture?, weekIsRead: Bool, now: Date, height: CGFloat, compact: Bool = false
+    ) -> some View {
+        let state = HomeContent.displayState(model.upcomingPlansState, hasLoaded: hasLoaded)
+        if lecture == nil, NewHomeCourses.replacesLecture(plans: state, weekIsRead: weekIsRead), !model.activeCourses.isEmpty {
+            if compact {
+                ScrollView { NewHomeCourses(courses: model.activeCourses) }
+                    .frame(height: height, alignment: .top)
+            } else {
+                NewHomeCourses(courses: model.activeCourses)
+            }
+        } else {
+            NewHomeLectureCard(
+                lecture: lecture, now: now, empty: (state, "No upcoming lectures"), height: height, compact: compact
+            )
+        }
+    }
+
+    /// The day list under the lecture card in Home's column beside the reader at half screen. The card's files stay
+    /// one click from the reader, and the list keeps the week reachable by day. The list is always a day of the
+    /// week Home displays, and the card keeps one height for every day.
+    private func companionAgenda(
+        _ lecture: NewHomeLecture?, week: ScheduleWeek, defaultWeek: Date, now: Date, height: CGFloat,
+        retry: @escaping () -> Void
+    ) -> some View {
+        let shown = NewHomeCompanion.shownDay(
+            preferred: companionDay ?? lecture?.start ?? now, weekStart: week.start, now: now, calendar: calendar)
+        let day = week.days.first { calendar.isDate($0.date, inSameDayAs: shown) }
+        let blocks = (day?.blocks ?? []).sorted { ($0.isAllDay ? 0 : 1, $0.start) < ($1.isAllDay ? 0 : 1, $1.start) }
+        let selectedID = selection?.id ?? blocks.first { $0.event.eventId == lecture?.event?.eventId }?.id
+        /// Exactly one calendar day: a weekend day in a week not loaded yet is never passed over as if empty.
+        func move(by step: Int) {
+            let target = calendar.date(byAdding: .day, value: step, to: shown) ?? shown
+            PeriodSlide.change(.schedule, reduceMotion: reduceMotion) {
+                companionDay = target
+                let targetWeek = ScheduleWeek.start(of: target, calendar: calendar)
+                weekNavigation.displayedWeek = targetWeek == defaultWeek ? nil : targetWeek
+            }
+        }
+        return NewHomeCompanionAgenda(
+            day: shown, blocks: blocks, state: week.state, hasResult: week.hasResult,
+            showsControls: week.hasResult || lecture != nil || model.sessionNotice == nil,
+            isToday: calendar.isDate(shown, inSameDayAs: now), selectedID: selectedID, now: now,
+            select: choose,
+            controls: .init(
+                previous: { move(by: -1) },
+                today: { showToday(now: now) },
+                next: { move(by: 1) }
+            ),
+            retry: retry
         )
+        .frame(height: height, alignment: .top)
     }
 
     private func loadSchedule(_ request: ScheduleWeeks.Request, on surface: ScheduleWeeks.Surface) async {
@@ -190,14 +289,35 @@ struct NewHomeView: View {
         await model.scheduleWeeks.load(request, on: surface, using: model)
     }
 
-    private func featuredLecture(in week: ScheduleWeek, upcoming: UpcomingLecture?, now: Date) -> NewHomeLecture? {
+    /// The week after `week` when the lecture card has nothing to show from it: no plan is coming in any
+    /// course and the loaded week has no course lecture left. Nil otherwise, so nothing extra is read.
+    static func lookAheadWeek(
+        from week: Date, hasUpcomingPlan: Bool, weekLoaded: Bool, hasLectureLeft: Bool, calendar: Calendar
+    ) -> Date? {
+        guard !hasUpcomingPlan, weekLoaded, !hasLectureLeft else { return nil }
+        return calendar.date(byAdding: .weekOfYear, value: 1, to: week)
+    }
+
+    /// The first timed course block still to end, soonest first.
+    static func nextLectureBlock(in days: [ScheduleDay], now: Date, isCourse: (ScheduleBlock) -> Bool) -> ScheduleBlock? {
+        ScheduleWeek.upcomingBlocks(in: days, now: now).first(where: isCourse)
+    }
+
+    /// A course's own entry, leaving out a room that is only still booked after teaching ended.
+    private func isCourseBlock(_ block: ScheduleBlock) -> Bool {
+        guard let courseId = ScheduledEventText(event: block.event, courses: model.courses).courseId else { return false }
+        return !model.isPlainBooking(block.event, courseId: courseId)
+    }
+
+    private func featuredLecture(
+        in week: ScheduleWeek, lookAhead: [ScheduleDay]?, upcoming: UpcomingLecture?, now: Date
+    ) -> NewHomeLecture? {
         let blocks = week.days.flatMap(\.blocks)
         if let selection {
             return lecture(for: blocks.first(where: { $0.id == selection.id }) ?? selection)
         }
-        let next = ScheduleWeek.upcomingBlocks(in: week.days, now: now).first {
-            ScheduledEventText(event: $0.event, courses: model.courses).courseId != nil
-        }
+        let next = Self.nextLectureBlock(in: week.days, now: now, isCourse: isCourseBlock)
+            ?? lookAhead.flatMap { Self.nextLectureBlock(in: $0, now: now, isCourse: isCourseBlock) }
         if let upcoming {
             let matching = blocks.filter { $0.end > now && !$0.isAllDay }.first { block in
                 let text = ScheduledEventText(event: block.event, courses: model.courses)

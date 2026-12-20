@@ -307,7 +307,7 @@ struct AppModelSpecTests {
     @Test func signOutClearsPerCourseAccountPreferences() throws {
         let suite = "signout-prefs-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { discardTestDefaults(defaults, suite: suite) }
         let keys = [
             "recentFiles-1", NewCourseCollapsedTopics.key(courseId: 7), NewCoursePins.key(courseId: 7),
             NewCourseHiddenResources.key(courseId: 7),

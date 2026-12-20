@@ -4,13 +4,14 @@ import SwiftUI
 
 struct RedesignedSettingsView: View {
     enum Pane: CaseIterable {
-        case general, files, search, account
+        case general, files, search, keyboard, account
 
         var title: String {
             switch self {
             case .general: String(localized: "General")
             case .files: String(localized: "Files")
             case .search: String(localized: "Search")
+            case .keyboard: String(localized: "Keyboard")
             case .account: String(localized: "Account")
             }
         }
@@ -22,6 +23,7 @@ struct RedesignedSettingsView: View {
             case .general: selected ? Symbol.settingsFilled : Symbol.settings
             case .files: selected ? Symbol.folderFilled : Symbol.folder
             case .search: Symbol.search
+            case .keyboard: selected ? Symbol.keyboardFilled : Symbol.keyboard
             case .account: selected ? Symbol.accountFilled : Symbol.account
             }
         }
@@ -55,26 +57,27 @@ struct RedesignedSettingsView: View {
     var body: some View {
         VStack(spacing: 0) {
             tabs
-                .padding(.top, 4)
-                .padding(.bottom, 10)
+                .padding(.top, Space.s4)
+                .padding(.bottom, Space.s8)
             // The outgoing pane goes at once and the incoming one fades in, so two layouts never show stacked.
             // The window follows the content's height itself (see SettingsWindowFit).
             ZStack(alignment: .top) {
-                VStack(spacing: 16) {
+                VStack(spacing: Space.section) {
                     switch pane {
                     case .general: generalPane
                     case .files: filesPane
                     case .search: searchPane
+                    case .keyboard: KeyboardShortcutsPane(store: model.shortcuts)
                     case .account: accountPane
                     }
                 }
                 .id(pane)
                 .transition(.asymmetric(insertion: .opacity, removal: .identity))
             }
-            .padding(.horizontal, 20)
-            .padding(.bottom, 20)
+            .padding(.horizontal, Space.pageEdge)
+            .padding(.bottom, Space.pageEdge)
         }
-        .font(.system(size: 14))
+        .font(.system(size: TypeScale.body))
         .foregroundStyle(colors.ui.text)
         .frame(width: 560)
         .fixedSize(horizontal: false, vertical: true)
@@ -103,7 +106,7 @@ struct RedesignedSettingsView: View {
             ForEach(Pane.allCases, id: \.self) { item in
                 let selected = item == pane
                 SettingsButton(
-                    fill: selected ? colors.ui.press : .clear, radius: 10,
+                    fill: selected ? colors.ui.press : .clear, radius: Radius.m,
                     groupFocused: selected && tabsFocused, selected: selected, usesGroupFocus: true
                 ) {
                     let animation = NewHomeInput.pointerAnimation(
@@ -112,13 +115,16 @@ struct RedesignedSettingsView: View {
                     windowFit.animatesFit = animation != nil && item != pane
                     NewHomeInput.animate(animation) { pane = item }
                 } label: {
-                    VStack(spacing: 4) {
+                    VStack(spacing: Space.s4) {
                         Image(systemName: item.icon(selected: selected))
                             .symbolRenderingMode(.hierarchical)
-                            .font(.system(size: 17))
+                            .font(.system(size: GlyphSize.hero))
+                            // One slot for every glyph, so a shorter one (the folder) doesn't lift its label
+                            // off the others' line.
+                            .frame(height: GlyphSize.hero)
                             .accessibilityHidden(true)
                         Text(item.title)
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: TypeScale.micro, weight: .medium))
                     }
                     .foregroundStyle(selected ? colors.ui.text : colors.ui.muted)
                     .frame(width: 72, height: 48)
@@ -172,26 +178,26 @@ struct RedesignedSettingsView: View {
             ForEach(Appearance.allCases, id: \.self) { choice in
                 let selected = choice == appearance
                 SettingsButton(
-                    radius: 7,
+                    radius: Radius.small,
                     groupFocused: selected && appearanceFocused, selected: selected, usesGroupFocus: true
                 ) {
                     SegmentSlide.change(reduceMotion: reduceMotion) { appearance = choice }
                 } label: {
                     Text(choice.title)
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: TypeScale.caption, weight: .medium))
                         .foregroundStyle(selected ? colors.ui.text : colors.ui.muted)
-                        .padding(.horizontal, 12)
-                        .frame(height: 24)
+                        .padding(.horizontal, Space.s12)
+                        .frame(height: Size.controlSmall)
                 }
                 .accessibilityAddTraits(selected ? .isSelected : [])
                 .segmentPillAnchor(selected)
             }
         }
         .segmentPill(selection: appearance) {
-            RoundedRectangle(cornerRadius: 7, style: .continuous).fill(colors.segment)
+            RoundedRectangle(cornerRadius: Radius.small, style: .continuous).fill(colors.segment)
         }
-        .padding(2)
-        .background(colors.ui.tint, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .padding(Space.s2)
+        .background(colors.ui.tint, in: RoundedRectangle(cornerRadius: Radius.m, style: .continuous))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Appearance")
         .focusable()
@@ -212,7 +218,7 @@ struct RedesignedSettingsView: View {
     @ViewBuilder private var filesPane: some View {
         SettingsGroup {
             toggleRow(
-                "Get files before you open them", subtitle: "Keeps upcoming readings ready to open.",
+                "Get files early", subtitle: "Keeps upcoming readings ready to open.",
                 isOn: $fetchesAhead
             )
         }
@@ -221,29 +227,29 @@ struct RedesignedSettingsView: View {
                 SettingsButton {
                     NSWorkspace.shared.activateFileViewerSelecting([model.localDataRoot])
                 } label: {
-                    HStack(spacing: 5) {
+                    HStack(spacing: Space.s4) {
                         Image(systemName: Symbol.folderFilled)
                             .symbolRenderingMode(.hierarchical)
                             .foregroundStyle(colors.ui.courseKindColor(.folder))
                         Text("Application Support")
                         Image(systemName: Symbol.forward)
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.system(size: GlyphSize.micro, weight: .semibold))
                         Text("Laer")
                     }
-                    .font(.system(size: 13))
+                    .font(.system(size: TypeScale.control))
                     .foregroundStyle(colors.ui.muted)
-                    .padding(.horizontal, 8)
-                    .frame(height: 26)
+                    .padding(.horizontal, Space.s8)
+                    .frame(height: SettingsMetrics.buttonHeight)
                 }
                 .accessibilityLabel("Show Laer data in Finder")
-                .padding(.trailing, -8)
+                .padding(.trailing, -Space.s8)
                 .disabled(!FileManager.default.fileExists(atPath: model.localDataRoot.path))
             }
         }
     }
 
     private var searchPane: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: Space.section) {
             SettingsGroup {
                 toggleRow(
                     "Search itslearning online", subtitle: "Includes results from your institution.",
@@ -275,14 +281,14 @@ struct RedesignedSettingsView: View {
                         ProgressView().controlSize(.small)
                             .accessibilityLabel("Indexing")
                     } else if model.searchIndexFailed {
-                        HStack(spacing: 4) {
+                        HStack(spacing: Space.s4) {
                             Image(systemName: Symbol.error)
                                 .symbolRenderingMode(.hierarchical)
                                 .foregroundStyle(colors.ui.courseOverdue)
                                 .accessibilityHidden(true)
                             Text("Can’t be read")
                         }
-                        .font(.system(size: 12))
+                        .font(.system(size: TypeScale.caption))
                     }
                     action("Rebuild") { Task { await model.rebuildSearchIndex() } }
                         .disabled(model.isIndexing || model.searchOCRIsClearing || model.snapshots == nil)
@@ -303,7 +309,7 @@ struct RedesignedSettingsView: View {
                     .accessibilityLabel("Change institution")
                     .disabled(accountAction == .none || model.isEndingSession || model.isSigningIn)
                 }
-                SettingsRule(inset: 62)
+                SettingsRule(inset: Self.identityTextInset)
             }
             if case .ready(let person) = model.authState {
                 let name = person.fullName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -335,40 +341,45 @@ struct RedesignedSettingsView: View {
         if accountAction == .signOut {
             SettingsGroup {
                 SettingsRow(title: String(localized: "Sign out and remove local data")) {
-                    action("Remove…") { confirmation = .localData }
+                    action("Remove…", destructive: true) { confirmation = .localData }
                         .accessibilityLabel("Sign out and remove local data")
                 }
             }
         }
         if let status = model.signInStatus {
-            HStack(spacing: 5) {
+            HStack(spacing: Space.s4) {
                 Image(systemName: Symbol.error)
                     .symbolRenderingMode(.hierarchical)
                     .foregroundStyle(colors.ui.courseOverdue)
                     .accessibilityHidden(true)
                 Text(status)
             }
-            .font(.system(size: 12))
+            .font(.system(size: TypeScale.caption))
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 14)
+            .padding(.horizontal, SettingsMetrics.inset)
         }
     }
+
+    private static let identityMark: CGFloat = 32
+    /// Where an identity row's text starts, so the rule between two of them begins under the text.
+    private static let identityTextInset = SettingsMetrics.inset + identityMark + Space.s12
 
     private func identity(
         title: String, subtitle: String? = nil, symbol: String, round: Bool = true, initials: Bool = true,
         tinted: Bool = true, @ViewBuilder control: () -> some View
     ) -> some View {
         let avatar = tinted ? colors.ui.messageAvatar(for: Avatar.tintSeed(title)) : nil
-        return HStack(spacing: 12) {
+        return HStack(spacing: Space.s12) {
             let monogram = title.split(whereSeparator: \.isWhitespace).prefix(2).compactMap(\.first)
             Group {
                 if initials && !monogram.isEmpty { Text(String(monogram).localizedUppercase) }
                 else { Image(systemName: symbol).symbolRenderingMode(.hierarchical) }
             }
-            .font(.system(size: 12, weight: .semibold))
+            .font(.system(size: TypeScale.caption, weight: .semibold))
             .foregroundStyle(avatar?.ink ?? colors.ui.muted)
-            .frame(width: 36, height: 36)
-            .background(avatar?.fill ?? colors.ui.tint, in: RoundedRectangle(cornerRadius: round ? 18 : 10, style: .continuous))
+            .frame(width: Self.identityMark, height: Self.identityMark)
+            .background(avatar?.fill ?? colors.ui.tint,
+                        in: RoundedRectangle(cornerRadius: round ? Self.identityMark / 2 : Radius.m, style: .continuous))
             .accessibilityHidden(true)
             SettingsRowText(title: title, subtitle: subtitle)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -376,9 +387,9 @@ struct RedesignedSettingsView: View {
             control()
                 .layoutPriority(1)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .frame(minHeight: 62)
+        .padding(.horizontal, SettingsMetrics.inset)
+        .padding(.vertical, Space.s8)
+        .frame(minHeight: 48)
     }
 
     private func toggleRow(
@@ -391,12 +402,14 @@ struct RedesignedSettingsView: View {
         }
     }
 
-    private func action(_ title: LocalizedStringKey, perform: @escaping () -> Void) -> some View {
+    /// A push button. A destructive one has a red label, never a red fill (ui-redesign.md "Look").
+    private func action(_ title: LocalizedStringKey, destructive: Bool = false, perform: @escaping () -> Void) -> some View {
         SettingsButton(fill: colors.button, edge: colors.edge, action: perform) {
             Text(title)
-                .font(.system(size: 13, weight: .medium))
-                .padding(.horizontal, 12)
-                .frame(height: 26)
+                .font(.system(size: TypeScale.control, weight: .medium))
+                .foregroundStyle(destructive ? colors.ui.courseOverdue : colors.ui.text)
+                .padding(.horizontal, Space.s12)
+                .frame(height: SettingsMetrics.buttonHeight)
         }
     }
 

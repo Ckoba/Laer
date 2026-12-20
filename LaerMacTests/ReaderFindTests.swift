@@ -98,7 +98,7 @@ struct ReaderFindTests {
         find.search("quartz", in: document)
         try await finish(find)
         #expect(find.matches.isEmpty)
-        #expect(find.countText == "No Results")
+        #expect(find.countText == "No results")
 
         find.search("tide", in: document)
         try await finish(find)
@@ -108,7 +108,9 @@ struct ReaderFindTests {
         #expect(find.countText == nil)
         #expect(find.query == "tide")
 
+        // Reopening repeats the last query at once; only typing waits for a pause.
         find.open(in: document)
+        #expect(document.isFinding)
         try await finish(find)
         #expect(find.countText == "1 of 3")
 
@@ -212,6 +214,14 @@ struct ReaderFindTests {
         }
         try #require(!find.isSearching)
     }
+}
+
+/// The fixture written to a new temporary `.pdf`; the caller removes it.
+@MainActor
+func writeFindFixturePDF(pages: Int? = nil, landscape: Bool = false, slideCitations: [String] = []) throws -> URL {
+    let url = FileManager.default.temporaryDirectory.appending(component: "\(UUID()).pdf")
+    try readerFindFixture(pages: pages, landscape: landscape, slideCitations: slideCitations).write(to: url)
+    return url
 }
 
 @MainActor

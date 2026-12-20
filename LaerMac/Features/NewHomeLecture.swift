@@ -13,8 +13,13 @@ struct NewHomeLecture {
 
     var title: String { plan?.name ?? event?.title ?? courseTitle }
     var files: [PlanPreview.Element] { plan?.elements ?? [] }
+    /// The teacher's description. Text columns such as a reading list are `readings`, shown as rows
+    /// beside the files the way Plans shows them.
     var description: String? { plan?.planDescription.map(PlainText.tidied)?.nonEmpty }
-    var showsEmptyPlan: Bool { plan != nil && files.isEmpty && description == nil }
+    func readings(site: URL?) -> [NewCourseReading] {
+        (plan?.columns ?? []).flatMap { NewCourseReading.rows(in: $0, site: site) }
+    }
+    var showsEmptyPlan: Bool { plan != nil && files.isEmpty && description == nil && readings(site: nil).isEmpty }
 
     var planKey: String? {
         guard let courseId, let plan else { return nil }
@@ -88,6 +93,13 @@ struct NewHomeLectureCard: View {
     @FocusState private var focusedFile: String?
     @State private var lastOpenedFile: String?
     @State private var slideDirection = PeriodSlideDirection()
+    @State private var scrollEdges = NewPaletteScrollEdges.Visibility()
+    /// Set when the person opens the Brief; the next layout of the open Brief decides whether the card scrolls.
+    @State private var pendingReveal: RevealRequest?
+
+    private struct RevealRequest {
+        let animation: Animation?
+    }
 
     let lecture: NewHomeLecture?
     let now: Date
@@ -95,45 +107,83 @@ struct NewHomeLectureCard: View {
     var briefInitiallyExpanded = false
     /// Set by the window's height only; the card's content never changes it.
     var height = NewUITokens.lectureHeight
+    /// In Home's narrow column beside the reader: a smaller title and a tighter inset, so the title and
+    /// the file names get the card's width rather than three lines of display type.
+    var compact = false
 
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
+    private var contentInset: CGFloat { compact ? Space.s16 : Self.contentInset }
+    private static let contentInset = Space.pageEdge
+    private static let scrollSpace = "home.lecture.scroll"
+    private static let briefTop = "home.lecture.brief.top"
+    private static let cardEnd = "home.lecture.end"
+
+    /// How far the opened Brief reaches past the card's edge, so it can be scrolled into view and no further.
+    enum BriefReveal: Equatable {
+        /// Its last line goes to the bottom edge, its heading is still in view.
+        case bottom
+        /// It is taller than the card: its heading goes to the top, the rest scrolls under the finger.
+        case top
+    }
+
+    /// `top` and `bottom` are the Brief's edges in the card's viewport. Nothing moves when its end is already in view.
+    static func briefReveal(top: CGFloat, bottom: CGFloat, viewport: CGFloat, inset: CGFloat) -> BriefReveal? {
+        guard bottom > viewport - inset + 1 else { return nil }
+        return bottom - top <= viewport - 2 * inset ? .bottom : .top
+    }
 
     var body: some View {
         if let lecture {
             // A newly chosen plan slides in from the side of time it lies on; the card stays.
-            ScrollView {
-                card(lecture)
-                    .padding(20)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        card(lecture, proxy: proxy)
+                        // The card's bottom inset, as a place to scroll the end of the Brief to.
+                        Color.clear.frame(height: contentInset).id(Self.cardEnd)
+                    }
+                    .padding([.top, .horizontal], contentInset)
                     .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .scrollIndicators(.automatic)
-            .pageSlide(.lecture, page: lecture.planKey ?? lecture.event.map { "event/\($0.eventId)" },
-                       at: lecture.start, direction: slideDirection)
-            .frame(height: height)
-            .clipShape(RoundedRectangle(cornerRadius: NewUITokens.lectureRadius))
-            .background(tokens.cardBackground(radius: NewUITokens.lectureRadius))
-            .accessibilityIdentifier("home.redesigned.lecture")
-            .onChange(of: model.viewerItem?.id) { previous, current in
-                guard current == nil else { return }
-                let rows = Set(lecture.fileRows(in: navigation).map(\.resource.id))
-                if let target = NewHomeLecture.focusAfterClosingReader(current: previous, opener: lastOpenedFile, rows: rows) {
-                    focusedFile = target
+                    // What does not fit the fixed card scrolls inside it; its cut edge fades, as the search
+                    // palette's does, so a line sliced by the card's edge reads as "more below".
+                    .onGeometryChange(for: NewPaletteScrollEdges.Visibility.self) { [height] proxy in
+                        let bounds = proxy.frame(in: .named(Self.scrollSpace))
+                        return .init(top: bounds.minY < -3, bottom: bounds.maxY - contentInset > height + 2)
+                    } action: { scrollEdges = $0 }
                 }
-                self.lastOpenedFile = nil
+                .coordinateSpace(name: Self.scrollSpace)
+                .scrollIndicators(.automatic)
+                .modifier(NewPaletteScrollEdges(enabled: true, edges: scrollEdges))
+                .pageSlide(.lecture, page: lecture.planKey ?? lecture.event.map { "event/\($0.eventId)" },
+                           at: lecture.start, direction: slideDirection)
+                .frame(height: height)
+                .clipShape(RoundedRectangle(cornerRadius: NewUITokens.lectureRadius))
+                .background(tokens.cardBackground(radius: NewUITokens.lectureRadius))
+                .accessibilityIdentifier("home.redesigned.lecture")
+                .onChange(of: model.viewerItem?.id) { previous, current in
+                    guard current == nil else { return }
+                    let rows = Set(lecture.fileRows(in: navigation).map(\.resource.id))
+                    if let target = NewHomeLecture.focusAfterClosingReader(current: previous, opener: lastOpenedFile, rows: rows) {
+                        focusedFile = target
+                    }
+                    self.lastOpenedFile = nil
+                }
             }
         } else if empty.state.phase != .idle || empty.state.lastSuccess == nil {
-            EmptyState(state: empty.state, empty: empty.message)
+            EmptyState(state: empty.state, empty: empty.message, quietUnderSessionBanner: true)
         }
     }
 
-    private func card(_ lecture: NewHomeLecture) -> some View {
+    private func card(_ lecture: NewHomeLecture, proxy: ScrollViewProxy) -> some View {
         let brief = lecture.brief(
             enabled: model.briefs.isEnabled, workingPlanId: model.briefs.workingPlanId,
             generated: model.briefs.generated
         )
+        let readings = lecture.readings(site: model.site?.baseURL)
         return VStack(alignment: .leading, spacing: 0) {
+            // The course line belongs to the title: closer to it than to the description below.
             titleView(lecture)
-                .padding(.bottom, 12)
+                .padding(.bottom, Space.s4)
             metadataRow(lecture)
             if let description = lecture.description {
                 Text(description)
@@ -142,24 +192,50 @@ struct NewHomeLectureCard: View {
                     .lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: NewUITokens.proseMeasure, alignment: .leading)
-                    .padding(.top, 12)
+                    .padding(.top, Space.s12)
             }
             if lecture.showsEmptyPlan {
                 Text("No materials posted.")
                     .font(NewUITokens.font(.content))
                     .foregroundStyle(tokens.cardMuted)
-                    .padding(.top, 14)
-            } else if let courseId = lecture.courseId, !lecture.files.isEmpty {
-                files(lecture, courseId: courseId)
-                    .padding(.top, lecture.description == nil ? 12 : 10)
+                    .padding(.top, Space.s12)
+            } else if let courseId = lecture.courseId, !lecture.files.isEmpty || !readings.isEmpty {
+                files(lecture, readings: readings, courseId: courseId)
+                    .padding(.top, lecture.description == nil ? Space.s12 : Space.s8)
             }
             if let brief {
-                NewHomeLectureBrief(brief: brief, isExpanded: briefInitiallyExpanded)
+                NewHomeLectureBrief(brief: brief, isExpanded: briefInitiallyExpanded) { animation in
+                    pendingReveal = RevealRequest(animation: animation)
+                }
+                    // The inner id resets the Brief per lecture; the outer one is the scroll anchor for its top.
                     .id(lecture.planKey)
-                    .padding(.top, 12)
+                    .padding(.top, Space.s12)
+                    .id(Self.briefTop)
+                    .onGeometryChange(for: ClosedRange<CGFloat>.self) { proxy in
+                        let frame = proxy.frame(in: .named(Self.scrollSpace))
+                        return frame.minY...frame.maxY
+                    } action: { edges in
+                        revealBrief(edges, proxy: proxy)
+                    }
             }
         }
         .foregroundStyle(tokens.text)
+    }
+
+    /// Consume the request before scrolling. A tall Brief still extends beyond the viewport after the
+    /// reveal, and subsequent manual scrolling must never move it back to the heading.
+    private func revealBrief(_ edges: ClosedRange<CGFloat>, proxy: ScrollViewProxy) {
+        guard let request = pendingReveal else { return }
+        pendingReveal = nil
+        guard let reveal = Self.briefReveal(
+            top: edges.lowerBound, bottom: edges.upperBound, viewport: height, inset: contentInset
+        ) else { return }
+        NewHomeInput.animate(request.animation) {
+            switch reveal {
+            case .bottom: proxy.scrollTo(Self.cardEnd, anchor: .bottom)
+            case .top: proxy.scrollTo(Self.briefTop, anchor: .top)
+            }
+        }
     }
 
     private func metadataRow(_ lecture: NewHomeLecture) -> some View {
@@ -168,13 +244,14 @@ struct NewHomeLectureCard: View {
             .foregroundStyle(tokens.cardMuted)
             .lineLimit(1)
             .help(timeHelp(lecture))
-            .frame(minHeight: 28, alignment: .leading)
+            // The course link's 24 pt target, and no taller.
+            .frame(minHeight: Size.controlSmall, alignment: .leading)
     }
 
     /// The title opens the lecture's plan, or its calendar event when there is no plan.
     @ViewBuilder private func titleView(_ lecture: NewHomeLecture) -> some View {
         let title = Text(lecture.title)
-            .font(NewUITokens.font(.title, .semibold))
+            .font(NewUITokens.font(compact ? .heading : .title, .semibold))
             .lineLimit(3)
             .fixedSize(horizontal: false, vertical: true)
         if let plan = lecture.plan, let courseId = lecture.courseId {
@@ -199,16 +276,38 @@ struct NewHomeLectureCard: View {
         }
     }
 
-    private func metadata(_ lecture: NewHomeLecture) -> some View {
+    /// One line under the title. In a narrow column, a course that would be cut for the time and room gets a line of its own.
+    @ViewBuilder private func metadata(_ lecture: NewHomeLecture) -> some View {
         let metadata = lecture.metadata(now: now, calendar: calendar, locale: locale)
-        let course = Text(metadata.course)
+        let line = HStack(spacing: 4) {
+            metadataCourse(lecture, name: metadata.course)
+            // Measured first: left to share the line evenly, the room is cut while the line has space.
+            metadataWhen(metadata, separated: true).layoutPriority(1)
+        }
+        if compact, metadata.time != nil || metadata.room != nil {
+            ViewThatFits(in: .horizontal) {
+                line
+                VStack(alignment: .leading, spacing: 0) {
+                    metadataCourse(lecture, name: metadata.course)
+                        .frame(minHeight: Size.controlSmall, alignment: .leading)
+                    metadataWhen(metadata, separated: false)
+                }
+            }
+        } else {
+            line
+        }
+    }
+
+    private func metadataCourse(_ lecture: NewHomeLecture, name: String) -> some View {
+        let course = Text(name)
         return HStack(spacing: 4) {
             // The course name opens that course's Plans tab. Time and room stay plain text.
             // Only a course still in the list has a Plans tab to open.
-            if let courseId = lecture.courseId, model.courses.contains(where: { $0.courseId == courseId }) {
+            if let courseId = lecture.courseId, let listed = model.courses.first(where: { $0.courseId == courseId }) {
                 NewHomeTextLink(
-                    label: String(localized: "Open plans for \(metadata.course)"),
-                    help: String(localized: "Open the course’s plans")
+                    label: String(localized: "Open plans for \(name)"),
+                    // The full title, term included, since the card shows a short name that may be cut too.
+                    help: String(localized: "Open plans for \(listed.displayTitle)")
                 ) {
                     navigation.openPlans(courseId: courseId)
                 } content: { course }
@@ -217,25 +316,28 @@ struct NewHomeLectureCard: View {
             }
             if model.hasNewHomeMaterial(in: lecture.plan, courseId: lecture.courseId) {
                 Image(systemName: Symbol.material)
-                    .font(.system(size: 10))
+                    .font(.system(size: GlyphSize.micro))
                     .accessibilityLabel("New material")
                     .help("New material")
             }
-            Group {
-                if let time = metadata.time {
-                    metaSeparator
-                    Text(time).fixedSize()
-                }
-                if let room = metadata.room {
-                    metaSeparator
-                    Image(systemName: Symbol.room)
-                        .font(.system(size: 13, weight: .medium))
-                        .accessibilityHidden(true)
-                    Text(room).truncationMode(.middle)
-                }
-            }
-            .accessibilityElement(children: .combine)
         }
+    }
+
+    private func metadataWhen(_ metadata: NewHomeLecture.Metadata, separated: Bool) -> some View {
+        HStack(spacing: 4) {
+            if let time = metadata.time {
+                if separated { metaSeparator }
+                Text(time).fixedSize()
+            }
+            if let room = metadata.room {
+                if separated || metadata.time != nil { metaSeparator }
+                Image(systemName: Symbol.room)
+                    .font(.system(size: GlyphSize.control, weight: .medium))
+                    .accessibilityHidden(true)
+                Text(room).truncationMode(.middle)
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private var metaSeparator: some View {
@@ -245,8 +347,11 @@ struct NewHomeLectureCard: View {
             .accessibilityHidden(true)
     }
 
-    private func files(_ lecture: NewHomeLecture, courseId: Int) -> some View {
+    private func files(_ lecture: NewHomeLecture, readings: [NewCourseReading], courseId: Int) -> some View {
         VStack(spacing: 2) {
+            ForEach(Array(readings.enumerated()), id: \.offset) { _, reading in
+                NewHomeLectureReading(reading: reading)
+            }
             ForEach(Array(lecture.fileRows(in: navigation).enumerated()), id: \.offset) { _, row in
                 let (element, resource) = row
                 NewHomeLectureFile(
@@ -352,7 +457,7 @@ struct NewHomeLectureFile: View {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: symbol)
                     .symbolRenderingMode(.hierarchical)
-                    .font(.system(size: 16))
+                    .font(.system(size: GlyphSize.row))
                     .foregroundStyle(symbolColor)
                     .frame(width: 20, height: 18)
                     .accessibilityHidden(true)
@@ -381,9 +486,8 @@ struct NewHomeLectureFile: View {
             }
             .font(NewUITokens.font(.content, .medium))
             .frame(maxWidth: .infinity, minHeight: 18, alignment: .leading)
-            .padding(.leading, 10)
-            .padding(.trailing, 10)
-            .padding(.vertical, 7)
+            .padding(.horizontal, 10)
+            .padding(.vertical, Space.s6)
         }
         .help(resource.title)
         .contextMenu { actions }
@@ -482,10 +586,18 @@ struct NewHomeLectureBrief: View {
 
     let brief: NewHomeLecture.Brief
     @State var isExpanded: Bool
+    /// Told, with the animation the disclosure uses, when the person opens it and there is more to show.
+    var willOpen: ((Animation?) -> Void)?
 
-    init(brief: NewHomeLecture.Brief, isExpanded: Bool) {
+    init(brief: NewHomeLecture.Brief, isExpanded: Bool, willOpen: ((Animation?) -> Void)? = nil) {
         self.brief = brief
+        self.willOpen = willOpen
         _isExpanded = State(initialValue: isExpanded)
+    }
+
+    private var hasMore: Bool {
+        guard case .ready(let content) = brief else { return false }
+        return !content.concepts.isEmpty || !content.keyQuestions.isEmpty
     }
 
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
@@ -540,6 +652,7 @@ struct NewHomeLectureBrief: View {
             let animation = NewHomeInput.pointerAnimation(
                 Motion.disclosure, pointer: NewHomeInput.isPointer, reduceMotion: reduceMotion
             )
+            if !isExpanded, hasMore { willOpen?(animation) }
             NewHomeInput.animate(animation) { isExpanded.toggle() }
         } label: {
             heading(note: nil)
@@ -615,5 +728,44 @@ struct NewHomeLectureBrief: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
         }
+    }
+}
+
+/// A reading the teacher wrote in the plan: a citation to fetch elsewhere, or a link. It lines up with
+/// the file rows under it, as in Plans, and keeps every word of the citation.
+private struct NewHomeLectureReading: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.openURL) private var openURL
+    let reading: NewCourseReading
+
+    var body: some View {
+        let tokens = NewUITokens(scheme: scheme)
+        if let link = reading.link {
+            NewHomeButton(selected: false, keyboardFocused: false, radius: 8, action: { openURL(link) }) {
+                label(symbol: Symbol.link, tint: tokens.fileKindColor(fileName: "", isFolder: false, isLink: true), tokens: tokens)
+            }
+            .help(link.absoluteString)
+        } else {
+            label(symbol: Symbol.course, tint: tokens.cardMuted, tokens: tokens)
+                .help(reading.title)
+        }
+    }
+
+    private func label(symbol: String, tint: Color, tokens: NewUITokens) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: symbol)
+                .font(.system(size: GlyphSize.row))
+                .foregroundStyle(tint)
+                .frame(width: 20, height: 18)
+                .accessibilityHidden(true)
+            Text(reading.title)
+                .foregroundStyle(tokens.text)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        }
+        .font(NewUITokens.font(.content))
+        .frame(maxWidth: .infinity, minHeight: 18, alignment: .leading)
+        .padding(.horizontal, 10)
+        .padding(.vertical, Space.s6)
     }
 }

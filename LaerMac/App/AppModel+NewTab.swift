@@ -35,6 +35,25 @@ extension AppModel {
         viewerItem = viewerTabs[((index + offset) % count + count) % count]
     }
 
+    /// The number that means "the last tab", as ⌘9 does in Safari.
+    static let lastTabNumber = 9
+
+    /// The place in `viewerTabs` a tab number picks: 1 is the first tab and 9 the last, whatever the count. A number
+    /// past the open tabs picks none.
+    static func tabIndex(forNumber number: Int, tabCount: Int) -> Int? {
+        guard tabCount > 0, number >= 1 else { return nil }
+        if number == lastTabNumber { return tabCount - 1 }
+        return number <= tabCount ? number - 1 : nil
+    }
+
+    /// Shows the tab a number picks (⌘1 to ⌘9). Setting the item keeps focus mode on, unless the tab has nothing to read.
+    @discardableResult
+    func showTab(number: Int) -> Bool {
+        guard let index = Self.tabIndex(forNumber: number, tabCount: viewerTabs.count) else { return false }
+        viewerItem = viewerTabs[index]
+        return true
+    }
+
     func noteRecent(_ resource: Resource) {
         recordOpenedHomeMaterial(resource)
         recentFiles.removeAll { $0.id == resource.id }

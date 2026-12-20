@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 
 struct ReaderFindBar: View {
+    @Environment(AppModel.self) private var model
     let query: String
     let countText: String?
     let canStep: Bool
@@ -25,11 +26,11 @@ struct ReaderFindBar: View {
                 .minimumScaleFactor(0.75)
                 .frame(width: ReaderChrome.countWidth, alignment: .trailing)
                 .accessibilityHidden(countText == nil)
-            ReaderActionButton(Symbol.collapse, label: "Previous match", help: "Previous match (⇧↩ or ⇧⌘G)") {
+            ReaderActionButton(Symbol.collapse, label: "Previous match", help: LocalizedStringKey(model.shortcuts.hint("Previous match", .findPrevious, also: "⇧↩"))) {
                 step(.previous)
             }
             .disabled(!canStep)
-            ReaderActionButton(Symbol.expand, label: "Next match", help: "Next match (↩ or ⌘G)") {
+            ReaderActionButton(Symbol.expand, label: "Next match", help: LocalizedStringKey(model.shortcuts.hint("Next match", .findNext, also: "↩"))) {
                 step(.next)
             }
             .disabled(!canStep)
@@ -150,22 +151,43 @@ private struct ReaderActionStyle: ButtonStyle {
 
 extension View {
     func readerGlass() -> some View {
-        readerGlassEffect()
+        modifier(ReaderGlassSurface())
             .background {
                 Capsule().fill(Color.raised.opacity(0.90))
                     .floatShadow()
             }
             .overlay {
-                Capsule().strokeBorder(Color.borderStrong, lineWidth: 0.5).allowsHitTesting(false)
+                ReaderGlassEdge().allowsHitTesting(false)
             }
     }
+}
 
-    @ViewBuilder private func readerGlassEffect() -> some View {
-        if #available(macOS 26, *) {
-            glassEffect(.regular, in: .capsule)
-        } else {
-            background(.regularMaterial, in: Capsule())
-        }
+/// The reader controls' glass. The new interface edges it once, with `ReaderGlassEdge`; the classic one keeps its
+/// solid-glass hairline under Reduce Transparency, drawn on the edge as before, so it looks as it did.
+private struct ReaderGlassSurface: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
+
+    func body(content: Content) -> some View {
+        content
+            .newUIGlass(in: Capsule(), edged: false)
+            .overlay {
+                if !usesNewUI, NewUIAccessibility.shared.reduceTransparency {
+                    Capsule().stroke(NewUITokens(scheme: scheme).glassHairline, lineWidth: 0.5).allowsHitTesting(false)
+                }
+            }
+    }
+}
+
+/// The reader controls' rim: the shared strong border, or the 3:1 glass hairline under Increase Contrast.
+private struct ReaderGlassEdge: View {
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        Capsule().strokeBorder(
+            NewUIAccessibility.shared.increaseContrast ? NewUITokens(scheme: scheme).glassHairline : Color.borderStrong,
+            lineWidth: 0.5
+        )
     }
 }
 

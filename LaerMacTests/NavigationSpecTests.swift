@@ -42,6 +42,17 @@ struct NavigationSpecTests {
 
     /// Signing in as someone else starts at Home with no history, and the first moves afterwards stick,
     /// whether or not the main window has appeared yet.
+
+    /// ⌃⌘1–4 name and order the course tabs as the head the person sees does: the new head's Resources second.
+    @Test(arguments: [
+        (false, ["Plans", "Updates", "Files", "Calendar"]),
+        (true, ["Plans", "Resources", "Updates", "Calendar"]),
+    ])
+    func courseTabShortcutsFollowTheShownHead(redesigned: Bool, titles: [String]) async throws {
+        try await withTestNavigation { _, navigation in
+            #expect(navigation.menuCourseTabs(redesigned: redesigned).map(\.title) == titles)
+        }
+    }
     @Test func movesAfterAnAccountChangeStick() async throws {
         try await withTestNavigation { model, navigation in
             navigation.show(.messages)
@@ -256,6 +267,39 @@ struct NavigationSpecTests {
             #expect(navigation.openTask == nil)
             navigation.goBack()
             #expect(model.selection == .home)
+        }
+    }
+
+    /// Next and Previous Course step through the sidebar on screen. The new one has no Assignments.
+    @Test(arguments: [true, false]) func nextCourseFollowsTheSidebarOnScreen(redesigned: Bool) async throws {
+        try await withTestNavigation { model, navigation in
+            navigation.show(.home)
+            navigation.moveCourse(by: 1, redesigned: redesigned)
+            #expect(model.selection == (redesigned ? .calendar : .upcoming))
+            navigation.moveCourse(by: -1, redesigned: redesigned)
+            #expect(model.selection == .home)
+        }
+    }
+
+    /// The new interface has no assignments list, so a task's own Back returns to where it was opened from. The task
+    /// has already asked about an unsent answer by then, so leaving never asks a second time, and never drops the
+    /// draft itself: the task discards it only when the person said so (an attachment still loading is not asked about).
+    @Test(arguments: [true, false], [false, true])
+    func aTasksOwnBackInTheNewInterfaceReturnsToWhereItWasOpened(newInterface: Bool, hadDraft: Bool) async throws {
+        try await withTestNavigation { model, navigation in
+            await model.loadTasks()
+            let task = try #require(model.tasks.first { $0.taskId == 801 })
+            navigation.show(.calendar)
+            navigation.openTask(task, fromHome: true)
+            let elementId = try #require(task.elementId)
+            let draft = navigation.assignmentDraft(for: elementId)
+            navigation.hasDraft = hadDraft
+            navigation.leaveTask(inNewInterface: newInterface)
+
+            #expect(navigation.assignmentDraft(for: elementId) === draft)
+            #expect(navigation.openTask == nil)
+            #expect(navigation.pendingMove == nil)
+            #expect(model.selection == (newInterface ? .calendar : .upcoming))
         }
     }
 

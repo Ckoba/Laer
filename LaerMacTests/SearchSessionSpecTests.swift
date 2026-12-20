@@ -133,6 +133,25 @@ struct SearchSessionSpecTests {
         #expect(rows[0].document?.isExpanded == true)
     }
 
+    @Test func aSavedFileFoundByNameAndByItsTextIsOneResult() {
+        let saved = Resource(elementId: 7, elementType: "LearningToolElement", title: "Reading.pdf")
+        var file = hit("material-11-7", .material, title: "Reading.pdf")
+        file.resource = saved
+        let search = session([file, page(saved.id, 0), page(saved.id, 2)], kind: .material)
+        var rows = search.sections(courses: Self.courses)[0].rows
+        #expect(rows.map(\.id) == ["material-11-7"])
+        #expect(rows[0].document == SearchSession.DocumentMatches(key: saved.id, count: 2, isExpanded: false))
+        search.toggleDocument(saved.id)
+        rows = search.sections(courses: Self.courses)[0].rows
+        #expect(rows.map(\.id) == ["material-11-7", "document-\(saved.id)-0", "document-\(saved.id)-2"])
+
+        // When the text ranks higher, its page leads and the plain row goes.
+        let textFirst = session([page(saved.id, 2), file], kind: .material)
+        rows = textFirst.sections(courses: Self.courses)[0].rows
+        #expect(rows.map(\.id) == ["document-\(saved.id)-2"])
+        #expect(rows[0].document == nil)
+    }
+
     @Test func aNewQueryStartsAtTheFirstPageWithDocumentsFolded() {
         let search = session([page("doc-a", 0), page("doc-a", 1)], kind: .material, expanded: ["doc-a"])
         search.showMore()
@@ -338,16 +357,47 @@ struct SearchSessionSpecTests {
         }
     }
 
-    @Test func nothingFoundSaysSo() async throws {
+    /// Show more is a click, so its longer page comes at once; an index write re-running the same
+    /// query still waits, so the list doesn't shuffle as it fills.
+    @Test(.timeLimit(.minutes(1))) func showMoreSkipsTheIndexWritePause() async throws {
+        try await withCoursesLoaded { model in
+            await model.waitForSearchReadyForTesting()
+            let hour = SearchSession(pauses: .init(newQuery: .zero, sameQuery: .seconds(3_600), online: .zero))
+            hour.text = "Course"
+            hour.kind = .course
+            _ = try #require(await hour.runLocal(model))
+            hour.showMore()
+            #expect(await hour.runLocal(model)?.isNewQuery == false)
+
+            let pause = Duration.milliseconds(200)
+            let rerun = SearchSession(pauses: .init(newQuery: .zero, sameQuery: pause, online: .zero))
+            rerun.text = "Course"
+            _ = try #require(await rerun.runLocal(model))
+            let start = ContinuousClock.now
+            _ = await rerun.runLocal(model)
+            #expect(ContinuousClock.now - start >= pause)
+        }
+    }
+
+    /// Nothing found says so; the new palette names the query, and a file type alone has no text to quote.
+    @Test(arguments: [("zzzzqqq", nil as String?, "No results for “zzzzqqq”"), ("", "xlsx", "No results")])
+    func nothingFoundSaysSo(text: String, fileType: String?, quoted: String) async throws {
         try await withCoursesLoaded { model in
             await model.waitForSearchReadyForTesting()
             let search = SearchSession(pauses: Self.noPauses)
-            search.text = "zzzzqqq"
+            search.text = text
+            // A file type belongs to the Files scope.
+            if let fileType {
+                search.kind = .material
+                search.fileType = fileType
+            }
             _ = await search.runLocal(model)
             #expect(search.hasSearched)
             #expect(search.sections(courses: model.courses).flatMap(\.rows).isEmpty)
             let expected = model.searchCoverageIncomplete ? "No matches in the sources searched" : "Nothing matches"
             #expect(search.emptyText(model) == expected)
+            let partial = model.searchCoverageIncomplete ? " in the sources searched" : ""
+            #expect(search.emptyText(model, quotingQuery: true) == quoted + partial)
         }
     }
 
@@ -393,6 +443,7 @@ struct SearchSessionSpecTests {
             #expect(search.onlineSummary?.error == "You appear to be offline.")
             #expect(search.statusLines(model, recognizesScans: false).contains("itslearning: You appear to be offline."))
             #expect(search.emptyText(model) == "No matches in the sources searched")
+            #expect(search.emptyText(model, quotingQuery: true) == "No results for “zzzz offline” in the sources searched")
         }
     }
 

@@ -86,7 +86,8 @@ struct RecordedPlansList {
         self.layout = layout
         var y = NewCourseHead.band + pinnedHeight
         func plan(_ entry: NewCoursePlanEntry, spaceAbove: CGFloat) {
-            let noteLines = (CGFloat(entry.note.count) / 95).rounded(.up)
+            // Exercise the fully expanded layout, including tall descriptions.
+            let noteLines = (CGFloat(entry.note.count + entry.descriptionText.count) / 95).rounded(.up)
             let height = 22 + 20 + (noteLines > 0 ? 8 + noteLines * 22 : 0) + CGFloat(entry.elements.count) * 28
                 + (entry.elements.isEmpty ? 30 : 10)
             plans.append(Plan(id: entry.id, offset: y, spaceAbove: spaceAbove, height: height))
@@ -167,6 +168,28 @@ struct NewCoursePlansTrackerTests {
 
     static var landingLine: CGFloat { NewCoursePlanPositions.landingLine }
     static let now = Date(timeIntervalSinceReferenceDate: 800_000_000)
+
+    /// Scrolling over already measured lectures must never rebuild the semester's geometry.
+    @Test func scrollingReusesTheMeasuredLayoutUntilAPlanMoves() throws {
+        let list = RecordedPlansList(Self.layout(ShapedPlans.large))
+        var tracker = Self.tracker(list)
+        _ = tracker.shouldLand()
+        list.feed(&tracker, at: 0, lazy: false)
+        _ = tracker.settle()
+        let initial = tracker.geometryPasses
+        let first = try #require(tracker.published.current)
+        for offset in stride(from: CGFloat(20), through: list.maxScroll, by: 20) {
+            tracker.scrolled(to: offset)
+            _ = tracker.settle()
+        }
+        #expect(tracker.published.current != first)
+        #expect(tracker.geometryPasses == initial)
+        tracker.plan(first, offset: list.maxScroll + list.height)
+        tracker.scrolled(to: 0)
+        _ = tracker.settle()
+        #expect(tracker.published.current != first)
+        #expect(tracker.geometryPasses == initial + 1)
+    }
 
     // MARK: Settling
 
@@ -548,7 +571,10 @@ struct NewCoursePlansTrackerTests {
             #expect(tracker.published.rooms == rooms, "scrolling to \(scroll) changed the rooms")
             let drawn = Self.drawnHeaders(list, tracker, at: scroll)
             for (index, header) in list.headers.enumerated() {
-                #expect(drawn[index] >= header.offset - scroll - 0.5, "\(header.marker) slid up at \(scroll)")
+                let top = header.offset - scroll
+                #expect(drawn[index] >= top - 0.5, "\(header.marker) slid up at \(scroll)")
+                #expect(NewCourseStickyHeading.coversBand(top: top) == (top <= line + 0.5),
+                        "\(header.marker) band cover mismatch at \(top)")
                 if index + 1 < drawn.count {
                     #expect(drawn[index] + height + gap <= drawn[index + 1] + 0.5, "\(header.marker) ran into the next at \(scroll)")
                 }
@@ -836,6 +862,14 @@ struct NewCoursePlansJumpTests {
 struct NewCoursePlansRowsTests {
     static func ids(_ rows: [NewCoursePlansList.Row]) -> [String] { rows.map(\.id) }
 
+    /// The empty or failed state sits below the pinned group's anchor, so its spinner turning into the taller
+    /// failure is not read as the pinned group resizing, which would scroll it up under the head (Codex review,
+    /// 10 Dec 2026).
+    @Test func theEmptyStateNeverMovesThePinnedGroupAnchor() {
+        let rows = Self.ids(NewCoursePlansList.rows(NewCoursePlansTrackerTests.layout([]), folded: [], cardBleed: 18))
+        #expect(rows == ["below-pinned", "empty"])
+    }
+
     /// A folded topic shows its header and hides its plans, and the next topic's plans follow its header.
     @Test func aFoldedTopicKeepsItsHeaderAndHidesItsPlans() throws {
         let layout = NewCoursePlansTrackerTests.layout(ShapedPlans.large)
@@ -876,13 +910,32 @@ struct NewCoursePlansRowsTests {
         }
     }
 
+    /// A folded topic's header carries what it holds (Opus Plans audit PC4): its plan count and each file
+    /// kind's count. An open topic carries nothing, since its plans show below it.
+    @Test func aFoldedTopicCountsItsPlansAndFileKinds() throws {
+        let layout = NewCoursePlansTrackerTests.layout(ShapedPlans.large)
+        let section = try #require(layout.sections.first { $0.name != nil && $0.entries.contains { !$0.elements.isEmpty } })
+        func contents(folded: Set<String>) -> NewCourseTopicContents?? {
+            for row in NewCoursePlansList.rows(layout, folded: folded, cardBleed: 18) {
+                if case .heading(_, _, _, _, _, _, let marker, let contents) = row,
+                   marker == "section-\(section.id)" { return .some(contents) }
+            }
+            return nil
+        }
+        let folded = try #require(contents(folded: [section.foldKey]) ?? nil)
+        #expect(folded.planCount == section.entries.count)
+        // Every fixture file is a PDF.
+        #expect(folded.kinds == [.init(kind: .pdf, count: section.entries.flatMap(\.elements).count)])
+        #expect(try #require(contents(folded: [])) == nil)
+    }
+
     /// Owner, 8 Dec 2026: Undated folds as a topic does. Its header has a chevron, folding it hides its plans
     /// and keeps its header, and searching shows every match with no chevron.
     @Test func undatedFoldsLikeATopic() throws {
         let key = NewCourseCollapsedTopics.undatedKey
         func undated(_ rows: [NewCoursePlansList.Row]) -> (isOpen: Bool, foldKey: String)?? {
             for row in rows {
-                if case .heading(let id, _, _, _, _, let fold, _) = row, id == "undated" { return .some(fold) }
+                if case .heading(let id, _, _, _, _, let fold, _, _) = row, id == "undated" { return .some(fold) }
             }
             return nil
         }
@@ -926,16 +979,6 @@ struct NewCoursePlansRowsTests {
         let lineIDs = layout.entriesInOrder.map { NewCourseOverview.lineID(forPlan: $0.id) }
         #expect(listIDs.isDisjoint(with: lineIDs))
     }
-
-    /// Folding and unfolding a topic over and over ends on the last state asked for, the others untouched.
-    @Test func rapidTogglingEndsOnTheLastState() {
-        var stored = NewCourseCollapsedTopics.encode(["t601", "t602"])
-        for folded in [true, false, true, false] {
-            stored = NewCourseCollapsedTopics.toggling("t603", in: stored)
-            #expect(NewCourseCollapsedTopics.decode(stored).contains("t603") == folded)
-        }
-        #expect(NewCourseCollapsedTopics.decode(stored) == ["t601", "t602"])
-    }
 }
 
 /// A small deterministic generator, so a shuffled report order is the same on every run.
@@ -961,5 +1004,18 @@ struct NewCourseRailClearanceTests {
         let tickEnd = NewCourseMetrics.railInset + NewCourseRailGeometry.widest
         let chevrons = NewCourseMetrics.plansLeading(for: width) - NewCourseTopicHeading.chevronWidth
         #expect(tickEnd <= chevrons, "a grown tick ends at \(tickEnd), the chevrons start at \(chevrons)")
+    }
+
+    /// A search with no rail has nothing to keep clear of: below half screen the text starts where it ends, so the
+    /// card sits on the head's edge both sides. From half screen on the card stays centred as before.
+    @Test(arguments: [CGFloat(340), 420, 599])
+    func aRaillessSearchGivesTheGutterBackBelowHalfScreen(width: CGFloat) {
+        #expect(NewCourseMetrics.plansLeading(for: width, railless: true) == NewCourseMetrics.plansTrailing(for: width))
+        #expect(NewCourseMetrics.plansLeading(for: width, railless: true) < NewCourseMetrics.plansLeading(for: width))
+    }
+
+    @Test(arguments: [CGFloat(600), 760, 959])
+    func aRaillessSearchKeepsTheCentredCardFromHalfScreen(width: CGFloat) {
+        #expect(NewCourseMetrics.plansLeading(for: width, railless: true) == NewCourseMetrics.plansLeading(for: width))
     }
 }

@@ -8,11 +8,9 @@ import Testing
 @MainActor @Suite struct NewCourseHiddenResourcesSpecTests {
     private let courseId = NewCourseSnapshotFixtures.courseId
 
-    private func defaults() throws -> UserDefaults {
-        let name = "LaerSpec-\(UUID().uuidString)"
-        let suite = try #require(UserDefaults(suiteName: name))
-        suite.removePersistentDomain(forName: name)
-        return suite
+    private func defaults() throws -> (store: UserDefaults, suite: String) {
+        let made = try makeTestDefaults("LaerSpec")
+        return (made.defaults, made.suite)
     }
 
     private func titles(_ model: AppModel, hidden: Set<String> = [], reveal: Bool = false, query: String = "") -> [String?] {
@@ -51,7 +49,8 @@ import Testing
     }
 
     @Test func hidingIsKeptPerCourseAndSurvivesReload() throws {
-        let store = try defaults()
+        let (store, suite) = try defaults()
+        defer { discardTestDefaults(store, suite: suite) }
         let key = NewCourseHiddenResources.key(courseId: 31)
         store.set(NewCourseHiddenResources.hiding("Folder-106", in: store.string(forKey: key) ?? ""), forKey: key)
         let again = NewCourseHiddenResources.hiding("Folder-107", in: store.string(forKey: key) ?? "")
@@ -64,7 +63,8 @@ import Testing
     }
 
     @Test func showingAnItemAgainRestoresIt() async throws {
-        let store = try defaults()
+        let (store, suite) = try defaults()
+        defer { discardTestDefaults(store, suite: suite) }
         let key = NewCourseHiddenResources.key(courseId: courseId)
         store.set(NewCourseHiddenResources.hiding("Folder-106", in: ""), forKey: key)
         try await withTestModel(transport: NewCourseSnapshotFixtures.transport()) { model in

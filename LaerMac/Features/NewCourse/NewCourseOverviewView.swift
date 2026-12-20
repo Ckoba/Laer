@@ -1,12 +1,13 @@
 import SwiftUI
 
-/// The Plans overview. Collapsed it is a thin rail of tick marks, one per plan (`NewCourseRail`), the current one
-/// longer and bright and the now mark red; hovering a tick grows it and previews the plan. Open it is a floating glass panel with one line per plan, the
-/// current one on a fill and a Date / Topic toggle. It floats: nothing docks and nothing reflows.
+/// The semester index shares the course canvas. Closing it restores the existing tick rail.
 struct NewCourseOverview: View {
+    @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @State private var dateMeasure = Memo<[String], CGFloat>()
+    let courseId: Int
     let layout: NewCoursePlansLayout
     /// Read here, not passed in, so the plan in view changing redraws the overview alone.
     let positions: NewCoursePlanPositions
@@ -14,15 +15,27 @@ struct NewCourseOverview: View {
     @Binding var isOpen: Bool
     @Binding var order: NewCourseOverviewOrder
     let availableHeight: CGFloat
+    let stacked: Bool
     let select: (Int) -> Void
 
     static let panelWidth: CGFloat = 264
+    static let toolbarHeight = Size.controlSmall + Space.s16
+    /// A stacked Topic row: the title on one line and the date and topic on the one under it.
+    static let stackedTopicRowHeight = Size.listRowCompact + Space.s12
+
+    /// The height of one index row beside the reader, where the index sits above the lectures.
+    static func stackedRowHeight(order: NewCourseOverviewOrder) -> CGFloat {
+        order == .topic ? stackedTopicRowHeight : Size.listRowCompact
+    }
+    private var stackedTopic: Bool { stacked && order == .topic }
 
     /// The scroll id of a plan's line in the panel. The panel sits inside the list's scroll reader, so its ids
     /// are kept apart from the list's markers and rows: a jump in the list never has two targets.
     static func lineID(forPlan id: Int) -> String { "overview-plan-\(id)" }
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
-    private var current: Int? { positions.current }
+    private var current: Int? {
+        layout.markedPlanID(openFile: model.viewerItem?.id, courseId: courseId, inView: positions.current)
+    }
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -43,140 +56,192 @@ struct NewCourseOverview: View {
 
     private var rail: some View {
         NewCourseRail(
-            layout: layout, positions: positions, hue: hue, availableHeight: availableHeight,
+            courseId: courseId, layout: layout, positions: positions, hue: hue, availableHeight: availableHeight,
             open: { setOpen(true) }, select: select
         )
     }
 
     // MARK: Panel
 
-    private var rows: [NewCourseOverviewRow] { layout.overviewRows(order: order) }
-
-    private func rowHeight(_ row: NewCourseOverviewRow) -> CGFloat {
-        switch row.kind {
-        case .heading: 32
-        case .plan: 28
-        case .now: 12
-        case .separator: 13
-        }
-    }
+    private var rows: [NewCourseOverviewRow] { layout.overviewRows(order: order, compact: stacked) }
 
     private var panel: some View {
-        let listHeight = min(rows.reduce(0) { $0 + rowHeight($1) } + 8, availableHeight - 44)
+        let lines = rows
+        // Every dated row uses the same trailing edge, even when some dates also need a year.
+        let dates = lines.compactMap(\.date)
+        let dateWidth = dateMeasure.value(for: dates) {
+            let font = NSFont.monospacedDigitSystemFont(ofSize: TypeScale.caption, weight: .regular)
+            return dates.reduce(Space.s48) { width, date in
+                max(width, ceil((date as NSString).size(withAttributes: [.font: font]).width))
+            }
+        }
         return VStack(spacing: 0) {
-            HStack(spacing: 6) {
+            HStack(spacing: Space.s6) {
                 orderToggle
                 Spacer(minLength: 0)
-                NewHomeButton(radius: 12, action: { setOpen(false) }) {
+                NewHomeButton(radius: Radius.popover, action: { setOpen(false) }) {
                     Image(systemName: Symbol.close)
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: GlyphSize.micro, weight: .semibold))
                         .foregroundStyle(tokens.muted)
-                        .frame(width: 24, height: 24)
+                        .frame(width: Size.controlSmall, height: Size.controlSmall)
                 }
                 .accessibilityLabel("Close overview")
                 .help("Close overview")
             }
-            .padding(.horizontal, 8)
-            .padding(.top, 8)
+            .padding(.horizontal, Space.s8)
+            .padding(.top, Space.s8)
+            .padding(.bottom, Space.s4)
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(rows) { row in overviewRow(row) }
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(lines) { row in overviewRow(row, dateWidth: dateWidth, isFirst: row.id == lines.first?.id) }
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 4)
+                    .padding(.horizontal, Space.s6)
+                    .padding(.vertical, Space.s4)
                 }
-                .frame(height: max(listHeight, 0))
-                .onAppear { if let current { proxy.scrollTo(Self.lineID(forPlan: current), anchor: .center) } }
-                // The list knows the plan in view only once it has built the plans where it lands.
-                .onChange(of: current) { old, new in
-                    if old == nil, let new { proxy.scrollTo(Self.lineID(forPlan: new), anchor: .center) }
+                .frame(maxHeight: .infinity)
+                .onChange(of: current, initial: true) { old, new in
+                    guard let new else { return }
+                    // Let the person browse the index. Only move it when the next mark would leave it.
+                    NewCourseRenders.note(.currentMark)
+                    proxy.scrollTo(Self.lineID(forPlan: new), anchor: stacked || old == nil ? .center : nil)
+                }
+                .onChange(of: order) {
+                    if let current { proxy.scrollTo(Self.lineID(forPlan: current), anchor: .center) }
+                }
+                // Beside the reader, topic headings become inline labels and only three rows fit.
+                // The selected plan may not change, but its position in the index does.
+                .onChange(of: stacked) {
+                    if let current { proxy.scrollTo(Self.lineID(forPlan: current), anchor: .center) }
                 }
             }
         }
-        .frame(width: Self.panelWidth)
-        // A light tint under the glass keeps the lines legible over the cards beneath.
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(tokens.glassPanelTint))
-        .courseGlass(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(tokens.glassHairline, lineWidth: 0.5)
+        .frame(maxWidth: .infinity)
+        .frame(height: availableHeight)
+        .background(tokens.canvas)
+        .overlay(alignment: stacked ? .bottom : .trailing) {
+            Rectangle().fill(tokens.hairline)
+                .frame(width: stacked ? nil : 0.5, height: stacked ? 0.5 : nil)
                 .allowsHitTesting(false)
         }
-        .shadow(color: .black.opacity(scheme == .dark ? 0.35 : 0.12), radius: 14, y: 6)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Plan overview")
         .accessibilityIdentifier("course.overview.panel")
     }
 
     private var orderToggle: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: Space.s2) {
             ForEach(NewCourseOverviewOrder.allCases) { choice in
                 let selected = order == choice
                 // The selected fill is the toggle's one pill, which slides to a clicked choice.
-                NewHomeButton(selected: selected, selectionIsPill: true, radius: 12, action: {
+                NewHomeButton(selected: selected, selectionIsPill: true, radius: Radius.popover, action: {
                     SegmentSlide.change(reduceMotion: reduceMotion) { order = choice }
                 }) {
                     Text(choice == .date ? "Date" : "Topic")
-                        .font(NewUITokens.font(.secondary, .medium))
+                        .font(NewUITokens.font(.caption, .medium))
                         .foregroundStyle(selected ? tokens.text : tokens.muted)
-                        .padding(.horizontal, 10)
-                        .frame(height: 24)
+                        .padding(.horizontal, Space.s8)
+                        .frame(height: Size.controlSmall)
                 }
                 .segmentPillAnchor(selected)
             }
         }
         .segmentPill(selection: order) { Capsule().fill(tokens.selection) }
-        .padding(2)
+        .padding(Space.s2)
         .background(Capsule().fill(tokens.tint))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Order")
     }
 
-    @ViewBuilder private func overviewRow(_ row: NewCourseOverviewRow) -> some View {
+    @ViewBuilder private func overviewRow(_ row: NewCourseOverviewRow, dateWidth: CGFloat, isFirst: Bool = false) -> some View {
         switch row.kind {
         case .heading(let isPast):
             Text(verbatim: row.title)
-                .font(NewUITokens.font(.secondary, .semibold))
-                .foregroundStyle(isPast ? tokens.coursePastTopic : tokens.text)
+                .font(NewUITokens.font(.caption, .semibold))
+                .foregroundStyle(isPast ? tokens.coursePastTopic : tokens.muted)
                 .lineLimit(1)
-                .padding(.horizontal, 10)
-                .padding(.bottom, 4)
+                .padding(.horizontal, Space.rowInset)
+                .padding(.bottom, Space.s4)
                 .frame(maxWidth: .infinity, alignment: .bottomLeading)
-                .frame(height: 32)
+                // A topic after another topic's lectures starts a new group: air above it, not a row's spacing.
+                .frame(height: Size.listRowCompact + (isFirst ? 0 : Space.s8))
                 .accessibilityAddTraits(.isHeader)
         case .plan(let isPast, let isDim):
             let isCurrent = row.planID == current
             NewHomeButton(radius: Radius.m, action: { if let id = row.planID { select(id) } }) {
-                Text(verbatim: row.title)
-                    .font(NewUITokens.font(.menu))
-                    .foregroundStyle(isCurrent ? tokens.text : isDim || isPast ? tokens.coursePastMuted : tokens.text)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .padding(.horizontal, 10)
-                    .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-                    .background {
-                        if isCurrent { RoundedRectangle(cornerRadius: Radius.m, style: .continuous).fill(hue.tint) }
+                Group {
+                    let title = Text(verbatim: row.title)
+                        .font(NewUITokens.font(.control, isCurrent ? .medium : .regular))
+                        .foregroundStyle(isCurrent ? tokens.text : isDim || isPast ? tokens.coursePastMuted : tokens.text)
+                        .lineLimit(stacked ? 1 : 2)
+                        .truncationMode(.tail)
+                    if stackedTopic {
+                        // The title keeps its own line; the date and topic share the one under it. Every row is
+                        // the same height, so choosing a lecture or scrolling never reflows the index.
+                        VStack(alignment: .leading, spacing: 0) {
+                            title
+                            if row.date != nil || row.topic != nil {
+                                HStack(spacing: Space.s4) {
+                                    if let date = row.date {
+                                        Text(verbatim: date)
+                                            .monospacedDigit()
+                                            .lineLimit(1)
+                                            .fixedSize()
+                                    }
+                                    if row.date != nil, row.topic != nil { Text(verbatim: "·").accessibilityHidden(true) }
+                                    if let topic = row.topic {
+                                        Text(verbatim: topic).lineLimit(1).truncationMode(.tail)
+                                    }
+                                }
+                                .font(NewUITokens.font(.caption))
+                                .foregroundStyle(tokens.muted)
+                            }
+                        }
+                        .padding(.horizontal, Space.rowInset)
+                        .frame(maxWidth: .infinity, minHeight: Self.stackedTopicRowHeight, maxHeight: Self.stackedTopicRowHeight,
+                               alignment: .leading)
+                    } else {
+                        HStack(alignment: .firstTextBaseline, spacing: Space.s8) {
+                            if let date = row.date {
+                                Text(verbatim: date)
+                                    .font(NewUITokens.font(.caption))
+                                    .monospacedDigit()
+                                    .foregroundStyle(isCurrent ? tokens.text : tokens.muted)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                                    .frame(width: dateWidth, alignment: .trailing)
+                            }
+                            title
+                                .padding(.vertical, Space.s4)
+                                .layoutPriority(1)
+                        }
+                        .padding(.horizontal, Space.rowInset)
+                        .frame(maxWidth: .infinity, minHeight: Size.listRowCompact, alignment: .leading)
                     }
+                }
+                .background {
+                    if isCurrent { RoundedRectangle(cornerRadius: Radius.m, style: .continuous).fill(hue.tint) }
+                }
             }
             .id(row.planID.map(Self.lineID(forPlan:)) ?? "overview-" + row.id)
-            .help(row.title)
+            .accessibilityIdentifier("course.overview.plan.\(row.planID ?? 0)")
+            .help([row.title, row.topic].compactMap { $0 }.joined(separator: " · "))
             .accessibilityAddTraits(isCurrent ? .isSelected : [])
         case .now:
             Rectangle().fill(tokens.now).frame(height: 1)
-                .padding(.horizontal, 10)
-                .frame(height: 12)
+                .padding(.horizontal, Space.rowInset)
+                .frame(height: Space.s12)
                 .accessibilityLabel("Now")
         case .separator:
             Rectangle().fill(tokens.hairline).frame(height: 0.5)
-                .padding(.horizontal, 10)
-                .frame(height: 13)
+                .padding(.horizontal, Space.rowInset)
+                .frame(height: Space.s12)
         }
     }
 
     private func setOpen(_ open: Bool) {
-        let animation = NewHomeInput.pointerAnimation(Motion.crossfade, pointer: NewHomeInput.isPointer, reduceMotion: reduceMotion)
-        NewHomeInput.animate(animation) { isOpen = open }
+        // Reserving a column changes every wrapping width. Reflow once, without interpolating widths.
+        isOpen = open
     }
 }
 

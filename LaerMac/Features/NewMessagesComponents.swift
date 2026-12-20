@@ -19,19 +19,52 @@ extension NewUITokens {
         scheme == .dark ? Color(red: 0x6A / 255, green: 0xA3 / 255, blue: 0xFF / 255) : sentBubble
     }
 
+    /// Person and group circles: a solid course hue. Light mode puts white initials on it. In dark mode no
+    /// fill passes both 3:1 against every row state and 4.5:1 for white initials, so the fill is the hue taken
+    /// 15% toward black (less glare) and the initials are the same hue taken 85% toward black, not flat black.
     func messageAvatar(for seed: Int) -> (fill: Color, ink: Color) {
-        (courseSwatch(at: seed).hue, scheme == .dark ? updatesCanvas : .white)
+        let hue = courseSwatch(at: seed).hue
+        guard scheme == .dark else { return (hue, .white) }
+        let base = NSColor(hue)
+        func toward(_ fraction: CGFloat) -> Color { Color(nsColor: base.blended(withFraction: fraction, of: .black) ?? base) }
+        return (toward(0.15), toward(0.85))
     }
 }
 
 extension View {
-    /// A floating control: Liquid Glass where the system has it, else a material.
-    @ViewBuilder func newMessagesGlass<S: Shape>(_ shape: S) -> some View {
-        if #available(macOS 26, *) {
-            glassEffect(.regular, in: shape)
-        } else {
-            background(.regularMaterial, in: shape)
+    /// A floating control: Liquid Glass where the system has it, else a material, edged with a 0.5 hairline
+    /// like the palette and the plan overview. No backing under the glass (ui-redesign.md "Look").
+    func newMessagesGlass<S: InsettableShape>(_ shape: S) -> some View {
+        modifier(NewMessagesGlassSurface(shape: shape))
+    }
+}
+
+private struct NewMessagesGlassSurface<S: InsettableShape>: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+    let shape: S
+
+    func body(content: Content) -> some View {
+        content.newUIGlass(in: shape, edged: false)
+        .overlay {
+            shape.strokeBorder(NewUITokens(scheme: scheme).glassHairline, lineWidth: 0.5)
+                .allowsHitTesting(false)
         }
+    }
+}
+
+/// The back button at the head of a narrow Messages pane, hung into the page's leading margin.
+struct NewMessagesBackButton: View {
+    /// The height of a pane's top bar, which holds this button when there is one.
+    static let barHeight: CGFloat = 44
+    let action: () -> Void
+
+    var body: some View {
+        NewHomeButton(radius: Radius.m, action: action) {
+            Image(systemName: Symbol.back).font(.system(size: GlyphSize.control, weight: .semibold))
+                .frame(width: Size.control, height: Size.control)
+        }
+        .accessibilityLabel("Back to conversations")
+        .padding(.leading, -Space.s6)
     }
 }
 
@@ -40,7 +73,7 @@ struct NewMessagesBadge: View {
     @Environment(\.colorScheme) private var scheme
     let badge: NewMessagesText.Badge
     let colorSeed: Int
-    var size: CGFloat = 38
+    var size: CGFloat = 32
 
     var body: some View {
         let tokens = NewUITokens(scheme: scheme)
@@ -50,9 +83,9 @@ struct NewMessagesBadge: View {
                 Avatar(name: name, imageURL: imageURL, size: size,
                        colors: tokens.messageAvatar(for: Avatar.tintSeed(name)))
             case .group(let initials):
-                circle(tokens) { Text(initials).font(.system(size: size * 0.32, weight: .semibold)) }
+                circle(tokens) { Text(initials).font(.system(size: max(TypeScale.micro, size * 0.34), weight: .semibold)) }
             case .people:
-                circle(tokens) { Image(systemName: Symbol.people).symbolRenderingMode(.hierarchical).font(.system(size: size * 0.4, weight: .regular)) }
+                circle(tokens) { Image(systemName: Symbol.people).symbolRenderingMode(.hierarchical).font(.system(size: max(GlyphSize.control, size * 0.42), weight: .regular)) }
             }
         }
         .accessibilityHidden(true)

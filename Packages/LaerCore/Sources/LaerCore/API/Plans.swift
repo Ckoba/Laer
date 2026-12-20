@@ -5,7 +5,9 @@ import Foundation
 // holds real instants, no placeholder dates and its own course:
 // - times are the profile zone's wall clock labelled `+00:00` (`APIDate.parseWallClock`);
 // - a far-future year means no date (`realDate`);
-// - course ID 0, or none, means the course the route was read for.
+// - course ID 0, or none, means the course the route was read for;
+// - the list leaves out the plan's own text columns (a reading list kept in a column such as
+//   "Læringselementer"), so each plan's own route (`course/{id}/plans/{planId}/v2`) adds them.
 // Saved plans carry `PlanPreview.recordVersion`; plans saved in an older format still show but are
 // due for a read (`SnapshotCollection.plans`).
 
@@ -21,7 +23,7 @@ extension ItslearningClient {
         }
         // One zone for every page, even if the Mac's zone changes mid-read.
         let dates = profileWallClock
-        return try await collect { index in
+        var result = try await collect { index in
             let page: CamelPage = try await get(ReadRequest(
                 path: "/restapi/personal/course/\(courseId)/plans/all/v1",
                 query: pageQuery(index: index, size: Self.maxPageSize),
@@ -30,6 +32,42 @@ extension ItslearningClient {
             return Page(
                 items: page.entityArray.map { $0.read(inCourse: courseId) },
                 total: page.total, pageIndex: page.currentPageIndex, pageSize: page.pageSize)
+        }
+        let columns = try await planColumns(courseId: courseId, planIds: result.items.map(\.planId))
+        for index in result.items.indices {
+            result.items[index].columns = columns[result.items[index].planId] ?? []
+        }
+        return result
+    }
+
+    /// Each plan's own text columns, read a few plans at a time. A plan the route no longer finds or
+    /// refuses has none; any other failure fails the read, so saved plans keep theirs.
+    func planColumns(courseId: Int, planIds: [Int]) async throws -> [Int: [PlanPreview.Column]] {
+        struct Detail: Decodable, Sendable { let fields: [PlanPreview.Column]? }
+        let width = 8
+        return try await withThrowingTaskGroup(of: (Int, [PlanPreview.Column]).self) { group in
+            var pending = planIds[...]
+            func start() {
+                guard let planId = pending.popFirst() else { return }
+                group.addTask {
+                    do {
+                        let detail: Detail = try await get(ReadRequest(
+                            path: "/restapi/personal/course/\(courseId)/plans/\(planId)/v2",
+                            routeTemplate: "course/{id}/plans/{planId}/v2"
+                        ), dates: profileWallClock)
+                        return (planId, (detail.fields ?? []).filter(\.isShown))
+                    } catch APIError.notFound, APIError.forbidden {
+                        return (planId, [])
+                    }
+                }
+            }
+            for _ in 0..<width { start() }
+            var columns: [Int: [PlanPreview.Column]] = [:]
+            while let (planId, planColumns) = try await group.next() {
+                columns[planId] = planColumns
+                start()
+            }
+            return columns
         }
     }
 }
@@ -46,7 +84,8 @@ extension SnapshotCollection where Record == PlanPreview {
 
 extension PlanPreview {
     /// Saved plans' format. 1: `start` and `stop` read in the profile's zone; earlier saves are an hour or two off.
-    static let recordVersion = 1
+    /// 2: with the plan's own text columns; earlier saves lack them.
+    public static let recordVersion = 2
 
     /// The plan as the route means it, for a plan read from `courseId`'s plans.
     func read(inCourse courseId: Int) -> PlanPreview {

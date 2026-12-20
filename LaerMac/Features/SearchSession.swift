@@ -54,7 +54,7 @@ final class SearchSession {
         var hit: SearchHit
         /// A second line that adds to the title, or nothing.
         var subtitle: String?
-        /// Set on the first page of a document that matched on several pages, in an untitled group.
+        /// Set on the first row of a document with more matching pages folded under it, in an untitled group.
         var document: DocumentMatches?
 
         var id: String { hit.id }
@@ -118,6 +118,8 @@ final class SearchSession {
     var opensWhenCurrent = false
     /// The query the shown local results belong to.
     private var localQuery: Query?
+    /// How many results the shown local lookup asked for, so Show more is not mistaken for an index write.
+    private var localLimit = 0
     /// Back restored online results; the first online run keeps them instead of asking again.
     private var keepsRestoredOnline = false
     /// Restored from history, so opening inside a course keeps the scope it was left with.
@@ -146,7 +148,10 @@ final class SearchSession {
         onlineSummary = state.onlineSummary
         onlineOverride = state.onlineOverride
         expandedDocuments = state.expandedDocuments
-        if state.selectedID != nil || !state.localHits.isEmpty || !state.onlineHits.isEmpty { localQuery = query }
+        if state.selectedID != nil || !state.localHits.isEmpty || !state.onlineHits.isEmpty {
+            localQuery = query
+            localLimit = state.visibleCount
+        }
         hasSearched = true
         keepsRestoredOnline = state.onlineSummary != nil || !state.onlineHits.isEmpty
     }
@@ -224,18 +229,21 @@ final class SearchSession {
         } else {
             matches
         }
-        let page = page(scoped)
-        let visible = shownHits(page)
+        let key = Self.resultKey(in: scoped)
+        let page = page(scoped, key: key)
+        let visible = shownHits(page, key: key)
         func row(_ hit: SearchHit, document: DocumentMatches? = nil) -> Row {
-            Row(hit: hit, subtitle: subtitle(for: hit, courses: courses, includesDocumentPosition: !forNewPalette),
+            Row(hit: hit, subtitle: subtitle(for: hit, courses: courses, includesDocumentPosition: !forNewPalette,
+                                             includesDeadline: !forNewPalette),
                 document: document)
         }
         func singleSection() -> [Section] {
-            let documents = Dictionary(grouping: page.compactMap { hit in hit.document.map { ($0.resourceKey, hit.id) } }, by: \.0)
+            let documents = Dictionary(grouping: page, by: key)
             let rows = visible.map { hit in
-                guard let key = hit.document?.resourceKey, let pages = documents[key], pages.count > 1,
-                      pages.first?.1 == hit.id else { return row(hit) }
-                return row(hit, document: DocumentMatches(key: key, count: pages.count, isExpanded: expandedDocuments.contains(key)))
+                let result = key(hit)
+                guard let matches = documents[result], matches.count > 1, matches[0].id == hit.id else { return row(hit) }
+                return row(hit, document: DocumentMatches(
+                    key: result, count: matches.count { $0.document != nil }, isExpanded: expandedDocuments.contains(result)))
             }
             return [Section(id: "all", title: nil, rows: rows, more: nil)]
         }
@@ -269,34 +277,44 @@ final class SearchSession {
         if expandedDocuments.contains(key) { expandedDocuments.remove(key) } else { expandedDocuments.insert(key) }
     }
 
-    /// Every matching page of one document counts as one result.
-    private static func resultKey(_ hit: SearchHit) -> String { hit.document?.resourceKey ?? hit.id }
+    /// Every matching page of one document counts as one result, and so does the saved file itself when its
+    /// name matched too.
+    private static func resultKey(in matches: [SearchHit]) -> (SearchHit) -> String {
+        let documents = Set(matches.compactMap(\.document?.resourceKey))
+        return { hit in
+            if let key = hit.document?.resourceKey { return key }
+            guard let key = hit.resource?.id, documents.contains(key) else { return hit.id }
+            return key
+        }
+    }
 
-    private static func resultCount(_ matches: [SearchHit]) -> Int { Set(matches.map(resultKey)).count }
+    private static func resultCount(_ matches: [SearchHit]) -> Int { Set(matches.map(resultKey(in: matches))).count }
 
-    private func page(_ matches: [SearchHit]) -> [SearchHit] {
+    private func page(_ matches: [SearchHit], key: (SearchHit) -> String) -> [SearchHit] {
         var keys = Set<String>()
         return matches.filter { hit in
-            let key = Self.resultKey(hit)
-            if keys.contains(key) { return true }
+            let result = key(hit)
+            // Under a page of its own text, the plain file row adds nothing.
+            if keys.contains(result) { return hit.document != nil }
             guard keys.count < visibleCount else { return false }
-            keys.insert(key)
+            keys.insert(result)
             return true
         }
     }
 
-    private func shownHits(_ page: [SearchHit]) -> [SearchHit] {
+    private func shownHits(_ page: [SearchHit], key: (SearchHit) -> String) -> [SearchHit] {
         var seen = Set<String>()
         return page.filter { hit in
-            guard let key = hit.document?.resourceKey else { return true }
-            return expandedDocuments.contains(key) || seen.insert(key).inserted
+            let result = key(hit)
+            return seen.insert(result).inserted || expandedDocuments.contains(result)
         }
     }
 
     // MARK: Second lines
 
     /// A second line that adds to the title, or nothing.
-    func subtitle(for hit: SearchHit, courses: [Course], includesDocumentPosition: Bool = true) -> String? {
+    func subtitle(for hit: SearchHit, courses: [Course], includesDocumentPosition: Bool = true,
+                  includesDeadline: Bool = true) -> String? {
         let courseTitle = hit.courseId.flatMap { id in courses.first { $0.courseId == id }?.shortTitle }
         var parts: [String] = []
         // With a course token in the field every result is in that course; it is not repeated.
@@ -310,8 +328,10 @@ final class SearchSession {
                 parts.append(detail)
             }
         case .task:
-            if let detail = detail ?? course, !detail.isEmpty { parts.append(detail) }
-            if let date = hit.date { parts.append(StudyDates.relative(date)) }
+            // The detail is the course's full title with term and code; the short one names it everywhere else.
+            if let name = courseTitle == nil ? detail : course, !name.isEmpty { parts.append(name) }
+            // The new palette's trailing column already holds the deadline.
+            if includesDeadline, let date = hit.date { parts.append(StudyDates.relative(date)) }
         case .material:
             if includesDocumentPosition, let position = hit.document {
                 if let page = position.page { parts.append("Page \(page + 1)") }
@@ -373,13 +393,19 @@ final class SearchSession {
         query.text.isEmpty && query.fileType != nil && !model.searchIndexFailed && isSearching(model)
     }
 
-    /// What the list says when it has no rows.
-    func emptyText(_ model: AppModel) -> String {
+    /// What the list says when it has no rows. The new interface names the query, as every other search there
+    /// does ("No results for “x”"; lead, 10 Dec 2026); the classic palette keeps its own words.
+    func emptyText(_ model: AppModel, quotingQuery: Bool = false) -> String {
         if query.isEmpty { return "Type to search" }
         if model.searchIndexFailed { return "Local search is unavailable" }
-        if isSearching(model) { return "" }
-        if onlineSummary?.error != nil || model.searchCoverageIncomplete { return hasSearched ? "No matches in the sources searched" : "" }
-        return hasSearched ? "Nothing matches" : ""
+        if isSearching(model) || !hasSearched { return "" }
+        let partial = onlineSummary?.error != nil || model.searchCoverageIncomplete
+        guard quotingQuery else { return partial ? "No matches in the sources searched" : "Nothing matches" }
+        let text = query.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A file type alone has no text to quote.
+        if text.isEmpty { return partial ? "No results in the sources searched" : "No results" }
+        return partial ? String(localized: "No results for “\(text)” in the sources searched")
+            : String(localized: "No results for “\(text)”")
     }
 
     /// Only what changes how far to trust the list: a broken index, work still running, or partial coverage.
@@ -429,16 +455,23 @@ final class SearchSession {
     func runLocal(_ model: AppModel) async -> Arrival? {
         let current = query
         guard !current.isEmpty else { return nil }
-        // A background index write re-runs the same query; wait longer so the list doesn't shuffle as it fills.
-        try? await Task.sleep(for: current == localQuery ? pauses.sameQuery : pauses.newQuery)
+        let limit = visibleCount
+        // Show more asks the same query for a longer page: a click, so it runs at once.
+        if current != localQuery {
+            try? await Task.sleep(for: pauses.newQuery)
+        } else if limit <= localLimit {
+            // A background index write re-runs the same query; wait longer so the list doesn't shuffle as it fills.
+            try? await Task.sleep(for: pauses.sameQuery)
+        }
         guard !Task.isCancelled else { return nil }
         let kinds: Set<SearchKind> = current.kind.map { [$0] } ?? []
         let found = await model.search(current.text, scope: current.scope, kinds: kinds,
-                                       fileExtension: current.fileType, limit: visibleCount + 1)
+                                       fileExtension: current.fileType, limit: limit + 1)
         guard !Task.isCancelled, current == query else { return nil }
         let arrival = Arrival(isNewQuery: localQuery != current, firstID: found.first?.id)
         localHits = found
         localQuery = current
+        localLimit = limit
         hasSearched = true
         return arrival
     }

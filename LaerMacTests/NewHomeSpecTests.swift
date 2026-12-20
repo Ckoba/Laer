@@ -68,7 +68,7 @@ import Testing
     @Test func homeUsesTheStoredPreferenceAndOffersTheClassicLayout() {
         let suite = "HomeInterface-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { discardTestDefaults(defaults, suite: suite) }
         let key = HomeInterface.preferenceKey
         #expect(HomeInterface(usesNewUI: defaults.bool(forKey: key)) == .classic)
         defaults.set(true, forKey: key)
@@ -79,13 +79,16 @@ import Testing
 
     @Test func windowMinimumDoesNotChangeWhenLeavingNewHome() {
         let authState = AppModel.AuthState.ready(Person(personId: 1))
-        let destinations: [AppModel.Selection?] = [nil, .home, .calendar, .course(12), .upcoming]
+        let destinations: [AppModel.Selection?] = [nil, .home, .calendar, .course(12), .upcoming, .updates, .messages]
         let homeWidth = LaerWindowContent.minimumWidth(usesNewUI: true, authState: authState, selection: .home)
+        #expect(LaerWindowContent.minimumWidth(usesNewUI: true, authState: authState, selection: .course(12)) == homeWidth)
         let widths = destinations.map {
             LaerWindowContent.minimumWidth(usesNewUI: true, authState: authState, selection: $0)
         }
-        withKnownIssue("Calendar, courses and Assignments need compact layouts before every screen can use the Home minimum.") {
-            #expect(widths == Array(repeating: homeWidth, count: destinations.count))
+        #expect(widths == Array(repeating: homeWidth, count: destinations.count))
+        // The classic interface keeps its own wider minimum on every screen.
+        for selection: AppModel.Selection in [.upcoming, .calendar, .updates, .messages] {
+            #expect(LaerWindowContent.minimumWidth(usesNewUI: false, authState: authState, selection: selection) == 860)
         }
     }
 
@@ -247,12 +250,125 @@ import Testing
         #expect(tasks.map(\.id) == ["e"])
     }
 
+    /// The stream reports a resource that is not a file (a folder, a link) as "Unknown", linked to
+    /// the course's Resources and without a bulletin, the same shape as cached real data.
+    @Test func resourceNoticesStayOffHomeWhatEverTheirElementType() throws {
+        func update(_ json: String) throws -> CourseUpdate {
+            try JSONDecoder().decode(CourseUpdate.self, from: Data(json.utf8))
+        }
+        let file = try update(#"{"NotificationId":1,"ElementId":9,"ElementType":"LearningToolElement","ContentUrl":"https://example.itslearning.com/LearningToolElement/ViewLearningToolElement.aspx?LearningToolElementId=9"}"#)
+        let folder = try update(#"{"NotificationId":2,"ElementType":"Unknown","Url":"https://example.itslearning.com/ContentArea/ContentArea.aspx?LocationID=4","ContentUrl":"https://example.itslearning.com/Resources?ElementId=4"}"#)
+        let post = try update(#"{"NotificationId":3,"ElementType":"Unknown","ContentUrl":"https://example.itslearning.com/Course/Course.aspx?CourseId=4","LightBulletin":{"Text":"Room change"}}"#)
+        let plain = try update(#"{"NotificationId":4,"Url":"/course/12"}"#)
+        #expect(NewHomeActivity.isMaterialNotice(file))
+        #expect(NewHomeActivity.isMaterialNotice(folder))
+        #expect(!NewHomeActivity.isMaterialNotice(post))
+        #expect(!NewHomeActivity.isMaterialNotice(plain))
+    }
+
+    /// The site titles a post "X posted in <full course title>"; Home names the author and the
+    /// course's short name, and keeps the post's own text as the body.
+    @Test func postsAreTitledByAuthorAndShortCourseName() async throws {
+        let transport = specTransport { request in
+            guard request.routeTemplate == "courses/{id}/stream/v1" else { return nil }
+            guard request.path.contains("/12/") else { return .json(FixtureResponses.page("", count: 0)) }
+            return .json(FixtureResponses.page(#"""
+                {"NotificationId":601,"ElementType":"Unknown","Text":"Sam Teacher posted in Marine Biology, autumn 2026. Campus. (MB101)",
+                 "LightBulletin":{"Text":"<p>Dear all,</p><p>Room change.</p>"},"PublishedBy":{"FullName":"Sam Teacher"},
+                 "PublishedDate":"2026-10-30T10:00:00Z"}
+                """#, count: 1))
+        }
+        try await withTestModel(transport: transport) { model in
+            await model.refreshAll()
+            let activity = NewHomeActivity()
+            await activity.load(using: model)
+            let course = try #require(model.activeCourses.first { $0.id == 12 })
+            let post = try #require(activity.items(in: model).first { $0.id == "update/12/601" })
+            #expect(post.title == "Sam Teacher in \(course.shortTitle)")
+            #expect(post.body.contains("Room change."))
+        }
+    }
+
+    /// On a first launch the courses arrive after Home's list has loaded; their posts must follow
+    /// without a manual refresh (persona David, exams fixture: posts appeared only after Refresh).
+    @Test func postsOfCoursesThatArriveAfterTheFirstLoadReachTheList() async throws {
+        let transport = specTransport { request in
+            guard request.routeTemplate == "courses/{id}/stream/v1" else { return nil }
+            guard request.path.contains("/12/") else { return .json(FixtureResponses.page("", count: 0)) }
+            return .json(FixtureResponses.page(#"""
+                {"NotificationId":602,"ElementType":"Unknown","Text":"Sam Teacher posted in Marine Biology",
+                 "LightBulletin":{"Text":"<p>Exam room is 204.</p>"},"PublishedBy":{"FullName":"Sam Teacher"},
+                 "PublishedDate":"2026-10-30T10:00:00Z"}
+                """#, count: 1))
+        }
+        try await withTestModel(transport: transport) { model in
+            let activity = NewHomeActivity()
+            await activity.load(using: model)
+            #expect(model.activeCourses.isEmpty)
+            await model.refreshAll()
+            #expect(!activity.items(in: model).contains { $0.id == "update/12/602" })
+            await activity.coursesChanged(using: model)
+            #expect(activity.items(in: model).contains { $0.id == "update/12/602" })
+        }
+    }
+
     @Test func homeFoldsNotificationsWhenWidthOrReaderNeedsTheSpace() {
         #expect(NewHomeNotificationLayout.columnWidth(contentWidth: 915, readerOpen: false) == nil)
         #expect(NewHomeNotificationLayout.columnWidth(contentWidth: 916, readerOpen: false) == 288)
         #expect(NewHomeNotificationLayout.columnWidth(contentWidth: 965, readerOpen: false) == 328)
         #expect(NewHomeNotificationLayout.columnWidth(contentWidth: 1_300, readerOpen: true) == nil)
         #expect(NewHomeNotifications.popoverHeight(rowEnds: [63, 135, 205, 460], limit: 480) == 265)
+    }
+
+    /// Friday evening with no plan coming in any course: the week Home opens on has no lecture left, so the
+    /// lecture card reads the following week and shows Monday's lecture instead of standing empty until
+    /// Saturday noon. With a plan coming, or a lecture left this week, nothing extra is read.
+    @Test func theLectureCardLooksIntoNextWeekWhenThisWeekIsDone() throws {
+        var calendar = calendar()
+        calendar.firstWeekday = 2
+        let friday = try date("2026-12-18T19:00:00Z")
+        let thisWeek = WeekSchedule.defaultWeek(now: friday, calendar: calendar)
+        let earlier = CalendarEvent(eventId: 1, title: "Marine Ecology", fromDate: try date("2026-12-18T09:00:00Z"),
+                                    toDate: try date("2026-12-18T10:30:00Z"), courseId: 11)
+        let monday = CalendarEvent(eventId: 2, title: "Marine Ecology", fromDate: try date("2026-12-21T09:00:00Z"),
+                                   toDate: try date("2026-12-21T10:30:00Z"), courseId: 11)
+        let days = WeekSchedule.days(events: [earlier], weekContaining: thisWeek, calendar: calendar)
+        let isCourse: (ScheduleBlock) -> Bool = { $0.event.courseId != nil }
+        let left = NewHomeView.nextLectureBlock(in: days, now: friday, isCourse: isCourse)
+        #expect(left == nil)
+
+        let ahead = try #require(NewHomeView.lookAheadWeek(
+            from: thisWeek, hasUpcomingPlan: false, weekLoaded: true, hasLectureLeft: left != nil, calendar: calendar
+        ))
+        let nextDays = WeekSchedule.days(events: [monday], weekContaining: ahead, calendar: calendar)
+        #expect(NewHomeView.nextLectureBlock(in: nextDays, now: friday, isCourse: isCourse)?.event.eventId == 2)
+
+        #expect(NewHomeView.lookAheadWeek(from: thisWeek, hasUpcomingPlan: true, weekLoaded: true, hasLectureLeft: false,
+                                          calendar: calendar) == nil)
+        #expect(NewHomeView.lookAheadWeek(from: thisWeek, hasUpcomingPlan: false, weekLoaded: true, hasLectureLeft: true,
+                                          calendar: calendar) == nil)
+        #expect(NewHomeView.lookAheadWeek(from: thisWeek, hasUpcomingPlan: false, weekLoaded: false, hasLectureLeft: false,
+                                          calendar: calendar) == nil)
+    }
+
+    /// The bell popover closes 2 s into the Undo offer and opens again 10 s later: the offer has ended.
+    /// Hovering Undo holds it, and leaving gives the full time again.
+    @Test func undoEndsOnTimeEvenWhileNoListIsShowing() {
+        let activity = NewHomeActivity()
+        let start = Date(timeIntervalSinceReferenceDate: 0)
+        let deadline = activity.startUndoCountdown(at: start, duration: 4)
+        #expect(activity.startUndoCountdown(at: start.addingTimeInterval(12), duration: 4) == deadline)
+        activity.pauseUndoCountdown()
+        #expect(activity.startUndoCountdown(at: start.addingTimeInterval(12), duration: 4) == start.addingTimeInterval(16))
+    }
+
+    /// With the list focused, a refresh that changes other rows brings the focused row back only while it is
+    /// on screen; after the person scrolled it out of view, the list stays where they left it.
+    @Test func aFocusedListOnlyReturnsToItsRowWhileTheRowIsInView() {
+        #expect(NewHomeNotifications.revealsCursorAfterRowsChange(listFocused: true, cursor: "a", next: "a", cursorOnScreen: true))
+        #expect(!NewHomeNotifications.revealsCursorAfterRowsChange(listFocused: true, cursor: "a", next: "a", cursorOnScreen: false))
+        #expect(!NewHomeNotifications.revealsCursorAfterRowsChange(listFocused: false, cursor: "a", next: "a", cursorOnScreen: true))
+        #expect(!NewHomeNotifications.revealsCursorAfterRowsChange(listFocused: true, cursor: "a", next: "b", cursorOnScreen: true))
     }
 
     @Test func notificationCommandZBelongsToTheListWhileUndoIsAvailable() {
@@ -268,7 +384,7 @@ import Testing
             let surface = (inPopover ? NewHomeBell.popoverSurface(.dark) : tokens.canvas).resolve(in: EnvironmentValues())
             let muted = tokens.notificationRowSecondary(inPopover: inPopover)
             for expanded in [false, true] {
-                let focus = tokens.notificationRowFill(expanded: expanded, focused: true, hovered: false)
+                let focus = tokens.notificationRowFill(expanded: expanded, focused: true, hovered: false, inPopover: inPopover)
                 let pressed = tokens.notificationRowPress(expanded: expanded, focused: true, hovered: false, inPopover: inPopover)
                 let background = composite(pressed, over: composite(focus, over: surface))
                 let foreground = muted.resolve(in: EnvironmentValues())
@@ -286,7 +402,7 @@ import Testing
 
         for actionFill in [appearance.fill, appearance.pressedFill] {
             for rowFocused in [false, true] {
-                let fill = tokens.notificationRowFill(expanded: true, focused: rowFocused, hovered: false)
+                let fill = tokens.notificationRowFill(expanded: true, focused: rowFocused, hovered: false, inPopover: inPopover)
                 let background = composite(actionFill, over: composite(fill, over: surface))
                 let destination = contrast(appearance.ink, on: background)
                 let clear = contrast(appearance.ink, on: composite(tokens.tint, over: background))
@@ -295,7 +411,7 @@ import Testing
             }
 
             for expanded in [false, true] {
-                let fill = tokens.notificationRowFill(expanded: expanded, focused: true, hovered: false)
+                let fill = tokens.notificationRowFill(expanded: expanded, focused: true, hovered: false, inPopover: inPopover)
                 let background = composite(tokens.tint, over: composite(actionFill, over: composite(fill, over: surface)))
                 let stack = contrast(appearance.ink, on: background)
                 #expect(stack >= 4.5, "Focused stack action (expanded: \(expanded)) is \(stack):1")
@@ -308,7 +424,7 @@ import Testing
         let tokens = NewUITokens(scheme: .light)
         let surface = (inPopover ? tokens.notificationPopoverSurface : tokens.canvas).resolve(in: EnvironmentValues())
         let muted = tokens.notificationRowSecondary(inPopover: inPopover)
-        let fill = tokens.notificationRowFill(expanded: true, focused: focused, hovered: false)
+        let fill = tokens.notificationRowFill(expanded: true, focused: focused, hovered: false, inPopover: inPopover)
         let press = tokens.notificationRowPress(expanded: true, focused: focused, hovered: false, inPopover: inPopover)
         let ratio = contrast(muted, on: composite(press, over: composite(fill, over: surface)))
         #expect(ratio >= 4.5, "Pressed expanded notification is \(ratio):1")
@@ -323,12 +439,12 @@ import Testing
         let states = [(false, false, false), (false, false, true), (false, true, false),
                       (true, false, false), (true, true, false)]
         for (expanded, focused, hovered) in states {
-            let fill = tokens.notificationRowFill(expanded: expanded, focused: focused, hovered: hovered)
+            let fill = tokens.notificationRowFill(expanded: expanded, focused: focused, hovered: hovered, inPopover: inPopover)
             let row = composite(fill, over: surface)
             let press = tokens.notificationRowPress(expanded: expanded, focused: focused, hovered: hovered, inPopover: inPopover)
             for pressed in [false, true] {
                 let backdrop = pressed ? composite(press, over: row) : row
-                let background = composite(tokens.focus, over: backdrop)
+                let background = composite(tokens.notificationNeutralAvatar, over: backdrop)
                 let ratio = contrast(secondary, on: background)
                 #expect(ratio >= 3, "Person placeholder is \(ratio):1")
                 let initialsRatio = contrast(tokens.notificationPersonInitialsInk, on: background)
@@ -748,11 +864,11 @@ import Testing
     }
 
     @Test(arguments: [
-        ("en_GB", "Due Thu 23:59", "Due 28 Dec 23:59", "Due 28 Nov 23:59"),
-        ("da_DK", "Due tors. 23.59", "Due 28. dec. 23.59", "Due 28. nov. 23.59"),
+        ("en_GB", "Due Thu 23:59", "Due 28 Dec 23:59", "Due 28 Nov 23:59", "Due 8 Jan 2027 23:59"),
+        ("da_DK", "Due tors. 23.59", "Due 28. dec. 23.59", "Due 28. nov. 23.59", "Due 8. jan. 2027 23.59"),
     ])
     func dueLineUsesTheWeekdayOnlyWithinTheCurrentWeek(
-        localeID: String, thisWeek: String, future: String, overdue: String
+        localeID: String, thisWeek: String, future: String, lastMonth: String, nextYear: String
     ) throws {
         let locale = Locale(identifier: localeID)
         let calendar = calendar(locale, zone: "Europe/Copenhagen")
@@ -765,7 +881,39 @@ import Testing
         task.deadline = try date("2026-12-28T22:59:00Z")
         #expect(task.due(now: now, calendar: calendar, locale: locale) == future)
         task.deadline = try date("2026-11-28T22:59:00Z")
-        #expect(task.due(now: now, calendar: calendar, locale: locale) == overdue)
+        // Past, but with no unfinished task behind it, so not overdue.
+        #expect(task.due(now: now, calendar: calendar, locale: locale) == lastMonth)
+        task.deadline = try date("2027-01-08T22:59:00Z")
+        #expect(task.due(now: now, calendar: calendar, locale: locale) == nextYear)
+    }
+
+    /// Today's badge holds the bare number; the other days keep the locale's own date label.
+    @Test(arguments: [("nb_NO", "11.", "11"), ("da_DK", "11.", "11"), ("en_US", "11", "11")])
+    func todayBadgeDropsTheLocalesOrdinalPeriod(localeID: String, otherDay: String, today: String) throws {
+        let locale = Locale(identifier: localeID)
+        let calendar = calendar(locale, zone: "Europe/Oslo")
+        let style = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
+        let date = try date("2026-03-11T12:00:00Z")
+        #expect(NewHomeScheduleLayout.dayNumber(date, today: false, style: style, calendar: calendar) == otherDay)
+        #expect(NewHomeScheduleLayout.dayNumber(date, today: true, style: style, calendar: calendar) == today)
+    }
+
+    /// Red and "Overdue" mark unfinished work past its deadline, as the course's Updates word the same task.
+    @Test(arguments: [(nil as String?, "Overdue · Tue 23:59"), ("Submitted", "Due Tue 23:59")])
+    func bellMarksUnfinishedWorkPastItsDeadline(status: String?, expected: String) throws {
+        let locale = Locale(identifier: "en_GB")
+        let calendar = calendar(locale, zone: "Europe/Copenhagen")
+        let now = try date("2026-12-02T12:00:00Z")
+        let statusField = status.map { #", "Status": "\#($0)""# } ?? ""
+        let task = try JSONDecoder().decode(
+            StudyTask.self, from: Data(#"{"TaskId": 1, "Title": "Test"\#(statusField)}"#.utf8)
+        )
+        var item = NewHomeNotification(id: "task", kind: .task, title: "Test", body: "", destination: .task(task))
+        item.deadline = try date("2026-12-01T22:59:00Z")
+        #expect(item.due(now: now, calendar: calendar, locale: locale) == expected)
+        #expect(item.isOverdue(now: now) == (status == nil))
+        item.deadline = try date("2026-12-02T22:59:00Z")
+        #expect(!item.isOverdue(now: now))
     }
 
     @Test func messageNotificationRecoversAttachmentLinkMissingFromTheList() async throws {
@@ -992,6 +1140,26 @@ import Testing
         #expect(NewHomeScheduleLayout.lines(height: 55, narrow: false) == 3)
     }
 
+    /// Beside the reader the last day was widened to hold ‹ • › in its header and drew its blocks twice as
+    /// wide, in a fuller form than the other days. Its blocks keep the other days' width instead.
+    @Test(arguments: [
+        // One lane each: the last day draws at the others' width, the rest of its column a margin.
+        ([56, 56, 56, 56, 116], [30, 30, 30, 30, 30], [1, 1, 1, 1, 1], true, [56, 56, 56, 56, 56]),
+        // Its own two lanes each match one lane of the others, within its column.
+        ([56, 56, 56, 56, 116], [30, 30, 30, 30, 80], [1, 1, 1, 1, 2], true, [56, 56, 56, 56, 112]),
+        // Two lanes on another day: the last day's single lane matches one lane, not the whole column.
+        ([56, 112, 56, 56, 116], [30, 60, 30, 30, 30], [1, 2, 1, 1, 1], true, [56, 112, 56, 56, 56]),
+        // Wide enough already, or not widened for the controls: unchanged.
+        ([140, 140, 140, 140, 140], [30, 30, 30, 30, 30], [1, 1, 1, 1, 1], true, [140, 140, 140, 140, 140]),
+        ([56, 116], [30, 30], [1, 1], false, [56, 116]),
+    ] as [([CGFloat], [CGFloat], [Int], Bool, [CGFloat])])
+    func narrowWeekDrawsTheLastDayAtTheOtherDaysWidth(
+        columns: [CGFloat], minimums: [CGFloat], lanes: [Int], widened: Bool, expected: [CGFloat]
+    ) {
+        #expect(NewHomeScheduleLayout.blockWidths(columns, minimums: minimums, lanes: lanes,
+                                                  widenedForControls: widened) == expected)
+    }
+
     @Test func scheduleMonthAreaFitsAdjacentMonthLabelsInSampleLocales() {
         typealias Layout = NewHomeScheduleLayout
         for identifier in ["en_US", "da_DK", "de_DE", "fi_FI", "fr_FR", "nb_NO"] {
@@ -1079,6 +1247,18 @@ import Testing
         #expect(Layout.stubLength(labelWidth: 20, axis: axis, leading: leading) > shortestStub)
     }
 
+    /// Home opens on a whole hour label, with the last points of a lecture ending on that hour above its line.
+    @Test(arguments: [
+        (70, 0, 1), // whole
+        (24, 0, 1), // the shortest block, whole
+        (70, 40, 1), // enough left to read it
+        (70, 61, 0), // the strip above the hour line
+        (70, 52, 0.5),
+    ] as [(CGFloat, CGFloat, Double)])
+    func aLectureCutToAStripAtTheSchedulesTopFadesOut(height: CGFloat, clippedTop: CGFloat, expected: Double) {
+        #expect(NewHomeScheduleLayout.topEdgeOpacity(height: height, clippedTop: clippedTop) == expected)
+    }
+
     @Test func scheduleArrowsFindTheNearestEventInTheirDirection() {
         let origin = CGRect(x: 100, y: 120, width: 40, height: 24)
         let events = [
@@ -1126,6 +1306,24 @@ import Testing
                                                     labelTops: labels) == 36)
         #expect(NewHomeScheduleLayout.initialOffset(eventTop: 82, eventHeight: 88, viewport: 130,
                                                     labelTops: labels) == 46)
+    }
+
+    @Test func scheduleOpeningDoesNotNudgeAGridThatOnlyJustOverflows() {
+        // 6.5 pt of overflow, lecture fully visible at the top: the first hour label stays whole.
+        #expect(NewHomeScheduleLayout.initialOffset(eventTop: 153, eventHeight: 40, viewport: 371.5,
+                                                    labelTops: [0, 72], maxOffset: 6.5) == 0)
+        // Real overflow still scrolls to the hour before the lecture.
+        #expect(NewHomeScheduleLayout.initialOffset(eventTop: 300, eventHeight: 40, viewport: 200,
+                                                    labelTops: [0, 72], maxOffset: 178) == 178)
+    }
+
+    @Test func allDayChipsKeepTheirTitleWhereTimedBlocksFallBackToInitials() {
+        let layout = NewHomeScheduleLayout.self
+        #expect(layout.usesInitials(isAllDay: true, narrow: true, lines: 1, hasSymbol: false) == false)
+        #expect(layout.usesInitials(isAllDay: false, narrow: true, lines: 3, hasSymbol: false))
+        #expect(layout.usesInitials(isAllDay: false, narrow: false, lines: 1, hasSymbol: false))
+        #expect(layout.usesInitials(isAllDay: false, narrow: false, lines: 3, hasSymbol: false) == false)
+        #expect(layout.usesInitials(isAllDay: false, narrow: true, lines: 1, hasSymbol: true) == false)
     }
 
     @Test func openingAReaderPDFOnNewHomeFocusesTheDocument() async throws {
@@ -1248,7 +1446,7 @@ import Testing
         ))
         let suite = "HomeReaderFocus-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { discardTestDefaults(defaults, suite: suite) }
         defaults.set(usesNewUI, forKey: HomeInterface.preferenceKey)
         let page = NSView(frame: CGRect(x: 0, y: 0, width: 240, height: 300))
         let firstPage = page.dataWithPDF(inside: page.bounds)
@@ -1359,9 +1557,7 @@ import Testing
             event.point = CGPoint(x: frame.midX, y: size.height - frame.midY)
             for phase in [NSEvent.Phase.began, .changed, .ended] {
                 event.scrollPhase = phase
-                for area in Self.swipeAreas(in: host) {
-                    if area.handle(event) == nil { break }
-                }
+                _ = NewHomeNotificationSwipe.Area.dispatch(event)
             }
         }
 
@@ -1372,11 +1568,6 @@ import Testing
         try swipe(at: 7)
         #expect(rows.settled == [6, 7])
         #expect(!window.isVisible)
-    }
-
-    private static func swipeAreas(in view: NSView) -> [NewHomeNotificationSwipe.Area] {
-        if let area = view as? NewHomeNotificationSwipe.Area { return [area] }
-        return view.subviews.flatMap { swipeAreas(in: $0) }
     }
 
     @Observable final class SwipeRows {
@@ -1552,6 +1743,52 @@ import Testing
                             "Press \(index + 1) should reveal \(title): \(frame) in \(viewport)")
                 }
                 #expect(selectedLectures == sequence.map { Optional($0.2) })
+            }
+        }
+    }
+
+    @Test func compactAgendaRevealsAndSelectsTheNextLectureByKeyboard() async throws {
+        let calendar = calendar()
+        let day = try date("2026-03-11T00:00:00Z")
+        let events = (1...3).map { id in
+            let start = day.addingTimeInterval(Double(id + 7) * 3600)
+            return CalendarEvent(eventId: id, title: "Lecture \(id)", fromDate: start, toDate: start.addingTimeInterval(3600))
+        }
+        let blocks = WeekSchedule.days(events: events, weekContaining: day, calendar: calendar).flatMap(\.blocks)
+        try #require(blocks.count == 3)
+        try await withTestModel { model in
+            var selectedID: String?
+            let agenda = NewHomeCompanionAgenda(
+                day: day, blocks: blocks, state: CollectionState(lastSuccess: day), hasResult: true,
+                showsControls: true, isToday: true, selectedID: nil, now: day,
+                select: { selectedID = $0.id }, controls: .init(previous: {}, today: {}, next: {}), retry: {}
+            )
+            .frame(width: 285, height: 110)
+            .environment(\.calendar, calendar).environment(model)
+            try await withKeyboardWindow(agenda, width: 285) { window, host in
+                let scroll = try #require(Self.descendants(of: host).compactMap { $0 as? NSScrollView }.first)
+                let viewport = window.convertToScreen(scroll.convert(scroll.bounds, to: nil))
+                let first = try await Self.accessibilityElement(in: host) {
+                    AccessibilityTree.label(of: $0)?.contains("Lecture 1") == true
+                }
+                first.setAccessibilityFocused?(true)
+                try await Self.updateReader(in: host)
+                try #require(first.isAccessibilityFocused?() == true)
+                for (index, code) in [(1, 125), (2, 125), (1, 126)] {
+                    window.sendEvent(try key(code == 125 ? "\u{F701}" : "\u{F700}", code: UInt16(code), in: window))
+                    for _ in 0..<20 where selectedID != blocks[index].id { try await Self.updateReader(in: host) }
+                    try #require(selectedID == blocks[index].id, "The arrow key must select the adjacent lecture")
+                    let target = try await Self.accessibilityElement(in: host) {
+                        AccessibilityTree.label(of: $0)?.contains("Lecture \(index + 1)") == true
+                    }
+                    func revealed() -> Bool {
+                        guard let frame = target.accessibilityFrame?() else { return false }
+                        return frame.minY >= viewport.minY - 0.5 && frame.maxY <= viewport.maxY + 0.5
+                    }
+                    for _ in 0..<20 where !revealed() { try await Self.updateReader(in: host) }
+                    #expect(target.isAccessibilityFocused?() == true)
+                    #expect(revealed())
+                }
             }
         }
     }
@@ -1858,14 +2095,17 @@ import Testing
             try await waitForEvent(soon, after: "pressing Previous")
             expectNextLecture()
 
-            try #require(next.accessibilityPerformPress?() == true)
+            // Each press reads the week its button was built for, so look the button up again after every change.
+            let nextAgain = try await button("Next week")
+            try #require(nextAgain.accessibilityPerformPress?() == true)
             try await waitForEvent(later, after: "pressing Next again")
             let today = try await button("Today (T)")
             try #require(today.accessibilityPerformPress?() == true)
             try await waitForEvent(currentTitle, after: "pressing Today")
             expectNextLecture()
 
-            try #require(next.accessibilityPerformPress?() == true)
+            let nextFromCurrent = try await button("Next week")
+            try #require(nextFromCurrent.accessibilityPerformPress?() == true)
             try await waitForEvent(soon, after: "pressing Next from the current week")
             try #require(window.makeFirstResponder(nil))
             NSApp.sendEvent(try todayKey(in: window))

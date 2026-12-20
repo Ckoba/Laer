@@ -507,6 +507,24 @@ struct FileOpenSpecTests {
         }
     }
 
+    @Test func offlinePlanLeavesOutSizesNothingIsKnownAbout() async throws {
+        try await withTestModel { model in
+            var slides = file("Slides.pdf")
+            slides.elementId += 1
+            var plan = OfflineFilePlan(
+                scope: OfflineFileScope(courseId: 12), session: CollectionSession(model),
+                candidates: [file("Handout.pdf"), slides], canSave: model.canSaveOffline
+            )
+            plan.existingBytes = 28_000
+            plan.addDownload(size: nil)
+            #expect(plan.downloadLine == "1 to download")
+            #expect(plan.filesLine.hasPrefix("2 files · 28"))
+            #expect(plan.filesLine.hasSuffix("plus 1 of unknown size"))
+            plan.existingBytes = 0
+            #expect(plan.filesLine == "2 files")
+        }
+    }
+
     @Test func offlineSaveIsSequentialAndNeverRetriesOrReportsFailedFilesReady() async throws {
         var requests: [String] = []
         let first = file("Worksheet.txt")

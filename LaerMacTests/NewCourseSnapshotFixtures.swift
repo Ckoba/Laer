@@ -31,9 +31,12 @@ enum NewCourseSnapshotFixtures {
         )
     }
 
-    private static var plans: [String] {
+    /// `longWords` swaps the next plan's title and its topic's name for ones with long everyday words, the shape
+    /// that splits mid-word and truncates in the narrowest Plans column.
+    private static func plans(longWords: Bool = false) -> [String] {
         let markets = (1, "Markets and choice"), growth = (2, "Growth and money")
-        let states = (3, "States and power"), reform = (4, "Institutions and reform")
+        let states = longWords ? (3, "Photosynthesis and productivity") : (3, "States and power")
+        let reform = (4, "Institutions and reform")
         let longNote = "Why does inequality rise in some rich democracies and not in others? Is redistribution mainly a response to voters, to unions or to parties? What would the median voter model predict for the country in the case, and why does the evidence not fit? Which of the three readings convinces you most, and what would change your mind? Come ready to defend one answer in the seminar."
         return [
             plan(1, "About the course", nil, note: "Teaching plan, exam form and the full reading list.", files: ["Course overview.pdf", "Reading list autumn 2026.pdf"]),
@@ -57,7 +60,7 @@ enum NewCourseSnapshotFixtures {
             plan(22, "Lecture 6-", -7, topic: growth, files: ["PE L6 2026.pptx", "Review notes.pdf"]),
             plan(23, "14 - Inequality and redistribution", -3, topic: growth, note: longNote,
                  files: ["PE L7 inequality.pptx", "Inequality reading pack.pdf"]),
-            plan(30, "Session 7 (Politics):\nThe state as an economic actor", 3, topic: states,
+            plan(30, longWords ? "Photosynthesis and primary production in estuaries" : "Session 7 (Politics):\nThe state as an economic actor", 3, topic: states,
                  note: "What did the state do differently in the fast-growing economies of the 1960s and 1970s? Was it planning, discipline of firms, or luck? Read both texts and pick one case to discuss in class.",
                  files: ["PE S7 the state.pptx", "Evans 1995 Embedded autonomy ch 3.pdf", "Wade 1990 Governing the market ch 1.pdf"]),
             plan(31, "Lecture 8: Interest groups and lobbying", 10, topic: states, files: ["PE L8 lobbying.pptx", "Olson 1965 excerpt.pdf"]),
@@ -104,12 +107,47 @@ enum NewCourseSnapshotFixtures {
         #"{"Resources": \#(FixtureResponses.page(items.joined(separator: ","), count: items.count))}"#
     }
 
-    static func transport() -> RecordingTransport {
+    enum Content { case full, empty, offline, foldersOffline, updatesOffline }
+
+    /// `.empty` gives the same course with nothing in it yet (no updates, tasks, plans, files or events);
+    /// `.foldersOffline` lists the top level but fails every folder inside it;
+    /// `.updatesOffline` fails only the course's updates;
+    /// `.offline` fails everything but the course list, as a first visit without a connection does.
+    static func transport(_ content: Content = .full, longWords: Bool = false) -> RecordingTransport {
         specTransport { request in
+            if content == .offline, request.routeTemplate != "courses/v4" { throw URLError(.notConnectedToInternet) }
+            // Updates fail their first read while tasks and everything else load.
+            if content == .updatesOffline, request.routeTemplate == "courses/{id}/bulletins/v1" {
+                throw URLError(.notConnectedToInternet)
+            }
+            if content == .foldersOffline, request.routeTemplate == "courses/{id}/folders/{id}/resources/v1" {
+                throw URLError(.notConnectedToInternet)
+            }
+            if content == .empty, request.routeTemplate != "courses/v4" {
+                switch request.routeTemplate {
+                case "courses/{id}/resources/v1": return .json(resources([]))
+                case "course/{id}/plans/all/v1": return .json(FixtureResponses.plansPage([]))
+                default: return .json(FixtureResponses.page("", count: 0))
+                }
+            }
             switch request.routeTemplate {
             case "courses/v4":
                 return .json(FixtureResponses.page(
                     #"{"CourseId": 31, "Title": "Marine Ecology", "Url": "/main.aspx?CourseID=31"}"#, count: 1))
+            case "courses/{id}/calendarevents/v1":
+                // Include two meetings today, a long room name, and a later event with no room or description.
+                let calendar = Calendar.current
+                let day = calendar.startOfDay(for: Date())
+                func date(_ hour: Int, days: Int = 0) -> String {
+                    calendar.date(byAdding: DateComponents(day: days, hour: hour), to: day)!.ISO8601Format()
+                }
+                return .json(FixtureResponses.page(#"""
+                {"Id": 311, "CourseId": 31, "EventTitle": "Coastal habitats", "LocationFriendlyName": "Field station, room 204",
+                 "FromDate": "\#(date(9))", "ToDate": "\#(date(11))", "Description": "Bring your notes from the shoreline survey."},
+                {"Id": 312, "CourseId": 31, "EventTitle": "Comparing samples from the intertidal zone",
+                 "LocationTitle": "Marine sciences building, west wing, laboratory 12", "FromDate": "\#(date(13))", "ToDate": "\#(date(15))"},
+                {"Id": 313, "CourseId": 31, "EventTitle": "Marine Ecology", "FromDate": "\#(date(10, days: 3))", "ToDate": "\#(date(12, days: 3))"}
+                """#, count: 3))
             case "courses/{id}/bulletins/v1":
                 return .json(FixtureResponses.page(#"""
                 {"LightBulletinId": 501, "Text": "<p>Bring your field notebook to the next seminar.</p>",
@@ -130,7 +168,10 @@ enum NewCourseSnapshotFixtures {
                  "ElementType": "LearningToolElement", "Deadline": "\#(at(-3, 14).0.ISO8601Format())", "Status": "Submitted"}
                 """#, count: 3))
             case "course/{id}/plans/all/v1":
-                return .json(FixtureResponses.plansPage(plans))
+                return .json(FixtureResponses.plansPage(plans(longWords: longWords)))
+            case "course/{id}/plans/{planId}/v2":
+                guard request.path.hasSuffix("/23/v2") || request.path.hasSuffix("/30/v2") else { return nil }
+                return .json(#"{"fields":[{"headingText":"Readings","text":"Example handbook, chapter 4, pp. 72–91.\nField studies in coastal habitats (2025). Seasonal changes in intertidal communities and the recovery of shallow reefs, section 5.2, pp. 118–126.\nSeminar workbook, exercise 2. https://example.itslearning.com/readings/week","isPlainText":true,"type":0}]}"#)
             case "courses/{id}/topics/v1":
                 return .json(FixtureResponses.page("", count: 0))
             case "courses/{id}/resources/v1":

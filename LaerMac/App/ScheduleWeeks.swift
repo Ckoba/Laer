@@ -7,7 +7,8 @@ import Observation
 @Observable
 final class ScheduleWeeks {
     enum Surface: Hashable {
-        case home, homeBrowse, calendar, redesignedCalendar
+        /// `homeLookAhead` is the week after Home's when the lecture card finds nothing left in Home's week.
+        case home, homeBrowse, homeLookAhead, calendar, redesignedCalendar
     }
 
     struct Request: Equatable {
@@ -76,7 +77,7 @@ final class ScheduleWeeks {
         }
         var phase = entry?.phase ?? .idle
         // Home has no empty state of its own: until a week arrives it is loading.
-        if surface == .home || surface == .homeBrowse {
+        if surface == .home || surface == .homeBrowse || surface == .homeLookAhead {
             if content == nil, phase == .idle { phase = .loading }
         }
         let incomplete = content?.isIncomplete == true
@@ -100,12 +101,18 @@ final class ScheduleWeeks {
     func loadCalendar(_ requests: [Request], using model: AppModel) async {
         let surface = Surface.redesignedCalendar
         guard prepare(requests, on: surface, using: model) else { return }
-        for request in requests {
-            guard request.session.isCurrent(model), requestedWeeks[surface]?.contains(request.start) == true else {
-                return
+        // The weeks are read together; each one still checks it is wanted before it shows.
+        await withTaskGroup(of: Void.self) { group in
+            for request in requests {
+                group.addTask { await self.loadCalendarWeek(request, using: model) }
             }
-            await loadPrepared(request, on: surface, using: model)
         }
+    }
+
+    private func loadCalendarWeek(_ request: Request, using model: AppModel) async {
+        let surface = Surface.redesignedCalendar
+        guard request.session.isCurrent(model), requestedWeeks[surface]?.contains(request.start) == true else { return }
+        await loadPrepared(request, on: surface, using: model)
     }
 
     private func prepare(_ requests: [Request], on surface: Surface, using model: AppModel) -> Bool {
@@ -366,6 +373,19 @@ struct ScheduledEventText {
         self.heading = heading
         title = eventTitle == heading ? nil : eventTitle
         room = location.flatMap { Course.shortName($0).localizedCaseInsensitiveCompare(heading) == .orderedSame ? nil : $0 }
+            ?? event.title.flatMap(Self.room(inTitle:))
+    }
+
+    /// Timetables imported into itslearning put the place in the event's title, after its kind:
+    /// "Lecture - Northport A1A", "Team 2 - Exercises - Northport B31", while the event's location is
+    /// the course. The last " - " part is the place when its last word is a room code, letters and
+    /// digits together; anything else ("Lecture - Chapter 3") is left as title only. No words are read.
+    static func room(inTitle title: String) -> String? {
+        let parts = title.components(separatedBy: " - ")
+        guard parts.count > 1, let place = parts.last?.trimmingCharacters(in: .whitespaces), !place.isEmpty,
+              let code = place.split(separator: " ").last,
+              code.contains(where: \.isLetter), code.contains(where: \.isNumber), code.count <= 8 else { return nil }
+        return place
     }
 }
 

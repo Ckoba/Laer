@@ -9,6 +9,8 @@ struct MaterialFileNameTests {
         ("Field notes", "Field notes"),
         ("Chapter 3. Coastal change", "Chapter 3. Coastal change"),
         ("Fig. 2", "Fig. 2"),
+        ("Week 3.1", "Week 3.1"),
+        ("Scan.mp4", "Scan"),
         (".pdf", ".pdf"),
         ("", ""),
     ])

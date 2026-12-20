@@ -22,7 +22,7 @@ struct NewCoursePlanRowCostTests {
             NewHoverFlag.made = { flags.append($0) }
             defer { NewHoverFlag.made = nil }
             let host = NSHostingView(rootView: NewCoursePlanBlock(
-                entry: entry, course: course, thisYear: CoursePlanFixture.now, timeZone: .gmt, locale: Locale(identifier: "en_US"),
+                entry: entry, course: course,
                 showsSpine: true, bleed: 18, isPinned: false
             ).environment(model).environment(model.navigation).frame(width: 700, height: 300))
             let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 700, height: 300), styleMask: .titled, backing: .buffered, defer: false)

@@ -100,6 +100,7 @@ struct PageReaderView: View {
                             .padding(.top, ReaderChrome.findTop)
                     }
                 }
+                .findPane(.page)
                 .pageFindActions(
                     available: canFind && courseTabActive && !model.viewerIsFull, canStep: find.matchCount > 0,
                     open: {

@@ -65,7 +65,7 @@ struct UpdatesFeedView: View {
 
     /// Names the courses that failed, a few at a time, so one line stays readable for a long list.
     private var failureText: LocalizedStringKey {
-        var names = feed.failedCourses.prefix(3).map(\.displayTitle)
+        var names = feed.failedCourses.prefix(3).map(\.shortTitle)
         if feed.failedCourses.count > 3 {
             names.append(String(localized: "\(feed.failedCourses.count - 3) more"))
         }
@@ -79,10 +79,11 @@ struct UpdatesFeedView: View {
     }
 
     var body: some View {
+        let initials = SidebarCourseInitials.make(for: model.courses, locale: locale)
         ScrollViewReader { scroll in
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: Space.section) {
+                    HStack(spacing: Space.s12) {
                         Text("Updates")
                             .font(NewUITokens.font(.title, .semibold))
                             .accessibilityAddTraits(.isHeader)
@@ -108,17 +109,11 @@ struct UpdatesFeedView: View {
                         .accessibilityElement(children: .contain)
                         .accessibilityIdentifier("updates.failed")
                     } else if feed.status == .failed {
-                        VStack(spacing: 12) {
+                        VStack(spacing: Space.s12) {
                             status(failureText)
-                            NewHomeButton(radius: 10, action: retry) {
-                                Text("Retry")
-                                    .font(NewUITokens.font(.menu, .medium))
-                                    .padding(.horizontal, 14)
-                                    .frame(height: 30)
-                            }
-                            .background { tokens.cardBackground(radius: 10, compact: true) }
-                            .disabled(retrying)
-                            .accessibilityIdentifier("updates.retry")
+                            NewUIEmptyAction(title: "Retry", action: retry)
+                                .disabled(retrying)
+                                .accessibilityIdentifier("updates.retry")
                         }
                         .padding(.top, 4)
                         .accessibilityElement(children: .contain)
@@ -140,7 +135,7 @@ struct UpdatesFeedView: View {
                     ZStack(alignment: .top) {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(feed.posts) { post in
-                                UpdatesPostView(post: post, now: now, calendar: calendar, loader: loader)
+                                UpdatesPostView(post: post, initials: initials[post.course.id], now: now, calendar: calendar, loader: loader)
                                 if post.id != feed.posts.last?.id {
                                     Rectangle()
                                         .fill(tokens.hairline)
@@ -155,14 +150,14 @@ struct UpdatesFeedView: View {
                     }
                 }
                 .frame(maxWidth: 632)
-                .padding(.horizontal, 18)
-                .padding(.top, 24)
+                .padding(.horizontal, Space.pageEdge)
+                .padding(.top, Space.s24)
                 .padding(.bottom, 64)
                 .frame(maxWidth: .infinity)
                 .id("updates-top")
             }
         }
-        .background(tokens.updatesCanvas)
+        .background(tokens.canvas)
         .foregroundStyle(tokens.text)
         .tint(tokens.text)
     }
@@ -181,6 +176,7 @@ private struct UpdatesPostView: View {
     @Environment(\.colorScheme) private var scheme
     @State private var parsed: (key: String, blocks: [RichBlock])?
     let post: UpdatesFeed.Post
+    let initials: SidebarCourseInitials?
     let now: Date?
     let calendar: Calendar
     let loader: UpdatesFeedLoader
@@ -192,19 +188,19 @@ private struct UpdatesPostView: View {
         let key = RichTextCache.key(for: html)
         let blocks = (parsed?.key == key ? parsed?.blocks : RichTextCache.cachedBlocks(key: key)) ?? []
         let (heading, remaining) = extractHeading(blocks)
-        HStack(alignment: .top, spacing: 12) {
-            UpdatesCourseBadge(course: post.course, size: 32)
+        HStack(alignment: .top, spacing: Space.s12) {
+            UpdatesCourseBadge(course: post.course, initials: initials, size: 32)
                 .help(post.course.displayTitle)
-            VStack(alignment: .leading, spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(heading ?? post.course.displayTitle)
+            VStack(alignment: .leading, spacing: Space.s8) {
+                VStack(alignment: .leading, spacing: Space.s2) {
+                    HStack(alignment: .firstTextBaseline, spacing: Space.s8) {
+                        Text(heading ?? post.course.shortTitle)
                             .font(NewUITokens.font(.content, .semibold))
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityAddTraits(.isHeader)
                         if post.bulletin.pinned == true {
                             Image(systemName: Symbol.pinFilled)
-                                .font(.system(size: 10))
+                                .font(.system(size: GlyphSize.micro))
                                 .foregroundStyle(tokens.courseColors(for: post.course.id).hue)
                                 .accessibilityLabel("Pinned")
                         }
@@ -215,7 +211,7 @@ private struct UpdatesPostView: View {
                         }
                     }
                     let byline = [post.bulletin.publishedBy?.fullName?.nonEmpty,
-                                  heading == nil ? nil : post.course.displayTitle]
+                                  heading == nil ? nil : post.course.shortTitle]
                         .compactMap { $0 }.joined(separator: " · ")
                     if !byline.isEmpty {
                         Text(byline)
@@ -277,9 +273,9 @@ private struct UpdatesPostView: View {
 }
 
 /// Only the timestamp ticks every minute, so posts and rich text do not re-render on the clock.
-private struct UpdatesPostTimestamp: View {
+struct UpdatesPostTimestamp: View {
     let date: Date
-    let fixedNow: Date?
+    var fixedNow: Date? = nil
     let calendar: Calendar
 
     var body: some View {
@@ -331,24 +327,25 @@ private struct UpdatesPostAttachments: View {
                         openedFileID = resource.id
                         navigation.openFilesRow(resource, courseId: post.course.id)
                     } label: {
-                        HStack(spacing: 6) {
+                        HStack(spacing: Space.s6) {
                             Image(systemName: Symbol.file(fileName: title))
                                 .symbolRenderingMode(.hierarchical)
                                 .foregroundStyle(tokens.fileKindColor(fileName: title))
                                 .accessibilityHidden(true)
-                            Text(title)
+                            // The name without its extension, as in Plans and Resources; the icon gives the kind.
+                            Text(NewCourseRailPreview.fileName(title))
                             if model.localFileURL(for: resource.id) != nil {
                                 Image(systemName: Symbol.saved)
                                     .symbolRenderingMode(.hierarchical)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(tokens.muted)
                                     .accessibilityLabel("Saved")
                             }
                         }
-                        .font(NewUITokens.font(.menu))
+                        .font(NewUITokens.font(.body))
                         .lineLimit(2)
                         .truncationMode(.middle)
-                        .padding(.horizontal, 6)
-                        .frame(minHeight: 26, alignment: .leading)
+                        .padding(.horizontal, Space.s6)
+                        .frame(minHeight: Size.control, alignment: .leading)
                     }
                     .contextMenu { NewFileSaveActions.MenuItems(resource: resource, separated: false) }
                     .disabled(model.downloadStates[resource.id] == .downloading)
@@ -360,7 +357,7 @@ private struct UpdatesPostAttachments: View {
                     if over { hoveredFileID = resource.id }
                     else if hoveredFileID == resource.id { hoveredFileID = nil }
                 }
-                .padding(.leading, -6)
+                .padding(.leading, -Space.s6)
                 if case .failed(let reason) = model.downloadStates[resource.id] {
                     ErrorLine(reason)
                 }
@@ -369,14 +366,9 @@ private struct UpdatesPostAttachments: View {
                 HStack(spacing: 8) {
                     Text("Attachments couldn’t be loaded")
                         .font(NewUITokens.font(.secondary))
-                        .foregroundStyle(.secondary)
-                    NewHomeButton {
+                        .foregroundStyle(tokens.muted)
+                    NewUIEmptyAction(title: "Retry", small: true) {
                         Task { await feed.retryAttachments(for: post.bulletin.id, using: model) }
-                    } label: {
-                        Text("Retry")
-                            .font(NewUITokens.font(.secondary, .medium))
-                            .padding(.horizontal, 8)
-                            .frame(minHeight: 22)
                     }
                 }
             }
@@ -396,21 +388,27 @@ private struct UpdatesCourseBadge: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.locale) private var locale
     let course: Course
+    /// The sidebar's letters for this course, so it reads the same in both places.
+    let initials: SidebarCourseInitials?
     let size: CGFloat
 
     var body: some View {
         let tokens = model.newUITokens(scheme: scheme)
-        Text(NewHomeNames.initials(course.displayTitle, locale: locale))
-            .font(.system(size: size == 32 ? 11 : 9, weight: .semibold))
+        Text(initials?.text ?? NewHomeNames.initials(course.shortTitle, locale: locale))
+            .font(.system(size: size == 32 ? TypeScale.micro : 9, weight: .semibold))
+            .lineLimit(1)
+            .minimumScaleFactor(0.65)
             .foregroundStyle(tokens.sidebarCourseBadgeInk(for: course.id))
             .frame(width: size, height: size)
             .background(tokens.courseColors(for: course.id).tint,
-                        in: .rect(cornerRadius: size == 32 ? 9 : 5, style: .continuous))
+                        in: .rect(cornerRadius: size == 32 ? Radius.m : Radius.chip, style: .continuous))
             .accessibilityHidden(true)
     }
 }
 
 private struct UpdatesCourseFilter: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.locale) private var locale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
     @FocusState private var focused: Bool
@@ -423,23 +421,25 @@ private struct UpdatesCourseFilter: View {
     var body: some View {
         let tokens = NewUITokens(scheme: scheme)
         let course = courses.first { $0.id == courseID }
-        let title = course?.displayTitle ?? String(localized: "All courses")
-        NewHomeButton(selected: isOpen, keyboardFocused: focused, radius: 10, action: toggle) {
-            HStack(spacing: 7) {
-                if let course { UpdatesCourseBadge(course: course, size: 18) }
+        let initials = SidebarCourseInitials.make(for: model.courses, locale: locale)
+        let title = course?.shortTitle ?? String(localized: "All courses")
+        NewHomeButton(selected: isOpen, keyboardFocused: focused, radius: Radius.m, action: toggle) {
+            HStack(spacing: Space.s6) {
+                if let course { UpdatesCourseBadge(course: course, initials: initials[course.id], size: 18) }
                 Text(title)
                     .lineLimit(1)
                 Image(systemName: Symbol.expand)
                     .rotationEffect(.degrees(isOpen ? 180 : 0))
-                    .font(.system(size: 9, weight: .medium))
+                    .font(.system(size: GlyphSize.micro, weight: .medium))
                     .foregroundStyle(tokens.muted)
                     .accessibilityHidden(true)
             }
-            .font(NewUITokens.font(.menu, .medium))
-            .padding(.horizontal, 10)
-            .frame(height: 30)
+            .font(NewUITokens.font(.control, .medium))
+            .padding(.horizontal, Space.s8)
+            .frame(height: Size.control)
         }
-        .background { tokens.cardBackground(radius: 10, compact: true) }
+        // A flat fill like the Resources menus: it sits in the header, it doesn't float.
+        .background(tokens.tint, in: RoundedRectangle(cornerRadius: Radius.m, style: .continuous))
         .focused($focused)
         .accessibilityLabel("Filter updates by course")
         .accessibilityValue(title)
@@ -477,7 +477,9 @@ struct UpdatesCourseOptions: View {
         case all, course(Int)
     }
 
+    @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.locale) private var locale
     @FocusState private var focus: Choice?
     let courses: [Course]
     let courseID: Int?
@@ -487,14 +489,15 @@ struct UpdatesCourseOptions: View {
     var body: some View {
         let tokens = NewUITokens(scheme: scheme)
         let choices = [.all] + courses.map { Choice.course($0.id) }
+        let initials = SidebarCourseInitials.make(for: model.courses, locale: locale)
         ScrollViewReader { scroll in
             ScrollView {
                 VStack(spacing: 1) {
-                    row(nil, tokens: tokens).id(Choice.all)
+                    row(nil, initials: nil, tokens: tokens).id(Choice.all)
                     Rectangle().fill(tokens.hairline).frame(height: 0.5)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                    ForEach(courses) { row($0, tokens: tokens).id(Choice.course($0.id)) }
+                    ForEach(courses) { row($0, initials: initials[$0.id], tokens: tokens).id(Choice.course($0.id)) }
                 }
                 .padding(5)
             }
@@ -504,7 +507,8 @@ struct UpdatesCourseOptions: View {
         }
         .frame(width: 248, height: min(320, CGFloat(choices.count * 27 + 17)))
         .foregroundStyle(tokens.text)
-        .background(.regularMaterial)
+        // The popover's own chrome is its edge.
+        .newUIGlass(in: Rectangle(), liquid: false, edged: false)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Show updates from")
         .onAppear { if focusOnAppear { focus = .all } }
@@ -516,7 +520,7 @@ struct UpdatesCourseOptions: View {
         }
     }
 
-    private func row(_ course: Course?, tokens: NewUITokens) -> some View {
+    private func row(_ course: Course?, initials: SidebarCourseInitials?, tokens: NewUITokens) -> some View {
         let choice = course.map { Choice.course($0.id) } ?? .all
         let selected = course?.id == courseID
         return NewHomeButton(selected: selected, keyboardFocused: focus == choice, radius: 6, action: { select(course?.id) }) {
@@ -527,11 +531,11 @@ struct UpdatesCourseOptions: View {
                     .frame(width: 16)
                     .accessibilityHidden(true)
                 if let course {
-                    UpdatesCourseBadge(course: course, size: 18)
+                    UpdatesCourseBadge(course: course, initials: initials, size: 18)
                 } else {
                     Color.clear.frame(width: 18, height: 18).accessibilityHidden(true)
                 }
-                Text(course?.displayTitle ?? String(localized: "All courses"))
+                Text(course?.shortTitle ?? String(localized: "All courses"))
                     .font(NewUITokens.font(.menu))
                     .lineLimit(1)
                 Spacer(minLength: 0)

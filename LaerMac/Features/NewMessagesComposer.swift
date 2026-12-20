@@ -14,6 +14,7 @@ struct NewMessagesComposer: View {
     var recipients: Int = 0
     var needsRecipient = false
     var draftSaveFailed = false
+    var focusesOnAppear = false
     let send: (Animation?) async -> Void
     /// The clicking send's animation, kept only for the run it started (its start and finish are async).
     @State private var sendAnimation: Animation?
@@ -31,9 +32,10 @@ struct NewMessagesComposer: View {
             if let error = compose.attachments.error { note(error, tokens) }
             if case .failed(let message) = compose.action.phase { note(message, tokens) }
             if draftSaveFailed { note(String(localized: "The draft couldn’t be saved on this Mac."), tokens) }
-            HStack(alignment: .bottom, spacing: 8) {
-                NewHomeButton(radius: 19, pressScale: 0.97, action: pickAttachment) {
-                    Image(systemName: Symbol.attach).font(.system(size: 16)).foregroundStyle(tokens.muted).frame(width: 38, height: 38)
+            HStack(alignment: .bottom, spacing: Space.s8) {
+                NewHomeButton(radius: Size.controlGlass / 2, pressScale: 0.97, action: pickAttachment) {
+                    Image(systemName: Symbol.attach).font(.system(size: GlyphSize.row)).foregroundStyle(tokens.muted)
+                        .frame(width: Size.controlGlass, height: Size.controlGlass)
                 }
                 .newMessagesGlass(Circle())
                 .disabled(compose.action.isRunning || compose.attachments.isLoading)
@@ -42,15 +44,16 @@ struct NewMessagesComposer: View {
 
                 TextField(placeholder, text: $text, axis: .vertical)
                     .textFieldStyle(.plain)
-                    .font(NewUITokens.font(.content))
+                    .font(NewUITokens.font(.body))
                     .lineLimit(1...6)
                     .focused($focused)
+                    .onAppear { if focusesOnAppear { Task { focused = true } } }
                     .focusEffectDisabled()
-                    .padding(.horizontal, 15)
-                    .padding(.vertical, 9)
-                    .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
-                    .newMessagesGlass(RoundedRectangle(cornerRadius: 19, style: .continuous))
-                    .contentShape(RoundedRectangle(cornerRadius: 19, style: .continuous))
+                    .padding(.horizontal, Space.s16)
+                    .padding(.vertical, Space.s8)
+                    .frame(maxWidth: .infinity, minHeight: Size.controlGlass, alignment: .leading)
+                    .newMessagesGlass(RoundedRectangle(cornerRadius: Size.controlGlass / 2, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: Size.controlGlass / 2, style: .continuous))
                     .onTapGesture { focused = true }
                     .disabled(compose.action.isRunning)
                     .accessibilityLabel(placeholder)
@@ -58,23 +61,23 @@ struct NewMessagesComposer: View {
                 sendButton(tokens)
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.bottom, 14)
+        .padding(.horizontal, Space.pageEdge)
+        .padding(.bottom, Space.s16)
     }
 
     private func sendButton(_ tokens: NewUITokens) -> some View {
         let enabled = canSend || compose.action.isRunning
-        return NewHomeButton(radius: 19, pressScale: 0.94, action: startSend) {
+        return NewHomeButton(radius: Size.controlGlass / 2, pressScale: 0.94, action: startSend) {
             Group {
                 if compose.action.isRunning {
                     ProgressView().controlSize(.small).tint(tokens.sentInk)
                         .transition(.opacity.combined(with: .scale(0.9)))
                 } else {
-                    Image(systemName: Symbol.send).font(.system(size: 16, weight: .semibold))
+                    Image(systemName: Symbol.send).font(.system(size: GlyphSize.row, weight: .semibold))
                         .transition(.opacity.combined(with: .scale(0.9)))
                 }
             }
-            .frame(width: 38, height: 38)
+            .frame(width: Size.controlGlass, height: Size.controlGlass)
             .foregroundStyle(enabled ? tokens.sentInk : tokens.muted)
         }
         .background(enabled ? tokens.sentBubble : .clear, in: Circle())
@@ -89,40 +92,40 @@ struct NewMessagesComposer: View {
     }
 
     private func files(_ tokens: NewUITokens) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: Space.s6) {
             ForEach(compose.attachments.files) { file in
-                HStack(spacing: 7) {
+                HStack(spacing: Space.s6) {
                     Image(systemName: Symbol.file(fileName: file.name))
                         .symbolRenderingMode(.hierarchical)
-                        .font(.system(size: 13))
+                        .font(.system(size: GlyphSize.control))
                         .foregroundStyle(tokens.fileKindColor(fileName: file.name))
                         .accessibilityHidden(true)
-                    Text(NewMessagesText.attachmentTitle(file.name)).font(NewUITokens.font(.secondary, .medium)).lineLimit(1)
+                    Text(NewMessagesText.attachmentTitle(file.name)).font(NewUITokens.font(.caption, .medium)).lineLimit(1)
                         .truncationMode(.middle)
                     Text(Int64(file.data.count).formatted(.byteCount(style: .file)))
-                        .font(NewUITokens.font(.secondary)).foregroundStyle(tokens.muted)
-                    NewHomeButton(radius: 11, action: { removeAttachment(file.id) }) {
-                        Image(systemName: Symbol.close).font(.system(size: 9, weight: .bold)).foregroundStyle(tokens.muted)
-                            .frame(width: 22, height: 22)
+                        .font(NewUITokens.font(.caption)).foregroundStyle(tokens.muted)
+                    NewHomeButton(radius: Radius.m, action: { removeAttachment(file.id) }) {
+                        Image(systemName: Symbol.close).font(.system(size: GlyphSize.micro, weight: .semibold)).foregroundStyle(tokens.muted)
+                            .frame(width: Size.controlSmall, height: Size.controlSmall)
                     }
                     .disabled(compose.attachments.isLoading || compose.action.isRunning)
                     .accessibilityLabel("Remove \(file.name)")
                 }
-                .padding(.leading, 10).padding(.trailing, 3)
-                .frame(height: 30)
-                .newMessagesGlass(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .padding(.leading, Space.s8).padding(.trailing, Space.s2)
+                .frame(height: Size.control)
+                .newMessagesGlass(RoundedRectangle(cornerRadius: Radius.m, style: .continuous))
                 .transition(.opacity.combined(with: .scale(0.92)))
             }
             if compose.attachments.isLoading {
-                HStack(spacing: 6) {
+                HStack(spacing: Space.s6) {
                     ProgressView().controlSize(.mini)
-                    Text("Reading attachments…").font(NewUITokens.font(.secondary)).foregroundStyle(tokens.muted)
+                    Text("Reading attachments…").font(NewUITokens.font(.caption)).foregroundStyle(tokens.muted)
                 }
-                .padding(.horizontal, 10).frame(height: 30)
-                .newMessagesGlass(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .padding(.horizontal, Space.s8).frame(height: Size.control)
+                .newMessagesGlass(RoundedRectangle(cornerRadius: Radius.m, style: .continuous))
             }
         }
-        .padding(.leading, 46)
+        .padding(.leading, Size.controlGlass + Space.s8)
     }
 
     private func startSend() {
@@ -147,16 +150,16 @@ struct NewMessagesComposer: View {
     }
 
     private func note(_ text: String, _ tokens: NewUITokens) -> some View {
-        HStack(spacing: 5) {
+        HStack(spacing: Space.s4) {
             Image(systemName: Symbol.error)
                 .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(tokens.courseOverdue)
                 .accessibilityHidden(true)
             Text(text)
         }
-        .font(NewUITokens.font(.secondary))
-        .padding(.horizontal, 11).padding(.vertical, 5)
-        .newMessagesGlass(RoundedRectangle(cornerRadius: 13, style: .continuous))
-        .padding(.leading, 46)
+        .font(NewUITokens.font(.caption))
+        .padding(.horizontal, Space.s12).padding(.vertical, Space.s4)
+        .newMessagesGlass(RoundedRectangle(cornerRadius: Radius.popover, style: .continuous))
+        .padding(.leading, Size.controlGlass + Space.s8)
     }
 }

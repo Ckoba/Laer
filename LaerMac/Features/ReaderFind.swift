@@ -35,13 +35,14 @@ final class ReaderFind {
     var countText: String? {
         guard isOpen else { return nil }
         if !matches.isEmpty { return String(localized: "\(currentIndex + 1) of \(matches.count)") }
-        return phase == .finished ? String(localized: "No Results") : nil
+        return phase == .finished ? String(localized: "No results") : nil
     }
 
     func open(in document: PDFDocument?) {
         guard !isOpen else { return }
         isOpen = true
-        search(query, in: document)
+        // The query was already typed, so there is nothing to coalesce.
+        search(query, in: document, debounce: false)
     }
 
     func close() {
@@ -49,12 +50,13 @@ final class ReaderFind {
         clearResults()
     }
 
-    func search(_ query: String, in document: PDFDocument?) {
+    func search(_ query: String, in document: PDFDocument?, debounce: Bool = true) {
         self.query = query
         clearResults()
         guard isOpen, !query.isEmpty, let document else { return }
         phase = .searching
 
+        guard debounce else { return beginPDFSearch(query, in: document) }
         // Coalesce typing before starting PDFKit's asynchronous page search.
         pendingSearch = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(120))

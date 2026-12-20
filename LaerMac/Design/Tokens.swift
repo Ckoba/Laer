@@ -12,14 +12,37 @@ enum Space {
     static let s16: CGFloat = 16
     static let s24: CGFloat = 24
     static let s32: CGFloat = 32
+    static let s48: CGFloat = 48
+    /// Row text from the edge of its fill (the redesigned interface's lists and sidebar).
+    static let rowInset: CGFloat = s8
+    /// The inner padding of a popover, card or panel.
+    static let cardPad: CGFloat = s12
+    /// Between sections of one page.
+    static let section: CGFloat = s16
+    /// Between larger blocks of one page.
+    static let block: CGFloat = s24
+    /// A redesigned page's edge, a little tighter than the classic `page` (owner, 10 Dec 2026: "zoomed
+    /// out a little"). Home keeps its own inset for the 13-inch fit.
+    static let pageEdge: CGFloat = 20
     /// The one inset between a screen's edge and its title, cards and row text.
     static let page: CGFloat = 24
 }
 
-/// Circles use `Circle()`, never a radius.
+/// Circles use `Circle()`, never a radius; a bar whose ends are half its height uses `Capsule()`.
+/// The redesigned interface uses five radii (owner, 10 Dec 2026): `chip` 4, `small` 6, `m` 8,
+/// `popover` 12, `card` 20. `s`, `l` and `panel` belong to the classic interface.
 enum Radius {
-    static let s: CGFloat = 5
+    /// Chips and tiny fills.
+    static let chip: CGFloat = 4
+    /// Small controls and hover fills inside rows, the sidebar's course badge.
+    static let small: CGFloat = 6
+    /// Rows, buttons and fields: the default.
     static let m: CGFloat = 8
+    /// Popovers, inner panels, the inspector.
+    static let popover: CGFloat = 12
+    /// A screen's one raised card.
+    static let card: CGFloat = 20
+    static let s: CGFloat = 5
     static let l: CGFloat = 14
     /// The inner container and the palette.
     static let panel: CGFloat = 16
@@ -28,6 +51,10 @@ enum Radius {
 enum Size {
     static let control: CGFloat = 28
     static let controlSmall: CGFloat = 24
+    /// A floating glass bar (Home's notification filter, Messages' search): the one taller control.
+    static let controlGlass: CGFloat = 34
+    /// A dense list row in the redesigned interface (files, resources, pinned plans).
+    static let listRowCompact: CGFloat = 28
     static let icon: CGFloat = 16
     static let iconSmall: CGFloat = 12
     static let readingColumn: CGFloat = 720
@@ -45,6 +72,15 @@ enum Size {
     static let sidebarMin: CGFloat = 180
     static let sidebarMax: CGFloat = 280
     static let sidebarIconSlot: CGFloat = 24
+    /// A course's tab row in the source list: a smaller icon slot than its course's badge.
+    static let sidebarChildIconSlot: CGFloat = 20
+    /// How far a course's tab rows sit in from the course's own row (owner, 10 Dec 2026: less indented,
+    /// with a tree guide; the native source-list step).
+    static let sidebarChildIndent: CGFloat = 16
+    /// The height of a source-list row's fill; rows are `Space.s4` apart.
+    static let sidebarRow: CGFloat = 28
+    /// The height of a course's tab row; tab rows touch.
+    static let sidebarChildRow: CGFloat = 28
     static let sidebarSymbol: CGFloat = 17
     static let courseMonogram: CGFloat = 22
     /// A list row's minimum height (`ListRow`).
@@ -73,12 +109,59 @@ enum ReaderChrome {
     @MainActor static let queryFont = NSFont.systemFont(ofSize: 13, weight: .medium)
 }
 
+/// The one type scale (owner, 10 Dec 2026: "too many font sizes"): seven sizes and three weights,
+/// 400 regular, 500 medium (control labels, names), 600 semibold (titles, unread, emphasis).
+/// Content stays 14 and 12, titles 26; nothing is smaller than 11.
+enum TypeScale {
+    /// A page or card's hero title: lecture, Updates, material, inspector, next plan.
+    static let display: CGFloat = 26
+    /// A topic header.
+    static let heading: CGFloat = 20
+    /// A plan title, conversation header, popover or sheet title.
+    static let subheading: CGFloat = 16
+    /// Content: rows, descriptions, messages.
+    static let body: CGFloat = 14
+    /// Sidebar rows, buttons, tabs, menu items, field text.
+    static let control: CGFloat = 13
+    /// Times, dates, counts, secondary lines.
+    static let caption: CGFloat = 12
+    /// Badge and avatar initials, unread digits.
+    static let micro: CGFloat = 11
+    /// Three-letter initials when two courses share their first letters; smaller so every letter fits the badge.
+    static let badgeCollision: CGFloat = 9.5
+}
+
+/// SF Symbol sizes, kept apart from text sizes so the two stop mixing.
+enum GlyphSize {
+    /// An inline marker beside caption text, a disclosure chevron.
+    static let micro: CGFloat = 11
+    /// A glyph in a control or button.
+    static let control: CGFloat = 13
+    /// A source-list row's glyph.
+    static let sidebar: CGFloat = 14
+    /// A list row's leading icon.
+    static let row: CGFloat = 15
+    /// An empty state's glyph.
+    static let hero: CGFloat = 18
+}
+
 /// Interface text is 500, titles (15 and 17) 600, course text 400 (`body`).
+/// `t11`, `t12` and `t13` sit on `TypeScale`; `t15`, `t17`, `title`, `group` and `groupCount` are the
+/// classic interface's only, and the redesigned one uses `subheading` or `display` instead.
 enum Type {
-    static let courseMonogram: Font = .system(size: 11, weight: .semibold)
-    static let t11: Font = .system(size: 11, weight: .medium)
-    static let t12: Font = .system(size: 12, weight: .medium)
-    static let t13: Font = .system(size: 13, weight: .medium)
+    static let courseMonogram: Font = .system(size: TypeScale.micro, weight: .semibold)
+    static let t11: Font = .system(size: TypeScale.micro, weight: .medium)
+    static let t12: Font = .system(size: TypeScale.caption, weight: .medium)
+    static let t13: Font = control
+
+    // The redesigned interface's scale (`TypeScale`) as fonts.
+    static let display: Font = .system(size: TypeScale.display)
+    static let heading: Font = .system(size: TypeScale.heading, weight: .semibold)
+    static let subheading: Font = .system(size: TypeScale.subheading, weight: .semibold)
+    static let control: Font = .system(size: TypeScale.control, weight: .medium)
+    static let caption: Font = .system(size: TypeScale.caption)
+    static let captionEmphasis: Font = .system(size: TypeScale.caption, weight: .medium)
+    static let micro: Font = .system(size: TypeScale.micro, weight: .semibold)
     /// Course text and messages: what people read rather than scan.
     static let body: Font = .system(size: 13)
     static let t15: Font = .system(size: 15, weight: .semibold)
@@ -108,7 +191,9 @@ extension Color {
     static let textMuted = dynamic(light: 0x6B6B6B, dark: 0x9E9E9E)
     static let readerFindMatch = dynamic(light: 0x285EAB, dark: 0x87BAFF)
     static let readerChromeSecondary = dynamic(light: 0x585858, dark: 0xB8B8B8)
-    static let readerChromeDisabled = dynamic(light: 0x777777, dark: 0x979797)
+    /// An unavailable reader control: dimmed well below the secondary ink so it cannot pass for an idle one
+    /// (the system dims a disabled toolbar item to about a third).
+    static let readerChromeDisabled = dynamic(light: 0xB4B4B4, dark: 0x6C6C6C)
 
     static let hover = dynamic(light: (0x000000, 0.05), dark: (0xFFFFFF, 0.06))
     static let selected = dynamic(light: (0x000000, 0.08), dark: (0xFFFFFF, 0.10))
@@ -116,6 +201,10 @@ extension Color {
     /// darker (lighter in dark) neutral wash for the chosen row, and a lighter one for hover.
     static let sidebarSelected = dynamic(light: (0x000000, 0.13), dark: (0xFFFFFF, 0.15))
     static let sidebarHover = dynamic(light: (0x000000, 0.06), dark: (0xFFFFFF, 0.07))
+    /// The tree guide under an open course in the source list: a quiet structural line, like Finder's or
+    /// Xcode's navigator. Decorative (the indent and the selected fill carry the hierarchy), so it sits
+    /// below 3:1 on the rail on purpose.
+    static let sidebarGuide = dynamic(light: (0x000000, 0.18), dark: (0xFFFFFF, 0.20))
     static let pressed = dynamic(light: (0x000000, 0.12), dark: (0xFFFFFF, 0.14))
 
     // Decision 0015: the person's system accent marks selection, focus, links, today and the
@@ -212,6 +301,8 @@ enum Motion {
     static let signInCheckHold: Duration = .milliseconds(900)
     /// The longest Home's skeleton waits for a first read after sign-in; Home's own loading shows after.
     static let entrySkeletonLimit: Duration = .milliseconds(2500)
+    /// How long Home shows on its own before a welcome or what's-new note joins it.
+    static let onboardingDelay: Duration = .milliseconds(700)
 }
 
 /// Runs `body` animated, or without animation when Reduce Motion is on.

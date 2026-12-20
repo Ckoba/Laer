@@ -27,6 +27,10 @@ struct NewMessageBubble: View {
     private var isDeleted: Bool { message.isDeleted == true }
     private var isStarred: Bool { starred ?? message.isStarred ?? false }
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
+    /// A group's received runs reserve the 28 pt picture and its 8 pt gap before the bubble.
+    private static let avatarColumn: CGFloat = 36
+    /// The bubble's horizontal text padding.
+    private static let textInset = Space.s12
     private var ink: Color { isMine && !isDeleted ? tokens.sentInk : tokens.text }
     private var inkMuted: Color { isMine && !isDeleted ? tokens.sentInk.opacity(0.8) : tokens.muted }
     private var tone: RichTextTone { isMine && !isDeleted ? .sentMessage : .updates }
@@ -52,7 +56,7 @@ struct NewMessageBubble: View {
         VStack(alignment: isMine ? .trailing : .leading, spacing: 3) {
             if let label = entry.senderLabel {
                 Text(label).font(NewUITokens.font(.secondary)).foregroundStyle(tokens.muted)
-                    .padding(.leading, 36).padding(.top, 8)
+                    .padding(.leading, Self.avatarColumn).padding(.top, 8)
                     .accessibilityHidden(true)
             }
             HStack(alignment: .bottom, spacing: 8) {
@@ -62,8 +66,10 @@ struct NewMessageBubble: View {
                 if !isMine { star; tools; Spacer(minLength: 56) }
             }
             if message.isEdited == true, !isDeleted {
-                Text("Edited").font(.system(size: 11, weight: .medium)).foregroundStyle(tokens.muted)
-                    .padding(.horizontal, isMine ? 8 : 44)
+                // Under the bubble's text edge: past the avatar column only where a group shows one.
+                Text("Edited").font(NewUITokens.font(.micro, .medium)).foregroundStyle(tokens.muted)
+                    .padding(.leading, isMine ? 0 : (entry.inGroup ? Self.avatarColumn : 0) + Self.textInset)
+                    .padding(.trailing, isMine ? Self.textInset : 0)
             }
             if confirmingDelete {
                 confirmation.transition(.opacity.combined(with: .scale(0.92)))
@@ -100,7 +106,7 @@ struct NewMessageBubble: View {
                 Text("Deleted").font(NewUITokens.font(.content).italic()).foregroundStyle(tokens.muted).padding(.horizontal, 4)
             } else if standaloneFile, let attachment {
                 fileRow(attachment, inBubble: false)
-                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .padding(.horizontal, Self.textInset).padding(.vertical, 8)
                     .background(isMine ? tokens.sentBubble : tokens.receivedBubble, in: shape)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
@@ -117,7 +123,7 @@ struct NewMessageBubble: View {
                     }
                     if let attachment { fileRow(attachment, inBubble: true) }
                 }
-                .padding(.horizontal, 12).padding(.vertical, 8)
+                .padding(.horizontal, Self.textInset).padding(.vertical, 8)
                 .background(isMine ? tokens.sentBubble : tokens.receivedBubble, in: shape)
             }
         }
@@ -146,32 +152,32 @@ struct NewMessageBubble: View {
         } else { false }
         let failed = if case .failed = state { true } else { state == .websiteOnly }
         let name = NewMessagesText.attachmentTitle(file.name)
-        let content = HStack(spacing: 9) {
+        let content = HStack(spacing: Space.s8) {
             Image(systemName: Symbol.file(fileName: file.name))
                 .symbolRenderingMode(.hierarchical)
-                .font(.system(size: 15))
+                .font(.system(size: GlyphSize.row))
                 .foregroundStyle(isMine ? tokens.sentInk : tokens.fileKindColor(fileName: file.name))
                 .accessibilityHidden(true)
-            Text(name).font(NewUITokens.font(.menu, .medium)).foregroundStyle(ink).lineLimit(2).truncationMode(.middle)
+            Text(name).font(NewUITokens.font(.control, .medium)).foregroundStyle(ink).lineLimit(2).truncationMode(.middle)
             if state == .downloading { ProgressView().controlSize(.mini) }
             if !canOpen, file.url != nil {
-                Image(systemName: Symbol.website).font(.system(size: 11, weight: .medium)).foregroundStyle(inkMuted)
+                Image(systemName: Symbol.website).font(.system(size: GlyphSize.micro, weight: .medium)).foregroundStyle(inkMuted)
                     .accessibilityHidden(true)
             }
         }
-        .padding(.horizontal, inBubble ? 8 : 0)
-        .frame(minHeight: inBubble ? 36 : 24, alignment: .leading)
-        VStack(alignment: .leading, spacing: 4) {
+        .padding(.horizontal, inBubble ? Space.s8 : 0)
+        .frame(minHeight: inBubble ? Size.controlGlass : Size.controlSmall, alignment: .leading)
+        VStack(alignment: .leading, spacing: Space.s4) {
             if canOpen || file.url != nil {
-                NewHomeButton(radius: 10, action: {
+                NewHomeButton(radius: Radius.m, action: {
                     if canOpen { Task { await model.openMessageAttachment(message, threadId: threadId) } }
                     else if let url = file.url { NSWorkspace.shared.open(url) }
                 }) {
                     content
                         .background {
                             if inBubble {
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(isMine ? Color.white.opacity(0.14) : tokens.updatesPost)
+                                RoundedRectangle(cornerRadius: Radius.m, style: .continuous)
+                                    .fill(isMine ? Color.white.opacity(0.14) : tokens.card)
                             }
                         }
                 }
@@ -191,9 +197,9 @@ struct NewMessageBubble: View {
 
     @ViewBuilder private var star: some View {
         if isStarred, !isDeleted {
-            Image(systemName: Symbol.starFilled).font(.system(size: 10))
+            Image(systemName: Symbol.starFilled).font(.system(size: GlyphSize.micro))
                 .foregroundStyle(tokens.courseKindColor(.slides))
-                .padding(.bottom, 10).accessibilityHidden(true)
+                .padding(.bottom, Space.s8).accessibilityHidden(true)
                 .transition(.opacity.combined(with: .scale(0.92)))
         }
     }
@@ -202,23 +208,23 @@ struct NewMessageBubble: View {
     /// their hit area at rest; they only appear on hover or keyboard focus.
     @ViewBuilder private var tools: some View {
         if showsTools {
-            HStack(spacing: 1) {
-                NewHomeButton(radius: 8, action: startStarToggle) {
+            HStack(spacing: Space.s2) {
+                NewHomeButton(radius: Radius.m, action: startStarToggle) {
                     Image(systemName: isStarred ? Symbol.starFilled : Symbol.star)
-                        .font(.system(size: 13))
+                        .font(.system(size: GlyphSize.control))
                         .foregroundStyle(isStarred ? tokens.courseKindColor(.slides) : tokens.muted)
                         .contentTransition(pointerStar && !reduceMotion ? .symbolEffect(.replace) : .identity)
                         .symbolEffect(.bounce, value: starBounce)
                         .symbolEffectsRemoved(reduceMotion)
-                        .frame(width: 26, height: 26)
+                        .frame(width: Size.controlSmall, height: Size.controlSmall)
                 }
                 .focused($focusedTool, equals: .star)
                 .help(isStarred ? "Unstar" : "Star")
                 .accessibilityLabel(isStarred ? "Unstar" : "Star")
                 if message.canDelete != false {
-                    NewHomeButton(radius: 8, action: { showConfirmation(true) }) {
-                        Image(systemName: Symbol.trash).font(.system(size: 13))
-                            .foregroundStyle(tokens.muted).frame(width: 26, height: 26)
+                    NewHomeButton(radius: Radius.m, action: { showConfirmation(true) }) {
+                        Image(systemName: Symbol.trash).font(.system(size: GlyphSize.control))
+                            .foregroundStyle(tokens.muted).frame(width: Size.controlSmall, height: Size.controlSmall)
                     }
                     .focused($focusedTool, equals: .delete)
                     .help("Delete…")

@@ -137,3 +137,46 @@ struct ReaderMaximizeFocusTests {
         }
     }
 }
+
+struct ReaderSweepLayoutTests {
+    /// Home's column with nothing to show (no saved week) closes beside the reader, which takes the whole content
+    /// area (council round 5c: the column was ~85% blank). A width chosen by dragging still wins and reopens it.
+    @Test func anEmptyCourseColumnClosesBesideTheReader() {
+        for window in [640.0, 900, 1180, 1440] as [CGFloat] {
+            let empty = ReaderSweepLayout(windowWidth: window, sidebarWidth: 220, preferredReaderWidth: nil, progress: 0,
+                                          detailIsEmpty: true)
+            #expect(empty.detailWidth == 0, "window \(window)")
+            #expect(empty.readerWidth == window - 220, "window \(window)")
+            #expect(empty.closesDetail)
+        }
+        let dragged = ReaderSweepLayout(windowWidth: 1180, sidebarWidth: 220, preferredReaderWidth: 400, progress: 0,
+                                        detailIsEmpty: true)
+        #expect(dragged.readerWidth == 400)
+        #expect(!dragged.closesDetail)
+        let usual = ReaderSweepLayout(windowWidth: 1180, sidebarWidth: 220, preferredReaderWidth: nil, progress: 0)
+        #expect(!usual.closesDetail && usual.detailWidth > 0)
+    }
+
+    /// Whichever way the window is arranged, the session notice's Sign in is offered in exactly one place.
+    @Test func theSessionCueHasOnePlaceInEachState() {
+        typealias Cue = SessionCue
+        #expect(Cue.place(full: false, focused: false, detailClosed: false) == .coursePane)
+        #expect(Cue.place(full: false, focused: false, detailClosed: true) == .readerPanel)
+        #expect(Cue.place(full: true, focused: false, detailClosed: false) == .sidebar)
+        // Expanding with the column already closed keeps the cue where it is, so the page never jumps.
+        #expect(Cue.place(full: true, focused: false, detailClosed: true) == .readerPanel)
+        #expect(Cue.place(full: false, focused: true, detailClosed: true) == nil)
+        #expect(Cue.place(full: true, focused: true, detailClosed: false) == nil)
+    }
+
+    /// In a narrow split, an empty column never leaves the reader narrower than the usual split would (seat 2,
+    /// round 5b: at 640 pt the reader shrank from 62% to 55%).
+    @Test func anEmptyCourseColumnNeverNarrowsTheReader() {
+        for window in [640.0, 760, 900, 1180, 1440] as [CGFloat] {
+            let usual = ReaderSweepLayout(windowWidth: window, sidebarWidth: 0, preferredReaderWidth: nil, progress: 0)
+            let empty = ReaderSweepLayout(windowWidth: window, sidebarWidth: 0, preferredReaderWidth: nil, progress: 0,
+                                          detailIsEmpty: true)
+            #expect(empty.readerWidth >= usual.readerWidth, "window \(window)")
+        }
+    }
+}

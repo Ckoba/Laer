@@ -11,6 +11,7 @@ struct NewCalendarInspector: View {
     @FocusState private var focusedFile: String?
     @State private var openedFileID: String?
     @State private var contentHeight: CGFloat?
+    @State private var actionsHeight: CGFloat = 0
     @State private var eventMenuHovered = false
 
     let event: ScheduleBlock?
@@ -18,7 +19,8 @@ struct NewCalendarInspector: View {
     let now: Date
     let findTask: (StudyTask) -> Void
     var showsEventActions = false
-    var usesEventCard = false
+    /// A popover's limit: below it the details hug their content instead of leaving a blank foot.
+    var maxHeight: CGFloat?
 
     private var tokens: NewUITokens { model.newUITokens(scheme: scheme) }
     private var format: Date.FormatStyle {
@@ -28,7 +30,6 @@ struct NewCalendarInspector: View {
     var body: some View {
         let presentation = event.map { NewCalendarEventPresentation($0, model: model) }
         let courseID = presentation?.course.courseId
-        let isCard = usesEventCard && presentation != nil
         VStack(spacing: 0) {
             ScrollView {
                 // Overlaid, so the outgoing and incoming details crossfade in place instead of stacking.
@@ -42,25 +43,25 @@ struct NewCalendarInspector: View {
                             agenda
                         }
                     }
-                    .padding(.horizontal, isCard ? NewUITokens.spacing : 4)
-                    .padding(.vertical, isCard ? NewUITokens.spacing : 8)
+                    .padding(.horizontal, Space.s4)
+                    .padding(.vertical, Space.s8)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .id(event?.id ?? task.map { "task/\($0.id)" })
                     .transition(.opacity.combined(with: .offset(y: 4)))
                 }
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
-                    if isCard { contentHeight = $0 }
+                    if maxHeight != nil { contentHeight = $0 }
                 }
             }
-            .frame(maxHeight: isCard ? contentHeight : nil)
+            .frame(height: maxHeight.map { limit in min(max(1, limit - actionsHeight), contentHeight ?? limit) })
             if showsEventActions, let presentation {
-                Rectangle().fill(tokens.hairline).frame(height: 0.5)
-                eventActions(presentation)
-                    .padding(.top, 8)
+                VStack(spacing: 0) {
+                    Rectangle().fill(tokens.hairline).frame(height: 0.5)
+                    eventActions(presentation)
+                        .padding(.top, Space.s8)
+                }
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { actionsHeight = $0 }
             }
-        }
-        .background {
-            if isCard { tokens.cardBackground(radius: NewUITokens.lectureRadius) }
         }
         .foregroundStyle(tokens.text)
         .accessibilityElement(children: .contain)
@@ -82,49 +83,53 @@ struct NewCalendarInspector: View {
             plan: presentation.plan, event: block.event, room: presentation.course.room
         )
         let course = presentation.course.courseId.flatMap { id in model.courses.first { $0.id == id } }
-        let exactTime = presentation.exactTime(calendar: calendar, locale: locale)
-        let timing = eventTime(lecture, isAllDay: block.isAllDay) ?? exactTime
-        HStack(alignment: .center, spacing: 8) {
-            Label(timing, systemImage: presentation.symbol ?? Symbol.lecture)
-                .font(NewUITokens.font(.secondary, .medium))
-                .foregroundStyle(tokens.muted)
-                .help(exactTime)
-            Spacer(minLength: 0)
-            // Personal events have no plan or course to open; the website is their one fallback.
-            if !showsEventActions, presentation.symbol == Symbol.person, let url = model.site?.baseURL {
-                moreMenu { OpenOnWebsiteItem(url: url) }
-            }
-        }
+        // The calendar's own language: the day and from–to, never Home's countdown, which beside a clock reads
+        // as the event's length.
+        let timing = presentation.exactTime(calendar: calendar, locale: locale, now: now)
+        let offersPlans = !showsEventActions && lecture.plan == nil && presentation.canOpenPlan
+            && course.map { model.plansState[$0.id]?.phase != .loading } == true
+        // Title first, then its details grouped close under it in one quiet style, as on Home's lecture card.
         if showsEventActions {
             heading(presentation.title)
         } else {
             eventTitle(presentation)
         }
-        if let room = lecture.room {
-            Label(room, systemImage: Symbol.room)
-                .font(NewUITokens.font(.content))
-                .foregroundStyle(tokens.muted)
-        }
-        let offersPlans = !showsEventActions && lecture.plan == nil && presentation.canOpenPlan
-            && course.map { model.plansState[$0.id]?.phase != .loading } == true
-        if let course, course.shortTitle != presentation.title || offersPlans {
-            HStack(spacing: 6) {
-                Circle().fill(tokens.courseColors(for: course.id).hue).frame(width: 7, height: 7)
-                    .accessibilityHidden(true)
-                if offersPlans {
-                    NewHomeTextLink(
-                        label: String(localized: "Open plans for \(course.shortTitle)"),
-                        help: String(localized: "Open the course’s plans")
-                    ) {
-                        navigation.openPlans(courseId: course.id)
-                    } content: {
-                        Text(course.shortTitle).font(NewUITokens.font(.content))
+        VStack(alignment: .leading, spacing: Space.s4) {
+            HStack(alignment: .center, spacing: Space.s8) {
+                detailLine(timing) { Image(systemName: presentation.symbol ?? Symbol.lecture) }
+                Spacer(minLength: 0)
+                // Personal events have no plan or course to open; the website is their one fallback.
+                if !showsEventActions, presentation.symbol == Symbol.person, let url = model.site?.baseURL {
+                    moreMenu { OpenOnWebsiteItem(url: url) }
+                        .padding(.vertical, -Space.s4)
+                }
+            }
+            if let room = lecture.room {
+                detailLine(room) { Image(systemName: Symbol.room) }
+            }
+            if let course, course.shortTitle != presentation.title || offersPlans {
+                HStack(spacing: Space.s6) {
+                    Circle().fill(tokens.courseColors(for: course.id).hue).frame(width: 7, height: 7)
+                        .frame(width: GlyphSize.row + 2)
+                        .accessibilityHidden(true)
+                    if offersPlans {
+                        NewHomeTextLink(
+                            label: String(localized: "Open plans for \(course.shortTitle)"),
+                            help: String(localized: "Open plans for \(course.displayTitle)")
+                        ) {
+                            navigation.openPlans(courseId: course.id)
+                        } content: {
+                            Text(course.shortTitle)
+                        }
+                    } else {
+                        Text(course.shortTitle)
                     }
-                } else {
-                    Text(course.shortTitle).font(NewUITokens.font(.content))
                 }
             }
         }
+        .font(NewUITokens.font(.content))
+        .foregroundStyle(tokens.muted)
+        .padding(.top, -Space.s6)
         if let description = lecture.description ?? block.event.eventDescription.map(PlainText.from)?.nonEmpty {
             Text(description)
                 .font(NewUITokens.font(.content))
@@ -140,9 +145,21 @@ struct NewCalendarInspector: View {
             case .failed(let reason):
                 Text(reason).font(NewUITokens.font(.secondary)).foregroundStyle(tokens.muted)
             case .idle, nil:
-                Text("No matching plan.").font(NewUITokens.font(.secondary)).foregroundStyle(tokens.muted)
+                Text("No matching plan").font(NewUITokens.font(.secondary)).foregroundStyle(tokens.muted)
             }
         }
+    }
+
+    /// One detail under the event title: its glyph in a shared column, so the texts start on one line.
+    private func detailLine(_ text: String, @ViewBuilder icon: () -> Image) -> some View {
+        HStack(spacing: Space.s6) {
+            icon()
+                .font(.system(size: GlyphSize.control))
+                .frame(width: GlyphSize.row + 2)
+                .accessibilityHidden(true)
+            Text(text)
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private func eventActions(_ presentation: NewCalendarEventPresentation) -> some View {
@@ -154,7 +171,7 @@ struct NewCalendarInspector: View {
         let copyTime = {
             let pasteboard = NSPasteboard.general
             pasteboard.clearContents()
-            pasteboard.setString(presentation.timeAndRoom(calendar: calendar, locale: locale), forType: .string)
+            pasteboard.setString(presentation.timeAndRoom(calendar: calendar, locale: locale, now: now), forType: .string)
         }
         return HStack(spacing: 8) {
             if course == nil, website == nil {
@@ -268,7 +285,8 @@ struct NewCalendarInspector: View {
                     .symbolRenderingMode(.hierarchical)
                     .foregroundStyle(completed ? Color.success : overdue ? tokens.courseOverdue : tokens.muted)
                     .accessibilityHidden(true)
-                Text(date.formatted(format.weekday(.wide).day().month(.abbreviated).hour().minute()))
+                // Worded as the due list beside it and the bell: overdue said, the year only outside this one.
+                Text(NewHomeNotification.dueLine(date, overdue: overdue, now: now, calendar: calendar, locale: locale))
                     .foregroundStyle(overdue ? tokens.courseOverdue : tokens.muted)
             }
             .font(NewUITokens.font(.secondary, overdue ? .semibold : .medium))
@@ -295,7 +313,7 @@ struct NewCalendarInspector: View {
         return VStack(alignment: .leading, spacing: 10) {
             heading(String(localized: "What’s due"))
             if items.isEmpty {
-                EmptyState(state: model.tasksState, empty: "Nothing due in the next two weeks.")
+                EmptyState(state: model.tasksState, empty: "Nothing due in the next two weeks")
             } else {
                 VStack(spacing: 0) {
                     ForEach(Array((overdue + upcoming).enumerated()), id: \.element.task.id) { index, item in
@@ -319,7 +337,8 @@ struct NewCalendarInspector: View {
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(task.title).font(NewUITokens.font(.content, .medium)).lineLimit(2)
-                    Text(date.formatted(format.weekday(.abbreviated).day().month(.abbreviated).hour().minute()))
+                    // Worded as Home's bell and the course's Updates word a deadline, overdue said and not only red.
+                    Text(NewHomeNotification.dueLine(date, overdue: overdue, now: now, calendar: calendar, locale: locale))
                         .font(NewUITokens.font(.secondary, overdue ? .semibold : .regular))
                         .foregroundStyle(overdue ? tokens.courseOverdue : tokens.muted)
                 }
@@ -355,13 +374,5 @@ struct NewCalendarInspector: View {
         }
         .foregroundStyle(tokens.canvas)
         .background(tokens.text, in: .rect(cornerRadius: 8))
-    }
-
-    private func eventTime(_ lecture: NewHomeLecture, isAllDay: Bool) -> String? {
-        if !isAllDay, let start = lecture.start, calendar.isDate(start, inSameDayAs: now),
-           let time = lecture.time(now: now, calendar: calendar, locale: locale) {
-            return time
-        }
-        return nil
     }
 }

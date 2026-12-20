@@ -30,6 +30,8 @@ struct NewSchoolLinksPopover: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
     @FocusState private var nameFocused: Bool
+    @FocusState private var focusedControl: String?
+    @State private var hoveredLink: UUID?
     @State private var title = ""
     @State private var address = ""
     @State private var examAddress: String
@@ -54,7 +56,7 @@ struct NewSchoolLinksPopover: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s12) {
             Text("School links")
-                .font(Type.t15)
+                .font(Type.subheading)
                 .accessibilityAddTraits(.isHeader)
             linkList
             linkForm
@@ -81,7 +83,7 @@ struct NewSchoolLinksPopover: View {
                         }
                     }
                 }
-                .frame(height: min(CGFloat(model.studyLinks.count) * 44, 170))
+                .frame(height: min(CGFloat(model.studyLinks.count) * Self.linkRowHeight, 170))
                 .scrollBounceBehavior(.basedOnSize)
             }
             if let link = model.studyLinks.first(where: { $0.id == choosingIcon }) {
@@ -95,7 +97,7 @@ struct NewSchoolLinksPopover: View {
             if let removed = edits.removed {
                 HStack {
                     Text("Link removed")
-                        .font(Type.t12)
+                        .font(Type.caption)
                         .foregroundStyle(tokens.muted)
                     Spacer()
                     textButton("Undo removal") {
@@ -109,6 +111,8 @@ struct NewSchoolLinksPopover: View {
     }
 
     private var panelTransition: AnyTransition { .opacity.combined(with: .offset(y: -4)) }
+
+    private static let linkRowHeight: CGFloat = 40
 
     private func linkRow(_ link: StudyLink) -> some View {
         HStack(spacing: Space.s4) {
@@ -130,28 +134,43 @@ struct NewSchoolLinksPopover: View {
             NewHomeButton(action: { model.open(link) }) {
                 VStack(alignment: .leading, spacing: Space.s2) {
                     Text(link.title)
-                        .font(Type.t13.weight(.semibold))
+                        .font(Type.control)
                         .lineLimit(1)
                     Text(link.url?.host() ?? link.address)
-                        .font(Type.t11)
+                        .font(Type.caption)
                         .foregroundStyle(tokens.muted)
                         .lineLimit(1)
                 }
                 .padding(.horizontal, Space.s6)
-                .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: Self.linkRowHeight - Space.s4, alignment: .leading)
             }
             .accessibilityLabel("Open \(link.title) in browser")
             .disabled(link.url == nil)
-            iconButton(Symbol.close, label: "Remove \(link.title)") {
+            // Shown on hover and keyboard focus; hidden it keeps its place and stays reachable for VoiceOver and Tab.
+            let removeID = "remove-\(link.id.uuidString)"
+            NewHomeButton(keyboardFocused: focusedControl == removeID, itemFocus: ($focusedControl, removeID), action: {
                 changeLinks {
                     if editing?.id == link.id { resetForm() }
                     if choosingIcon == link.id { choosingIcon = nil }
                     if ordering == link.id { ordering = nil }
                     edits.remove(link.id, from: &$0)
                 }
+            }) {
+                Image(systemName: Symbol.close)
+                    .font(Type.t13)
+                    .foregroundStyle(tokens.muted)
+                    .frame(width: Size.control, height: Size.control)
             }
+            .help("Remove \(link.title)")
+            .accessibilityLabel("Remove \(link.title)")
+            .opacity(hoveredLink == link.id || focusedControl == removeID ? 1 : 0)
         }
-        .frame(height: 44)
+        .onHover { inside in
+            if inside { hoveredLink = link.id } else if hoveredLink == link.id { hoveredLink = nil }
+        }
+        .frame(height: Self.linkRowHeight)
+        // Buttons keep their hover fill past the glyph, so the handle lines up with the title and the fields.
+        .padding(.leading, -Space.s6)
         .background(dropTarget == link.id ? tokens.hover : .clear, in: RoundedRectangle(cornerRadius: Radius.m))
         .overlay(alignment: .top) {
             if dropTarget == link.id {
@@ -225,7 +244,8 @@ struct NewSchoolLinksPopover: View {
     private var examPlan: some View {
         VStack(alignment: .leading, spacing: Space.s6) {
             Text("Exam plan")
-                .font(Type.t13.weight(.semibold))
+                .font(Type.caption.weight(.semibold))
+                .foregroundStyle(tokens.muted)
                 .accessibilityAddTraits(.isHeader)
             HStack(spacing: Space.s6) {
                 field("PDF address", text: $examAddress, symbol: Symbol.link, submit: saveExam)
@@ -253,19 +273,21 @@ struct NewSchoolLinksPopover: View {
                             .foregroundStyle(tokens.courseKindColor(.pdf))
                             .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: Space.s2) {
-                            Text("Exam plan")
-                                .font(Type.t13.weight(.semibold))
+                            Text(plan.fileURL == nil ? "PDF not saved yet" : "Open saved PDF")
+                                .font(Type.control)
                             if let date = plan.fetchedAt {
-                                Text("Fetched \(date.formatted(date: .abbreviated, time: .shortened))")
-                                    .font(Type.t11)
+                                Text("Saved \(date.formatted(date: .abbreviated, time: .shortened))")
+                                    .font(Type.caption)
                                     .foregroundStyle(tokens.muted)
                             }
                         }
                     }
                     .padding(.horizontal, Space.s6)
-                    .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+                    .frame(maxWidth: .infinity, minHeight: Self.linkRowHeight - Space.s4, alignment: .leading)
                 }
+                .accessibilityLabel(plan.fileURL == nil ? "Exam plan PDF not saved yet" : "Open saved exam plan PDF")
                 .disabled(plan.fileURL == nil)
+                .padding(.leading, -Space.s6)
                 NewHomeIcon(symbol: Symbol.refresh, title: "Refresh exam plan", rotateValue: refreshSpins) {
                     if NewHomeInput.isPointer { refreshSpins += 1 }
                     Task { await model.loadExamPlan(force: true) }
@@ -273,9 +295,9 @@ struct NewSchoolLinksPopover: View {
                 .disabled(plan.phase == .loading)
             }
             if case .failed(let message) = plan.phase {
-                Text(message).font(Type.t12).foregroundStyle(tokens.muted)
+                Text(message).font(Type.caption).foregroundStyle(tokens.muted)
             } else if plan.phase == .loading {
-                Text("Refreshing…").font(Type.t12).foregroundStyle(tokens.muted)
+                Text("Refreshing…").font(Type.caption).foregroundStyle(tokens.muted)
             }
         }
     }
@@ -318,7 +340,7 @@ struct NewSchoolLinksPopover: View {
     ) -> some View {
         NewHomeButton(action: action) {
             Text(title)
-                .font(Type.t13.weight(.semibold))
+                .font(Type.control)
                 .padding(.horizontal, Space.s8)
                 .frame(height: Size.control)
                 .opacity(enabled ? 1 : 0.45)

@@ -45,11 +45,11 @@ struct NewFileSaveActions: View {
                                 control(saved: saved, failure: failure, takesFocus: false)
                             }
                         }
-                        .frame(width: 28, height: 26)
+                        .frame(width: Size.control, height: Size.controlSmall)
                     } else {
                         control(saved: saved, failure: failure)
                             .opacity(showsHoverActions || focused || confirmsRemoval ? 1 : 0)
-                            .frame(width: 28, height: 26)
+                            .frame(width: Size.control, height: Size.controlSmall)
                     }
                 }
             }
@@ -63,7 +63,7 @@ struct NewFileSaveActions: View {
         let label: LocalizedStringKey = saved ? "Remove saved copy" : failure == nil ? "Save" : "Retry save"
         let action = { if saved { confirmsRemoval = true } else { model.startFileSave(resource) } }
         // Reached by Tab only with keyboard navigation on, as a button is.
-        return Color.clear.frame(width: 28, height: 26)
+        return Color.clear.frame(width: Size.control, height: Size.controlSmall)
             .focusable(interactions: .activate)
             .focusEffectDisabled()
             .focused($focused)
@@ -99,8 +99,8 @@ struct NewFileSaveActions: View {
         let _ = NewCourseRenders.note(.saveControl)
         let button = NewHomeButton(keyboardFocused: focused, action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 12, weight: .medium))
-                .frame(width: 28, height: 26)
+                .font(.system(size: GlyphSize.control, weight: .medium))
+                .frame(width: Size.control, height: Size.controlSmall)
         }
         .help(Text(label))
         if takesFocus {

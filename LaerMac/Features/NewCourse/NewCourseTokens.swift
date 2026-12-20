@@ -56,13 +56,17 @@ extension NewUITokens {
 
     /// Deadline text stays legible when the row has a hover, press or focus fill.
     var courseOverdue: Color { hex(courseDark ? 0xFF9B90 : 0xA31D1D) }
+    /// A mark drawn on a solid `courseOverdue` disc, such as the error badge: white on the deep light-mode red,
+    /// near-black on the pale dark-mode red (white there is about 2:1; this is about 8:1).
+    var courseOverdueMark: Color { courseDark ? hex(0x1E1E1E) : .white }
 
     /// Past plans step back: topic, title, files, then notes and times, each quieter than the last.
     var coursePastTopic: Color { hex(courseDark ? 0xAEAEB6 : 0x44444A) }
     var coursePastTitle: Color { hex(courseDark ? 0x9E9EA6 : 0x525258) }
     var coursePastFile: Color { hex(courseDark ? 0x9A9AA2 : 0x5A5A60) }
-    var coursePastMuted: Color { hex(courseDark ? 0x8C8C94 : 0x68686E) }
+    var coursePastMuted: Color { increaseContrast ? coursePastTitle : hex(courseDark ? 0x8C8C94 : 0x68686E) }
     /// Secondary text on the raised next-plan card, a step quieter than its files.
-    var courseCardMuted: Color { courseDark ? hex(0xB8B8BE) : muted }
-    var courseCardTime: Color { courseDark ? hex(0xA8A8B0) : muted }
+    /// Under Increase Contrast both take the stepped-up muted.
+    var courseCardMuted: Color { courseDark && !increaseContrast ? hex(0xB8B8BE) : muted }
+    var courseCardTime: Color { courseDark && !increaseContrast ? hex(0xA8A8B0) : muted }
 }

@@ -280,13 +280,11 @@ struct BulletinsView: View {
 
 /// One update: author, a line of it and the date; a click opens the whole text and its comments.
 struct BulletinRow: View {
-    @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let bulletin: Bulletin
     let isLast: Bool
     @Binding var showsComments: Bool
     @State var isExpanded = false
-    var usesNewUI = false
 
     private var preview: String { RichTextCache.preview(bulletin.text ?? "") }
 
@@ -351,11 +349,11 @@ struct BulletinRow: View {
                     if count > 0 || (ParityGate.writes && bulletin.allowComments == true) {
                         HStack(spacing: Space.s12) {
                             if count > 0 {
-                                QuietButton(count == 1 ? "1 comment" : "\(count) comments") { changeComments(!showsComments) }
+                                QuietButton(count == 1 ? "1 comment" : "\(count) comments") { showsComments.toggle() }
                                     .accessibilityAddTraits(showsComments ? .isSelected : [])
                             }
                             if ParityGate.writes, bulletin.allowComments == true {
-                                QuietButton("Comment", symbol: Symbol.comment) { changeComments(true) }
+                                QuietButton("Comment", symbol: Symbol.comment) { showsComments = true }
                             }
                         }
                     }
@@ -372,47 +370,13 @@ struct BulletinRow: View {
                 .padding(.bottom, Space.s8)
                 .transition(.opacity)
             }
-            if !isLast {
-                if usesNewUI {
-                    Rectangle().fill(NewUITokens(scheme: scheme).hairline)
-                        .frame(height: 0.5).padding(.horizontal, Space.s8).accessibilityHidden(true)
-                } else if isExpanded {
-                    RowDivider()
-                }
-            }
+            if !isLast, isExpanded { RowDivider() }
         }
         .accessibilityElement(children: .contain)
     }
 
-    private var disclosureAnimation: Animation? {
-        NewHomeInput.pointerAnimation(
-            Motion.disclosure,
-            pointer: NewHomeInput.isPointer, reduceMotion: reduceMotion
-        )
-    }
-
-    private func changeComments(_ show: Bool) {
-        if usesNewUI {
-            NewHomeInput.animate(disclosureAnimation) { showsComments = show }
-        } else {
-            showsComments = show
-        }
-    }
-
-    @ViewBuilder private func openButton<Label: View>(@ViewBuilder label: () -> Label) -> some View {
-        if usesNewUI {
-            let content = label()
-            NewHomeButton(radius: 8, clearsHoverOnAction: true, action: {
-                NewHomeInput.animate(disclosureAnimation) { isExpanded.toggle() }
-            }) {
-                content
-                    .padding(.horizontal, Space.s8)
-                    .padding(.vertical, Space.s12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        } else {
-            RowButton(action: { withMotion(Motion.base, reduceMotion: reduceMotion) { isExpanded.toggle() } }, label: label)
-        }
+    private func openButton<Label: View>(@ViewBuilder label: () -> Label) -> some View {
+        RowButton(action: { withMotion(Motion.base, reduceMotion: reduceMotion) { isExpanded.toggle() } }, label: label)
     }
 }
 

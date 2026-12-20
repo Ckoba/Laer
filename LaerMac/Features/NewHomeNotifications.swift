@@ -8,6 +8,7 @@ struct NewHomeNotifications: View {
     }
 
     @Environment(AppModel.self) private var model
+    @Environment(\.locale) private var locale
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var focus: Focus?
@@ -21,6 +22,9 @@ struct NewHomeNotifications: View {
     @State private var undoHovered = false
     @State private var rowEnds: [CGFloat] = []
     @State private var moreBelow = false
+    /// Whether the cursor's row is at least partly in view. A change to the rows brings the focused row back
+    /// only while it is, so a person who scrolled away is not pulled back to it.
+    @State private var cursorOnScreen = true
     @State private var clearedBounce = 0
     /// Set by a pointer action that clears the last notification; the empty glyph consumes it.
     @State private var clearedPending = false
@@ -42,12 +46,15 @@ struct NewHomeNotifications: View {
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
     private var rowInset: CGFloat { inPopover ? 4 : 10 }
     private var headerHeight: CGFloat { inPopover ? 52 : 46 }
+    private static let barHeight: CGFloat = 34
+    private var barTop: CGFloat { inPopover ? 10 : 0 }
 
     var body: some View {
         let all = (items ?? activity.items(in: model)).filter(\.appearsOnHome)
         let stacks = NewHomeNotification.displayedStacks(all, filter: activity.filter, query: activity.query)
         let entries = activity.visibleItems(in: stacks)
         let visibleIDs = entries.map(\.id)
+        let initials = SidebarCourseInitials.make(for: model.courses, locale: locale)
         ScrollViewReader { scroll in
             ScrollView {
                 // Overlaid, so the outgoing and incoming lists crossfade in place instead of stacking.
@@ -60,7 +67,7 @@ struct NewHomeNotifications: View {
                         }
                         if entries.isEmpty { empty(all: all).measureNotificationEnd(inPopover) }
                         ForEach(stacks) { stack in
-                            group(stack, lastID: visibleIDs.last) { id in
+                            group(stack, initials: initials, lastID: visibleIDs.last) { id in
                                 cursor = id
                                 NewHomeInput.animate(nil) { scroll.scrollTo(id) }
                             }
@@ -81,21 +88,25 @@ struct NewHomeNotifications: View {
             .defaultScrollAnchor(.top)
             .scrollIndicators(inPopover ? .automatic : .never)
             .scrollTargetBehavior(NotificationRowEndScroll(rowEnds: inPopover ? rowEnds.map { $0 + headerHeight } : [], bottomInset: 8))
-            .mask(alignment: .bottom) {
-                if !inPopover, moreBelow {
-                    VStack(spacing: 0) {
-                        Rectangle()
+            .mask {
+                VStack(spacing: 0) {
+                    HStack(spacing: 0) {
+                        Rectangle().opacity(tokens.notificationRowUnderBar)
+                        // The popover's scroll bar runs past the filter bar and keeps its strength.
+                        if inPopover { Rectangle().frame(width: 10) }
+                    }
+                    .frame(height: barTop + Self.barHeight)
+                    Rectangle()
+                    if !inPopover, moreBelow {
                         LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
                             .frame(height: 12)
                     }
-                } else {
-                    Rectangle()
                 }
             }
             // The bar floats over the list: rows scroll under it, and the margin above reserves its height.
             .overlay(alignment: .top) {
                 toolbar(all).padding(.horizontal, inPopover ? 10 : 0)
-                    .padding(.top, inPopover ? 10 : 0)
+                    .padding(.top, barTop)
                     .frame(height: headerHeight, alignment: .top)
             }
             .focusable()
@@ -120,6 +131,8 @@ struct NewHomeNotifications: View {
                 if target != .list { pointerListFocus = false; keyboardDriven = false }
             }
             .onChange(of: cursor) { _, id in
+                // A new cursor is scrolled to below, or is the row just clicked: either way it is in view.
+                cursorOnScreen = true
                 if !pointerListFocus { hoveredID = nil }
                 if listFocused, let id { NewHomeInput.animate(nil) { scroll.scrollTo(id) } }
             }
@@ -148,7 +161,9 @@ struct NewHomeNotifications: View {
             }
             .onChange(of: visibleIDs, initial: true) { previous, ids in
                 let next = NewHomeActivity.cursor(cursor, afterChangingVisibleIDsFrom: previous, to: ids)
-                if listFocused, let next, cursor == next {
+                if NewHomeNotifications.revealsCursorAfterRowsChange(
+                    listFocused: listFocused, cursor: cursor, next: next, cursorOnScreen: cursorOnScreen
+                ), let next {
                     NewHomeInput.animate(nil) { scroll.scrollTo(next) }
                 }
                 cursor = next
@@ -168,8 +183,13 @@ struct NewHomeNotifications: View {
             return .handled
         }
         .task(id: UndoTimer(ids: activity.undoIDs, paused: undoHovered || focus == .undo)) {
-            guard !activity.undoIDs.isEmpty, !undoHovered, focus != .undo else { return }
-            do { try await Task.sleep(for: .seconds(4)) } catch { return }
+            guard !activity.undoIDs.isEmpty else { return }
+            guard !undoHovered, focus != .undo else {
+                activity.pauseUndoCountdown()
+                return
+            }
+            let deadline = activity.startUndoCountdown(at: .now, duration: Self.undoSeconds)
+            do { try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow))) } catch { return }
             activity.expireUndo()
         }
         .onChange(of: activity.undoIDs) {
@@ -179,6 +199,7 @@ struct NewHomeNotifications: View {
             if inPopover, id != nil { activity.popoverIsOpen = false }
         }
         .onAppear {
+            activity.expireUndoIfDue(at: .now)
             if inPopover, focusFilterOnAppear, !activity.searchIsOpen {
                 Task { @MainActor in focus = .filter(activity.filter) }
             }
@@ -189,10 +210,18 @@ struct NewHomeNotifications: View {
         .accessibilityIdentifier("home.redesigned.notifications")
     }
 
+    /// After the rows change under a focused list, the unchanged cursor's row is scrolled back into view only
+    /// while it was on screen: a person who scrolled away from it stays where they are.
+    static func revealsCursorAfterRowsChange(listFocused: Bool, cursor: String?, next: String?, cursorOnScreen: Bool) -> Bool {
+        listFocused && next != nil && cursor == next && cursorOnScreen
+    }
+
     static func popoverHeight(rowEnds: [CGFloat], limit: CGFloat) -> CGFloat {
         let chrome: CGFloat = 52 + 8
         return rowEnds.last(where: { $0 + chrome <= limit }).map { ceil($0 + chrome) } ?? limit
     }
+
+    static let undoSeconds: TimeInterval = 4
 
     private struct UndoTimer: Equatable {
         let ids: Set<String>
@@ -283,7 +312,7 @@ struct NewHomeNotifications: View {
                 // button to the field's leading edge and back; it is never swapped for a second glyph.
                 Image(systemName: Symbol.search)
                     .font(.system(size: 15))
-                    .foregroundStyle(tokens.muted)
+                    .foregroundStyle(tokens.notificationBarIcon(inPopover: inPopover))
                     .frame(width: Self.searchGlyphWidth, height: 28)
                     .offset(x: searchOpen ? 0 : 4 * segment + (segment - Self.searchGlyphWidth) / 2)
                     .allowsHitTesting(false)
@@ -317,16 +346,12 @@ struct NewHomeNotifications: View {
                 }
             }
             .padding(3)
-            .frame(width: proxy.size.width, height: 34, alignment: .leading)
+            .frame(width: proxy.size.width, height: Self.barHeight, alignment: .leading)
         }
-        .frame(height: 34)
+        .frame(height: Self.barHeight)
         .clipShape(Capsule())
 
-        if #available(macOS 26, *) {
-            controls.glassEffect(.regular, in: .capsule)
-        } else {
-            controls.background(.regularMaterial, in: Capsule())
-        }
+        controls.newUIGlass(in: Capsule())
     }
 
     /// One change: the list crossfades and the shared pill slides, both only for a click.
@@ -350,7 +375,8 @@ struct NewHomeNotifications: View {
                 .font(.system(size: 15))
                 .frame(maxWidth: .infinity, minHeight: 28)
         }
-        .buttonStyle(FilterSegmentStyle(tokens: tokens, selected: selected, focused: focused))
+        .buttonStyle(FilterSegmentStyle(tokens: tokens, selected: selected, focused: focused,
+                                        restingInk: tokens.notificationBarIcon(inPopover: inPopover)))
         .segmentPillAnchor(selected)
         // A keyboard stop whatever the Full Keyboard Access setting is, as the rows are, so focus can return here.
         .focusable()
@@ -401,7 +427,8 @@ struct NewHomeNotifications: View {
     }
 
     @ViewBuilder private func group(
-        _ stack: NewHomeNotification.Stack, lastID: String?, revealFocusedRow: @escaping (String) -> Void
+        _ stack: NewHomeNotification.Stack, initials: [Course.ID: SidebarCourseInitials], lastID: String?,
+        revealFocusedRow: @escaping (String) -> Void
     ) -> some View {
         let open = activity.openStacks.contains(stack.id)
         let multiple = stack.items.count > 1
@@ -428,7 +455,7 @@ struct NewHomeNotifications: View {
             let first = item.id == stack.items[0].id
             let selected = activity.selectedID == item.id
             NewHomeNotificationRow(
-                item: item, now: now, selected: selected, focused: listFocused && !pointerListFocus && cursor == item.id,
+                item: item, courseInitials: item.courseId.flatMap { initials[$0]?.text }, now: now, selected: selected, focused: listFocused && !pointerListFocus && cursor == item.id,
                 isCursor: cursor == item.id,
                 hovered: NewHomeInput.rowShowsHover(hoveredID: hoveredID, id: item.id, keyboardDriven: keyboardDriven),
                 hover: { if $0 { hoveredID = item.id } else if hoveredID == item.id { hoveredID = nil } },
@@ -446,6 +473,7 @@ struct NewHomeNotifications: View {
             )
             .measureNotificationEnd(inPopover)
             .notificationFocusTarget(item.id)
+            .modifier(NotificationCursorVisibility(isCursor: cursor == item.id) { cursorOnScreen = $0 })
         }
     }
 
@@ -547,6 +575,23 @@ struct NewHomeNotifications: View {
     }
 }
 
+/// Reports whether the cursor's row is at least partly inside the list's viewport. Other rows report nothing,
+/// so scrolling changes the state only when the cursor's row crosses an edge.
+private struct NotificationCursorVisibility: ViewModifier {
+    let isCursor: Bool
+    let report: (Bool) -> Void
+
+    func body(content: Content) -> some View {
+        content.onGeometryChange(for: Bool?.self) { [isCursor] geometry in
+            guard isCursor, let viewport = geometry.bounds(of: .scrollView) else { return nil }
+            let frame = geometry.frame(in: .scrollView)
+            return frame.maxY > 0 && frame.minY < viewport.height
+        } action: { visible in
+            if let visible { report(visible) }
+        }
+    }
+}
+
 extension View {
     func notificationFocusTarget(_ id: String) -> some View {
         // Give the scroll target extra room below the row without changing row spacing.
@@ -566,7 +611,7 @@ private struct NotificationFindShortcut: ViewModifier {
     let enabled: Bool
 
     func body(content: Content) -> some View {
-        if enabled { content.keyboardShortcut("f", modifiers: .command) }
+        if enabled { content.shortcut(.find) }
         else { content }
     }
 }
@@ -624,6 +669,8 @@ private struct NewHomeNotificationRow: View {
     @State private var trackpadDrag: CGFloat = 0
 
     let item: NewHomeNotification
+    /// The sidebar's letters for the item's course, so it reads the same in both places.
+    let courseInitials: String?
     let now: Date
     let selected: Bool
     let focused: Bool
@@ -710,7 +757,7 @@ private struct NewHomeNotificationRow: View {
     }
 
     private var fill: Color {
-        tokens.notificationRowFill(expanded: selected, focused: active, hovered: hovered)
+        tokens.notificationRowFill(expanded: selected, focused: active, hovered: hovered, inPopover: inPopover)
     }
 
     private var header: some View {
@@ -807,7 +854,8 @@ private struct NewHomeNotificationRow: View {
 
     private var expanded: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if let due { Text(due).foregroundStyle(tokens.text) }
+            // The deadline is the second kind of text, as a message's body is (owner's two kinds of text).
+            if let due { Text(due).foregroundStyle(dueColor) }
             if !item.body.isEmpty { NewHomeSelectableText(text: item.body) }
             if case .task(let task) = item.destination, task.opensAssignment,
                let elementId = task.elementId, elementId > 0, ParityGate.assignments {
@@ -889,10 +937,16 @@ private struct NewHomeNotificationRow: View {
         item.due(now: now, calendar: calendar, locale: locale)
     }
 
+    /// Red while the work is overdue, in the preview and expanded alike.
+    private var dueColor: Color {
+        item.isOverdue(now: now) ? tokens.courseOverdue : muted
+    }
+
     private var preview: Text? {
-        let body = item.body.nonEmpty.map { Text($0).foregroundColor(muted) }
+        // Two lines of preview read on past a greeting on its own line ("Dear all,").
+        let body = item.body.nonEmpty.map { Text($0.split(whereSeparator: \.isNewline).joined(separator: " ")).foregroundColor(muted) }
         guard let due else { return body }
-        let deadline = Text(due).foregroundColor(tokens.text)
+        let deadline = Text(due).foregroundColor(dueColor)
         guard let body else { return deadline }
         return Text("\(deadline) · \(body)").foregroundColor(muted)
     }
@@ -908,7 +962,10 @@ private struct NewHomeNotificationRow: View {
             : tokens.canvas
         return Group {
             if let name {
-                Text(NewHomeNames.initials(name, locale: locale)).font(NewUITokens.font(.secondary, .semibold))
+                Text((course == nil ? nil : courseInitials) ?? NewHomeNames.initials(name, locale: locale))
+                    .font(NewUITokens.font(.secondary, .semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.65)
                     .foregroundStyle(courseInk ?? personAvatar?.ink ?? tokens.notificationPersonInitialsInk)
             } else {
                 Image(systemName: Symbol.personFilled).font(.system(size: 14, weight: .medium))
@@ -916,7 +973,7 @@ private struct NewHomeNotificationRow: View {
             }
         }
         .frame(width: 32, height: 32)
-        .background(courseTint ?? personAvatar?.fill ?? tokens.focus,
+        .background(courseTint ?? personAvatar?.fill ?? tokens.notificationNeutralAvatar,
                     in: RoundedRectangle(cornerRadius: course == nil ? 16 : 9))
         .overlay(alignment: .bottomTrailing) {
             Image(systemName: item.kind.symbol)
@@ -997,7 +1054,8 @@ private struct NotificationFileLabel: View {
         let tokens = NewUITokens(scheme: scheme)
         Label {
             HStack(spacing: 4) {
-                Text(title).lineLimit(2).truncationMode(.middle)
+                // The name as uploaded, without its file extension; the icon names the kind.
+                Text(NewMaterialFileRow.displayName(title)).lineLimit(2).truncationMode(.middle)
                     .multilineTextAlignment(.leading)
                 if websiteOnly {
                     Image(systemName: Symbol.website).accessibilityHidden(true)

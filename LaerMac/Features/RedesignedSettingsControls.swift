@@ -4,12 +4,13 @@ struct SettingsColors {
     let scheme: ColorScheme
 
     private var dark: Bool { scheme == .dark }
-    var ui: NewUITokens { NewUITokens(scheme: scheme) }
+    @MainActor var ui: NewUITokens { NewUITokens(scheme: scheme) }
     var canvas: Color { Color(white: dark ? 0.086 : 0.937) }
     var card: Color { Color(white: dark ? 0.137 : 1) }
     var button: Color { Color(white: dark ? 0.21 : 1) }
     var field: Color { Color(white: dark ? 0.107 : 0.97) }
-    var edge: Color { (dark ? Color.white : .black).opacity(dark ? 0.14 : 0.18) }
+    /// Control and card edges; Increase Contrast lifts them to the new interface's 3:1 hairline.
+    @MainActor var edge: Color { ui.increaseContrast ? ui.hairline : (dark ? Color.white : .black).opacity(dark ? 0.14 : 0.18) }
     var shadow: Color { .black.opacity(dark ? 0.28 : 0.08) }
     var switchOff: Color { dark ? Color(white: 0.29) : Color(white: 0.84) }
     var switchKnob: Color { Color(white: dark ? 0.92 : 1) }
@@ -21,13 +22,20 @@ struct SettingsColors {
     }
 }
 
+/// One inset and row height for every Settings row, so labels, rules and course rows share a leading edge.
+enum SettingsMetrics {
+    static let inset: CGFloat = Space.cardPad
+    static let rowHeight: CGFloat = 40
+    static let buttonHeight: CGFloat = Size.controlSmall
+}
+
 struct SettingsGroup<Content: View>: View {
     @Environment(\.colorScheme) private var scheme
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         let colors = SettingsColors(scheme: scheme)
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Radius.popover, style: .continuous)
         VStack(spacing: 0, content: content)
             .background {
                 shape.fill(colors.card)
@@ -47,23 +55,23 @@ struct SettingsRow<Control: View>: View {
     @ViewBuilder let control: () -> Control
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: Space.s12) {
             if let icon {
                 Image(systemName: icon)
-                    .font(.system(size: 14, weight: iconTint == nil ? .regular : .medium))
+                    .font(.system(size: GlyphSize.control, weight: iconTint == nil ? .regular : .medium))
                     .foregroundStyle(iconTint == nil ? NewUITokens(scheme: scheme).text : .white)
-                    .frame(width: 28, height: 28)
+                    .frame(width: Size.controlSmall, height: Size.controlSmall)
                     .background(iconTint ?? NewUITokens(scheme: scheme).tint,
-                                in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                in: RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
                     .accessibilityHidden(true)
             }
             SettingsRowText(title: title, subtitle: subtitle)
                 .frame(maxWidth: .infinity, alignment: .leading)
             control()
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .frame(minHeight: 44)
+        .padding(.horizontal, SettingsMetrics.inset)
+        .padding(.vertical, Space.s6)
+        .frame(minHeight: SettingsMetrics.rowHeight)
     }
 }
 
@@ -73,12 +81,12 @@ struct SettingsRowText: View {
     var subtitle: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 1) {
+        VStack(alignment: .leading, spacing: Space.s2) {
             Text(title)
                 .lineLimit(2)
             if let subtitle {
                 Text(subtitle)
-                    .font(.system(size: 12))
+                    .font(.system(size: TypeScale.caption))
                     .foregroundStyle(NewUITokens(scheme: scheme).muted)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -90,7 +98,7 @@ struct SettingsRowText: View {
 
 struct SettingsRule: View {
     @Environment(\.colorScheme) private var scheme
-    var inset: CGFloat = 14
+    var inset: CGFloat = SettingsMetrics.inset
 
     var body: some View {
         NewUITokens(scheme: scheme).hairline
@@ -109,7 +117,7 @@ struct SettingsButton<Label: View>: View {
 
     var fill: Color = .clear
     var edge: Color = .clear
-    var radius: CGFloat = 8
+    var radius: CGFloat = Radius.m
     var groupFocused = false
     var focus: FocusState<Bool>.Binding?
     var focusFill: Color?
@@ -196,7 +204,7 @@ struct SettingsSwitch: View {
                         .offset(x: isOn ? 7 : -7)
                 }
                 .frame(width: 32, height: 18)
-                .frame(minWidth: 32, minHeight: 26)
+                .frame(minWidth: 32, minHeight: Size.controlSmall)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

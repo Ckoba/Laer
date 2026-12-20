@@ -16,6 +16,9 @@ struct LaerCommands: Commands {
         CommandMenu("Go") { content.go }
         CommandGroup(after: .appSettings) { content.appSettings }
         CommandGroup(after: .appInfo) { content.updates }
+        #if DEBUG
+        CommandMenu("Debug") { content.debug }
+        #endif
     }
 }
 
@@ -35,10 +38,30 @@ struct LaerCommandContent: DynamicProperty {
     @AppStorage(LaerScenePreferences.showsMenuBarKey) private var showsMenuBarExtra = true
     @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
     @AppStorage(LaerScenePreferences.showsReaderControlsKey) private var showsReaderControls = true
+    @AppStorage(ReaderPageAppearance.key) private var pageAppearance = ReaderPageAppearance.matchAppearance
+
+    #if DEBUG
+    /// Debug builds only: try each welcome and what's-new version on the running app, without a rebuild
+    /// or a reset of data or sign-in.
+    @ViewBuilder var debug: some View {
+        Menu("Onboarding Preview") {
+            ForEach(Array(Onboarding.welcomeNames.enumerated()), id: \.offset) { index, name in
+                Button("New user \(index + 1): \(name)") { model.previewOnboarding(.welcome(index + 1)) }
+            }
+            Divider()
+            ForEach(Array(Onboarding.whatsNewNames.enumerated()), id: \.offset) { index, name in
+                Button("Updating user \(index + 1): \(name)") { model.previewOnboarding(.whatsNew(index + 1)) }
+            }
+            Divider()
+            Button("Reset Seen State") { model.resetOnboardingSeen() }
+        }
+        .disabled(!isReady)
+    }
+    #endif
 
     @ViewBuilder var newItem: some View {
-        Button("New Tab") { model.openNewTab() }
-            .keyboardShortcut("t", modifiers: .command)
+        Button(Self.title(.newTab)) { model.openNewTab() }
+            .shortcut(.newTab, in: model.shortcuts)
             .disabled(!isReady)
     }
 
@@ -54,7 +77,10 @@ struct LaerCommandContent: DynamicProperty {
                 (NSApp.keyWindow ?? NSApp.mainWindow)?.performClose(nil)
             }
         }
-        .keyboardShortcut("w", modifiers: .command)
+        .shortcut(.closeTab, in: model.shortcuts)
+        // Close Window is ⇧⌘W in every tabbed Mac app (Safari, Finder). It stays when ⌘W closes the window anyway.
+        Button("Close Window") { (NSApp.keyWindow ?? NSApp.mainWindow)?.performClose(nil) }
+            .keyboardShortcut("w", modifiers: [.command, .shift])
     }
 
     private var closesTab: Bool { fileTabs != nil || (Self.mainWindowIsKey && model.viewerItem != nil) }
@@ -66,93 +92,140 @@ struct LaerCommandContent: DynamicProperty {
 
     @ViewBuilder var windowArrangement: some View {
         // Shift-⌘-[ and ], beside Back and Forward on ⌘[ and ].
-        Button("Show Previous Tab") { fileTabs?.actions.previous() }
-            .keyboardShortcut("{", modifiers: .command)
+        Button(Self.title(.previousTab)) { fileTabs?.actions.previous() }
+            .shortcut(.previousTab, in: model.shortcuts)
             .disabled(fileTabs?.availability != true)
-        Button("Show Next Tab") { fileTabs?.actions.next() }
-            .keyboardShortcut("}", modifiers: .command)
+        Button(Self.title(.nextTab)) { fileTabs?.actions.next() }
+            .shortcut(.nextTab, in: model.shortcuts)
             .disabled(fileTabs?.availability != true)
         Divider()
+        // ⌘1 to ⌘8 show the open tab at that place and ⌘9 the last one, in the normal reader, maximised and in
+        // focus mode alike. A tab that is not open has no item, so its number does nothing.
+        if !model.viewerTabs.isEmpty {
+            ForEach(Array(model.viewerTabs.prefix(Self.numberedTabLimit).enumerated()), id: \.element.id) { index, item in
+                let number = index + 1
+                Toggle(item.title, isOn: Binding(
+                    get: { model.viewerItem?.id == item.id },
+                    set: { _ in fileTabs?.actions.show(number) }
+                ))
+                .shortcut(ShortcutCommand.fileTab(position: number) ?? .lastFileTab, in: model.shortcuts)
+                .disabled(!canShowNumberedTab)
+            }
+            Button(Self.title(.lastFileTab)) { fileTabs?.actions.show(AppModel.lastTabNumber) }
+                .shortcut(.lastFileTab, in: model.shortcuts)
+                .disabled(!canShowNumberedTab)
+            Divider()
+        }
     }
 
+    static let numberedTabLimit = 8
+
+    /// The menu item and the Keyboard pane share one name for each command, so they cannot drift apart.
+    private static func title(_ command: ShortcutCommand) -> String { command.title() }
+
+    /// The open search palette uses ⌘1 to ⌘6 for its own tabs, so the numbered file tabs step aside, as the
+    /// course tabs do.
+    private var canShowNumberedTab: Bool { fileTabs != nil && !model.navigation.isPaletteOpen }
+
+    /// Find stays in the Edit menu with no document and dims, as menu items do when they do not apply. Dimmed, it
+    /// gives up its keys: a disabled menu item still takes its key, and ⌘F is also the Plans and Home search field's.
     @ViewBuilder var readerFindMenu: some View {
-        if let readerFind = readerFind ?? pageFind {
-            Menu("Find") {
-                Button("Find…") { readerFind.actions.open() }
-                    .keyboardShortcut("f", modifiers: .command)
-                Button("Find Next") { readerFind.actions.step(.next) }
-                    .keyboardShortcut("g", modifiers: .command)
-                    .disabled(!readerFind.availability)
-                Button("Find Previous") { readerFind.actions.step(.previous) }
-                    .keyboardShortcut("g", modifiers: [.command, .shift])
-                    .disabled(!readerFind.availability)
-            }
+        // With a course page and the side reader both offering Find, the pane last clicked or focused owns it.
+        // The actions pick again when run, as the owner can change after the menu was last built.
+        let (reader, page) = (readerFind, pageFind)
+        let current = { FindPaneTracker.shared.pick(reader: reader, page: page) }
+        let readerFind = current()
+        let canStep = reader?.availability == true || page?.availability == true
+        Menu("Find") {
+            Button(Self.title(.find)) { current()?.actions.open() }
+                .keyboardShortcut(readerFind == nil ? nil : model.shortcuts.keyboardShortcut(for: .find))
+                .disabled(readerFind == nil)
+            Button(Self.title(.findNext)) { current()?.actions.step(.next) }
+                .keyboardShortcut(canStep ? model.shortcuts.keyboardShortcut(for: .findNext) : nil)
+                .disabled(!canStep)
+            Button(Self.title(.findPrevious)) { current()?.actions.step(.previous) }
+                .keyboardShortcut(canStep ? model.shortcuts.keyboardShortcut(for: .findPrevious) : nil)
+                .disabled(!canStep)
         }
     }
 
     @ViewBuilder var toolbar: some View {
-        Button("Refresh") {
+        Button(Self.title(.refresh)) {
             let current = refreshCurrent
             Task {
                 await model.refreshAll()
                 await current?.actions()
             }
         }
-            .keyboardShortcut("r", modifiers: .command)
+            .shortcut(.refresh, in: model.shortcuts)
             .disabled(!isReady)
-        if model.viewerItem != nil {
-            Button(model.viewerIsFull ? "Restore Split View" : "Expand Reader") {
-                var transaction = Transaction()
-                transaction.disablesAnimations = true
-                withTransaction(transaction) { model.viewerIsFull.toggle() }
-            }
-            .keyboardShortcut("f", modifiers: [.shift, .command])
+        Button(model.viewerIsFull ? "Restore Split View" : "Expand Reader") {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { model.viewerIsFull.toggle() }
         }
+        .shortcut(.expandReader, in: model.shortcuts)
+        // With no file open, or in focus mode, which hides the split, there is nothing to expand or restore.
+        .disabled(model.viewerItem == nil || model.readerIsFocused)
         if usesNewUI {
-            Toggle("Show Reader Controls", isOn: $showsReaderControls)
-                .keyboardShortcut("r", modifiers: [.control, .command])
+            // Named for what it does next, like Expand Reader and Focus Mode beside it.
+            Button(showsReaderControls ? "Hide Reader Controls" : Self.title(.showReaderControls)) { showsReaderControls.toggle() }
+                .shortcut(.showReaderControls, in: model.shortcuts)
+            // ⌥⌘T, as Preview's Hide Toolbar.
+            Button(model.readerIsFocused ? "Exit Focus Mode" : "Enter Focus Mode") { model.toggleReaderFocus() }
+                .shortcut(.focusMode, in: model.shortcuts)
+                .disabled(!model.readerIsFocused && !model.canFocusReader)
         }
+        Divider()
+        Picker("PDF Page Appearance", selection: $pageAppearance) {
+            ForEach(ReaderPageAppearance.allCases, id: \.self) { choice in
+                Text(choice.title).tag(choice)
+            }
+        }
+        .pickerStyle(.inline)
         Divider()
     }
 
     @ViewBuilder var go: some View {
-        Button("Back") { history?.actions.back() }
-            .keyboardShortcut("[", modifiers: .command)
+        Button(Self.title(.back)) { history?.actions.back() }
+            .shortcut(.back, in: model.shortcuts)
             .disabled(!isReady || history?.availability.canGoBack != true)
-        Button("Forward") { history?.actions.forward() }
-            .keyboardShortcut("]", modifiers: .command)
+        Button(Self.title(.forward)) { history?.actions.forward() }
+            .shortcut(.forward, in: model.shortcuts)
             .disabled(!isReady || history?.availability.canGoForward != true)
         Divider()
-        Button("Search…") { openPalette?.actions() }
-            .keyboardShortcut("k", modifiers: .command)
+        Button(Self.title(.search)) { openPalette?.actions() }
+            .shortcut(.search, in: model.shortcuts)
             .disabled(!isReady || openPalette == nil)
         Divider()
-        Button("Home") { model.navigation.show(.home) }
-            .keyboardShortcut("0", modifiers: .command)
+        Button(Self.title(.home)) { model.navigation.show(.home) }
+            .shortcut(.home, in: model.shortcuts)
             .disabled(!isReady)
-        Button("Assignments") { model.navigation.show(.upcoming) }
-            .keyboardShortcut("0", modifiers: [.command, .shift])
+        Button(Self.title(.assignments)) { model.navigation.show(.upcoming) }
+            .shortcut(.assignments, in: model.shortcuts)
             .disabled(!isReady)
         if ParityGate.personalCalendar {
-            Button("Calendar") { model.navigation.show(.calendar) }
-                .keyboardShortcut("0", modifiers: [.command, .option])
+            Button(Self.title(.calendar)) { model.navigation.show(.calendar) }
+                .shortcut(.calendar, in: model.shortcuts)
                 .disabled(!isReady)
         }
         if ParityGate.messages {
-            Button("Messages") { model.navigation.show(.messages) }
-                .keyboardShortcut("0", modifiers: [.command, .control])
+            Button(Self.title(.messages)) { model.navigation.show(.messages) }
+                .shortcut(.messages, in: model.shortcuts)
                 .disabled(!isReady)
         }
-        Button("Next course") { model.navigation.moveCourse(by: 1) }
-            .keyboardShortcut(.downArrow, modifiers: [.command, .option])
+        Button(Self.title(.nextCourse)) { model.navigation.moveCourse(by: 1, redesigned: usesNewUI) }
+            .shortcut(.nextCourse, in: model.shortcuts)
             .disabled(!isReady || model.courses.isEmpty)
-        Button("Previous course") { model.navigation.moveCourse(by: -1) }
-            .keyboardShortcut(.upArrow, modifiers: [.command, .option])
+        Button(Self.title(.previousCourse)) { model.navigation.moveCourse(by: -1, redesigned: usesNewUI) }
+            .shortcut(.previousCourse, in: model.shortcuts)
             .disabled(!isReady || model.courses.isEmpty)
         Divider()
-        ForEach(Array(model.navigation.availableCourseTabs().enumerated()), id: \.element) { index, tab in
-            Button(tab.title) { courseTab?.actions(tab) }
-                .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command)
+        ForEach(Array(model.navigation.menuCourseTabs(redesigned: usesNewUI).enumerated()), id: \.element.tab) { index, item in
+            let tab = item.tab
+            Button(item.title) { courseTab?.actions(tab) }
+                // ⌃⌘1 to ⌃⌘4; ⌘1 to ⌘9 belong to the open file's tabs.
+                .keyboardShortcut(ShortcutCommand.courseTab(position: index + 1).flatMap(model.shortcuts.keyboardShortcut(for:)))
                 .disabled(courseTab == nil)
         }
     }
@@ -167,14 +240,18 @@ struct LaerCommandContent: DynamicProperty {
             ))
         }
         Divider()
-        Button("Sign out") {
+        Button("Sign Out") {
             Task { await model.signOut() }
         }
         .disabled(!isReady)
-        Button("Sign out and remove local data") { model.confirmsRemovingLocalData = true }
+        Button("Sign Out and Remove Local Data…") { model.confirmsRemovingLocalData = true }
             .disabled(!isReady)
-        Button("Change institution") { Task { await model.changeInstitution() } }
-            .disabled(model.site == nil)
+        // Signed in, it asks first, as Settings does; the ellipsis says so (owner, 16 Dec 2026).
+        Button("Change Institution…") {
+            if SettingsAccountAction(state: model.authState, hasInstitution: true) == .signOut { model.confirmsChangingInstitution = true }
+            else { Task { await model.changeInstitution() } }
+        }
+        .disabled(model.site == nil)
     }
 
     var updates: some View {
@@ -195,9 +272,9 @@ struct LaerCommandContent: DynamicProperty {
 }
 
 extension AppModel.Selection {
-    /// Rail then sidebar order, for keyboard movement.
-    static func sidebarOrder(courses: [Course]) -> [AppModel.Selection] {
-        var order: [AppModel.Selection] = [.home, .upcoming]
+    /// Rail then sidebar order, for keyboard movement. The redesigned sidebar has no Assignments.
+    static func sidebarOrder(courses: [Course], redesigned: Bool) -> [AppModel.Selection] {
+        var order: [AppModel.Selection] = redesigned ? [.home] : [.home, .upcoming]
         if ParityGate.personalCalendar { order.append(.calendar) }
         if ParityGate.messages { order.append(.messages) }
         return order + courses.map { .course($0.courseId) }

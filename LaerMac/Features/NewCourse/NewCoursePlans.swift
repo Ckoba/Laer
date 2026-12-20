@@ -10,8 +10,12 @@ struct NewCoursePlanEntry: Identifiable, Equatable {
     /// The title as written, only tidied (`NewCourseText.cleanTitle`). Empty for an untitled plan.
     var title: String
     var isCancelled: Bool
-    /// The plan's note as plain text. Empty when it has none or when it is only a web address.
-    var note: String
+    /// Teacher-defined fields (including readings) stay inline, independent of the description.
+    var readings: [NewCourseReading]
+    var note: String { readings.map(\.title).joined(separator: "\n") }
+    var descriptionText: String
+    var revealsDescription: Bool
+    var when: NewCoursePlanTime
     /// A note that is only a web address, shown as a link row.
     var noteLink: URL?
     /// The plan's elements, in the order uploaded. While searching, only the matching ones.
@@ -21,7 +25,7 @@ struct NewCoursePlanEntry: Identifiable, Equatable {
     var displayTitle: String { title.isEmpty ? String(localized: "Untitled plan") : title }
     var oneLineTitle: String { title.isEmpty ? displayTitle : title.replacingOccurrences(of: "\n", with: " ") }
     /// "No materials posted." shows for a plan with nothing in it, unless it was cancelled.
-    var showsEmptyLine: Bool { elements.isEmpty && noteLink == nil && !isCancelled }
+    var showsEmptyLine: Bool { elements.isEmpty && readings.isEmpty && noteLink == nil && !isCancelled }
 }
 
 /// The Plans tab as data: the pinned group, undated plans, then dated plans in date order under their
@@ -67,9 +71,19 @@ struct NewCoursePlansLayout: Equatable {
     /// Every plan in reading order, without the pinned shortcuts.
     var entriesInOrder: [NewCoursePlanEntry] { undated + sections.flatMap(\.entries) }
 
+    /// The plan the index and the rail mark: the one holding the open file, else the one in view. A file that
+    /// several plans hold marks the one in view when that is among them, else the first.
+    func markedPlanID(openFile: String?, courseId: Int, inView: Int?) -> Int? {
+        guard let openFile else { return inView }
+        let holders = entriesInOrder.filter { entry in
+            entry.elements.contains { Resource(planElement: $0, courseId: courseId).id == openFile }
+        }.map(\.id)
+        return inView.flatMap { holders.contains($0) ? $0 : nil } ?? holders.first ?? inView
+    }
+
     static func make(
         plans: [PlanPreview], topics: [LaerCore.Topic] = [], now: Date, pinned pinnedIDs: Set<Int> = [],
-        query: String = "", timeZone: TimeZone = .current, locale: Locale = .current
+        query: String = "", timeZone: TimeZone = .current, locale: Locale = .current, site: URL? = nil
     ) -> NewCoursePlansLayout {
         let words = NewCourseText.words(query)
         let searching = !words.isEmpty
@@ -81,16 +95,19 @@ struct NewCoursePlansLayout: Equatable {
         func anchor(_ plan: PlanPreview) -> Date? { plan.start ?? plan.stop }
         func entry(_ plan: PlanPreview) -> NewCoursePlanEntry? {
             let title = NewCourseText.cleanTitle(plan.name)
-            let rawNote = PlainText.from(plan.planDescription ?? "")
-            let link = Self.webAddress(rawNote)
-            let note = link == nil ? rawNote : ""
+            let raw = plan.planDescription.map(PlainText.tidied) ?? ""
+            let link = NewCourseReading.webAddress(raw)
+            let description = link == nil ? raw : ""
             let all = plan.elements ?? []
             var kept = all
+            // Only files matched: the plan shows just those, without its unrelated readings and link.
+            var fileOnly = false
             if searching {
-                let own = [title, note, PlanTopics.name(of: plan) ?? ""].joined(separator: " ")
+                let own = [title, plan.columnsPlainText, raw, PlanTopics.name(of: plan) ?? ""].joined(separator: " ")
                 if !NewCourseText.matches(own, words: words) {
                     kept = all.filter { NewCourseText.matches($0.title ?? "", words: words) }
                     if kept.isEmpty { return nil }
+                    fileOnly = true
                 }
             }
             let phase: NewCoursePlanEntry.Phase
@@ -102,7 +119,11 @@ struct NewCoursePlansLayout: Equatable {
             }
             return NewCoursePlanEntry(
                 plan: plan, phase: phase, title: title, isCancelled: NewCourseText.isCancelled(title),
-                note: note, noteLink: link, elements: kept
+                readings: fileOnly ? [] : (plan.columns ?? []).flatMap { NewCourseReading.rows(in: $0, site: site) },
+                descriptionText: description,
+                revealsDescription: words.contains { NewCourseText.matches(description, words: [$0]) },
+                when: NewCoursePlanTime(plan, now: now, timeZone: timeZone, locale: locale),
+                noteLink: fileOnly ? nil : link, elements: kept
             )
         }
 
@@ -133,7 +154,7 @@ struct NewCoursePlansLayout: Equatable {
             runsOfTopic[group.id] = index + 1
             sections.append(Section(
                 id: index == 0 ? group.id : "\(group.id)~\(index)", topicKey: group.id, name: group.name,
-                range: Self.range(entries.compactMap { anchor($0.plan) }, timeZone: timeZone, locale: locale),
+                range: Self.range(entries.compactMap { anchor($0.plan) }, now: now, timeZone: timeZone, locale: locale),
                 entries: entries, isPast: entries.allSatisfy { $0.phase == .past }
             ))
             run = nil
@@ -184,25 +205,22 @@ struct NewCoursePlansLayout: Equatable {
         return index > 0 ? dated[index - 1].id : nextID
     }
 
-    /// A note that is nothing but a web address.
-    private static func webAddress(_ text: String) -> URL? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.contains(where: \.isWhitespace), let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme), url.host() != nil
-        else { return nil }
-        return url
-    }
-
-    private static func range(_ dates: [Date], timeZone: TimeZone, locale: Locale) -> String? {
+    /// The span of a topic's plans in the plans' own date style ("Oct 27–Nov 3"), with the year
+    /// only on a date outside the current one ("Dec 29–Jan 5, 2027"), once when both share it
+    /// ("Jan 12–Jan 26, 2027").
+    private static func range(_ dates: [Date], now: Date, timeZone: TimeZone, locale: Locale) -> String? {
         guard let first = dates.min(), let last = dates.max() else { return nil }
         var calendar = Calendar.current
         calendar.timeZone = timeZone
         calendar.locale = locale
         let style = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: timeZone).day().month(.abbreviated)
-        if calendar.isDate(first, inSameDayAs: last) { return first.formatted(style) }
-        let interval = Date.IntervalFormatStyle(locale: locale, calendar: calendar, timeZone: timeZone)
-            .day().month(.abbreviated)
-        return interval.format(first..<last)
+        let thisYear = calendar.component(.year, from: now)
+        func day(_ date: Date) -> String {
+            date.formatted(calendar.component(.year, from: date) == thisYear ? style : style.year())
+        }
+        if calendar.isDate(first, inSameDayAs: last) { return day(first) }
+        let sharesYear = calendar.component(.year, from: first) == calendar.component(.year, from: last)
+        return "\(sharesYear ? first.formatted(style) : day(first))–\(day(last))"
     }
 }
 

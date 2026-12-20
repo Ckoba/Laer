@@ -28,20 +28,8 @@ import UniformTypeIdentifiers
         #expect(DocumentOCR.needsRecognition("Page 2"))
     }
 
-    @Test func visionRecognizesTextInARasterPDF() throws {
-        let root = try makeWorkspace()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let file = root.appendingPathComponent("scan.pdf")
-        try writePDF(file, imagePages: [true])
-        let pdf = try #require(PDFDocument(url: file))
-        #expect(pdf.page(at: 0)?.string?.isEmpty != false)
-        let batch = try DocumentOCR.readPDF(from: file, startPage: 0)
-        #expect(batch.pages.first?.index == 0)
-        #expect(batch.pages.first?.text.lowercased().contains("field observations") == true)
-    }
-
     @Test(arguments: ["png", "jpg"])
-    func visionRecognizesSavedImageWithoutAPageNumber(_ fileExtension: String) throws {
+    func recognizesSavedImageWithoutAPageNumber(_ fileExtension: String) throws {
         let root = try makeWorkspace()
         defer { try? FileManager.default.removeItem(at: root) }
         let file = root.appendingPathComponent("scan.\(fileExtension)")
@@ -50,10 +38,17 @@ import UniformTypeIdentifiers
         CGImageDestinationAddImage(output, try makeBitmap(box: CGRect(x: 0, y: 0, width: 800, height: 600)), nil)
         try #require(CGImageDestinationFinalize(output))
 
-        let batch = try DocumentOCR.read(from: file, startPage: 0)
+        var rasters = 0
+        let batch = try DocumentOCR.read(from: file, startPage: 0) { raster in
+            rasters += 1
+            #expect(raster.width <= 1_536 && raster.height <= 1_536)
+            return "  Field observations\n"
+        }
         let result = try #require(batch.pages.first)
+        #expect(rasters == 1)
         #expect(result.index == nil)
-        #expect(result.text.lowercased().contains("field observations"))
+        #expect(result.text == "Field observations")
+        #expect(batch.nextPage == nil)
     }
 
     @Test func cancellationStopsBeforeRendering() async throws {

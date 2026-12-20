@@ -71,7 +71,8 @@ typealias HistoryActions = FocusedMenuActions<HistoryActionAvailability, (
 typealias FileTabActions = FocusedMenuActions<Bool, (
     close: @MainActor () -> Void,
     previous: @MainActor () -> Void,
-    next: @MainActor () -> Void
+    next: @MainActor () -> Void,
+    show: @MainActor (Int) -> Void
 )>
 
 typealias ReaderFindActions = FocusedMenuActions<Bool, (
@@ -139,13 +140,14 @@ extension View {
         hasOthers: Bool,
         close: @escaping @MainActor () -> Void,
         previous: @escaping @MainActor () -> Void,
-        next: @escaping @MainActor () -> Void
+        next: @escaping @MainActor () -> Void,
+        show: @escaping @MainActor (Int) -> Void
     ) -> some View {
         modifier(FocusedMenuPublisher(
             \.fileTabs,
             isActive: isActive,
             availability: hasOthers,
-            actions: (close: close, previous: previous, next: next)
+            actions: (close: close, previous: previous, next: next, show: show)
         ))
     }
 }

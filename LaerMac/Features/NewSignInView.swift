@@ -210,8 +210,8 @@ struct SignInOverlay: View {
         let isAction = if case .action = step { true } else { false }
         let signedIn = step == .signedIn
         // Dark while it is the action, quiet glass while Laer waits, green once signed in.
-        let ink: Color = signedIn ? .white : isAction ? (scheme == .dark ? .black : .white) : tokens.text
-        let focus = NewUITokens.FocusAppearance(ink: ink, fill: ink.opacity(0.18), pressedFill: ink.opacity(0.24))
+        let ink: Color = signedIn ? .white : isAction ? tokens.primaryInk : tokens.text
+        let focus = NewUITokens.FocusAppearance(onSolid: ink)
         let content = ZStack {
             switch step {
             case .action(let title):
@@ -246,7 +246,7 @@ struct SignInOverlay: View {
             .background {
                 ZStack {
                     pillGlass.opacity(isAction || signedIn ? 0 : 1)
-                    Capsule().fill(scheme == .dark ? Color(white: 0.94) : Color(white: 0.11)).opacity(isAction ? 1 : 0)
+                    Capsule().fill(tokens.primaryFill).opacity(isAction ? 1 : 0)
                     Capsule().fill(Color.successFill).opacity(signedIn ? 1 : 0)
                 }
                 .shadow(color: .black.opacity(isAction || signedIn ? 0.18 : 0), radius: 8, y: 4)
@@ -474,9 +474,16 @@ struct SignInOverlay: View {
     ) -> some View {
         notice(symbol, content: content, action: action) {
             if let symbol {
-                Image(systemName: symbol)
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(symbol == Symbol.error ? tokens.courseOverdue : tokens.muted)
+                if symbol == Symbol.error {
+                    // A solid badge with a contrasting mark: the hierarchical tint fades to a dim disc on dark glass.
+                    Image(systemName: symbol)
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(tokens.courseOverdueMark, tokens.courseOverdue)
+                } else {
+                    Image(systemName: symbol)
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(tokens.muted)
+                }
             } else {
                 signInProgress
             }
@@ -517,17 +524,15 @@ struct SignInOverlay: View {
     }
 
     private func primary(_ title: LocalizedStringKey, action: @escaping () -> Void) -> some View {
-        let ink: Color = scheme == .dark ? .black : .white
-        let focus = NewUITokens.FocusAppearance(ink: ink, fill: ink.opacity(0.18), pressedFill: ink.opacity(0.24))
-        return NewHomeButton(radius: 22, focusAppearance: focus, pressScale: 0.97, action: action) {
+        return NewHomeButton(radius: 22, focusAppearance: .init(onSolid: tokens.primaryInk), pressScale: 0.97, action: action) {
             Label(title, systemImage: Symbol.website)
                 .labelStyle(SignInActionLabelStyle())
                 .font(NewUITokens.font(.content, .semibold))
                 .frame(maxWidth: .infinity)
                 .frame(height: 44)
         }
-        .foregroundStyle(ink)
-        .background(scheme == .dark ? Color(white: 0.94) : Color(white: 0.11), in: Capsule())
+        .foregroundStyle(tokens.primaryInk)
+        .background(tokens.primaryFill, in: Capsule())
         .shadow(color: .black.opacity(0.18), radius: 8, y: 4)
     }
 

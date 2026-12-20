@@ -113,6 +113,28 @@ import Testing
         }
     }
 
+    /// The room was cut to "N…4" on a card with half its line empty.
+    @Test func roomIsWholeWhenTheLineHasSpace() async throws {
+        try await withTestModel { model in
+            await model.refreshCourses()
+            await model.loadPlans(courseId: 11)
+            let plan = try #require(model.plans[11]?.first)
+            let room = "Northport C4"
+            let lecture = NewHomeLecture(courseTitle: "Political Economy", courseId: 11, plan: plan, event: nil, room: room)
+            try await withCard(lecture, model: model) { host in
+                @MainActor func text(of element: AnyObject) -> String? {
+                    [AccessibilityTree.label(of: element), element.accessibilityValue?() as Any? as? String]
+                        .compactMap { $0 }.first { $0.contains(room) }
+                }
+                let line = try #require(AccessibilityTree.first(in: host) { text(of: $0) != nil })
+                let text = try #require(text(of: line))
+                let font = NSFont.systemFont(ofSize: 14)
+                let words = (text as NSString).size(withAttributes: [.font: font]).width
+                #expect(try #require(line.accessibilityFrame?()).width >= words, "\(text)")
+            }
+        }
+    }
+
     @Test func timeAndRoomStayPlainText() async throws {
         try await withTestModel { model in
             await model.refreshCourses()
@@ -288,6 +310,122 @@ import Testing
             let needed = textHeight(long, width: width) - textHeight("Short.", width: width)
             #expect(needed > 6 * 17)
             #expect(whole - short >= needed * 0.9, "the Brief summary is cut: grew \(whole - short) of \(needed)")
+        }
+    }
+
+    // MARK: Brief disclosure reveal
+
+    private func briefFixture(files: Int, concepts: Int, model: AppModel) async throws -> NewHomeLecture {
+        let elements = (1...files).map { #"{"id":\#($0),"title":"Reading \#($0).pdf","isResource":true}"# }.joined(separator: ",")
+        let plan = try JSONDecoder().decode(PlanPreview.self, from: Data(
+            #"{"id":7,"title":"Tidal pools","elements":[\#(elements)]}"#.utf8
+        ))
+        model.briefs.isEnabled = true
+        await model.briefs.record(GeneratedBrief(
+            planId: 7, courseId: 12, lectureTitle: "Tidal pools", sourceKey: "fixture",
+            readingTitles: ["Worksheet"], language: "en", generatedAt: Date(),
+            summary: "Both readings track how estuaries change with the tide.", keyQuestions: ["What would you measure first?"],
+            concepts: (1...concepts).map { BriefConcept(term: "Term \($0)", definition: "A definition that explains term \($0) in one line.") }
+        ))
+        return NewHomeLecture(courseTitle: "Ecology", courseId: 12, plan: plan, event: nil, room: nil)
+    }
+
+    private func pressBrief(in host: NSView) throws {
+        let button = try #require(AccessibilityTree.first(in: host) {
+            $0.accessibilityRole?() == .button && (AccessibilityTree.label(of: $0)?.hasPrefix("Brief") ?? false)
+        })
+        #expect(button.accessibilityPerformPress?() == true)
+    }
+
+    private func settle(_ host: NSView, until condition: () -> Bool) async throws {
+        for _ in 0..<40 where !condition() {
+            try await Task.sleep(for: .milliseconds(25))
+            host.layoutSubtreeIfNeeded()
+        }
+    }
+
+    @Test func openingTheBriefOnALongCardScrollsItIntoView() async throws {
+        try await withTestModel { model in
+            let lecture = try await briefFixture(files: 4, concepts: 4, model: model)
+            try await withCard(lecture, model: model) { host in
+                let scroll = try #require(Self.scrollViews(in: host).first)
+                let document = try #require(scroll.documentView)
+                let closed = document.frame.height
+                #expect(scroll.contentView.bounds.minY == 0, "nothing may scroll on initial display")
+                try pressBrief(in: host)
+                try await settle(host) { scroll.contentView.bounds.minY > 0 }
+                let bounds = scroll.contentView.bounds
+                #expect(document.frame.height > closed, "the open Brief adds its concepts and questions")
+                // The last of the Brief is in view, and the heading was not scrolled away to get there.
+                #expect(bounds.maxY >= document.frame.height - 1, "the opened Brief is below the card's edge")
+                #expect(bounds.minY > 0)
+            }
+        }
+    }
+
+    /// Finish the scroll transaction and its geometry update before the next simulated action.
+    private func flushScrollLayout(_ host: NSView) async {
+        for _ in 0..<2 {
+            host.layoutSubtreeIfNeeded()
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+        host.layoutSubtreeIfNeeded()
+    }
+
+    @Test func openingATallBriefLeavesManualScrollingFree() async throws {
+        try await withTestModel { model in
+            let lecture = try await briefFixture(files: 4, concepts: 18, model: model)
+            try await withCard(lecture, model: model) { host in
+                let scroll = try #require(Self.scrollViews(in: host).first)
+                let clip = scroll.contentView
+                try pressBrief(in: host)
+                try await settle(host) { clip.bounds.minY > 0 }
+                let revealed = clip.bounds.minY
+                let document = try #require(scroll.documentView)
+                try #require(revealed > 0 && clip.bounds.maxY < document.frame.height)
+                await flushScrollLayout(host)
+                clip.scroll(to: CGPoint(x: clip.bounds.minX, y: 0))
+                #expect(clip.bounds.minY == 0, "could not move clip")
+                scroll.reflectScrolledClipView(clip)
+                await flushScrollLayout(host)
+                #expect(clip.bounds.minY == 0, "Opening Brief must not pull the student back after they scroll to the files")
+            }
+        }
+    }
+
+    @Test func openingABriefThatIsAlreadyInViewDoesNotScroll() async throws {
+        try await withTestModel { model in
+            let lecture = try await briefFixture(files: 1, concepts: 1, model: model)
+            try await withCard(lecture, model: model) { host in
+                let scroll = try #require(Self.scrollViews(in: host).first)
+                let document = try #require(scroll.documentView)
+                let closed = document.frame.height
+                try pressBrief(in: host)
+                try await settle(host) { document.frame.height > closed }
+                #expect(document.frame.height > closed)
+                #expect(document.frame.height <= scroll.contentView.bounds.height, "the fixture must fit the card")
+                #expect(scroll.contentView.bounds.minY == 0, "a Brief already in view must not move the card")
+            }
+        }
+    }
+
+    @Test func revealMovesOnlyAsFarAsTheOpenedBriefNeeds() {
+        let reveal = NewHomeLectureCard.briefReveal
+        // 368 pt card, 24 pt inset: the Brief's end must reach 344 or higher.
+        #expect(reveal(200, 340, 368, 24) == nil, "already in view")
+        #expect(reveal(250, 420, 368, 24) == .bottom, "short enough to show whole")
+        #expect(reveal(250, 700, 368, 24) == .top, "taller than the card: its heading leads")
+    }
+
+    @Test func aBriefShownOpenOnFirstDisplayDoesNotScroll() async throws {
+        try await withTestModel { model in
+            let lecture = try await briefFixture(files: 4, concepts: 4, model: model)
+            try await withCard(lecture, model: model, briefInitiallyExpanded: true) { host in
+                let scroll = try #require(Self.scrollViews(in: host).first)
+                #expect(scroll.contentView.bounds.minY == 0, "the card must start at its top")
+            }
         }
     }
 

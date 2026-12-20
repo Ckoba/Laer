@@ -44,11 +44,18 @@ struct ReaderPageDrawer: View {
     @ObservedObject var controller: PDFController
     @Binding var section: ReaderDrawerSection
     @Binding var pinned: Bool
+    @Binding var side: ReaderPagesSide
     let width: CGFloat
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
 
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
+
+    /// The count belongs to the page list. An Outline with no entries says so on its own, so the count there would
+    /// only repeat what Pages already shows.
+    static func showsPageCount(section: ReaderDrawerSection, hasOutline: Bool) -> Bool {
+        section == .pages || hasOutline
+    }
 
     var body: some View {
         VStack(spacing: Space.s6) {
@@ -65,18 +72,30 @@ struct ReaderPageDrawer: View {
                     }
                 }
             }
-            HStack(spacing: Space.s4) {
-                Text(controller.pageCountLabel)
-                    .font(Type.t12.monospacedDigit())
-                    .foregroundStyle(tokens.muted)
+            HStack(alignment: .center, spacing: Space.s4) {
+                if Self.showsPageCount(section: section, hasOutline: !controller.outlineEntries.isEmpty) {
+                    Text(controller.pageCountLabel)
+                        .font(Type.t12.monospacedDigit())
+                        .foregroundStyle(tokens.muted)
+                        .lineLimit(1)
+                }
                 Spacer(minLength: 0)
-                ReaderActionButton(pinned ? "pin.fill" : "pin",
-                                   label: pinned ? "Unpin pages drawer" : "Pin pages drawer",
-                                   help: pinned ? "Unpin pages drawer" : "Pin pages drawer", selected: pinned) {
-                    pinned.toggle()
+                HStack(spacing: Space.s2) {
+                    ReaderActionButton(side.moveSymbol, label: side.moveLabel, help: side.moveLabel) {
+                        let animation = NewHomeInput.pointerAnimation(Motion.fast, pointer: NewHomeInput.isPointer, reduceMotion: reduceMotion)
+                        NewHomeInput.animate(animation) { side = side.toggled }
+                    }
+                    .accessibilityIdentifier("viewer.pages.switchSide")
+                    ReaderActionButton(pinned ? Symbol.pinFilled : Symbol.pin,
+                                       label: pinned ? "Unpin pages drawer" : "Pin pages drawer",
+                                       help: pinned ? "Unpin pages drawer" : "Pin pages drawer", selected: pinned) {
+                        pinned.toggle()
+                    }
+                    .accessibilityIdentifier("viewer.pages.pin")
                 }
             }
-            .padding(.leading, Space.s4)
+            // The count shares the Outline rows' text edge (their label inset), not the row's own edge.
+            .padding(.leading, Space.s8)
             ZStack {
                 if section == .pages {
                     ThumbnailContent(pdfView: controller.view, revision: controller.revision,
@@ -116,17 +135,20 @@ private struct ReaderOutlineList: View {
     var body: some View {
         // The first row on each page stands for it, found in one pass rather than per row.
         let firstOnPage = Dictionary(entries.map { ($0.page, $0.id) }, uniquingKeysWith: { first, _ in first })
-        ScrollView {
-            LazyVStack(spacing: Space.s2) {
-                if entries.isEmpty {
-                    Text("No outline")
-                        .font(Type.t12)
-                        .foregroundStyle(tokens.muted)
-                        .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-                        .padding(.horizontal, Space.s8)
-                }
-                ForEach(entries) { entry in
-                    ReaderOutlineRow(controller: controller, entry: entry, firstOnPage: firstOnPage[entry.page] ?? entry.id)
+        if entries.isEmpty {
+            // Centred in the drawer's free space, as an empty list is elsewhere, not left at the top edge.
+            Text("No outline")
+                .font(Type.t12)
+                .foregroundStyle(tokens.muted)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.bottom, Space.s24)
+        } else {
+            ScrollView {
+                LazyVStack(spacing: Space.s2) {
+                    ForEach(entries) { entry in
+                        ReaderOutlineRow(controller: controller, entry: entry, firstOnPage: firstOnPage[entry.page] ?? entry.id)
+                    }
                 }
             }
         }

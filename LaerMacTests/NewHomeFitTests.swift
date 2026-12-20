@@ -87,9 +87,9 @@ import Testing
     private func withHome(size: CGSize, _ body: (NSView) throws -> Void) async throws {
         let suite = "NewHomeFit-\(UUID().uuidString)"
         let preferences = try #require(UserDefaults(suiteName: suite))
-        defer { preferences.removePersistentDomain(forName: suite) }
+        defer { discardTestDefaults(preferences, suite: suite) }
         preferences.set(true, forKey: HomeInterface.preferenceKey)
-        try await withTestModel(transport: TeachingDayTransport()) { model in
+        try await withTestModel(transport: TeachingDayTransport(weekends: true)) { model in
             await model.refreshAll()
             model.navigation.show(.home)
             let host = NSHostingView(rootView: MainView()

@@ -30,7 +30,7 @@ final class PageTextFind {
     private var currentMatch: Match? { matches.indices.contains(currentIndex) ? matches[currentIndex] : nil }
     var countText: String? {
         guard isOpen, !query.isEmpty else { return nil }
-        return matches.isEmpty ? String(localized: "No Results") : String(localized: "\(currentIndex + 1) of \(matches.count)")
+        return matches.isEmpty ? String(localized: "No results") : String(localized: "\(currentIndex + 1) of \(matches.count)")
     }
 
     func open() {

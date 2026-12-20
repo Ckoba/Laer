@@ -57,6 +57,7 @@ struct ReaderMarkupTests {
         let window = NSWindow(contentRect: bounds, styleMask: [], backing: .buffered, defer: true)
         window.contentView = view
         defer { window.contentView = nil }
+        view.setPageAppearance(.light)
         await controller.load(source)
         controller.go(toPage: 0)
         view.layoutSubtreeIfNeeded()

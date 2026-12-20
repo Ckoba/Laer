@@ -171,7 +171,8 @@ struct NewPaletteSurface: ViewModifier {
         let tokens = NewUITokens(scheme: scheme)
         let shape = RoundedRectangle(cornerRadius: NewSearchPalette.cornerRadius, style: .continuous)
         content
-            .background { shape.fill(.regularMaterial).overlay { shape.fill(tokens.paletteGlass) } }
+            .background { shape.fill(tokens.paletteGlass) }
+            .newUIGlass(in: shape, liquid: false, edged: false)
             .clipShape(shape)
             .overlay { shape.strokeBorder(tokens.glassHairline, lineWidth: 0.5) }
             .shadow(color: .black.opacity(scheme == .dark ? 0.55 : 0.18), radius: 24, y: 16)
@@ -200,14 +201,14 @@ struct NewPaletteField: View {
         let tokens = model.newUITokens(scheme: scheme)
         HStack(spacing: NewSearchPalette.iconGap) {
             Image(systemName: Symbol.search)
-                .font(.system(size: 17, weight: .regular))
+                .font(.system(size: GlyphSize.hero, weight: .regular))
                 .foregroundStyle(tokens.muted)
                 .frame(width: NewSearchPalette.iconColumn, height: 30)
                 .accessibilityHidden(true)
             if let scope { token(scope, tokens: tokens) }
             TextField(placeholder, text: $text)
                 .textFieldStyle(.plain)
-                .font(.system(size: 16))
+                .font(.system(size: TypeScale.subheading))
                 .foregroundStyle(tokens.text)
                 .focused(focus)
                 .onSubmit(onSubmit)
@@ -238,10 +239,10 @@ struct NewPaletteField: View {
                 .background(colors.tint, in: RoundedRectangle(cornerRadius: 5.5, style: .continuous))
                 .accessibilityHidden(true)
             Text(scope.name)
-                .font(.system(size: 12.5, weight: .medium))
+                .font(Type.captionEmphasis)
                 .foregroundStyle(tokens.text)
                 .lineLimit(1)
-            NewHomeButton(radius: 6, action: onClearScope) {
+            NewHomeButton(radius: Radius.small, action: onClearScope) {
                 Image(systemName: "xmark")
                     .font(.system(size: 9, weight: .bold))
                     .foregroundStyle(tokens.muted)
@@ -255,7 +256,7 @@ struct NewPaletteField: View {
         .frame(height: 28)
         .frame(maxWidth: 218, alignment: .leading)
         .fixedSize()
-        .background(tokens.tint, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .background(tokens.tint, in: RoundedRectangle(cornerRadius: Radius.m, style: .continuous))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Searching in \(scope.name)")
         .accessibilityIdentifier("search.scope")
@@ -287,8 +288,8 @@ struct NewPaletteTabs<Trailing: View>: View {
 
     var body: some View {
         let tokens = NewUITokens(scheme: scheme)
-        HStack(spacing: 8) {
-            HStack(spacing: 2) {
+        HStack(spacing: Space.s12) {
+            HStack(spacing: Space.s2) {
                 ForEach(Array(tabs.enumerated()), id: \.offset) { index, item in
                     tab(item, number: index + 1, tokens: tokens)
                 }
@@ -302,10 +303,10 @@ struct NewPaletteTabs<Trailing: View>: View {
             .padding(2)
             .background(tokens.tint, in: Capsule())
             Text(title(selected))
-                .font(.system(size: 12, weight: .medium))
+                .font(Type.captionEmphasis)
                 .foregroundStyle(tokens.muted)
                 .accessibilityHidden(true)
-            Spacer(minLength: 8)
+            Spacer(minLength: Space.s8)
             trailing()
         }
         .padding(.horizontal, NewSearchPalette.inset + 6)
@@ -324,7 +325,7 @@ struct NewPaletteTabs<Trailing: View>: View {
             SegmentSlide.change(reduceMotion: reduceMotion) { select(item) }
         }) {
             Image(systemName: NewSearchPalette.tabSymbol(item))
-                .font(.system(size: 13, weight: .medium))
+                .font(.system(size: GlyphSize.control, weight: .medium))
                 .foregroundStyle(isSelected ? tokens.text : tokens.muted)
                 .frame(width: 34, height: 26)
         }
@@ -360,7 +361,7 @@ struct NewPaletteScrollEdges: ViewModifier {
                     Rectangle()
                     if edges.bottom {
                         LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                            .frame(height: 22)
+                            .frame(height: Space.s24)
                     }
                 }
             }
@@ -376,11 +377,11 @@ struct NewPaletteSectionHeader: View {
 
     var body: some View {
         Text(title)
-            .font(.system(size: 11.5, weight: .semibold))
+            .font(.system(size: TypeScale.caption, weight: .semibold))
             .foregroundStyle(NewUITokens(scheme: scheme).muted)
             .padding(.horizontal, NewSearchPalette.inset)
-            .padding(.top, 10)
-            .padding(.bottom, 4)
+            .padding(.top, Space.s12)
+            .padding(.bottom, Space.s4)
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityAddTraits(.isHeader)
     }
@@ -411,16 +412,16 @@ struct NewPaletteRow: View {
         let markers = NewSearchPalette.fileMarkers(for: hit, in: model)
         return HStack(alignment: .top, spacing: NewSearchPalette.iconGap) {
             Image(systemName: CommandPalette.symbol(for: hit))
-                .font(.system(size: 16, weight: .regular))
-                .foregroundStyle(NewSearchPalette.glyphColor(hue))
+                .font(.system(size: TypeScale.subheading, weight: .regular))
+                .foregroundStyle(glyphColor(hue, tokens: tokens))
                 // The glyph stands alone, centred on the title's line in the field icon's column.
                 .frame(width: NewSearchPalette.iconColumn, height: 20)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
-                HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                HStack(alignment: .firstTextBaseline, spacing: Space.s12) {
+                    HStack(alignment: .firstTextBaseline, spacing: Space.s4) {
                         Text(NewSearchPalette.displayTitle(for: hit))
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.system(size: TypeScale.body, weight: .medium))
                             .foregroundStyle(tokens.text)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -434,14 +435,14 @@ struct NewPaletteRow: View {
                     Spacer(minLength: 0)
                     if let date = hit.date {
                         Text(NewSearchPalette.dateText(date, locale: locale))
-                            .font(.system(size: 11.5).monospacedDigit())
+                            .font(Type.caption.monospacedDigit())
                             .foregroundStyle(tokens.muted)
                             .lineLimit(1)
                             .fixedSize()
                     }
                 }
                 if subtitle != nil || markers.location != nil {
-                    HStack(spacing: 5) {
+                    HStack(spacing: Space.s4) {
                         if subtitle != nil, showsCourseDot, let course = hit.courseId {
                             Circle()
                                 .fill(tokens.courseColors(for: course).hue)
@@ -456,27 +457,33 @@ struct NewPaletteRow: View {
                                 .fixedSize()
                         }
                     }
-                    .font(.system(size: 12))
+                    .font(Type.caption)
                     .foregroundStyle(tokens.muted)
                 }
                 if let excerpt = hit.excerpt {
                     excerptText(excerpt, tokens: tokens)
-                        .font(.system(size: 12.5))
+                        .font(Type.caption)
                         .foregroundStyle(tokens.muted)
                         .lineLimit(2)
-                        .padding(.top, 1)
+                        .padding(.top, Space.s2)
                 }
             }
         }
         .padding(.horizontal, NewSearchPalette.inset)
-        .padding(.vertical, 7)
+        .padding(.vertical, Space.s8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
     }
 
+    /// A course hit takes the course's own colour, the one its badge and dots carry everywhere else.
+    private func glyphColor(_ hue: NewSearchPalette.Hue, tokens: NewUITokens) -> Color {
+        if case .course(let id) = hue { return tokens.courseColors(for: id).hue }
+        return NewSearchPalette.glyphColor(hue)
+    }
+
     private func fileMarker(_ symbol: String, label: LocalizedStringKey, ink: Color) -> some View {
         Image(systemName: symbol)
-            .font(.system(size: 11, weight: .medium))
+            .font(.system(size: GlyphSize.micro, weight: .medium))
             .foregroundStyle(ink)
             .accessibilityLabel(label)
     }
@@ -486,7 +493,7 @@ struct NewPaletteRow: View {
         guard let match = hit.matchedText, let range = excerpt.range(of: match) else { return Text(verbatim: excerpt) }
         var attributed = AttributedString(excerpt)
         if let span = Range(range, in: attributed) {
-            attributed[span].font = .system(size: 12.5, weight: .semibold)
+            attributed[span].font = .system(size: TypeScale.caption, weight: .semibold)
             attributed[span].foregroundColor = tokens.text
             attributed[span].backgroundColor = tokens.paletteMark
         }
@@ -498,7 +505,7 @@ struct NewPaletteRow: View {
         let selected: Bool
 
         func makeBody(configuration: Configuration) -> some View {
-            let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+            let shape = RoundedRectangle(cornerRadius: Radius.popover, style: .continuous)
             configuration.label
                 .background(fill(pressed: configuration.isPressed), in: shape)
                 .contentShape(shape)
@@ -520,19 +527,19 @@ struct NewPaletteLink: View {
 
     var body: some View {
         let tokens = NewUITokens(scheme: scheme)
-        NewHomeButton(radius: 7, action: action) {
-            HStack(spacing: 4) {
+        NewHomeButton(radius: Radius.small, action: action) {
+            HStack(spacing: Space.s4) {
                 Text(title)
                 Image(systemName: symbol)
                     .font(.system(size: 9, weight: .semibold))
                     .accessibilityHidden(true)
             }
-            .font(.system(size: 11.5, weight: .medium))
+            .font(Type.captionEmphasis)
             .foregroundStyle(tokens.muted)
-            .padding(.horizontal, 6)
+            .padding(.horizontal, Space.s6)
             .frame(height: 24)
         }
-        .padding(.leading, NewSearchPalette.inset + NewSearchPalette.iconColumn + NewSearchPalette.iconGap - 6)
+        .padding(.leading, NewSearchPalette.inset + NewSearchPalette.iconColumn + NewSearchPalette.iconGap - Space.s6)
         .padding(.vertical, 1)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -548,24 +555,24 @@ struct NewPaletteEmpty: View {
 
     var body: some View {
         let tokens = NewUITokens(scheme: scheme)
-        VStack(spacing: 12) {
+        VStack(spacing: Space.s12) {
             if showsSpinner {
                 Spinner()
             } else {
                 Text(line)
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.system(size: TypeScale.body, weight: .medium))
                     .foregroundStyle(tokens.muted)
                     .multilineTextAlignment(.center)
             }
             if !showsSpinner {
-                HStack(spacing: 8) {
+                HStack(spacing: Space.s8) {
                     if let action { primary(action.title, action.run) }
                     if let tryOnline {
                         NewHomeButton(radius: 15, action: tryOnline) {
                             Label("Try online", systemImage: "globe")
-                                .font(.system(size: 12.5, weight: .semibold))
+                                .font(.system(size: TypeScale.control, weight: .semibold))
                                 .foregroundStyle(tokens.text)
-                                .padding(.horizontal, 12)
+                                .padding(.horizontal, Space.s12)
                                 .frame(height: 30)
                         }
                         .background(tokens.tint, in: Capsule())
@@ -582,15 +589,14 @@ struct NewPaletteEmpty: View {
     }
 
     private func primary(_ title: String, _ run: @escaping () -> Void) -> some View {
-        let ink: Color = scheme == .dark ? .black : .white
-        let focus = NewUITokens.FocusAppearance(ink: ink, fill: ink.opacity(0.18), pressedFill: ink.opacity(0.24))
-        return NewHomeButton(radius: 15, focusAppearance: focus, action: run) {
+        let tokens = NewUITokens(scheme: scheme)
+        return NewHomeButton(radius: 15, focusAppearance: .init(onSolid: tokens.primaryInk), action: run) {
             Text(title)
-                .font(.system(size: 12.5, weight: .semibold))
-                .padding(.horizontal, 14)
+                .font(.system(size: TypeScale.control, weight: .semibold))
+                .padding(.horizontal, Space.s16)
                 .frame(height: 30)
         }
-        .foregroundStyle(ink)
-        .background(scheme == .dark ? Color(white: 0.94) : Color(white: 0.11), in: Capsule())
+        .foregroundStyle(tokens.primaryInk)
+        .background(tokens.primaryFill, in: Capsule())
     }
 }

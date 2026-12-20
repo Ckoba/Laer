@@ -35,6 +35,8 @@ public actor SnapshotStore {
     private var index: SearchDatabase?
     private var indexCleanup: Task<Void, Error>?
     private(set) var isRetired = false
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
 
     public init(rootDirectory: URL, accountKey: String) {
         self.accountKey = accountKey
@@ -94,7 +96,7 @@ public actor SnapshotStore {
 
     private func write<R>(_ snapshot: Snapshot<R>) throws {
         guard !isRetired else { throw CancellationError() }
-        let data = try JSONEncoder().encode(snapshot)
+        let data = try encoder.encode(snapshot)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try data.write(to: fileURL(for: snapshot.collectionKey), options: .atomic)
     }
@@ -102,12 +104,11 @@ public actor SnapshotStore {
     /// Returns nil for a missing, corrupt, foreign or outdated snapshot. The caller refetches.
     public func load<R: Codable & Sendable>(_ type: R.Type, collection: String) -> Snapshot<R>? {
         guard let data = try? Data(contentsOf: fileURL(for: collection)),
-              let header = try? JSONDecoder().decode(Header.self, from: data),
-              header.schemaVersion == Self.schemaVersion,
-              header.accountKey == accountKey,
-              header.collectionKey == collection
+              var snapshot = try? decoder.decode(Snapshot<R>.self, from: data),
+              snapshot.schemaVersion == Self.schemaVersion,
+              snapshot.accountKey == accountKey,
+              snapshot.collectionKey == collection
         else { return nil }
-        guard var snapshot = try? JSONDecoder().decode(Snapshot<R>.self, from: data) else { return nil }
         // Remove signed HTML from older records in memory as well as on disk.
         if let pages = snapshot.records as? [PageContent] {
             let sanitized = pages.map { page in
@@ -144,11 +145,5 @@ public actor SnapshotStore {
 
     func fileURL(for collection: String) -> URL {
         directory.appendingPathComponent(StableHash.hex("collection:" + collection, length: 32) + ".json")
-    }
-
-    private struct Header: Decodable {
-        var schemaVersion: Int
-        var accountKey: String
-        var collectionKey: String
     }
 }

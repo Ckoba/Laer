@@ -300,26 +300,112 @@ enum HostedFetch {
     /// own origin; nil when `accepts` refuses the response or anything fails.
     static func picture(
         _ url: URL, cookies: [HTTPCookie], authorization: String? = nil, scope: ItslearningHosts.RedirectScope,
-        maxBytes: Int, network: HostedNetwork = .live, accepts: @Sendable (HTTPURLResponse) -> Bool
+        maxBytes: Int, network: HostedNetwork = .live, accepts: @escaping @Sendable (HTTPURLResponse) -> Bool
     ) async -> Data? {
         guard !Task.isCancelled else { return nil }
         let redirects = HostedRedirects(scope: scope, cookies: .header(ResourceFileCookies.restrict(cookies, for: url)), original: url)
         var request = redirects.prepare(URLRequest(url: url, timeoutInterval: 15))
         request.setValue("image/*", forHTTPHeaderField: "Accept")
         request.setValue(authorization, forHTTPHeaderField: "Authorization")
-        do {
-            let (bytes, response) = try await network.pictures.bytes(for: request, delegate: redirects)
-            defer { bytes.task.cancel() }
-            guard let http = response as? HTTPURLResponse, accepts(http) else { return nil }
-            var data = Data()
-            if http.expectedContentLength > 0 { data.reserveCapacity(Int(min(http.expectedContentLength, Int64(maxBytes)))) }
-            for try await byte in bytes {
-                guard data.count < maxBytes else { return nil }
-                data.append(byte)
+        return await PictureTransfer.fetch(request, using: network.pictures, redirects: redirects,
+                                           maxBytes: maxBytes, accepts: accepts)
+    }
+}
+
+/// Collects a picture body in the chunks the network delivers, rather than one awaited byte at a time,
+/// and stops the task as soon as the response is refused or the body passes `maxBytes`.
+/// A whole-body `URLSession.data(for:)` would not do: a body without a length would be read in full first.
+private final class PictureTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let redirects: HostedRedirects
+    private let maxBytes: Int
+    private let accepts: @Sendable (HTTPURLResponse) -> Bool
+    private let lock = NSLock()
+    private var data = Data()
+    /// A response passed `accepts`; without one, completion is a failure, never an empty picture.
+    private var accepted = false
+    private var finished = false
+    private var continuation: CheckedContinuation<Data?, Never>?
+
+    private init(redirects: HostedRedirects, maxBytes: Int, accepts: @escaping @Sendable (HTTPURLResponse) -> Bool) {
+        self.redirects = redirects
+        self.maxBytes = max(0, maxBytes)
+        self.accepts = accepts
+    }
+
+    static func fetch(
+        _ request: URLRequest, using session: URLSession, redirects: HostedRedirects,
+        maxBytes: Int, accepts: @escaping @Sendable (HTTPURLResponse) -> Bool
+    ) async -> Data? {
+        let transfer = PictureTransfer(redirects: redirects, maxBytes: maxBytes, accepts: accepts)
+        let task = session.dataTask(with: request)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard transfer.start(continuation, task: task) else { return continuation.resume(returning: nil) }
+                task.resume()
             }
-            return data
-        } catch {
-            return nil
+        } onCancel: {
+            transfer.finish(nil)
+            task.cancel()
         }
+    }
+
+    /// False when cancellation already finished the transfer, so the task never starts. The delegate is set
+    /// under the lock, so cancellation (which finishes before cancelling the task) never races its assignment.
+    private func start(_ continuation: CheckedContinuation<Data?, Never>, task: URLSessionDataTask) -> Bool {
+        lock.withLock {
+            guard !finished else { return false }
+            self.continuation = continuation
+            task.delegate = self
+            return true
+        }
+    }
+
+    /// Resumes the caller once; later calls do nothing.
+    private func finish(_ result: Data?) {
+        let continuation: CheckedContinuation<Data?, Never>? = lock.withLock {
+            guard !finished else { return nil }
+            finished = true
+            data = Data()
+            defer { self.continuation = nil }
+            return self.continuation
+        }
+        continuation?.resume(returning: result)
+    }
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest
+    ) async -> URLRequest? {
+        await redirects.urlSession(session, task: task, willPerformHTTPRedirection: response, newRequest: request)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse) async -> URLSession.ResponseDisposition {
+        guard let http = response as? HTTPURLResponse, accepts(http) else {
+            finish(nil)
+            return .cancel
+        }
+        let proceeds: Bool = lock.withLock {
+            guard !finished else { return false }
+            accepted = true
+            if http.expectedContentLength > 0 { data.reserveCapacity(Int(min(http.expectedContentLength, Int64(maxBytes)))) }
+            return true
+        }
+        return proceeds ? .allow : .cancel
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+        let fits: Bool = lock.withLock {
+            guard !finished, chunk.count <= maxBytes - data.count else { return false }
+            data.append(chunk)
+            return true
+        }
+        guard !fits else { return }
+        finish(nil)
+        dataTask.cancel()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let result: Data? = lock.withLock { error == nil && accepted && !finished ? data : nil }
+        finish(result)
     }
 }

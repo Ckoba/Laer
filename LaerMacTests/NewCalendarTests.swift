@@ -56,6 +56,18 @@ struct NewCalendarTests {
         }
     }
 
+    @Test(arguments: [
+        ("Lecture - Northport A1A", "Northport A1A"),
+        ("Team 2 - Exercises - Northport B31", "Northport B31"),
+        ("Forelæsning - D14", "D14"),
+        ("Lecture - Chapter 3", nil),
+        ("Team discussion", nil),
+        ("Exam - 2027", nil),
+    ] as [(String, String?)])
+    func roomComesFromATimetableTitleWhenTheLocationIsTheCourse(title: String, room: String?) {
+        #expect(ScheduledEventText.room(inTitle: title) == room)
+    }
+
     @Test(arguments: ["en_US", "en_GB"])
     func weekHeadersIncludeEveryDayInCalendarOrder(localeID: String) async throws {
         var calendar = Calendar(identifier: .gregorian)
@@ -153,10 +165,60 @@ struct NewCalendarTests {
         }
     }
 
+    /// An overdue deadline says so in its spoken label and tooltip at any width (the visible words in Day are
+    /// checked in the calendar snapshots), never by the red time alone (UI council, 16 Dec 2026); a finished one never does.
+    @Test func escapeClosesOpenDetailsBeforeClearingTheSelection() {
+        var position = NewCalendarPosition(mode: .week, date: nil, selection: .event(7))
+        position.details = .event("7")
+        position.escape()
+        #expect(position.details == nil)
+        #expect(position.selection == .event(7))
+        position.escape()
+        #expect(position.selection == .none)
+    }
+
+    @Test func closingOneChipsDetailsNeverClosesAnothers() {
+        var open: NewCalendarDetails? = .task(1)
+        let binding = Binding(get: { open }, set: { open = $0 })
+        binding.isPresented(.event("7")).wrappedValue = false
+        #expect(open == .task(1))
+        binding.isPresented(.event("7")).wrappedValue = true
+        binding.isPresented(.task(1)).wrappedValue = false
+        #expect(open == .event("7"))
+    }
+
+    @Test(arguments: [(260.0, true), (40.0, true), (260.0, false)])
+    func overdueDeadlineChipSaysOverdueInWordsAndInItsLabel(width: Double, overdue: Bool) async throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "Europe/Oslo"))
+        let locale = Locale(identifier: "en_GB")
+        let now = try Date("2026-12-15T12:00:00Z", strategy: .iso8601)
+        let due = try Date("2026-12-15T09:00:00Z", strategy: .iso8601)
+        let status = overdue ? "Not submitted" : "Submitted"
+        let json = #"{"TaskId":1,"Title":"Vocabulary quiz","LocationId":12,"Deadline":"\#(due.ISO8601Format())","Status":"\#(status)"}"#
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let task = try decoder.decode(StudyTask.self, from: Data(json.utf8))
+        let actions = NewCalendarGridActions(
+            details: .constant(nil), openDay: { _ in }, openWeek: { _ in }, selectEvent: { _ in }, selectTask: { _ in }, openTask: { _ in },
+            clear: {}, eventDetails: { _ in AnyView(EmptyView()) },
+            taskDetails: { _ in AnyView(EmptyView()) })
+        try await withTestModel { model in
+            let view = NewCalendarChip(item: .task(task), isSelected: false, actions: actions, now: now)
+                .environment(\.calendar, calendar).environment(\.locale, locale)
+                .frame(width: width)
+            try await withView(view, model: model) { host in
+                let button = try #require(AccessibilityTree.first(in: host) { $0.accessibilityRole?() == .button })
+                let label = try #require(AccessibilityTree.label(of: button))
+                #expect(label.contains("Overdue") == overdue)
+            }
+        }
+    }
+
     private func withView(
-        _ view: some View, model: AppModel, body: (NSView) async throws -> Void
+        _ view: some View, model: AppModel, width: Double = 1180, body: (NSView) async throws -> Void
     ) async throws {
-        let size = CGSize(width: 1180, height: 860)
+        let size = CGSize(width: width, height: 860)
         let host = NSHostingView(rootView: view.frame(width: size.width, height: size.height)
             .environment(model).environment(model.navigation))
         let window = NSWindow(contentRect: CGRect(origin: .zero, size: size),
@@ -168,6 +230,187 @@ struct NewCalendarTests {
         host.layoutSubtreeIfNeeded()
         try await body(host)
         #expect(!window.isVisible)
+    }
+
+    /// Calendar's Day and Week start their hours at the period's first timed item and end an hour after its last
+    /// (owner, 16 Dec 2026); Home's range is not this one. The rest of the day scrolls.
+    @Test(arguments: [
+        ([("08:00", "15:00")], 8...16),
+        ([("08:30", "10:00")], 8...11),
+        ([("06:15", "07:00"), ("13:00", "14:30")], 6...16),
+        ([("21:00", "23:30")], 21...24),
+        ([("10:00", "11:00"), ("09:00", "09:45")], 9...12),
+        ([], 8...18),
+    ] as [([(String, String)], ClosedRange<Int>)])
+    func calendarHoursRunFromTheFirstItemToAnHourAfterTheLast(items: [(String, String)], expected: ClosedRange<Int>) throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "Europe/Oslo"))
+        let day = try Date("2026-12-09T12:00:00Z", strategy: .iso8601)
+        let start = calendar.startOfDay(for: day)
+        func at(_ clock: String) throws -> Date {
+            let parts = clock.split(separator: ":").compactMap { Int($0) }
+            return try #require(calendar.date(bySettingHour: parts[0], minute: parts[1], second: 0, of: start))
+        }
+        let events = try items.enumerated().map { index, item in
+            CalendarEvent(eventId: index + 1, fromDate: try at(item.0), toDate: try at(item.1), courseId: 11)
+        }
+        let days = WeekSchedule.days(events: events, weekContaining: day, calendar: calendar)
+        #expect(NewHomeScheduleLayout.calendarHours(days: days, calendar: calendar) == expected)
+    }
+
+    /// The hours grow taller to fill the window, never below the floor nor so tall that a short day's block turns
+    /// into a poster; the margins above and below the hours are not part of the plot.
+    @Test(arguments: [
+        // Fills: (600 - 18) / 8.
+        (600.0, 8, 72.75),
+        // A short window keeps the floor and scrolls.
+        (300.0, 8, NewHomeScheduleLayout.weekHourHeight),
+        // A short day is spread over at least six hours, and never past the cap.
+        (900.0, 3, NewHomeScheduleLayout.calendarMaxHourHeight),
+        (400.0, 2, (400.0 - 18) / 6),
+    ] as [(Double, Int, Double)])
+    func calendarHourHeightFillsTheWindow(viewport: Double, hours: Int, expected: Double) {
+        let height = NewHomeScheduleLayout.calendarHourHeight(viewport: viewport, hours: hours)
+        #expect(abs(Double(height) - expected) < 0.001)
+        #expect(height >= NewHomeScheduleLayout.hourHeight)
+    }
+
+    /// The grid opens with its first hour on the top edge, where scrolling rests a fraction of a point off it: that
+    /// hour keeps its label, and one that is really cut goes.
+    @Test(arguments: [(0.0, true), (0.3, true), (4.0, false)])
+    func theFirstHourKeepsItsLabelWhereTheGridOpens(scrolledPast: Double, shows: Bool) {
+        let top = 8 * 67.3
+        let visible = CGFloat(top + scrolledPast)...CGFloat(top + 600)
+        #expect(NewHomeScheduleLayout.showsHourLabel(center: top + NewHomeScheduleLayout.gridMargin, visible: visible) == shows)
+    }
+
+    /// A block's words stay whole, a step smaller when that is enough; a longer one is cut at its end, never broken.
+    @Test(arguments: [
+        ("Political Economy", "Political Economy", NewUITokens.TextSize.caption),
+        ("Environmental History", "Environmental History", .micro),
+        ("Samfundsvidenskab A", "Samfundsvide… A", .micro),
+    ])
+    func aBlocksWordsNeverBreakInTheMiddle(text: String, shown: String, size: NewUITokens.TextSize) {
+        let fit = NewCalendarBlockText.fit(text, width: 72, sizes: [.caption, .micro]) { word, size in
+            CGFloat(word.count) * size.rawValue / 2
+        }
+        #expect(fit.text == shown && fit.size == size)
+    }
+
+    /// The grid takes the whole width at every window size: details open in a popover from the clicked event
+    /// and never sit in a column beside it (owner, 16 Dec 2026).
+    @Test(arguments: [NewCalendarMode.day, .week, .month], [1180.0, 1440.0])
+    func calendarHasNoSideColumnAtAnyWidth(mode: NewCalendarMode, width: Double) async throws {
+        let fixture = CalendarDetailsFixture.self
+        let date = fixture.start
+        let calendar = fixture.calendar
+        try await withTestModel(transport: fixture.transport()) { model in
+            await model.refreshCourses()
+            await model.loadPlans(courseId: fixture.courseID)
+            model.navigation.show(.calendar)
+            let position = NewCalendarPosition(mode: mode, date: date, selection: .event(7))
+            let requests = position.weeks(now: date, calendar: calendar).map {
+                ScheduleWeeks.Request(weekContaining: $0, model: model, calendar: calendar)
+            }
+            await model.scheduleWeeks.loadCalendar(requests, using: model)
+            let view = NewCalendarView(position: .constant(position), fixedNow: date)
+                .environment(\.calendar, calendar)
+                .environment(\.locale, fixture.locale)
+            try await withView(view, model: model, width: width) { host in
+                let texts = AccessibilityTree.texts(in: host)
+                #expect(!texts.contains("Life at the shoreline"))
+                #expect(AccessibilityTree.first(in: host) {
+                    AccessibilityTree.label(of: $0) == "Calendar details"
+                } == nil)
+            }
+        }
+    }
+
+    @Test(arguments: [("2026-12-10T12:00:00Z", "Dec", "December", "Thu, Dec 10"),
+                      ("2027-01-10T12:00:00Z", "Jan 2027", "January 2027", "Sun, Jan 10, 2027"),
+                      ("2025-11-10T12:00:00Z", "Nov 2025", "November 2025", "Mon, Nov 10, 2025")])
+    func monthTitleNamesTheYearOnlyOutsideThisOne(anchor: String, expected: String, heading: String, day: String) throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "Europe/Oslo"))
+        let style = Date.FormatStyle(locale: Locale(identifier: "en_US"), calendar: calendar, timeZone: calendar.timeZone)
+        let date = try Date(anchor, strategy: .iso8601)
+        let now = try Date("2026-12-10T09:00:00Z", strategy: .iso8601)
+        #expect(NewCalendarMonth.title(date, now: now, style: style, calendar: calendar) == expected)
+        // The heading over the grid names the month in full under the same rule.
+        #expect(NewCalendarMonth.heading(date, now: now, style: style, calendar: calendar) == heading)
+        // An event's day in the inspector follows the same rule.
+        #expect(NewCalendarMonth.day(date, now: now, style: style, calendar: calendar) == day)
+    }
+
+    /// One chip form for the whole month: names (cut where needed) only where every lecture keeps a readable
+    /// start beside its time, else initials for every chip, never a name beside initials.
+    @Test func monthChipsShareOneFormAtAWidth() {
+        let lectures = [("Mathematics A", "08.00"), ("Physical Education", "12.00"), ("Chemistry", "09.45")]
+        let measure: (String) -> CGFloat = { CGFloat($0.count) * 6 }
+        // Widest: "Physical…" (9) + "12.00" (5) at 6 pt a letter, plus 23 pt of chrome.
+        #expect(NewCalendarChipForm.choose(lectures, cellWidth: 23 + 6 * 14, measure: measure) == .name)
+        #expect(NewCalendarChipForm.choose(lectures, cellWidth: 23 + 6 * 14 - 1, measure: measure) == .initials)
+        #expect(NewCalendarChipForm.choose([], cellWidth: 42, measure: measure) == .name)
+    }
+
+    /// Week and Day titles name the year of any month outside this one, on either side of a year boundary
+    /// and in a 24-hour locale's Day view (Gemini review, 10 Dec 2026).
+    @Test(arguments: [
+        ("en_US", ["2026-12-28", "2027-01-03"], false, "Dec – Jan 2027"),
+        ("en_US", ["2025-12-29", "2026-01-04"], false, "Dec 2025 – Jan"),
+        // Both months in one other year name it once.
+        ("en_US", ["2027-03-29", "2027-04-04"], false, "Mar – Apr 2027"),
+        ("en_US", ["2026-12-07", "2026-12-13"], false, "Dec"),
+        ("nb_NO", ["2027-01-12"], true, "2027"),
+        ("nb_NO", ["2026-12-10"], true, nil),
+    ])
+    func scheduleTitleNamesTheYearOutsideThisOne(locale: String, days: [String], byMajority: Bool, expected: String?) throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "Europe/Oslo"))
+        let style = Date.FormatStyle(locale: Locale(identifier: locale), calendar: calendar, timeZone: calendar.timeZone)
+        let now = try Date("2026-12-10T09:00:00Z", strategy: .iso8601)
+        let dates = try days.map { try Date("\($0)T12:00:00Z", strategy: .iso8601) }
+        let titles = NewCalendarMonth.scheduleTitles(days: dates, byMajority: byMajority, now: now, style: style, calendar: calendar)
+        if let expected, locale == "en_US" {
+            #expect(titles.range == expected)
+        } else if let expected {
+            #expect(titles.range.contains(expected))
+        } else {
+            #expect(titles.range == titles.first)
+        }
+    }
+
+    /// Day and Week headings use Month's wide names first, each locale's own, with a year only outside this one.
+    @Test(arguments: [
+        ("en_US", "2026-12-15", "Tuesday, December 15", "Tue, Dec 15"),
+        ("en_US", "2027-01-05", "Tuesday, January 5, 2027", "Tue, Jan 5, 2027"),
+        ("nb_NO", "2026-12-15", "tirsdag 15. desember", "tir. 15. des."),
+    ])
+    func dayHeadingNamesTheDateInFullThenShorter(locale: String, day: String, full: String, short: String) throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "Europe/Oslo"))
+        let style = Date.FormatStyle(locale: Locale(identifier: locale), calendar: calendar, timeZone: calendar.timeZone)
+        let now = try Date("2026-12-10T09:00:00Z", strategy: .iso8601)
+        let date = try Date("\(day)T12:00:00Z", strategy: .iso8601)
+        let headings = NewCalendarMonth.dayHeadings(date, now: now, style: style, calendar: calendar)
+        #expect(headings.count == 3)
+        #expect(headings[0] == full)
+        #expect(headings[1] == short)
+    }
+
+    @Test(arguments: [
+        ("en_US", ["2026-12-07", "2026-12-13"], ["December", "Dec"]),
+        ("en_US", ["2026-12-28", "2027-01-03"], ["December – January 2027", "Dec – Jan 2027"]),
+        ("en_US", ["2025-12-29", "2026-01-04"], ["December 2025 – January", "Dec 2025 – Jan"]),
+        ("nb_NO", ["2026-12-07", "2026-12-13"], ["desember", "des"]),
+    ])
+    func weekHeadingNamesItsMonthsInFullThenShorter(locale: String, days: [String], expected: [String]) throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "Europe/Oslo"))
+        let style = Date.FormatStyle(locale: Locale(identifier: locale), calendar: calendar, timeZone: calendar.timeZone)
+        let now = try Date("2026-12-10T09:00:00Z", strategy: .iso8601)
+        let dates = try days.map { try Date("\($0)T12:00:00Z", strategy: .iso8601) }
+        #expect(NewCalendarMonth.weekHeadings(days: dates, now: now, style: style, calendar: calendar) == expected)
     }
 
     @Test func monthRetainsEveryWeekAndItsCachedEventsWhenRefreshFails() async throws {

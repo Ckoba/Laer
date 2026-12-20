@@ -6,12 +6,16 @@ import LaerFixtures
 /// The fixture app plus a synthetic teaching day on every weekday around now: a 08:00 class and a
 /// 16:00–18:00 lecture, so the schedule's day runs from 08:00 through the end of the last lecture.
 struct TeachingDayTransport: ReadTransport {
-    static func events(around now: Date, calendar: Calendar = .current) -> String {
+    /// Weekends teach too, so Home has a next lecture at any hour: from Friday evening until Home moves on to
+    /// next week, at Saturday noon, a weekday-only week has none left.
+    var weekends = false
+
+    static func events(around now: Date, calendar: Calendar = .current, weekends: Bool = false) -> String {
         let today = calendar.startOfDay(for: now)
         var rows: [String] = []
         for offset in -21...21 {
             guard let day = calendar.date(byAdding: .day, value: offset, to: today),
-                  !calendar.isDateInWeekend(day) else { continue }
+                  weekends || !calendar.isDateInWeekend(day) else { continue }
             func row(_ id: Int, _ title: String, _ from: Int, _ to: Int) -> String {
                 let start = calendar.date(byAdding: .hour, value: from, to: day)!
                 let end = calendar.date(byAdding: .hour, value: to, to: day)!
@@ -25,6 +29,6 @@ struct TeachingDayTransport: ReadTransport {
 
     func send(_ request: ReadRequest) async throws -> ReadResponse {
         guard request.routeTemplate == "calendar/events/v1" else { return try await FixtureTransport().send(request) }
-        return ReadResponse(status: 200, contentType: "application/json", body: Data(Self.events(around: Date()).utf8))
+        return ReadResponse(status: 200, contentType: "application/json", body: Data(Self.events(around: Date(), weekends: weekends).utf8))
     }
 }

@@ -347,12 +347,19 @@ private func waitUntil(_ condition: @Sendable () async -> Bool) async {
 
     @Test func renewsOnceForConcurrentCallersWhenExpired() async throws {
         let counter = Counter()
-        let recovery = SessionRecovery {
-            counter.increment()
-            try await Task.sleep(for: .milliseconds(20))
+        let checking = Counter()
+        let checked = Gate()
+        let recovery = SessionRecovery { counter.increment() }
+        // Both callers have started, and so read the session's age, before either can renew.
+        let expired: @Sendable () async -> Bool = {
+            checking.increment()
+            await checked.wait()
+            return true
         }
-        async let first: Void = recovery.renewIfNeeded { true }
-        async let second: Void = recovery.renewIfNeeded { true }
+        async let first: Void = recovery.renewIfNeeded(expired)
+        async let second: Void = recovery.renewIfNeeded(expired)
+        await waitUntil { checking.count == 2 }
+        await checked.open()
         _ = try await (first, second)
         #expect(counter.count == 1)
     }

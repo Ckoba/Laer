@@ -259,6 +259,22 @@ struct HostedFilesTests {
         let data = await HostedFetch.picture(picture, cookies: [], scope: .anyHTTPS, maxBytes: 1024,
                                              network: StubNetwork.network) { _ in true }
         #expect(data == nil)
+        // A body of exactly the limit is still a picture.
+        let atLimit = await HostedFetch.picture(picture, cookies: [], scope: .anyHTTPS, maxBytes: 2048,
+                                                network: StubNetwork.network) { _ in true }
+        #expect(atLimit?.count == 2048)
+    }
+
+    @Test func picturesWithoutALengthAreCappedAcrossChunks() async {
+        let picture = URL(string: "https://example.itslearning.com/img/streamed.png")!
+        let parts = [Data(repeating: 1, count: 600), Data(repeating: 2, count: 600)]
+        StubNetwork.route(picture.absoluteString, .chunks(parts, type: "image/png"))
+        let over = await HostedFetch.picture(picture, cookies: [], scope: .anyHTTPS, maxBytes: 1024,
+                                             network: StubNetwork.network) { _ in true }
+        #expect(over == nil)
+        let whole = await HostedFetch.picture(picture, cookies: [], scope: .anyHTTPS, maxBytes: 1200,
+                                              network: StubNetwork.network) { _ in true }
+        #expect(whole == parts[0] + parts[1])
     }
 
     // MARK: Helpers
@@ -289,6 +305,8 @@ struct HostedFilesTests {
 final class StubNetwork: URLProtocol, @unchecked Sendable {
     enum Answer: Sendable {
         case file(Data, type: String)
+        /// A body delivered in several network chunks, without a Content-Length.
+        case chunks([Data], type: String)
         case status(Int)
         case redirect(to: String)
     }
@@ -335,6 +353,11 @@ final class StubNetwork: URLProtocol, @unchecked Sendable {
             ])!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        case .chunks(let parts, let type):
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": type])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            for part in parts { client?.urlProtocol(self, didLoad: part) }
             client?.urlProtocolDidFinishLoading(self)
         }
     }

@@ -132,7 +132,12 @@ public actor DownloadStore {
     }
 
     public func allAssets() -> [LocalAsset] {
-        loadEntries().values.filter(isOnDisk).sorted { $0.downloadedAt > $1.downloadedAt }
+        let entries = loadEntries().values
+        guard !entries.isEmpty else { return [] }
+        // One directory listing instead of a file check per saved file; anything not listed is checked directly.
+        let listed = Set((try? FileManager.default.contentsOfDirectory(atPath: downloadsDirectory.path)) ?? [])
+        return entries.filter { listed.contains($0.relativePath) || isOnDisk($0) }
+            .sorted { $0.downloadedAt > $1.downloadedAt }
     }
 
     public func fileURL(for asset: LocalAsset) -> URL {

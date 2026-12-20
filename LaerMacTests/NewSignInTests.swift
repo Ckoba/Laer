@@ -57,11 +57,22 @@ struct NewSignInTests {
     @Test func aPastedAddressCanAlsoMatchAName() {
         var named = institute
         named.title = "Example.itslearning.com Academy"
+        named.baseURL = URL(string: "https://other.itslearning.com")!
         var search = NewSignInSearch()
         search.edit("example.itslearning.com")
 
-        #expect(search.matches(in: [school, institute, named]) == [school, named])
-        #expect(search.matches(in: [named, school]) == [named])
+        #expect(search.matches(in: [named, school]) == [school, named])
+    }
+
+    /// Two institutions on one host: a pasted address lists both, and Return opens the one whose short name
+    /// is the address's first label rather than whichever the directory lists first.
+    @Test func aPastedAddressOffersEveryInstitutionOnThatHost() {
+        var search = NewSignInSearch()
+        search.edit("https://example.itslearning.com/main.aspx")
+        let matches = search.matches(in: [institute, school])
+
+        #expect(matches == [institute, school])
+        #expect(search.submission(in: matches) == .choose(school))
     }
 
     @Test func pastedAddressUsesOnlyItslearningHostToFindAnInstitution() {

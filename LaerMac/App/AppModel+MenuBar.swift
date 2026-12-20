@@ -48,6 +48,16 @@ extension AppModel {
         return plan
     }
 
+    /// A course's calendar entry with no plan, long after its last one. The title is the site's own and may
+    /// say "Lecture", so Home keeps the entry in the schedule but never announces it as the next lecture.
+    /// Plans that are unread or only partly read prove nothing.
+    func isPlainBooking(_ event: CalendarEvent, courseId: Int?) -> Bool {
+        guard let courseId, let coursePlans = plans[courseId], let state = plansState[courseId],
+              state.lastSuccess != nil, !state.isIncomplete,
+              case .none = planMatch(for: event, courseId: courseId) else { return false }
+        return PlanOrder.isAfterTeaching(event, plans: coursePlans)
+    }
+
     /// Match in the same zone the plans route writes its local dates in.
     func planMatch(for event: CalendarEvent, courseId: Int?, calendar: Calendar? = nil) -> PlanOrder.Match {
         guard let targetCourse = courseId ?? event.courseId, let coursePlans = plans[targetCourse] else { return .none }

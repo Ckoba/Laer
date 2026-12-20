@@ -77,7 +77,17 @@ extension AppModel {
             await indexSearchGroup("courses", hits: courses.map(Self.courseSearchHit), complete: false, store: store)
             await indexSearchGroup("tasks", hits: tasks.map(Self.taskSearchHit), complete: false, store: store)
             guard store === snapshots else { return }
-            for asset in savedAssets.values { queueDocumentSearch(asset, resource: nil) }
+            let saved = Array(savedAssets.values)
+            do {
+                let pending = try await index.documentKeysNeedingIndex(saved, includeOCR: canRunSearchOCR)
+                guard store === snapshots, index === searchIndex else { return }
+                // A file re-saved while the check ran is already queued as its newer copy.
+                for asset in saved where pending.contains(asset.id) && savedAssets[asset.id] == asset {
+                    queueDocumentSearch(asset, resource: nil)
+                }
+            } catch {
+                if store === snapshots, index === searchIndex { searchIndexFailed = true }
+            }
         } catch {
             if store === snapshots { searchIndexFailed = true }
         }
@@ -113,7 +123,12 @@ extension AppModel {
     private static let searchCrawlInterval: TimeInterval = 6 * 60 * 60
 
     /// Indexed snapshots remain readable while this crawl refreshes collections independently.
+    /// Its reads wait behind anything the person is looking at.
     func refreshSearchIndexIfStale() async {
+        await RequestLane.$current.withValue(.background) { await crawlSearchIndexIfStale() }
+    }
+
+    private func crawlSearchIndexIfStale() async {
         let session = CollectionSession(self)
         guard !isIndexing, let store = session.store, searchIndex != nil, case .ready = authState else { return }
         if let last = searchIndexedAt, Date().timeIntervalSince(last) < Self.searchCrawlInterval { return }
@@ -334,7 +349,7 @@ extension AppModel {
             let title = plan.name ?? "Plan"
             let context = [courseName, PlanTopics.displayName(of: plan, topics: courseTopics)].compactMap { $0 }
             let destination = SearchDestination.plan(courseId: courseId, planId: plan.planId)
-            let description = plan.planDescription.map(PlainText.from)
+            let description = plan.notePlainText.nonEmpty
             hits.append(SearchHit(
                 id: "plan-\(courseId)-\(plan.planId)", kind: .plan, title: title,
                 detail: (context + [description].compactMap { $0 }).joined(separator: " › "),
@@ -423,7 +438,8 @@ extension AppModel {
     func indexBulletins(_ bulletins: [Bulletin], courseId: Int, store: SnapshotStore?) async -> Bool {
         let hits = bulletins.map { bulletin -> SearchHit in
             let text = PlainText.from(bulletin.text ?? "")
-            let title = String(text.prefix(100))
+            // One line that reads on past a greeting on its own line ("Dear all,").
+            let title = String(text.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(100))
             var hit = SearchHit(id: "announcement-\(courseId)-\(bulletin.bulletinId)", kind: .announcement,
                                 title: title.isEmpty ? "Announcement" : title, detail: text, courseId: courseId,
                                 date: bulletin.published, destination: .announcement(courseId: courseId, bulletinId: bulletin.bulletinId))

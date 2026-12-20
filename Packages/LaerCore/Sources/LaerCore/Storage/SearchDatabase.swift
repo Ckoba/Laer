@@ -23,6 +23,36 @@ public actor SearchDatabase {
         try write(group: group, hits: hits, complete: complete)
     }
 
+    /// Launch check in two queries: the keys of saved files whose embedded text is missing or from an
+    /// older download, or, when OCR runs, whose scan of the current download has not finished.
+    public func documentKeysNeedingIndex(_ assets: [LocalAsset], includeOCR: Bool) throws -> Set<String> {
+        guard !assets.isEmpty else { return [] }
+        let indexed = try revisions("SELECT collection, revision FROM search_versions WHERE collection >= 'document-' AND collection < 'document.'")
+        let scanned = includeOCR
+            ? try revisions("SELECT collection, revision FROM search_ocr WHERE next_page IS NULL") : [:]
+        var pending: Set<String> = []
+        for asset in assets {
+            let needsOCR = includeOCR
+                && DocumentOCR.formats.contains((asset.relativePath as NSString).pathExtension.lowercased())
+                && scanned["ocr-" + asset.id] != asset.relativePath
+            if indexed["document-" + asset.id] != asset.relativePath || needsOCR { pending.insert(asset.id) }
+        }
+        return pending
+    }
+
+    private func revisions(_ query: String) throws -> [String: String] {
+        try db.withStatement(query) { statement in
+            var revisions: [String: String] = [:]
+            while true {
+                let status = sqlite3_step(statement)
+                if status == SQLITE_DONE { return revisions }
+                try db.check(status, expected: SQLITE_ROW)
+                revisions[String(decoding: db.data(statement, column: 0), as: UTF8.self)] =
+                    String(decoding: db.data(statement, column: 1), as: UTF8.self)
+            }
+        }
+    }
+
     public func hasDocument(resourceKey: String, version: String) throws -> Bool {
         try db.withStatement("SELECT revision FROM search_versions WHERE collection = ?") { statement in
             try db.bind([.text("document-" + resourceKey)], to: statement)
@@ -272,7 +302,7 @@ public actor SearchDatabase {
 
     public func search(
         _ text: String, scope: SearchScope, activeCourseIds: Set<Int>,
-        kinds: Set<SearchKind> = [], fileExtension: String? = nil, limit: Int = 60
+        kinds: Set<SearchKind> = [], fileExtension: String? = nil, limit: Int = 60, now: Date = Date()
     ) throws -> [SearchHit] {
         let input = String(text.prefix(512))
         let match = Self.ftsQuery(input)
@@ -304,6 +334,7 @@ public actor SearchDatabase {
         let exact = SearchBinding.text(SearchIndex.normalize(input))
         var seen = Set<String>()
         var ranked: [SearchHit] = []
+        var scores: [Double] = []
         // The limit counts results a person sees: every matching page of one document is one result.
         var results = Set<String>()
         var pages: [String: Int] = [:]
@@ -333,21 +364,24 @@ public actor SearchDatabase {
                     if hit.document != nil {
                         let body = String(decoding: db.data(statement, column: 1), as: UTF8.self)
                         Self.addExcerpt(to: &hit, from: body, query: input)
+                    } else {
+                        Self.addDetailExcerpt(to: &hit, query: input)
                     }
                     ranked.append(hit)
+                    scores.append(sqlite3_column_double(statement, 2))
                 }
             }
         }
 
         if let match {
             try appendRows("""
-                SELECT r.payload, r.body FROM search_records r
+                SELECT r.payload, r.body, 0 FROM search_records r
                 WHERE \(filters) AND r.title = ? ORDER BY r.hit_id, r.collection
                 """, bindings + [exact])
             if results.count < limit {
                 // Ordering by the FTS rank alone allows SQLite to rank before joining payloads.
                 try appendRows("""
-                    SELECT r.payload, r.body FROM search_text JOIN search_records r ON r.rowid = search_text.rowid
+                    SELECT r.payload, r.body, search_text.rank FROM search_text JOIN search_records r ON r.rowid = search_text.rowid
                     WHERE search_text MATCH ? AND \(filters) ORDER BY search_text.rank
                     """, [.text(match)] + bindings)
             }
@@ -358,6 +392,7 @@ public actor SearchDatabase {
                 """, bindings)
         }
         guard !ranked.isEmpty else { return [] }
+        if match != nil { ranked = Self.nearestFirst(ranked, scores: scores, query: input, now: now) }
         let variants = try db.withStatement("""
             SELECT payload FROM search_records WHERE hit_id IN (\(Self.parameters(ranked.count)))
             ORDER BY hit_id, collection
@@ -373,6 +408,34 @@ public actor SearchDatabase {
             }
         }
         return SearchHit.unique(ranked + variants)
+    }
+
+    /// Scores this close say nothing about which result is better: thirteen lectures citing one author differ only
+    /// by the length of their notes.
+    private static let scoreTie = 0.1
+
+    /// Within each run of equally good results, dated ones of a kind come nearest to `now` first, those with every
+    /// query word whole in the title ("Session 1", not "Session 10") ahead of the rest. Undated ones keep their place.
+    private static func nearestFirst(_ hits: [SearchHit], scores: [Double], query: String, now: Date) -> [SearchHit] {
+        let words = Set(SearchIndex.normalize(query).split(separator: " "))
+        func order(_ hit: SearchHit) -> (Int, TimeInterval) {
+            let named = words.isSubset(of: SearchIndex.normalize(hit.title).split(separator: " "))
+            return (named ? 0 : 1, abs(hit.date?.timeIntervalSince(now) ?? 0))
+        }
+        var result = hits
+        var start = 0
+        while start < hits.count {
+            // FTS5 scores are negative, best first; exact titles score 0 and form their own run.
+            let end = (start..<hits.count).first { abs(scores[$0] - scores[start]) > abs(scores[start]) * scoreTie } ?? hits.count
+            let dated = Dictionary(grouping: (start..<end).filter { hits[$0].date != nil }) { hits[$0].kind }
+            for places in dated.values {
+                let sorted = places.map { (place: $0, order: order(hits[$0])) }
+                    .sorted { ($0.order.0, $0.order.1, $0.place) < ($1.order.0, $1.order.1, $1.place) }
+                for (place, hit) in zip(places, sorted) { result[place] = hits[hit.place] }
+            }
+            start = end
+        }
+        return result
     }
 
     private func decodeHit(from statement: OpaquePointer, column: Int32) throws -> SearchHit {
@@ -410,6 +473,23 @@ public actor SearchDatabase {
         if let found { hit.matchedText = String(body[found]) }
     }
 
+    /// A row shows its title and the start of its detail. A plan or post that matched further in, such as on a
+    /// reading's author, shows that passage too, or a list of lectures gives no reason for any of them.
+    static func addDetailExcerpt(to hit: inout SearchHit, query: String) {
+        guard [.plan, .announcement, .event, .message].contains(hit.kind), let detail = hit.detail else { return }
+        let text = detail.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        // A post's row shows its author and course instead of its text.
+        let visible = hit.title + " " + (hit.kind == .announcement ? hit.author ?? "" : String(text.prefix(visibleDetail)))
+        let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+        let hidden = query.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+            .filter { visible.range(of: $0, options: options) == nil }
+        guard let word = hidden.first(where: { text.range(of: $0, options: options) != nil }) else { return }
+        addExcerpt(to: &hit, from: text, query: word)
+    }
+
+    /// About what one line of a result holds before it is cut.
+    private static let visibleDetail = 80
+
     /// Matching pages kept per document; the rest of a long document stays one click away in the viewer.
     static let pagesPerDocument = 30
     private static let overflowRows = 200
@@ -437,6 +517,9 @@ private final class SearchConnection {
             throw SearchDatabaseError.sqlite(result)
         }
         handle = database
+        // The index is a derived cache rebuilt from saved snapshots, so WAL with NORMAL sync is safe enough.
+        // The busy timeout goes first, so switching to WAL waits out a brief lock instead of failing.
+        try exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
     }
 
     deinit { sqlite3_close(handle) }

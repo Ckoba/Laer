@@ -69,7 +69,7 @@ struct MaterialReaderSpecTests {
             let course = try #require(model.courses.first)
             let suite = "MaterialReader-\(UUID())"
             let preferences = try #require(UserDefaults(suiteName: suite))
-            defer { preferences.removePersistentDomain(forName: suite) }
+            defer { discardTestDefaults(preferences, suite: suite) }
             preferences.set(true, forKey: HomeInterface.preferenceKey)
             model.navigation.openFilesRow(MaterialReaderFixture.page, courseId: course.id)
             #expect(model.navigation.folder(for: course.id).reading?.id == MaterialReaderFixture.page.id)
@@ -85,7 +85,7 @@ struct MaterialReaderSpecTests {
         try await withTestModel(transport: transport) { model in
             let suite = "MaterialReader-\(UUID())"
             let preferences = try #require(UserDefaults(suiteName: suite))
-            defer { preferences.removePersistentDomain(forName: suite) }
+            defer { discardTestDefaults(preferences, suite: suite) }
             preferences.set(true, forKey: HomeInterface.preferenceKey)
             let reader = MaterialReaderFixture.reader(MaterialReaderFixture.website, model: model, preferences: preferences)
             var lines = ""
@@ -104,6 +104,16 @@ struct MaterialReaderSpecTests {
 @MainActor
 final class AssignmentRecoveryTests: XCTestCase {
     func testClosedAssignmentKeepsRetainedDraftReadable() async throws {
+        for redesigned in [false, true] {
+            try await checkRetainedDraft(redesigned: redesigned)
+        }
+    }
+
+    private func checkRetainedDraft(redesigned: Bool) async throws {
+        let suite = "AssignmentRecovery-\(UUID())"
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { discardTestDefaults(preferences, suite: suite) }
+        preferences.set(redesigned, forKey: HomeInterface.preferenceKey)
         let transport = closedAssignmentTransport()
         try await withTestModel(transport: transport) { model in
             let draft = retainedAssignmentDraft()
@@ -114,6 +124,7 @@ final class AssignmentRecoveryTests: XCTestCase {
             let content = AssignmentView(elementId: 70, title: "Field notes", draft: draft) {}
                 .environment(model)
                 .environment(model.navigation)
+                .defaultAppStorage(preferences)
                 .background(Color.stage)
             // The saved copy still says the assignment is open until the refresh answers that it is closed, so
             // wait for the closed state to be on screen rather than for a fixed time. Text is read from the
@@ -139,15 +150,14 @@ final class AssignmentRecoveryTests: XCTestCase {
 final class ReaderTitleBarTests: XCTestCase {
     func testRedesignedFileTabsFollowTheReaderInTheTitleBarAndClassicTabsStayBelowIt() async throws {
         try await withTestModel { model in
-            let url = FileManager.default.temporaryDirectory.appending(component: "\(UUID()).pdf")
-            try readerFindFixture().write(to: url)
+            let url = try writeFindFixturePDF()
             defer { try? FileManager.default.removeItem(at: url) }
             model.viewerItem = ViewerItem(id: "fixture-estuary", title: "Estuary.pdf", fileURL: url)
             model.viewerItem = ViewerItem(id: "fixture-tides", title: "Tides.pdf", fileURL: url)
 
             let suite = "LaerReaderTitleBar-\(UUID())"
             let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
-            defer { preferences.removePersistentDomain(forName: suite) }
+            defer { discardTestDefaults(preferences, suite: suite) }
             for (usesNewUI, width, full) in [
                 (true, 1180.0, false), (true, 640.0, false), (true, 1180.0, true), (false, 1180.0, false),
             ] {
@@ -187,22 +197,24 @@ final class ReaderTitleBarTests: XCTestCase {
 
 @MainActor
 struct ReaderPageDrawerTests {
-    /// Rotate lives in the ⋯ menu and the page's context menu; the drawer keeps only its pin (owner, 8 Dec 2026).
-    @Test func pagesDrawerOffersThePinButNoRotateButton() async throws {
-        let url = FileManager.default.temporaryDirectory.appending(component: "\(UUID()).pdf")
-        try readerFindFixture().write(to: url)
+    /// Rotate lives in the ⋯ menu and the page's context menu; the drawer keeps its side-switch and pin (owner, 8–9 Dec 2026).
+    @Test func pagesDrawerOffersSideSwitchAndPinButNoRotateButton() async throws {
+        let url = try writeFindFixturePDF()
         defer { try? FileManager.default.removeItem(at: url) }
         let controller = PDFController(fileId: UUID().uuidString)
         await controller.load(url)
-        let drawer = ReaderPageDrawer(controller: controller, section: .constant(.pages), pinned: .constant(false), width: 220)
+        let drawer = ReaderPageDrawer(controller: controller, section: .constant(.pages),
+                                      pinned: .constant(false), side: .constant(.trailing), width: 220)
         var labels: [String] = []
         _ = try await renderSnapshot(drawer, appearance: .aqua, size: CGSize(width: 220, height: 400), prepare: { host in
             labels = AccessibilityTree.elements(in: host).compactMap { AccessibilityTree.label(of: $0) }
-            return labels.contains("Pin pages drawer")
+            return labels.contains("Pin pages drawer") && labels.contains("Move pages to the left")
         })
         #expect(labels.contains("Pin pages drawer"))
+        #expect(labels.contains("Move pages to the left"))
         #expect(!labels.contains { $0.localizedCaseInsensitiveContains("rotate") }, "\(labels)")
     }
+
 }
 
 @MainActor
@@ -214,8 +226,7 @@ final class ReaderExpansionLayoutTests: XCTestCase {
             await model.loadPlans(courseId: course)
             await model.loadTopics(courseId: course)
 
-            let url = FileManager.default.temporaryDirectory.appending(component: "\(UUID()).pdf")
-            try readerFindFixture().write(to: url)
+            let url = try writeFindFixturePDF()
             defer { try? FileManager.default.removeItem(at: url) }
             model.viewerItem = ViewerItem(id: "fixture-sweep", title: "Field notes.pdf", fileURL: url)
             model.viewerWidth = 500
@@ -223,7 +234,7 @@ final class ReaderExpansionLayoutTests: XCTestCase {
 
             let suite = "LaerWindowSweep-\(UUID())"
             let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
-            defer { preferences.removePersistentDomain(forName: suite) }
+            defer { discardTestDefaults(preferences, suite: suite) }
             preferences.set(true, forKey: HomeInterface.preferenceKey)
             preferences.set(true, forKey: "showsSidebar")
             preferences.set(220.0, forKey: "sidebarWidth")
@@ -310,13 +321,15 @@ final class ReaderExpansionLayoutTests: XCTestCase {
 
 @MainActor
 private func expandedCourseUpdate(scheme: ColorScheme) throws -> some View {
-    let bulletin = try JSONDecoder().decode(Bulletin.self, from: Data("""
-        {"LightBulletinId":1,"Text":"<p>Bring your field notes to the workshop.</p>",
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .iso8601
+    let bulletin = try decoder.decode(Bulletin.self, from: Data("""
+        {"LightBulletinId":1,"PublishedDate":"2026-12-03T08:30:00Z","Text":"<p>Bring your field notes to the workshop.</p>",
          "PublishedBy":{"PersonId":2,"FullName":"Alex Example"}}
         """.utf8))
     return VStack(spacing: 0) {
-        BulletinRow(bulletin: bulletin, isLast: true, showsComments: .constant(false),
-                    isExpanded: true, usesNewUI: true)
+        NewCourseBulletinRow(bulletin: bulletin, courseID: 1, isLast: true, showsComments: .constant(false),
+                             isExpanded: true)
         Spacer(minLength: 0)
     }
     .padding(12)
@@ -380,7 +393,7 @@ final class ScreenSnapshotTests: XCTestCase {
         let previousAppearance = NSApp.appearance
         defer {
             standard.setVolatileDomain(originalArguments, forName: UserDefaults.argumentDomain)
-            preferences.removePersistentDomain(forName: suite)
+            discardTestDefaults(preferences, suite: suite)
             NSApp.appearance = previousAppearance
         }
 
@@ -407,13 +420,20 @@ final class ScreenSnapshotTests: XCTestCase {
             try await captureUpdates(preferences: preferences)
             try await captureExpandedCourseUpdate(model: model)
             try await captureCourse(preferences: preferences)
+            try await captureNarrowPlanTitles(preferences: preferences)
+            try await captureEmptyCourse(.empty, preferences: preferences)
+            try await captureEmptyCourse(.offline, preferences: preferences)
+            try await captureCourseFailures(preferences: preferences)
             try await captureOfflineFiles()
+            try await captureFoldedTopics()
             try await captureMessages(preferences: preferences)
             try await captureReaderFind(model: model, preferences: preferences)
             try await captureReaderWindow(model: model, preferences: preferences)
+            try await capturePersonas(preferences: preferences)
             try await captureMaterialReader(model: model, preferences: preferences)
             try await withTestModel { readerModel in
                 try await captureReaderStates(model: readerModel, preferences: preferences)
+                try await captureReaderPDFAppearance(model: readerModel, preferences: preferences)
             }
         } catch {
             await model.cleanupForTesting()
@@ -487,6 +507,62 @@ final class ScreenSnapshotTests: XCTestCase {
         }
     }
 
+    /// The screens the students in `docs/personas.md` go through, on the semester fixture.
+    private func capturePersonas(preferences: UserDefaults) async throws {
+        guard filters.isEmpty || filters.contains(where: { $0.hasPrefix("persona") }) else { return }
+        let standard = UserDefaults.standard
+        let outer = standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        defer { standard.setVolatileDomain(outer, forName: UserDefaults.argumentDomain) }
+        preferences.set(true, forKey: HomeInterface.preferenceKey)
+        defer { preferences.removeObject(forKey: HomeInterface.preferenceKey) }
+        let full = CGSize(width: 1440, height: 900), half = CGSize(width: 735, height: 900)
+
+        for phase in [SemesterFixtures.Phase.teaching, .exams] {
+            var arguments = outer
+            arguments["LaerFixtureSemester"] = phase.rawValue
+            standard.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
+            try await withTestModel { model in
+                await model.refreshAll()
+                for course in model.activeCourses { await model.loadPlans(courseId: course.courseId) }
+                let updater = Updater()
+                let navigation = model.navigation
+                for (theme, scheme, appearance) in [
+                    ("light", ColorScheme.light, NSAppearance.Name.aqua), ("dark", .dark, .darkAqua),
+                ] {
+                    @MainActor func capture(_ name: String, _ size: CGSize) async throws {
+                        let view = LaerWindowContent(model: model, updater: updater)
+                            .environment(model).environment(navigation).environment(updater)
+                            .defaultAppStorage(preferences).environment(\.colorScheme, scheme)
+                            .frame(width: size.width, height: size.height).background(Color.stage)
+                        try await attach(view, named: "persona-\(phase.rawValue)-\(name)-\(theme)", appearance: appearance, size: size)
+                    }
+                    preferences.set(theme, forKey: Appearance.key)
+                    navigation.show(.home)
+                    try await capture("home", full)
+                    try await capture("home-half", half)
+                    for course in [31, 32, 33, 34] {
+                        navigation.show(.course(course), tab: .plans)
+                        try await capture("plans-\(course)", full)
+                    }
+                    navigation.show(.course(34), tab: .materials)
+                    try await capture("resources-34", full)
+                    guard phase == .teaching else { continue }
+                    navigation.show(.course(31), tab: .plans)
+                    try await capture("plans-half", half)
+                    navigation.show(.course(31), tab: .materials)
+                    try await capture("resources-31", full)
+                    navigation.show(.calendar)
+                    try await capture("calendar", full)
+                    try await capture("calendar-half", half)
+                    navigation.show(.messages)
+                    try await capture("messages", full)
+                    navigation.show(.updates)
+                    try await capture("updates", full)
+                }
+            }
+        }
+    }
+
     private func captureExpandedCourseUpdate(model: AppModel) async throws {
         let size = CGSize(width: 420, height: 160)
         for (theme, scheme, appearance) in [
@@ -494,6 +570,38 @@ final class ScreenSnapshotTests: XCTestCase {
         ] {
             try await attach(expandedCourseUpdate(scheme: scheme).environment(model).environment(model.navigation),
                              named: "course-updates-expanded-\(theme)", appearance: appearance, size: size)
+        }
+    }
+
+    /// Folded topic headers with what they hold (Opus Plans audit PC4): a current topic with several kinds,
+    /// a past one in the quieter hues, and an open one for comparison.
+    private func captureFoldedTopics() async throws {
+        guard filters.isEmpty || filters.contains(where: {
+            "course-new-topic-folded-light".contains($0) || "course-new-topic-folded-dark".contains($0)
+        }) else { return }
+        let mixed = NewCourseTopicContents(planCount: 4, kinds: [
+            .init(kind: .slides, count: 3), .init(kind: .pdf, count: 6), .init(kind: .document, count: 2)
+        ])
+        let one = NewCourseTopicContents(planCount: 1, kinds: [.init(kind: .pdf, count: 1)])
+        for (theme, scheme, appearance) in [
+            ("light", ColorScheme.light, NSAppearance.Name.aqua), ("dark", .dark, .darkAqua)
+        ] {
+            let tokens = NewUITokens(scheme: scheme)
+            let dimensions = CGSize(width: 640, height: 150)
+            let view = VStack(alignment: .leading, spacing: 18) {
+                NewCourseTopicHeading(tokens: tokens, title: "Cell biology", range: "Nov 19 – Dec 3", past: false,
+                                      fold: (isOpen: false, foldKey: "t1"), toggle: { _ in }, contents: mixed)
+                NewCourseTopicHeading(tokens: tokens, title: "Introduction", range: "Sep 2 – Sep 9", past: true,
+                                      fold: (isOpen: false, foldKey: "t2"), toggle: { _ in }, contents: one)
+                NewCourseTopicHeading(tokens: tokens, title: "Ecology", range: "Dec 8 – Dec 19", past: false,
+                                      fold: (isOpen: true, foldKey: "t3"), toggle: { _ in })
+            }
+            .padding(.leading, NewCourseTopicHeading.chevronWidth + 12)
+            .padding(.vertical, 14)
+            .frame(width: dimensions.width, height: dimensions.height, alignment: .topLeading)
+            .background(tokens.canvas)
+            .environment(\.colorScheme, scheme)
+            try await attach(view, named: "course-new-topic-folded-\(theme)", appearance: appearance, size: dimensions)
         }
     }
 
@@ -582,7 +690,7 @@ final class ScreenSnapshotTests: XCTestCase {
                     .environment(model).environment(model.navigation)
                     .environment(\.colorScheme, scheme)
                 try await attach(redesigned, named: "archive-popover-\(theme)", appearance: appearance,
-                                 size: CGSize(width: 374, height: 470))
+                                 size: CGSize(width: 374, height: 340))
             }
         }
     }
@@ -647,6 +755,92 @@ final class ScreenSnapshotTests: XCTestCase {
         }
     }
 
+    /// A course with nothing in it yet, or opened offline with nothing saved, one picture per tab, to keep the
+    /// tabs' empty and failed states alike.
+    /// A folder opened offline, whose listing was never read: the failure in place, with Retry.
+    private func captureCourseFailures(preferences: UserDefaults) async throws {
+        guard filters.isEmpty || filters.contains(where: {
+            "course-new-folder-offline".contains($0) || "course-new-updates-failed".contains($0)
+        }) else { return }
+        preferences.set(true, forKey: HomeInterface.preferenceKey)
+        defer { preferences.removeObject(forKey: HomeInterface.preferenceKey) }
+        let size = CGSize(width: 740, height: 420)
+        do {
+            let model = await AppModel.forTesting(transport: NewCourseSnapshotFixtures.transport(.foldersOffline))
+            await model.refreshCourses()
+            let course = try XCTUnwrap(model.courses.first { $0.courseId == NewCourseSnapshotFixtures.courseId })
+            await model.loadFolder(courseId: course.courseId, folderId: nil)
+            await model.loadFolder(courseId: course.courseId, folderId: 102)
+            for (theme, scheme, appearance) in [("light", ColorScheme.light, NSAppearance.Name.aqua), ("dark", .dark, .darkAqua)] {
+                func render(_ view: some View, _ name: String) async throws {
+                    let hosted = view
+                        .environment(model)
+                        .environment(model.navigation)
+                        .environment(\.colorScheme, scheme)
+                        .environment(\.locale, Locale(identifier: "en_US"))
+                        .defaultAppStorage(preferences)
+                        .frame(width: size.width, height: size.height)
+                        .background(NewUITokens(scheme: scheme).canvas)
+                    try await attach(hosted, named: "\(name)-\(theme)", appearance: appearance, size: size)
+                }
+                try await render(NewCourseResourcesView(course: course, query: "", width: size.width,
+                                                        openFolders: ["Folder-102"]),
+                                 "course-new-folder-offline")
+            }
+        }
+        // Updates that failed their first read above tasks that loaded: the failure and its Retry stay in view.
+        do {
+            let model = await AppModel.forTesting(transport: NewCourseSnapshotFixtures.transport(.updatesOffline))
+            await model.refreshCourses()
+            let course = try XCTUnwrap(model.courses.first { $0.courseId == NewCourseSnapshotFixtures.courseId })
+            await model.loadTasks()
+            model.navigation.selectCourseTab(.updates, courseId: course.courseId)
+            for (theme, scheme, appearance) in [("light", ColorScheme.light, NSAppearance.Name.aqua), ("dark", .dark, .darkAqua)] {
+                let view = NewCourseView(course: course)
+                    .environment(model)
+                    .environment(model.navigation)
+                    .environment(\.colorScheme, scheme)
+                    .environment(\.locale, Locale(identifier: "en_US"))
+                    .defaultAppStorage(preferences)
+                    .frame(width: size.width, height: size.height)
+                try await attach(view, named: "course-new-updates-failed-\(theme)", appearance: appearance, size: size)
+            }
+        }
+    }
+
+    private func captureEmptyCourse(_ content: NewCourseSnapshotFixtures.Content, preferences: UserDefaults) async throws {
+        let state = content == .offline ? "offline" : "empty"
+        let tabs: [(String, CourseTab)] = [("plans", .plans), ("resources", .materials), ("updates", .updates),
+                                           ("calendar", .calendar)]
+        guard filters.isEmpty || tabs.contains(where: { tab in
+            filters.contains { "course-new-\(state)-\(tab.0)-light".contains($0) || "course-new-\(state)-\(tab.0)-dark".contains($0) }
+        }) else { return }
+        let model = await AppModel.forTesting(transport: NewCourseSnapshotFixtures.transport(content))
+        await model.refreshCourses()
+        let course = try XCTUnwrap(model.courses.first { $0.courseId == NewCourseSnapshotFixtures.courseId })
+        let id = course.courseId
+        await model.loadPlans(courseId: id)
+        await model.loadTopics(courseId: id)
+        await model.loadTasks()
+        await model.loadFolder(courseId: id, folderId: nil)
+        preferences.set(true, forKey: HomeInterface.preferenceKey)
+        defer { preferences.removeObject(forKey: HomeInterface.preferenceKey) }
+        let size = CGSize(width: 740, height: 420)
+        for (theme, scheme, appearance) in [("light", ColorScheme.light, NSAppearance.Name.aqua), ("dark", .dark, .darkAqua)] {
+            for (name, tab) in tabs {
+                model.navigation.selectCourseTab(tab, courseId: id)
+                let view = NewCourseView(course: course)
+                    .environment(model)
+                    .environment(model.navigation)
+                    .environment(\.colorScheme, scheme)
+                    .environment(\.locale, Locale(identifier: "en_US"))
+                    .defaultAppStorage(preferences)
+                    .frame(width: size.width, height: size.height)
+                try await attach(view, named: "course-new-\(state)-\(name)-\(theme)", appearance: appearance, size: size)
+            }
+        }
+    }
+
     /// The redesigned Course in light and dark at full and narrow widths.
     private func captureCourse(preferences: UserDefaults) async throws {
         let model = await AppModel.forTesting(transport: NewCourseSnapshotFixtures.transport())
@@ -661,8 +855,7 @@ final class ScreenSnapshotTests: XCTestCase {
             for folder in [101, 102, 111, 112, 113] { await model.loadFolder(courseId: id, folderId: folder) }
             preferences.set(true, forKey: HomeInterface.preferenceKey)
             defer { preferences.removeObject(forKey: HomeInterface.preferenceKey) }
-            let url = FileManager.default.temporaryDirectory.appending(component: "\(UUID()).pdf")
-            try readerFindFixture().write(to: url)
+            let url = try writeFindFixturePDF()
             defer { try? FileManager.default.removeItem(at: url) }
 
             let full = CGSize(width: 1180, height: 760), half = CGSize(width: 740, height: 760)
@@ -673,7 +866,7 @@ final class ScreenSnapshotTests: XCTestCase {
                     _ name: String, tab: CourseTab, size: CGSize, query: String = "", overview: Bool = false,
                     open: Set<String> = [], order: NewCourseOverviewOrder = .topic, showTasks: Bool = false,
                     folded: Set<String> = [], railHover: Int? = nil, pinned: Set<Int> = [],
-                    ready: (() -> Bool)? = nil
+                    ready: (() -> Bool)? = nil, prepare: ((NSView) -> Bool)? = nil
                 ) async throws {
                     let pinsKey = NewCoursePins.key(courseId: id)
                     preferences.set(NewCoursePins.encode(pinned), forKey: pinsKey)
@@ -695,16 +888,39 @@ final class ScreenSnapshotTests: XCTestCase {
                         .environment(\.locale, Locale(identifier: "en_US"))
                         .defaultAppStorage(preferences)
                         .frame(width: size.width, height: size.height)
-                    try await attach(view, named: "course-new-\(name)-\(theme)", appearance: appearance, size: size, ready: ready)
+                    try await attach(view, named: "course-new-\(name)-\(theme)", appearance: appearance, size: size,
+                                     ready: ready, prepare: prepare)
                 }
                 try await capture("updates", tab: .updates, size: full)
+                // Lists run to the window's right edge, so a wide window has no empty third.
+                try await capture("updates-wide", tab: .updates, size: CGSize(width: 1440, height: 900))
                 try await capture("tasks-half", tab: .updates, size: half, showTasks: true)
                 try await capture("plans", tab: .plans, size: full)
+                var scrolledMidTopic = false
+                try await capture("plans-scrolled", tab: .plans, size: full, prepare: { host in
+                    guard let positions = NewCourseRenders.positions,
+                          let scrollView = positions.scrollView,
+                          scrollView.isDescendant(of: host),
+                          !positions.tops.isEmpty,
+                          !positions.awaitsLanding,
+                          positions.pendingJump == nil
+                    else { return false }
+                    if !scrolledMidTopic {
+                        scrolledMidTopic = true
+                        positions.personScrolled()
+                        let clip = scrollView.contentView
+                        let targetY = max(clip.bounds.minY - 140, 0)
+                        clip.scroll(to: CGPoint(x: clip.bounds.minX, y: targetY))
+                        scrollView.reflectScrolledClipView(clip)
+                        return false
+                    }
+                    return positions.cover == nil
+                })
                 try await capture("calendar", tab: .calendar, size: full)
                 try await capture("plans-half", tab: .plans, size: half)
                 // The last topic folded shut: its header and date span stay.
                 try await capture("plans-folded", tab: .plans, size: CGSize(width: 1180, height: 1500), folded: ["t4"])
-                try await capture("plans-narrow", tab: .plans, size: CGSize(width: 500, height: 760))
+                try await capture("plans-narrow", tab: .plans, size: CGSize(width: 500, height: 760), overview: true)
                 // A pinned plan: its pin stays beside the title.
                 try await capture("plans-pinned", tab: .plans, size: full, pinned: [23])
                 try await capture("plans-rail-hover", tab: .plans, size: full, railHover: 23)
@@ -719,6 +935,8 @@ final class ScreenSnapshotTests: XCTestCase {
                 try await capture("plans-search-compact", tab: .plans, size: CGSize(width: 340, height: 760), query: "evans")
                 try await capture("resources", tab: .materials, size: full)
                 try await capture("resources-open", tab: .materials, size: full, open: NewCourseSnapshotFixtures.openFolders, ready: resourcesReady)
+                try await capture("resources-wide", tab: .materials, size: CGSize(width: 1440, height: 900),
+                                  open: NewCourseSnapshotFixtures.openFolders, ready: resourcesReady)
                 try await capture("resources-half", tab: .materials, size: half, open: NewCourseSnapshotFixtures.openFolders, ready: resourcesReady)
                 try await capture("resources-search", tab: .materials, size: full, query: "krug", ready: resourcesReady)
                 try await capture("resources-search-none", tab: .materials, size: full, query: "photosynthesis", ready: resourcesReady)
@@ -728,7 +946,7 @@ final class ScreenSnapshotTests: XCTestCase {
                 model.viewerItem = ViewerItem(id: "fixture-tides", title: "Tides.pdf", fileURL: url)
                 defer { model.closeViewer() }
                 let readerStates: [(String, CGFloat, CGFloat?)] = [
-                    ("split", 1180, nil), ("half", 740, nil), ("sweep", 1180, 0.98), ("full", 1180, 1),
+                    ("split", 1180, nil), ("half", 740, nil), ("minimum", 640, nil), ("sweep", 1180, 0.98), ("full", 1180, 1),
                 ]
                 for (state, width, sample) in readerStates {
                     model.viewerIsFull = sample != nil
@@ -738,6 +956,39 @@ final class ScreenSnapshotTests: XCTestCase {
                                      named: "course-new-plans-reader-\(state)-\(theme)", appearance: appearance,
                                      size: CGSize(width: width, height: 760))
                 }
+            }
+        } catch {
+            await model.cleanupForTesting()
+            throw error
+        }
+        await model.cleanupForTesting()
+    }
+
+    /// The narrowest Plans column beside the reader with a next plan and topic whose words are long: the words
+    /// stay whole when they can fit, even with the pin beside the title.
+    private func captureNarrowPlanTitles(preferences: UserDefaults) async throws {
+        guard filters.isEmpty || filters.contains(where: { "course-new-plans-reader-longwords".contains($0) || $0.contains("longwords") }) else { return }
+        let model = await AppModel.forTesting(transport: NewCourseSnapshotFixtures.transport(longWords: true))
+        do {
+            await model.refreshCourses()
+            let course = try XCTUnwrap(model.courses.first { $0.courseId == NewCourseSnapshotFixtures.courseId })
+            let id = course.courseId
+            await model.loadPlans(courseId: id)
+            await model.loadTopics(courseId: id)
+            await model.loadFolder(courseId: id, folderId: nil)
+            preferences.set(true, forKey: HomeInterface.preferenceKey)
+            defer { preferences.removeObject(forKey: HomeInterface.preferenceKey) }
+            let url = try writeFindFixturePDF()
+            defer { try? FileManager.default.removeItem(at: url) }
+            model.navigation.show(.course(id), tab: .plans)
+            model.viewerItem = ViewerItem(id: "fixture-tides", title: "Tides.pdf", fileURL: url)
+            defer { model.closeViewer() }
+            for (theme, scheme, appearance) in [("light", ColorScheme.light, NSAppearance.Name.aqua), ("dark", .dark, .darkAqua)] {
+                preferences.set(theme, forKey: Appearance.key)
+                try await attach(MainView().environment(model).environment(Updater()).environment(\.colorScheme, scheme)
+                    .environment(\.locale, Locale(identifier: "en_US")).defaultAppStorage(preferences),
+                                 named: "course-new-plans-reader-longwords-720-\(theme)", appearance: appearance,
+                                 size: CGSize(width: 720, height: 1100))
             }
         } catch {
             await model.cleanupForTesting()
@@ -783,8 +1034,7 @@ final class ScreenSnapshotTests: XCTestCase {
     }
 
     private func captureReaderWindow(model: AppModel, preferences: UserDefaults) async throws {
-        let url = FileManager.default.temporaryDirectory.appending(component: "\(UUID()).pdf")
-        try readerFindFixture().write(to: url)
+        let url = try writeFindFixturePDF()
         preferences.set(true, forKey: HomeInterface.preferenceKey)
         model.viewerItem = ViewerItem(id: "fixture-estuary", title: "Estuary.pdf", fileURL: url)
         model.viewerItem = ViewerItem(id: "fixture-tides", title: "Tides.pdf", fileURL: url)
@@ -793,8 +1043,10 @@ final class ScreenSnapshotTests: XCTestCase {
             preferences.removeObject(forKey: HomeInterface.preferenceKey)
             try? FileManager.default.removeItem(at: url)
         }
-        for (layout, width, full) in [("split", 1180.0, false), ("half", 640.0, false), ("full", 1180.0, true)] {
+        defer { model.setReaderFocused(false) }
+        for (layout, width, full) in [("split", 1180.0, false), ("half", 640.0, false), ("full", 1180.0, true), ("full-half", 640.0, true), ("focus", 1180.0, false)] {
             model.viewerIsFull = full
+            model.setReaderFocused(layout == "focus")
             for (theme, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
                 try await attach(MainView().environment(model).environment(Updater()).defaultAppStorage(preferences),
                                  named: "reader-window-\(layout)-\(theme)", appearance: appearance,
@@ -804,8 +1056,7 @@ final class ScreenSnapshotTests: XCTestCase {
     }
 
     private func captureReaderFind(model: AppModel, preferences: UserDefaults) async throws {
-        let url = FileManager.default.temporaryDirectory.appending(component: "\(UUID()).pdf")
-        try readerFindFixture().write(to: url)
+        let url = try writeFindFixturePDF()
         defer { try? FileManager.default.removeItem(at: url) }
         let previous = model.viewerItem
         model.viewerItem = ViewerItem(id: "fixture-find", title: "Estuary field notes.pdf", fileURL: url)
@@ -840,7 +1091,7 @@ final class ScreenSnapshotTests: XCTestCase {
                         .defaultAppStorage(preferences)
                         .environment(\.colorScheme, scheme)
                         .background(Color.stage)
-                    let expectedCount = query.map { $0 == "tide" ? "1 of 3" : "No Results" }
+                    let expectedCount = query.map { $0 == "tide" ? "1 of 3" : "No results" }
                     try await attach(reader, named: "reader-find-\(interface)-\(state)-\(theme)", appearance: appearance, size: size,
                                      ready: { find.countText == expectedCount })
                 }
@@ -854,7 +1105,7 @@ final class ScreenSnapshotTests: XCTestCase {
         let handout = directory.appending(component: "Handout.txt")
         let slides = directory.appending(component: "Coastal survey.pptx")
         let slideID = "fixture-slides-\(UUID())"
-        let slideCache = OfficeConversions.defaultCacheRoot.appending(component: slideID)
+        let slideCache = model.office.cacheDirectory(for: slideID, source: slides)
         let website = try XCTUnwrap(URL(string: "https://example.itslearning.com/resource"))
         let oldRecent = model.recentFiles
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -862,8 +1113,9 @@ final class ScreenSnapshotTests: XCTestCase {
             model.closeViewer()
             model.recentFiles = oldRecent
             preferences.removeObject(forKey: HomeInterface.preferenceKey)
+            preferences.removeObject(forKey: ReaderPagesSide.preferenceKey)
             try? FileManager.default.removeItem(at: directory)
-            try? FileManager.default.removeItem(at: slideCache)
+            model.office.invalidate(slideID)
         }
 
         let document = try XCTUnwrap(PDFDocument(data: readerFindFixture(pages: 5)))
@@ -904,11 +1156,13 @@ final class ScreenSnapshotTests: XCTestCase {
         let citedDeck = ViewerItem(id: "fixture-cited-slides", title: "Lecture slides.pdf", fileURL: citedDeckURL,
                                    courseId: 4, planReadings: [reading])
         let states: [(String, ViewerItem, ReaderDrawerSection?)] = [
-            ("pages", pdf, .pages), ("outline", pdf, .outline), ("markup", marked, nil), ("quote", pdf, nil), ("loading", download, nil),
+            ("pages", pdf, .pages), ("pages-left", pdf, .pages), ("outline", pdf, .outline), ("markup", marked, nil), ("quote", pdf, nil), ("loading", download, nil),
             ("website", web, nil), ("slides", slideDeck, nil), ("quicklook", original, nil), ("newtab", .newTab(), nil),
             ("cited-slides", citedDeck, nil), ("paired-half", citedDeck, nil), ("paired-wide", citedDeck, nil)
         ]
         for (state, item, drawer) in states {
+            preferences.set((state == "pages-left" ? ReaderPagesSide.leading : .trailing).rawValue,
+                            forKey: ReaderPagesSide.preferenceKey)
             model.closeViewer()
             model.viewerItem = item
             if state == "paired-half" || state == "paired-wide" {
@@ -943,6 +1197,63 @@ final class ScreenSnapshotTests: XCTestCase {
                 try await attach(reader, named: "reader-state-\(state)-\(theme)", appearance: appearance,
                                  size: CGSize(width: width, height: 760),
                                  prepare: prepare)
+            }
+        }
+    }
+
+    private func captureReaderPDFAppearance(model: AppModel, preferences: UserDefaults) async throws {
+        guard filters.isEmpty || filters.contains(where: {
+            "reader-pdf-appearance".contains($0) || $0.hasPrefix("reader-pdf-appearance-")
+        }) else { return }
+        let url = FileManager.default.temporaryDirectory.appending(component: "\(UUID()).pdf")
+        let fixture = try XCTUnwrap(PDFDocument(data: readerPageAppearanceFixture()))
+        let heading = try XCTUnwrap(fixture.page(at: 0))
+        let annotation = PDFAnnotation(bounds: CGRect(x: 38, y: 441, width: 176, height: 16),
+                                       forType: .highlight, withProperties: nil)
+        annotation.color = .systemYellow
+        annotation.quadrilateralPoints = [
+            NSValue(point: CGPoint(x: 0, y: 16)), NSValue(point: CGPoint(x: 176, y: 16)),
+            NSValue(point: .zero), NSValue(point: CGPoint(x: 176, y: 0)),
+        ]
+        heading.addAnnotation(annotation)
+        XCTAssertTrue(fixture.write(to: url))
+        preferences.set(true, forKey: HomeInterface.preferenceKey)
+        defer {
+            model.closeViewer()
+            preferences.removeObject(forKey: HomeInterface.preferenceKey)
+            preferences.removeObject(forKey: ReaderPageAppearance.key)
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        for (page, state) in ["reading", "scan", "dark-slide", "coloured-slide"].enumerated() {
+            for (theme, scheme, appearance) in [
+                ("light", ColorScheme.light, NSAppearance.Name.aqua), ("dark", .dark, .darkAqua)
+            ] {
+                model.closeViewer()
+                model.viewerItem = ViewerItem(id: "fixture-pdf-appearance", title: "Coastal survey.pdf",
+                                              fileURL: url, startPage: page)
+                let reader = FileViewerHost(onToggleFull: {}, initialDrawer: page == 0 ? .pages : nil)
+                    .environment(model)
+                    .environment(model.navigation)
+                    .defaultAppStorage(preferences)
+                    .environment(\.colorScheme, scheme)
+                    .background(Color.stage)
+                try await attach(reader, named: "reader-pdf-appearance-\(state)-\(theme)", appearance: appearance,
+                                 size: CGSize(width: 710, height: 690),
+                                 prepare: { root in
+                    @MainActor func loaded(_ view: NSView) -> Bool {
+                        if let pdf = view as? LaerPDFView {
+                            guard pdf.document?.pageCount == fixture.pageCount,
+                                  pdf.usesDarkPages == (scheme == .dark) else { return false }
+                            if scheme == .dark {
+                                return (pdf.document?.page(at: page) as? LaerPDFPage)?.holdsMap == true
+                            }
+                            return true
+                        }
+                        return view.subviews.contains(where: loaded)
+                    }
+                    return loaded(root)
+                })
             }
         }
     }
@@ -1029,9 +1340,51 @@ final class ScreenSnapshotTests: XCTestCase {
             try await capture("files", .files, height: 240, using: model)
             try await capture("files-saved", .files, height: 330, using: longAccount)
             try await capture("search", .search, height: 333, using: model)
+            try await capture("keyboard", .keyboard, height: 516, using: model)
+            try await captureKeyboardStates(scheme: scheme, appearance: appearance, theme: theme, preferences: preferences)
             try await capture("account", .account, height: 267, using: model)
             try await capture("account-long", .account, height: 289, using: longAccount)
             try await capture("signed-out", .account, height: 207, using: signedOut)
+        }
+    }
+
+    /// Settings ▸ Keyboard with the pointer on a row, while a shortcut is recorded, in a clash, refused as a system key, and after Keep Both.
+    private func captureKeyboardStates(
+        scheme: ColorScheme, appearance: NSAppearance.Name, theme: String, preferences: UserDefaults
+    ) async throws {
+        func capture(
+            _ state: String, revealing revealed: ShortcutCommand? = nil, _ setUp: (ShortcutEditor) -> Void = { _ in }
+        ) async throws {
+            let editor = ShortcutEditor(store: ShortcutStore(defaults: nil))
+            setUp(editor)
+            let size = CGSize(width: 560, height: 480)
+            let view = KeyboardShortcutsPane(editor: editor, revealing: revealed)
+                .padding(Space.pageEdge)
+                .frame(width: size.width, height: size.height, alignment: .top)
+                .background(SettingsColors(scheme: scheme).canvas)
+                .foregroundStyle(SettingsColors(scheme: scheme).ui.text)
+                .font(.system(size: TypeScale.body))
+                .environment(\.colorScheme, scheme)
+                .defaultAppStorage(preferences)
+            try await attach(view, named: "settings-redesigned-keyboard-\(state)-\(theme)", appearance: appearance, size: size)
+        }
+        // The pointer on a row shows that row's Clear; the other rows show none.
+        try await capture("hover", revealing: .newTab)
+        try await capture("recording") { $0.begin(.assignments) }
+        try await capture("conflict") {
+            $0.begin(.assignments)
+            $0.receive(.record(ShortcutCommand.home.defaultBinding!))
+        }
+        try await capture("conflict-no-swap") {
+            $0.begin(.closeTab)
+            $0.receive(.record(ShortcutCommand.newTab.defaultBinding!))
+        }
+        try await capture("system") {
+            $0.begin(.assignments)
+            $0.receive(.record(ShortcutBinding("q", [.command])))
+        }
+        try await capture("shared") {
+            $0.store.assign(ShortcutCommand.find.defaultBinding!, to: .newTab, resolving: .keepBoth)
         }
     }
 
@@ -1222,9 +1575,17 @@ final class ScreenSnapshotTests: XCTestCase {
             ("half-list", threads, nil, 760.0), ("half-conversation", threads, 1, 760.0),
             ("draft", threads, 1, 1440.0), ("half-draft", threads, 1, 760.0),
             ("empty", [], nil, 1440.0),
+            // Increase Contrast and Reduce Transparency over Messages' glass list controls and composer.
+            ("contrast", threads, 1, 1440.0), ("solid", threads, 1, 1440.0),
         ] where referenceRun == nil || state == "full" {
             try await withTestModel(transport: transport(threads: threadList, messages: transcript)) { model in
                 await model.refreshAll()
+                NewUIAccessibility.shared.increaseContrast = state == "contrast"
+                NewUIAccessibility.shared.reduceTransparency = state == "solid"
+                defer {
+                    NewUIAccessibility.shared.increaseContrast = false
+                    NewUIAccessibility.shared.reduceTransparency = false
+                }
                 if state.hasSuffix("draft") {
                     model.navigation.setRedesignedReplyDraft("I’ll bring the printed figures.", threadId: 1)
                 }
@@ -1289,7 +1650,7 @@ final class ScreenSnapshotTests: XCTestCase {
                 let pane = NewMessagesNewConversation(draft: NewMessageDraft(), back: nil, onClose: {}, onSent: { _ in })
                     .padding(24)
                     .frame(width: size.width, height: size.height)
-                    .background(tokens.updatesCanvas)
+                    .background(tokens.canvas)
                     .environment(model)
                     .environment(model.navigation)
                     .environment(\.colorScheme, scheme)
@@ -1399,8 +1760,11 @@ final class ScreenSnapshotTests: XCTestCase {
                 return .json(FixtureResponses.page(#"""
                 {"TaskId": 901, "Title": "Problem set 5", "LocationId": 21,
                  "ElementId": 70, "ElementType": "LearningToolElement", "Deadline": "2026-12-28T22:59:00Z",
-                 "Status": "Not submitted", "Url": "/assignment/70"}
-                """#, count: 1))
+                 "Status": "Not submitted", "Url": "/assignment/70"},
+                {"TaskId": 902, "Title": "Field log 2", "LocationId": 21,
+                 "ElementId": 71, "ElementType": "LearningToolElement", "Deadline": "2026-12-02T22:59:00Z",
+                 "Status": "Not submitted", "Url": "/assignment/71"}
+                """#, count: 2))
             case "assignments/{id}/v1":
                 return .json(#"""
                 {"ElementId": 70, "Title": "Problem set 5",
@@ -1422,14 +1786,18 @@ final class ScreenSnapshotTests: XCTestCase {
         }
         try await withTestModel(transport: transport) { model in
             let firstSeen = try Date("2026-12-03T11:20:00Z", strategy: .iso8601)
-            model.recordHomeTaskFirstSeen([901], at: firstSeen)
+            model.recordHomeTaskFirstSeen([901, 902], at: firstSeen)
             await model.refreshAll()
             let activity = NewHomeActivity()
             await activity.load(using: model)
             let items = activity.items(in: model).filter(\.appearsOnHome)
             let message = try XCTUnwrap(items.first { $0.attachment != nil })
-            let assignment = try XCTUnwrap(items.first { $0.kind == .task })
-            let stack = try XCTUnwrap(NewHomeNotification.stacks(items).first { $0.items.count > 1 })
+            // The overdue "Field log 2" shows the overdue red in the list and the popover; the expanded states
+            // open the one with attachments.
+            let assignment = try XCTUnwrap(items.first { $0.kind == .task && $0.title == "Problem set 5" })
+            let stacks = NewHomeNotification.stacks(items)
+            let assignmentStack = try XCTUnwrap(stacks.first { $0.items.contains { $0.id == assignment.id } })
+            let stack = try XCTUnwrap(stacks.first { $0.items.count > 1 })
             let now = try Date("2026-12-03T12:00:00Z", strategy: .iso8601)
 
             for (theme, scheme, appearance) in [
@@ -1447,8 +1815,11 @@ final class ScreenSnapshotTests: XCTestCase {
                 }
 
                 try await capture("list")
+                // The assignment is behind the first task in its stack. Selection alone leaves it hidden.
+                activity.openStacks = [assignmentStack.id]
                 activity.selectedID = assignment.id
                 try await capture("expanded-attachment")
+                activity.openStacks = []
                 activity.selectedID = message.id
                 try await capture("expanded-message-attachment")
                 if filters.isEmpty || filters.contains(where: "home-notifications-attachment-reader-\(theme)".contains),
@@ -1466,7 +1837,6 @@ final class ScreenSnapshotTests: XCTestCase {
                                      size: CGSize(width: 720, height: 650))
                 }
                 activity.selectedID = nil
-                try await capture("stack-closed")
                 activity.openStacks = [stack.id]
                 try await capture("stack-open")
                 activity.openStacks = []
@@ -1548,7 +1918,8 @@ final class ScreenSnapshotTests: XCTestCase {
             model.briefs.isEnabled = false
             preferences.set(theme, forKey: Appearance.key)
             func capture(
-                _ name: String, _ view: some View, at captureSize: CGSize? = nil, ready: (() -> Bool)? = nil
+                _ name: String, _ view: some View, at captureSize: CGSize? = nil, ready: (() -> Bool)? = nil,
+                prepare: ((NSView) -> Bool)? = nil
             ) async throws {
                 let captureSize = captureSize ?? size
                 let content = view
@@ -1559,7 +1930,8 @@ final class ScreenSnapshotTests: XCTestCase {
                     .environment(\.colorScheme, scheme)
                     .frame(width: captureSize.width, height: captureSize.height)
                     .background(Color.stage)
-                try await attach(content, named: "\(name)-\(theme)", appearance: appearance, size: captureSize, ready: ready)
+                try await attach(content, named: "\(name)-\(theme)", appearance: appearance, size: captureSize,
+                                 ready: ready, prepare: prepare)
             }
 
             let availableUpdate = Updater()
@@ -1568,22 +1940,45 @@ final class ScreenSnapshotTests: XCTestCase {
             ) { _ in }
             try await capture(
                 "app-update-available", UpdateProgressView(usesNewUI: true).environment(availableUpdate),
-                at: CGSize(width: 344, height: 190)
+                at: CGSize(width: 344, height: 165)
             )
             try await capture(
                 "app-update-classic", UpdateProgressView(usesNewUI: false).environment(availableUpdate),
                 at: CGSize(width: 280, height: 132)
             )
             try await capture(
-                "app-update-current", UpdateProgressView(usesNewUI: true), at: CGSize(width: 344, height: 145)
+                "app-update-current", UpdateProgressView(usesNewUI: true), at: CGSize(width: 344, height: 112)
             )
 
-            navigation.show(.home)
-            try await capture(
-                "optional-features", MainView().overlay(alignment: .bottomTrailing) {
-                    OptionalFeaturesCard(showsLectureBriefs: true).padding(Space.s16)
+            // The strip's feature chips: off, on, and on but locked (briefs already on), full and icon-only.
+            struct ChipStates: View {
+                @State var off = false
+                @State var on = true
+                var body: some View {
+                    HStack(spacing: 6) {
+                        StripFeatureChip(feature: .fetchAhead, isOn: $off, compact: false)
+                        StripFeatureChip(feature: .briefs, isOn: $on, compact: false)
+                        StripFeatureChip(feature: .briefs, isOn: $on, compact: false).disabled(true)
+                        StripFeatureChip(feature: .fetchAhead, isOn: $off, compact: true)
+                        StripFeatureChip(feature: .briefs, isOn: $on, compact: true)
+                    }
+                    .padding(5)
+                    .background { OnboardingGlass(shape: Capsule()) }
+                    .padding(24)
                 }
-            )
+            }
+            try await capture("onboarding-welcome-3-chips", ChipStates(), at: CGSize(width: 620, height: 90))
+
+            navigation.show(.home)
+            // Each welcome and what's-new version over the classic fixture Home, as a new or updating user sees it.
+            for moment in Onboarding.allMoments {
+                model.onboarding.show(moment, isPreview: true)
+                try await capture("onboarding-\(moment.slug)", ZStack {
+                    MainView().modifier(OnboardingBackdrop())
+                    OnboardingLayer(suspended: false)
+                })
+            }
+            model.onboarding.finish()
             try setScheduleSize(.s1x1)
             try await capture("home-schedule-collapsed", MainView())
             try setScheduleSize(.s4x2)
@@ -1594,6 +1989,20 @@ final class ScreenSnapshotTests: XCTestCase {
             }
             model.briefs.isEnabled = true
             try await capture("home-redesigned", MainView(), at: CGSize(width: 1440, height: 900))
+            // The same Home under Increase Contrast, then under Reduce Transparency.
+            NewUIAccessibility.shared.increaseContrast = true
+            try await capture("home-redesigned-contrast", MainView(), at: CGSize(width: 1440, height: 900))
+            NewUIAccessibility.shared.increaseContrast = false
+            NewUIAccessibility.shared.reduceTransparency = true
+            try await capture("home-redesigned-solid", MainView(), at: CGSize(width: 1440, height: 900))
+            NewUIAccessibility.shared.reduceTransparency = false
+            // The source list with a course open on one of its tabs: the tree guide, the indent and the selected tab.
+            let openCourse = try XCTUnwrap(model.activeCourses.first)
+            navigation.expandedCourses.insert(openCourse.courseId)
+            navigation.show(.course(openCourse.courseId), tab: .plans)
+            try await capture("sidebar-course-open", MainView(), at: CGSize(width: 1440, height: 900))
+            navigation.expandedCourses.remove(openCourse.courseId)
+            navigation.show(.home)
             try await capture("signin-v2-home", RootView())
             try await capture("home-redesigned-default", LaerWindowContent(model: model, updater: updater))
             try await capture("home-redesigned-half", LaerWindowContent(model: model, updater: updater),
@@ -1617,8 +2026,23 @@ final class ScreenSnapshotTests: XCTestCase {
             activity.select(notification, using: model)
             try await capture("home-redesigned-detail", NewHomeView(activity: activity, showUpdates: {}),
                               at: CGSize(width: 1180, height: 840))
-            try await captureLectureCards(model: model) { name, view, size in
-                try await capture(name, view, at: size)
+            try await captureLectureCards(model: model) { name, view, size, expand in
+                // Press the disclosure in the mounted card so the open image includes its scroll position.
+                var pressed = false
+                let reveal: (NSView) -> Bool = { host in
+                    func scroller(_ view: NSView) -> NSScrollView? {
+                        (view as? NSScrollView) ?? view.subviews.lazy.compactMap { scroller($0) }.first
+                    }
+                    if !pressed {
+                        guard let button = AccessibilityTree.first(in: host, where: {
+                            $0.accessibilityRole?() == .button && AccessibilityTree.label(of: $0)?.hasPrefix("Brief") == true
+                        }) else { return false }
+                        pressed = button.accessibilityPerformPress?() == true
+                        return false
+                    }
+                    return (scroller(host)?.contentView.bounds.minY ?? 0) > 0
+                }
+                try await capture(name, view, at: size, prepare: expand ? reveal : nil)
             }
             for (name, width, events) in [
                 ("home-week-wide", 720.0, Self.scheduleEvents),
@@ -1635,6 +2059,15 @@ final class ScreenSnapshotTests: XCTestCase {
                 Self.event(1, "Marine Ecology", 102, monthBoundary,
                            monthBoundary.addingTimeInterval(7200), room: "Lab 210")
             ]
+            // A locale with longer weekday and month words and a 24-hour clock, at the width beside the reader.
+            try await capture("home-week-locale-narrow", scheduleSnapshot(
+                events: Self.scheduleEvents + Self.shortScheduleEvents, width: 460, height: 240,
+                locale: Locale(identifier: "nb_NO")
+            ), at: CGSize(width: 460, height: 240))
+            // The narrow column's day list at its narrowest: a day, a first load, a failed read, an empty day and
+            // no data with the controls gone; in a locale with long names, on the day the same height.
+            try await capture("home-companion-agenda", companionAgendaStates(width: 250, locale: Locale(identifier: "fi_FI")),
+                              at: CGSize(width: 250, height: 5 * 190))
             for (name, width) in [("home-week-two-months", 720.0), ("home-week-two-months-narrow", 460.0)] {
                 let canvas = CGSize(width: width, height: 240)
                 try await capture(name, scheduleSnapshot(events: monthBoundaryEvents, width: width,
@@ -1663,6 +2096,8 @@ final class ScreenSnapshotTests: XCTestCase {
             preferences.set(true, forKey: HomeInterface.preferenceKey)
             try await capture("calendar-redesigned-week", MainView(), at: CGSize(width: 1440, height: 900))
             try await capture("calendar-redesigned-half", MainView(), at: CGSize(width: 760, height: 860))
+            // The smallest window: a narrowed weekend's all-day chips fall back to their marker, never "St…".
+            try await capture("calendar-redesigned-minimum", MainView(), at: CGSize(width: 640, height: 520))
             let calendarNow = Date()
             let week = WeekSchedule.defaultWeek(now: calendarNow)
             let day = Calendar.current.date(byAdding: .day, value: 1, to: week) ?? week
@@ -1671,16 +2106,37 @@ final class ScreenSnapshotTests: XCTestCase {
                 NewCalendarView(position: .constant(.init(mode: .day, date: day)), fixedNow: calendarNow),
                 at: CGSize(width: 1180, height: 860)
             )
-            try await capture(
-                "calendar-redesigned-month",
-                NewCalendarView(position: .constant(.init(mode: .month, date: day)), fixedNow: calendarNow),
-                at: CGSize(width: 1180, height: 860)
-            )
-            try await capture(
-                "calendar-redesigned-month-half",
-                NewCalendarView(position: .constant(.init(mode: .month, date: day)), fixedNow: calendarNow),
-                at: CGSize(width: 710, height: 860)
-            )
+            // The month loads one week at a time. Both widths need the complete schedule.
+            let month = NewCalendarPosition(mode: .month, date: day)
+            let monthRequests = month.weeks(now: calendarNow, calendar: .current).map {
+                ScheduleWeeks.Request(weekContaining: $0, model: model, calendar: .current)
+            }
+            // The widest window names each lecture beside its time.
+            for (name, width, height) in [("calendar-redesigned-month", 1180.0, 860.0),
+                                          ("calendar-redesigned-month-wide", 1440.0, 900.0),
+                                          ("calendar-redesigned-month-half", 710.0, 860.0)] {
+                try await capture(
+                    name, NewCalendarView(position: .constant(month), fixedNow: calendarNow),
+                    at: CGSize(width: width, height: height),
+                    ready: { monthRequests.allSatisfy { model.scheduleWeeks.week($0, on: .redesignedCalendar).hasResult } }
+                )
+            }
+
+            // Go > Assignments is also available in the new interface, separately from a single assignment.
+            navigation.show(.upcoming)
+            await model.loadTasks()
+            try await capture("assignments-list", MainView(), at: CGSize(width: 1180, height: 760))
+            // On a wide window the rows run to the right edge like the Course lists, with the date beside the title.
+            try await capture("assignments-list-wide", MainView(), at: CGSize(width: 1440, height: 900))
+            try await capture("assignments-list-minimum", MainView(), at: CGSize(width: 640, height: 650))
+            // Every new-interface screen shares Home's 640 pt minimum, also with a file open beside it.
+            model.viewerItem = ViewerItem(id: "fixture-reading", title: "Field notes.pdf", fileURL: readerFile)
+            try await capture("assignments-list-minimum-reader", LaerWindowContent(model: model, updater: updater),
+                              at: CGSize(width: 640, height: 650))
+            navigation.show(.calendar)
+            try await capture("calendar-redesigned-minimum-reader", LaerWindowContent(model: model, updater: updater),
+                              at: CGSize(width: 640, height: 520))
+            model.closeViewer()
             preferences.removeObject(forKey: HomeInterface.preferenceKey)
 
             navigation.show(.course(courseId), tab: .plans)
@@ -1729,6 +2185,8 @@ final class ScreenSnapshotTests: XCTestCase {
                 text: "Biology", scope: .everywhere, kind: nil, fileType: nil, selectedID: nil, visibleCount: 60,
                 localHits: [], onlineHits: [], onlineSummary: nil, expandedDocuments: []
             )
+            // Seeded, as the redesigned palette's captures are, so the picture never races the debounced lookup.
+            query.localHits = await model.search("Biology", scope: .everywhere, kinds: [], fileExtension: nil)
             try await capture("command-palette-results", MainView().overlay { CommandPalette(restoring: query) })
 
             // Seed matching states through the fixture index before hosting them, so image capture
@@ -1740,7 +2198,6 @@ final class ScreenSnapshotTests: XCTestCase {
                     localHits: [], onlineHits: [], onlineSummary: nil, expandedDocuments: []
                 )
             }
-            query.localHits = await model.search("Biology", scope: .everywhere, kinds: [], fileExtension: nil)
             var scoped = state("Biology", scope: .course(21))
             scoped.localHits = await model.search("Biology", scope: .course(21), kinds: [], fileExtension: nil)
             var fileResults = state("Biology", kind: .material)
@@ -1882,9 +2339,9 @@ final class ScreenSnapshotTests: XCTestCase {
             ] {
                 let content = NewCalendarInspector(
                     event: event, task: nil, now: event.start.addingTimeInterval(-1980), findTask: { _ in },
-                    showsEventActions: true
+                    showsEventActions: true, maxHeight: 384
                 )
-                .frame(width: 306, height: 384)
+                .frame(width: 306)
                 .padding(12)
                 .background(NewHomeBell.popoverSurface(scheme))
                 .environment(model)
@@ -1917,7 +2374,7 @@ final class ScreenSnapshotTests: XCTestCase {
     }
 
     private func captureLectureCards(
-        model: AppModel, capture: (String, LectureCardSnapshot, CGSize?) async throws -> Void
+        model: AppModel, capture: (String, LectureCardSnapshot, CGSize?, Bool) async throws -> Void
     ) async throws {
         let start = try Date("2026-03-10T10:15:00Z", strategy: .iso8601)
         let end = start.addingTimeInterval(2 * 3600)
@@ -1993,11 +2450,10 @@ final class ScreenSnapshotTests: XCTestCase {
             for item in cases {
                 model.briefs.isEnabled = item.name != "no-brief"
                 let card = NewHomeLectureCard(
-                    lecture: item.lecture, now: item.now, empty: (success, "No upcoming lectures"),
-                    briefInitiallyExpanded: item.expanded
+                    lecture: item.lecture, now: item.now, empty: (success, "No upcoming lectures")
                 )
                 try await capture("home-lecture-\(item.name)-\(widthLabel)", LectureCardSnapshot(card: card, width: width),
-                                  CGSize(width: width, height: item.expanded ? 820 : 660))
+                                  CGSize(width: width, height: item.expanded ? 820 : 660), item.expanded)
             }
         }
     }
@@ -2075,9 +2531,11 @@ final class ScreenSnapshotTests: XCTestCase {
     }
 
     private func scheduleSnapshot(
-        events: [CalendarEvent], width: CGFloat, height: CGFloat, now: Date = scheduleDate(11, 10, 38)
+        events: [CalendarEvent], width: CGFloat, height: CGFloat, now: Date = scheduleDate(11, 10, 38),
+        locale: Locale = scheduleLocale
     ) -> some View {
-        let calendar = Self.scheduleCalendar
+        var calendar = Self.scheduleCalendar
+        calendar.locale = locale
         let days = WeekSchedule.days(events: events, weekContaining: now, calendar: calendar)
         let week = ScheduleWeek(start: ScheduleWeek.start(of: now, calendar: calendar), days: days,
                                 state: CollectionState(lastSuccess: now), hasResult: true)
@@ -2090,7 +2548,35 @@ final class ScreenSnapshotTests: XCTestCase {
         .frame(width: width, height: height, alignment: .topLeading)
         .background { ScheduleSnapshotCanvas() }
         .environment(\.calendar, calendar)
-        .environment(\.locale, Self.scheduleLocale)
+        .environment(\.locale, locale)
+    }
+
+    private func companionAgendaStates(width: CGFloat, locale: Locale) -> some View {
+        var calendar = Self.scheduleCalendar
+        calendar.locale = locale
+        let now = Self.scheduleDate(11, 10, 38)
+        let day = calendar.startOfDay(for: now)
+        let blocks = WeekSchedule.days(events: Self.scheduleEvents, weekContaining: now, calendar: calendar)
+            .first { calendar.isDate($0.date, inSameDayAs: day) }?.blocks ?? []
+        let loaded = CollectionState(lastSuccess: now)
+        func agenda(_ blocks: [ScheduleBlock], _ state: CollectionState, result: Bool = true, controls: Bool = true) -> some View {
+            NewHomeCompanionAgenda(
+                day: day, blocks: blocks, state: state, hasResult: result, showsControls: controls, isToday: false,
+                selectedID: nil, now: now, select: { _ in }, controls: .init(previous: {}, today: {}, next: {}), retry: {}
+            )
+            .frame(width: width, height: 190, alignment: .top)
+        }
+        return VStack(spacing: 0) {
+            agenda(blocks, loaded)
+            agenda([], CollectionState(phase: .loading), result: false)
+            agenda([], CollectionState(phase: .failed("The request timed out."), lastSuccess: now))
+            agenda([], loaded)
+            agenda([], CollectionState(), result: false, controls: false)
+        }
+        .frame(width: width, height: 5 * 190, alignment: .topLeading)
+        .background { ScheduleSnapshotCanvas() }
+        .environment(\.calendar, calendar)
+        .environment(\.locale, locale)
     }
 
     private struct ScheduleSnapshotCanvas: View {

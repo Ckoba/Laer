@@ -8,7 +8,7 @@ struct NewMessagesTokenTests {
     @Test(arguments: [ColorScheme.light, .dark])
     func messageColorsMeetContrastTargets(scheme: ColorScheme) throws {
         let tokens = NewUITokens(scheme: scheme)
-        let surface = try rgb(tokens.updatesCanvas)
+        let surface = try rgb(tokens.canvas)
         let received = try rgb(tokens.receivedBubble, over: surface)
         let sent = try rgb(tokens.sentBubble)
 
@@ -22,7 +22,7 @@ struct NewMessagesTokenTests {
     @Test(arguments: [ColorScheme.light, .dark])
     func avatarsMeetContrastTargetsInEveryConversationRowState(scheme: ColorScheme) throws {
         let tokens = NewUITokens(scheme: scheme)
-        let surface = try rgb(tokens.updatesCanvas)
+        let surface = try rgb(tokens.canvas)
         let states: [(String, Color)] = [
             ("resting", .clear), ("hovered", tokens.hover), ("focused", tokens.focus),
             ("pressed", tokens.press), ("selected", tokens.selection), ("focused selection", tokens.focusedSelection),

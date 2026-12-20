@@ -273,7 +273,8 @@ final class ReaderPDFMarkup {
                 view.addSubview(overlay, positioned: find == nil ? .above : .below, relativeTo: find)
             }
             overlay.frame = view.bounds
-            overlay.show(rects.map { overlay.convert($0, from: view) })
+            let blend: PDFFindMarkOverlay.Blend = view.usesDarkPages ? .tint(ink.color.withAlphaComponent(0.34)) : .multiply
+            overlay.show(rects.map { overlay.convert($0, from: view) }, blend: blend)
         }
         if !visiblePins.isEmpty, pins.superview == nil { view.addSubview(pins, positioned: .above, relativeTo: nil) }
         pins.frame = view.bounds

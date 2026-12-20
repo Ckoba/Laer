@@ -62,6 +62,11 @@ import LaerFixtures
         }
     }
 
+    @Test(arguments: [("Group", true), ("group", true), ("Individual", false), (nil, false)] as [(String?, Bool)])
+    func onlyAGroupSubmissionTypeIsForAGroup(type: String?, expected: Bool) {
+        #expect(Assignment(elementId: 70, submissionType: type).isForGroup == expected)
+    }
+
     @Test func assignmentAndAnswerDecode() async throws {
         let transport = RecordingTransport(routes: [
             "assignments/{id}/v1": #"""

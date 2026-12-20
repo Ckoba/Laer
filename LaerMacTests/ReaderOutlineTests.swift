@@ -18,6 +18,36 @@ struct ReaderOutlineTests {
         #expect(titles == ["Rotate", "Rotate All", "Reset Rotation"])
     }
 
+    /// A reader PDF hands only web and mail links to the system; other schemes and local paths stay put.
+    @Test func pdfLinksLeaveTheReaderOnlyForWebAndMail() throws {
+        let view = LaerPDFView()
+        #expect(view.delegate === view.linkPolicy)
+        let opens = try ["https://example.com/a", "HTTP://example.com", "mailto:someone@example.com",
+                         "file:///Applications/Calculator.app", "smb://example.com/share", "x-other-app://run",
+                         "https://user:secret@example.com", "javascript:alert(1)"]
+            .map { try #require(URL(string: $0)) }
+            .map(ReaderPDFLinkPolicy.opensExternally)
+        #expect(opens == [true, true, true, false, false, false, false, false])
+    }
+
+    /// A course page on the left and a PDF in the side reader: Find follows the pane last clicked or focused,
+    /// and falls back to the other pane when the owner offers no Find.
+    @Test func findGoesToThePaneLastClickedOrFocused() {
+        let frames: [(pane: FindPane, frame: CGRect)] = [
+            (.page, CGRect(x: 0, y: 0, width: 600, height: 800)),
+            (.reader, CGRect(x: 600, y: 0, width: 500, height: 800))
+        ]
+        #expect(FindPaneTracker.pane(at: CGPoint(x: 300, y: 400), in: frames) == .page)
+        #expect(FindPaneTracker.pane(at: CGPoint(x: 900, y: 400), in: frames) == .reader)
+        #expect(FindPaneTracker.pane(at: CGPoint(x: 1200, y: 400), in: frames) == nil)
+        let nested = frames + [(.reader, CGRect(x: 100, y: 100, width: 200, height: 200))]
+        #expect(FindPaneTracker.pane(at: CGPoint(x: 150, y: 150), in: nested) == .reader)
+
+        #expect(FindPaneTracker.pick(owner: .page, reader: "pdf", page: "page") == "page")
+        #expect(FindPaneTracker.pick(owner: .reader, reader: "pdf", page: "page") == "pdf")
+        #expect(FindPaneTracker.pick(owner: .page, reader: "pdf", page: nil) == "pdf")
+    }
+
     @Test func outlineKeepsDocumentOrderAndUsesInternalDestinations() throws {
         let document = try #require(PDFDocument(data: readerFindFixture()))
         let first = try #require(document.page(at: 0))

@@ -312,6 +312,91 @@ final class OfficePDFConverter: NSObject, WKNavigationDelegate {
         const style = document.createElement('style');
         style.textContent = 'div.slide { -webkit-box-shadow: none !important; }';
         document.head.appendChild(style);
+        // Quick Look emits fixed slide coordinates, but omits PowerPoint's AutoFit
+        // and can name fonts available only inside Office. WebKit otherwise falls
+        // back to Times even for sans-serif text.
+        for (const sheet of document.styleSheets) {
+            if (sheet.href) continue;
+            for (const rule of sheet.cssRules) {
+                const family = rule.style?.fontFamily;
+                if (!family || family.includes(',')) continue;
+                const name = family.replace(/["']/g, '').toLowerCase();
+                if (/^(calibri|aptos)/.test(name)) {
+                    rule.style.fontFamily = family + ', Carlito, "Gill Sans", sans-serif';
+                } else if (name === 'gill sans mt') {
+                    rule.style.fontFamily = family + ', "Gill Sans", sans-serif';
+                } else if (!/(serif|times|cambria|georgia|garamond|baskerville|palatino)/.test(name)) {
+                    rule.style.fontFamily = family + ', sans-serif';
+                }
+            }
+        }
+        await document.fonts.ready;
+
+        // Measure the actual lines, not the table used to centre them vertically.
+        // Fit only overflowing text frames. Keep the slide, images, paragraph
+        // indents and other shapes at their authored positions.
+        for (const slide of document.querySelectorAll('div.slide')) {
+            const page = slide.getBoundingClientRect();
+            for (const frame of slide.children) {
+                if (getComputedStyle(frame).position !== 'absolute' ||
+                    frame.querySelector('img, svg, table, div.slide')) continue;
+                const paragraphs = [...frame.querySelectorAll('p')];
+                // Let trailing blank lines use free space below the frame, while
+                // preserving the author's bottom spacing at the edge of a slide.
+                const end = paragraphs.at(-1);
+                while (paragraphs.length && !paragraphs.at(-1).textContent.trim()) paragraphs.pop();
+                if (!paragraphs.length) continue;
+                const box = frame.getBoundingClientRect();
+                if (!box.width || !box.height || box.top >= page.bottom || box.left >= page.right) continue;
+                // Quick Look sometimes applies the same hanging indent to both
+                // the paragraph and its bullet. Keep the paragraph's tab stop.
+                for (const p of paragraphs) {
+                    const marker = p.firstElementChild;
+                    if (!marker || !marker.nextElementSibling) continue;
+                    const indent = -parseFloat(getComputedStyle(p).textIndent);
+                    const css = getComputedStyle(marker);
+                    if (indent > 0 && parseFloat(css.marginLeft) === -indent && parseFloat(css.paddingRight) >= indent) {
+                        Object.assign(marker.style, {display: 'inline-block', marginLeft: '0', paddingRight: '0',
+                                                     width: indent + 'px', textIndent: '0'});
+                    }
+                }
+                const fits = () => {
+                    return paragraphs.at(-1).getBoundingClientRect().bottom <= box.bottom + 0.5 &&
+                           end.getBoundingClientRect().bottom <= page.bottom + 0.5 &&
+                           paragraphs.every(p => p.scrollWidth <= p.clientWidth + 1);
+                };
+                if (fits()) continue;
+
+                // A master style can be much larger than every run. Remove its
+                // invisible line-height strut before shrinking any visible text.
+                for (const p of paragraphs) {
+                    if (!p.children.length || [...p.childNodes].some(n => n.nodeType === 3 && n.textContent.trim())) continue;
+                    let largest = 0;
+                    for (const child of p.children) largest = Math.max(largest, parseFloat(getComputedStyle(child).fontSize));
+                    if (largest > 0 && largest < parseFloat(getComputedStyle(p).fontSize)) p.style.fontSize = largest + 'px';
+                }
+                if (fits()) continue;
+                const runs = [...frame.querySelectorAll('p, span')].map(node => {
+                    const css = getComputedStyle(node);
+                    const size = parseFloat(css.fontSize);
+                    return [node, size, parseFloat(css.paddingTop)];
+                });
+                function scaleText(scale) {
+                    for (const [node, size, padding] of runs) {
+                        node.style.fontSize = size * scale + 'px';
+                        if (padding) node.style.paddingTop = padding * scale + 'px';
+                    }
+                }
+                let low = 0, high = 1;
+                for (let i = 0; i < 9; i++) {
+                    const mid = (low + high) / 2;
+                    scaleText(mid);
+                    if (fits()) low = mid;
+                    else high = mid;
+                }
+                scaleText(low || 1);
+            }
+        }
         return [...document.querySelectorAll('div.slide')].map(slide => {
             const box = slide.getBoundingClientRect();
             return [box.left + window.scrollX, box.top + window.scrollY, box.width, box.height];

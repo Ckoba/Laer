@@ -745,6 +745,7 @@ private struct CurrentPlan: View {
                 RichTextView(html: text)
                     .readingWidth()
             }
+            PlanColumnsText(plan: plan)
             if let elements = plan.elements, !elements.isEmpty {
                 // Rows carry their own 8pt, so 8 more puts the files' icons 16pt in from the title.
                 VStack(alignment: .leading, spacing: Space.s2) {
@@ -838,6 +839,11 @@ private struct PlanContents: View {
             if let text = plan.planDescription, !text.isEmpty {
                 RichTextView(html: text)
                     .readingWidth()
+                    .padding(.horizontal, Space.s8)
+                    .padding(.bottom, Space.s4)
+            }
+            if plan.columns?.isEmpty == false {
+                PlanColumnsText(plan: plan)
                     .padding(.horizontal, Space.s8)
                     .padding(.bottom, Space.s4)
             }
@@ -950,6 +956,8 @@ struct UpcomingView: View {
     @Environment(Navigation.self) private var navigation
     @State private var onlyActive = true
     @State private var memo = Memo<UpcomingKey, UpcomingSections>()
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
+    @Environment(\.colorScheme) private var scheme
 
     /// In `Navigation`, so the open assignment is a history entry.
     private var openAssignment: StudyTask? { navigation.openTask }
@@ -960,10 +968,10 @@ struct UpcomingView: View {
                 if task.opensAssignment {
                     AssignmentView(
                         elementId: elementId, title: task.title, draft: navigation.assignmentDraft(for: elementId)
-                    ) { navigation.closeTask() }
+                    ) { navigation.leaveTask(inNewInterface: usesNewUI) }
                         .id(elementId)
                 } else {
-                    PageReaderView(resource: task.pageResource(elementId: elementId)) { navigation.closeTask() }
+                    PageReaderView(resource: task.pageResource(elementId: elementId)) { navigation.leaveTask(inNewInterface: usesNewUI) }
                 }
             } else if case .task(let id) = navigation.searchTarget?.destination {
                 PageScroll {
@@ -1026,7 +1034,8 @@ struct UpcomingView: View {
                     ForEach(tasks) { task in
                         TaskRow(
                             task: task,
-                            isOverdue: StudyDates.usable(task.deadline).map { $0 < now } ?? false
+                            isOverdue: StudyDates.usable(task.deadline).map { $0 < now } ?? false,
+                            now: now
                         )
                     }
                 }
@@ -1036,13 +1045,17 @@ struct UpcomingView: View {
                 // A plain heading like the others; its rows are always shown.
                 ListGroup(title: "No deadline", count: sections.noDeadline.count) {
                     ForEach(sections.noDeadline) { task in
-                        TaskRow(task: task)
+                        TaskRow(task: task, now: now)
                     }
                 }
                 .padding(.top, Self.groupTopAdjustment(isFirst: firstGroup == "No deadline"))
             }
         }
-        .dividedRows()
+        .dividedRows(on: usesNewUI ? NewUITokens(scheme: scheme).canvas : .stage)
+        // Beside a file at the narrowest window, a date moves under its title instead of crushing it.
+        .environment(\.stacksListRowMeta, usesNewUI)
+        // The new interface's pages share one canvas: Calendar and Messages beside it are not white.
+        .environment(\.pageBackground, usesNewUI ? NewUITokens(scheme: scheme).canvas : .stage)
         .navigationTitle("Assignments")
         .task { await model.loadTasks() }
     }
@@ -1055,6 +1068,10 @@ struct TaskRow: View {
     let task: StudyTask
     /// Draws the date in `Color.danger`. There is no "Overdue" word or badge.
     var isOverdue = false
+    /// The clock for the new interface's "Overdue" wording; the list passes its minute.
+    var now: Date = .now
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
+    @Environment(\.colorScheme) private var scheme
     @State private var action = WriteAction()
 
     private var isAssignment: Bool { task.opensAssignment }
@@ -1069,6 +1086,46 @@ struct TaskRow: View {
     }
 
     var body: some View {
+        if usesNewUI { redesignedBody } else { classicBody }
+    }
+
+    /// The same task row as Course → Updates (glyph, bold title, "Overdue · date · status"), with the course named
+    /// and dotted first on the line under the title, because this list spans courses.
+    private var redesignedBody: some View {
+        let tokens = NewUITokens(scheme: scheme)
+        let name = model.courses.first(where: { $0.courseId == task.courseId })?.shortTitle ?? task.courseTitle
+        let label = NewTaskRowLabel(
+            row: NewCourseTasks.Row(task: task, now: now), now: now,
+            course: name.map { NewTaskRowLabel.Course(id: task.courseId, title: $0) }
+        )
+        let leavesApp: Bool = { if case .website = destination { return true } else { return false } }()
+        let content = HStack(alignment: .top, spacing: Space.s8) {
+            label
+            if leavesApp { WebsiteMark().padding(.top, Space.s8 + Space.s2) }
+            if action.isRunning { Spinner().padding(.top, Space.s8) }
+        }
+        return VStack(alignment: .leading, spacing: 0) {
+            if let opens {
+                NewHomeButton(radius: Radius.m, action: opens) { content }
+            } else {
+                content
+            }
+            if case .failed(let message) = action.phase {
+                ErrorLine(message).padding(.leading, NewTaskRowLabel.textLeading + Space.rowInset)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(tokens.hairline).frame(height: 0.5)
+                .padding(.leading, NewTaskRowLabel.textLeading + Space.rowInset)
+                .padding(.trailing, Space.rowInset)
+                .accessibilityHidden(true)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("assignment.task.\(task.taskId)")
+        .contextMenu { menu }
+    }
+
+    @ViewBuilder private var classicBody: some View {
         // A title may take two lines, so a long one never truncates beside its deadline.
         let course = model.courses.first(where: { $0.courseId == task.courseId })?.shortTitle ?? task.courseTitle
         ListRow(
@@ -1141,5 +1198,33 @@ extension StudyTask {
 
     func pageResource(elementId: Int) -> Resource {
         Resource(elementId: elementId, elementType: elementType ?? "CustomActivity", title: title, courseId: courseId, url: url)
+    }
+}
+
+/// A plan's own text columns, such as a reading list, each under its heading.
+private struct PlanColumnsText: View {
+    let plan: PlanPreview
+
+    var body: some View {
+        let columns = plan.columns ?? []
+        if !columns.isEmpty {
+            VStack(alignment: .leading, spacing: Space.s8) {
+                ForEach(Array(columns.enumerated()), id: \.offset) { _, column in
+                    VStack(alignment: .leading, spacing: Space.s2) {
+                        if let heading = column.heading, !heading.isEmpty {
+                            Text(heading)
+                                .font(Type.t11.weight(.semibold))
+                                .foregroundStyle(Color.textMuted)
+                        }
+                        Text(column.plainText)
+                            .font(Type.t13)
+                            .foregroundStyle(Color.text)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .readingWidth()
+        }
     }
 }

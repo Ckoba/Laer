@@ -15,12 +15,12 @@ struct NewUIEmptyState<Actions: View>: View {
 
     var body: some View {
         let tokens = NewUITokens(scheme: scheme)
-        VStack(spacing: 10) {
+        VStack(spacing: Space.s8) {
             Image(systemName: icon)
                 .symbolRenderingMode(iconTint == nil ? nil : .hierarchical)
                 .symbolEffect(.bounce, value: bounce)
                 .symbolEffectsRemoved(reduceMotion)
-                .font(.system(size: 26, weight: .light))
+                .font(.system(size: GlyphSize.hero))
                 .foregroundStyle(iconTint ?? tokens.notificationEmptyIcon)
                 .accessibilityHidden(true)
             Text(title)
@@ -29,7 +29,7 @@ struct NewUIEmptyState<Actions: View>: View {
                 .multilineTextAlignment(.center)
             actions()
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, Space.s16)
         .frame(maxWidth: .infinity)
     }
 }
@@ -44,13 +44,13 @@ struct NewUIEmptyAction: View {
 
     var body: some View {
         let tokens = NewUITokens(scheme: scheme)
-        NewHomeButton(radius: 14, pressScale: 0.97, action: action) {
-            HStack(spacing: 6) {
-                if let symbol { Image(systemName: symbol).font(.system(size: 13, weight: .medium)) }
+        NewHomeButton(radius: Size.control / 2, pressScale: 0.97, action: action) {
+            HStack(spacing: Space.s6) {
+                if let symbol { Image(systemName: symbol).font(.system(size: GlyphSize.control, weight: .medium)) }
                 Text(title).font(NewUITokens.font(small ? .secondary : .menu, .medium))
             }
-            .padding(.horizontal, small ? 10 : 12)
-            .frame(minHeight: small ? 26 : 30)
+            .padding(.horizontal, small ? Space.s8 : Space.s12)
+            .frame(minHeight: small ? Size.controlSmall : Size.control)
             .background(tokens.tint, in: Capsule())
         }
     }

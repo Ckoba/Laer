@@ -138,13 +138,18 @@ final class AppModel {
     private(set) var isEndingSession = false
     private(set) var signInStatus: String?
     var confirmsRemovingLocalData = false
+    /// File > Change Institution… asks first while signed in, as Settings does (owner, 16 Dec 2026).
+    var confirmsChangingInstitution = false
 
     /// Shared by the main window and the menu bar, including when the window is closed.
     @ObservationIgnored private(set) lazy var navigation = Navigation(model: self)
+    /// Each command's keyboard shortcut: its default, or the person's choice in Settings ▸ Keyboard.
+    @ObservationIgnored var shortcuts = ShortcutStore()
     var selection: Selection? { navigation.selection }
     /// The file showing in the right panel. Setting one adds its tab.
     var viewerItem: ViewerItem? {
         didSet {
+            if readerIsFocused, !canFocusReader { readerIsFocused = false }
             if viewerItem?.id != oldValue?.id {
                 readerFocusRequest = nil
                 pairedReadingID = nil
@@ -294,6 +299,9 @@ final class AppModel {
     }
 
     var viewerWidth: CGFloat?
+    /// Home's column has nothing to show (the session ended with no saved week), so beside the reader it
+    /// narrows to its slim width instead of taking its share of the window. Set by Home, read by the split.
+    var homeColumnIsEmpty = false
     @ObservationIgnored var readingPrefetch: Task<Void, Never>?
     /// The file row under the pointer and the one link lookup in flight. See `pointer(_:isOver:)`.
     @ObservationIgnored private var pointedResource: Resource?
@@ -308,12 +316,39 @@ final class AppModel {
     var fetchesAhead: Bool { UserDefaults.standard.bool(forKey: Self.fetchesAheadKey) }
     private(set) var hasSeenOptionalFeaturesPrompt: Bool = UserDefaults.standard.bool(forKey: AppModel.optionalFeaturesAskedKey)
 
-    /// Shown once as a non-invasive corner card after sign-in so optional features stay opt-in.
-    var shouldPromptOptionalFeatures: Bool {
-        guard case .ready = authState, !hasSeenOptionalFeaturesPrompt else { return false }
-        if ProcessInfo.processInfo.arguments.contains("-LaerUITestReset") { return false }
-        return !usesIsolatedStorage
+    /// The welcome and what's-new moments. See `Onboarding`.
+    var onboarding = Onboarding()
+    /// Specs drive the real decision on an isolated model with this on.
+    @ObservationIgnored var showsOnboardingWithIsolatedStorage = false
+
+    /// Shows the welcome once after the first sign-in, or the what's-new note once after an update.
+    /// Fixture and UI-test runs show one only when asked (`-LaerOnboardingPreview`).
+    func showOnboardingIfDue(
+        usesNewUI: Bool, version: String = LaunchHistory.appVersion, launchPreview: String? = Onboarding.launchPreview
+    ) {
+        guard case .ready = authState, onboarding.shown == nil else { return }
+        #if DEBUG
+        if let preview = onboarding.takeLaunchPreview(launchPreview) {
+            onboarding.show(preview, isPreview: true)
+            return
+        }
+        #endif
+        if ProcessInfo.processInfo.arguments.contains("-LaerUITestReset") { return }
+        if usesIsolatedStorage, !showsOnboardingWithIsolatedStorage { return }
+        if let moment = onboarding.dueMoment(version: version, usesNewUI: usesNewUI) { onboarding.show(moment) }
     }
+
+    #if DEBUG
+    /// Debug: shows the welcome and the what's-new note again, as for a new user and after an update.
+    func resetOnboardingSeen() {
+        hasSeenOptionalFeaturesPrompt = false
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: Self.optionalFeaturesAskedKey)
+        defaults.removeObject(forKey: LaunchHistory.earlierInstallKey)
+        defaults.set(LaunchHistory.appVersion, forKey: LaunchHistory.whatsNewDueKey)
+        onboarding.finish()
+    }
+    #endif
 
     func setFetchesAhead(_ enabled: Bool) {
         UserDefaults.standard.set(enabled, forKey: Self.fetchesAheadKey)
@@ -324,14 +359,16 @@ final class AppModel {
         }
     }
 
-    func dismissOptionalFeaturesPrompt(fetchAhead: Bool, lectureBriefs: Bool, tryNewUI: Bool = false) async {
+    /// Marks the welcome seen and applies the answers. A nil answer leaves that setting as it is, so
+    /// nothing the person did not touch is changed (turning briefs off would delete the briefs).
+    func dismissOptionalFeaturesPrompt(fetchAhead: Bool?, lectureBriefs: Bool?, tryNewUI: Bool = false) async {
         hasSeenOptionalFeaturesPrompt = true
         let defaults = UserDefaults.standard
         defaults.set(true, forKey: Self.optionalFeaturesAskedKey)
         if tryNewUI { defaults.set(true, forKey: HomeInterface.preferenceKey) }
         briefs.markAsked()
-        setFetchesAhead(fetchAhead)
-        if briefs.isAvailable {
+        if let fetchAhead { setFetchesAhead(fetchAhead) }
+        if let lectureBriefs, briefs.isAvailable {
             await setOnDeviceBriefs(lectureBriefs)
         }
     }
@@ -354,6 +391,10 @@ final class AppModel {
         }
         viewerIsFull = full
     }
+    /// Focus mode: the reader fills the window. Window state only, not kept between launches. See `AppModel+ReaderFocus`.
+    var readerIsFocused = false
+    /// Counts the clicks that enter or leave focus mode, so only those animate.
+    var readerFocusSlideCount = 0
     /// Office-to-PDF conversion for the viewer, look-ahead and Lecture briefs.
     let office = OfficeConversions()
     /// Files opened in the viewer, newest first, for the New tab page. See `AppModel+NewTab`.
@@ -385,6 +426,10 @@ final class AppModel {
     private(set) var plansState: [Int: CollectionState] = [:]
     static let activePlanLoadLimit = 16
     @ObservationIgnored private var activePlansLoad: (courseIds: Set<Int>, task: Task<Void, Never>)?
+    /// Courses whose plans are being read right now, by Home's batch or a course tab.
+    @ObservationIgnored private var plansReadsInFlight: Set<Int> = []
+    /// Callers waiting for a course's plans read that another caller started.
+    @ObservationIgnored private var plansReadWaiters: [Int: [CheckedContinuation<Void, Never>]] = [:]
     /// A course's topics in the order itslearning lists them. Plans group under these on the Plans tab.
     private(set) var topics: [Int: [Topic]] = [:]
     private var topicsRefreshedAt: [Int: Date] = [:]
@@ -434,10 +479,15 @@ final class AppModel {
     @ObservationIgnored private var oauthSession: ASWebAuthenticationSession?
     @ObservationIgnored private var fileSessionTask: Task<Void, Never>?
     @ObservationIgnored private var refreshAllTask: Task<Void, Never>?
-    private var bearer: BearerTransport?
+    private var bearer: BearerTransport? {
+        // The limited transport holds the bearer (and its tokens); drop it with the bearer on sign-out.
+        didSet { if bearer !== oldValue { limitedTransport = nil } }
+    }
     private var tokenBox: TokenBox?
     private let courseFileFetch: FileOpen.Fetch?
     private let injectedTransport: (any ReadTransport)?
+    /// The limited transport and the bearer it wraps (nil for an injected one, which never changes).
+    @ObservationIgnored private var limitedTransport: (owner: ObjectIdentifier?, transport: RequestLimitTransport)?
     private let isolatedStorageRoot: URL?
     private let restoreInjectedSession: (@MainActor () -> Void)?
     private var pollTask: Task<Void, Never>?
@@ -447,8 +497,8 @@ final class AppModel {
     /// A tunable default, not a documented service limit. Staleness is `SnapshotFreshness`.
     private let pollInterval: Duration = .seconds(5 * 60)
 
-    private static let siteKey = "selectedSite"
-    private static let personKey = "lastPerson"
+    static let siteKey = "selectedSite"
+    static let personKey = "lastPerson"
 
     init() {
         hostedNetwork = .live
@@ -461,6 +511,11 @@ final class AppModel {
         _ = Self.sweepTemporarySessionFolders()
         // Tests start as a first run without touching the real saved institution.
         if defaults.bool(forKey: "LaerUITestReset") { return }
+        // Before anything this launch writes, so an earlier install is told apart from a fresh one.
+        LaunchHistory.record(
+            version: LaunchHistory.appVersion, in: defaults,
+            hasCachedData: FileManager.default.fileExists(atPath: Self.storageRoot().path)
+        )
         if let data = defaults.data(forKey: Self.siteKey),
            let saved = try? JSONDecoder().decode(Site.self, from: data) {
             authState = .launching
@@ -703,7 +758,7 @@ final class AppModel {
         guard isCurrentAuth(attempt), let bearer, let recovery else { return }
         defer { if authGeneration == attempt { isVerifyingStartup = false } }
         // Fixture models verify against their synthetic routes; the app always uses the bearer.
-        let client = ItslearningClient(transport: injectedTransport ?? bearer)
+        let client = ItslearningClient(transport: makeTransport() ?? bearer)
         let log = Logger(subsystem: "app.laer.Laer", category: "session")
         do {
             if let box = tokenBox {
@@ -931,7 +986,9 @@ final class AppModel {
         isSigningIn = false
         isWaitingForBrowser = false
         showsSignInCompletion = false
+        onboarding.finish()
         confirmsRemovingLocalData = false
+        confirmsChangingInstitution = false
         isVerifyingStartup = false
         isSwitchingAccount = false
         authState = .launching
@@ -1063,6 +1120,7 @@ final class AppModel {
     private func cancelAccountWork() {
         activePlansLoad?.task.cancel()
         activePlansLoad = nil
+        settlePlansReads(plansReadsInFlight.union(plansReadWaiters.keys))
         CourseImageLoader.shared.reset()
         fileSessionTask?.cancel()
         fileSessionTask = nil
@@ -1158,8 +1216,17 @@ final class AppModel {
     }
 
     /// The transport behind every client. The debug route probe also reads through it directly.
+    /// Every API read shares one limit per site, so a burst can't draw enough throttling to pause refreshes.
     func makeTransport() -> (any ReadTransport)? {
-        injectedTransport ?? bearer
+        guard let base: any ReadTransport = injectedTransport ?? bearer else {
+            limitedTransport = nil
+            return nil
+        }
+        let owner = bearer.map(ObjectIdentifier.init)
+        if let limitedTransport, limitedTransport.owner == owner { return limitedTransport.transport }
+        let transport = RequestLimitTransport(base: base)
+        limitedTransport = (owner, transport)
+        return transport
     }
 
     /// The transport for the institution's own pages, such as an activity's overview. Only the website
@@ -1268,14 +1335,14 @@ final class AppModel {
 
     func refreshIfStale() async {
         guard case .ready = authState, !isVerifyingStartup else { return }
-        let session = CollectionSession(self)
-        if isStale(coursesState) { await refreshCourses() }
-        guard session.isCurrent(self) else { return }
-        if isStale(tasksState) { await refreshTasks() }
-        guard session.isCurrent(self) else { return }
-        if case .course(let id) = selection, isStale(updatesState[id] ?? CollectionState()) {
-            await refreshUpdates(courseId: id)
-        }
+        // Independent reads, so they go together; each keeps its saved copy when it fails.
+        let staleCourses = isStale(coursesState), staleTasks = isStale(tasksState)
+        var staleUpdates: Int?
+        if case .course(let id) = selection, isStale(updatesState[id] ?? CollectionState()) { staleUpdates = id }
+        async let courses: Void = staleCourses ? refreshCourses() : ()
+        async let tasks: Void = staleTasks ? refreshTasks() : ()
+        async let updates: Void = if let staleUpdates { refreshUpdates(courseId: staleUpdates) } else { () }
+        _ = await (courses, tasks, updates)
     }
 
     private func isStale(_ state: CollectionState) -> Bool {
@@ -1333,7 +1400,9 @@ final class AppModel {
 
     /// One user action, one attempt. Writes skip coalescing, retry and replay, and need the OAuth route.
     func write<T: Sendable>(_ work: @escaping @Sendable (ItslearningWriter) async throws -> T) async throws -> T {
-        guard let transport = makeTransport() as? any WriteTransport else { throw WriteError.unavailable }
+        // Writes go straight to the bearer: they are never queued behind reads.
+        let base: (any ReadTransport)? = injectedTransport ?? bearer
+        guard let transport = base as? any WriteTransport else { throw WriteError.unavailable }
         return try await work(ItslearningWriter(transport: transport))
     }
 
@@ -1568,10 +1637,17 @@ final class AppModel {
     func loadPlans(courseId: Int, force: Bool = false) async {
         let session = CollectionSession(self)
         await loadPlans(courseIds: [courseId], force: force)
-        // A link can need this result while the shared batch still owns the course's read.
-        if session.isCurrent(self), plansState[courseId]?.phase == .loading,
-           let activePlansLoad, activePlansLoad.courseIds.contains(courseId) {
-            await activePlansLoad.task.value
+        // Another caller may own this course's read; return only once it has settled, so a link
+        // that needs the result never has to poll for it.
+        if session.isCurrent(self), plansReadsInFlight.contains(courseId) {
+            await withCheckedContinuation { plansReadWaiters[courseId, default: []].append($0) }
+        }
+    }
+
+    private func settlePlansReads(_ courseIds: some Sequence<Int>) {
+        for id in courseIds {
+            plansReadsInFlight.remove(id)
+            plansReadWaiters.removeValue(forKey: id)?.forEach { $0.resume() }
         }
     }
 
@@ -1619,6 +1695,7 @@ final class AppModel {
         var loading = plansState
         for id in pending { loading[id, default: CollectionState()].phase = .loading }
         plansState = loading
+        plansReadsInFlight.formUnion(pending)
         let reads = await withTaskGroup(of: (Int, CollectionRead<PlanPreview>).self) { group in
             for id in pending {
                 group.addTask { (id, await self.read(.plans(courseId: id), session: session)) }
@@ -1627,7 +1704,7 @@ final class AppModel {
             for await (id, read) in group { reads[id] = read }
             return reads
         }
-        guard session.matches(self) else { return }
+        guard session.matches(self) else { return settlePlansReads(pending) }
         var states = plansState
         var loaded: [Int: CollectionSnapshot<PlanPreview>] = [:]
         for (id, read) in reads {
@@ -1643,6 +1720,7 @@ final class AppModel {
         }
         if !loaded.isEmpty { plans.merge(loaded.mapValues(\.records)) { _, fresh in fresh } }
         plansState = states
+        settlePlansReads(pending)
         for (id, saved) in loaded {
             await indexFreshRead(session: session) {
                 await self.indexPlans(PagedResult(items: saved.records, isComplete: !saved.isIncomplete), courseId: id, store: session.store)

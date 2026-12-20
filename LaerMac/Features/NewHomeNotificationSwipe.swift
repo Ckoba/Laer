@@ -20,9 +20,29 @@ struct NewHomeNotificationSwipe: NSViewRepresentable {
 
     final class Area: NSView {
         private static let areas = NSHashTable<Area>.weakObjects()
+        /// One monitor for every row, so a scroll tick reaches only the row the gesture began on.
+        private static var monitor: Any?
+        private static weak var active: Area?
 
         static func contains(_ point: NSPoint, in window: NSWindow) -> Bool {
             areas.allObjects.contains { $0.window === window && $0.isOver(point) }
+        }
+
+        static func dispatch(_ event: NSEvent) -> NSEvent? {
+            guard let window = event.window, event.hasPreciseScrollingDeltas, event.momentumPhase.isEmpty else { return event }
+            if event.phase == .began {
+                // A gesture whose end never arrived must not keep its row mid-swipe.
+                if let previous = active, previous.state != .idle {
+                    let wasSwiping = previous.state == .horizontal
+                    previous.state = .idle
+                    if wasSwiping { previous.finish(0, 0) }
+                }
+                active = areas.allObjects.first { $0.window === window && $0.isOver(event.locationInWindow) }
+            }
+            guard let area = active else { return event }
+            let result = area.handle(event)
+            if area.state == .idle { active = nil }
+            return result
         }
 
         private enum State {
@@ -34,7 +54,6 @@ struct NewHomeNotificationSwipe: NSViewRepresentable {
         var isEnabled: () -> Bool = { true }
         var move: (CGFloat) -> Void = { _ in }
         var finish: (CGFloat, CGFloat) -> Void = { _, _ in }
-        private var token: Any?
         private var state = State.idle
         private var dx: CGFloat = 0
         private var dy: CGFloat = 0
@@ -48,17 +67,19 @@ struct NewHomeNotificationSwipe: NSViewRepresentable {
             stop()
             guard window != nil else { return }
             Self.areas.add(self)
-            token = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-                guard let self else { return event }
-                return self.handle(event)
+            if Self.monitor == nil {
+                Self.monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { Self.dispatch($0) }
             }
         }
 
         func stop() {
-            if let token { NSEvent.removeMonitor(token) }
-            token = nil
             state = .idle
+            if Self.active === self { Self.active = nil }
             Self.areas.remove(self)
+            if Self.areas.allObjects.isEmpty, let monitor = Self.monitor {
+                NSEvent.removeMonitor(monitor)
+                Self.monitor = nil
+            }
         }
 
         private func isOver(_ point: NSPoint) -> Bool {
@@ -67,7 +88,7 @@ struct NewHomeNotificationSwipe: NSViewRepresentable {
                 && bounds.intersection(visibleRect).contains(convert(point, from: nil))
         }
 
-        func handle(_ event: NSEvent) -> NSEvent? {
+        private func handle(_ event: NSEvent) -> NSEvent? {
             guard let window, event.window === window, event.hasPreciseScrollingDeltas,
                   event.momentumPhase.isEmpty else { return event }
             if event.phase == .began {

@@ -595,3 +595,44 @@ public enum RichText {
         }
     }
 }
+
+extension PlanPreview.Column {
+    /// Preserve named HTML links and detect bare addresses in both formats. Plain columns
+    /// are literal text, even when a teacher writes angle brackets or ampersands.
+    public var readingLines: [[RichRun]] {
+        guard isShown, let text else { return [] }
+        var lines: [[RichRun]] = [[]]
+        func append(_ run: RichRun) {
+            for (index, part) in run.text.components(separatedBy: .newlines).enumerated() {
+                if index > 0 { lines.append([]) }
+                guard !part.isEmpty else { continue }
+                if let link = run.link {
+                    lines[lines.count - 1].append(RichRun(text: part, link: link))
+                } else {
+                    lines[lines.count - 1] += RichText.linkified(part)
+                }
+            }
+        }
+        if isPlainText == true {
+            append(RichRun(text: text))
+        } else {
+            for block in RichText.blocks(fromHTML: text) {
+                switch block {
+                case .heading(_, let runs), .paragraph(let runs), .quote(let runs), .listItem(_, _, _, let runs):
+                    for run in runs { append(run) }
+                case .table(let rows):
+                    for row in rows {
+                        for cell in row {
+                            for run in cell.runs { append(run) }
+                            lines.append([])
+                        }
+                    }
+                default:
+                    append(RichRun(text: RichText.plainText([block])))
+                }
+                lines.append([])
+            }
+        }
+        return lines.filter { !$0.isEmpty }
+    }
+}

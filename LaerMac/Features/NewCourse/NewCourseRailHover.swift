@@ -143,8 +143,9 @@ struct NewCourseRailPreview: Equatable {
         title = entry.oneLineTitle
         let line = NewCoursePlanTime(entry.plan, now: now, timeZone: timeZone, locale: locale).line
         when = line.isEmpty ? nil : line
-        lines = Self.lines(note: entry.note, files: entry.elements.compactMap(\.title))
-        isNote = !Self.noteLines(entry.note).isEmpty
+        let preview = entry.note.isEmpty ? entry.descriptionText : entry.note
+        lines = Self.lines(note: preview, files: entry.elements.compactMap(\.title))
+        isNote = !Self.noteLines(preview).isEmpty
     }
 
     private static func noteLines(_ note: String) -> [String] {
@@ -163,12 +164,8 @@ struct NewCourseRailPreview: Equatable {
         return Array(names.prefix(maxLines - 1)) + [String(localized: "+ \(more) more")]
     }
 
-    /// A file's name without a short extension, as the file rows show it.
+    /// A file's name as the file rows show it: whitespace tidied, then the shared extension rule.
     static func fileName(_ title: String) -> String {
-        let name = title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        guard let dot = name.lastIndex(of: "."), dot != name.startIndex else { return name }
-        let ext = name[name.index(after: dot)...]
-        guard (1...5).contains(ext.count), ext.allSatisfy({ $0.isLetter || $0.isNumber }) else { return name }
-        return String(name[..<dot])
+        NewMaterialFileRow.displayName(title.split(whereSeparator: \.isWhitespace).joined(separator: " "))
     }
 }

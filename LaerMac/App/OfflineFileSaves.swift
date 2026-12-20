@@ -40,16 +40,30 @@ struct OfflineFilePlan {
         }
     }
 
-    var downloadSize: String { describedSize(knownBytes) }
+    /// What the files still to download weigh, or nil when none of their sizes is known, so the line
+    /// says only how many there are instead of "Size unavailable".
+    var downloadSize: String? { describedSize(knownBytes) }
 
-    var totalSize: String {
+    var totalSize: String? {
         let (bytes, overflow) = knownBytes.addingReportingOverflow(existingBytes)
-        return overflow ? String(localized: "Size unavailable") : describedSize(bytes)
+        return overflow ? nil : describedSize(bytes)
     }
 
-    private func describedSize(_ bytes: Int64) -> String {
+    /// "41 files · 28 KB", the size left out when nothing about it is known.
+    var filesLine: String {
+        let count = files.count == 1 ? String(localized: "1 file") : String(localized: "\(files.count.formatted()) files")
+        return totalSize.map { "\(count) · \($0)" } ?? count
+    }
+
+    /// "39 to download · 1.2 MB", the size left out when none of the downloads has a known size.
+    var downloadLine: String {
+        let count = String(localized: "\(downloadCount.formatted()) to download")
+        return downloadSize.map { "\(count) · \($0)" } ?? count
+    }
+
+    private func describedSize(_ bytes: Int64) -> String? {
         if unknownSizes == 0 { return SavedFileStorage.size(bytes) }
-        if bytes == 0 { return String(localized: "Size unavailable") }
+        if bytes == 0 { return nil }
         let size = SavedFileStorage.size(bytes)
         return String(localized: "\(size) plus \(unknownSizes.formatted()) of unknown size")
     }

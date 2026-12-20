@@ -20,6 +20,8 @@ struct NewConversationView: View {
     @State private var sentScroll: Animation?
     let thread: MessageThread
     let me: Int?
+    /// Opened by keyboard in the list's place: the reply field takes the keyboard.
+    var focusesReply = false
     let back: (() -> Void)?
     let onChange: () async -> Void
 
@@ -39,7 +41,7 @@ struct NewConversationView: View {
         let title = NewMessagesText.title(thread, me: me, locale: locale)
         VStack(spacing: 0) {
             header(title: title)
-                .background(tokens.updatesCanvas)
+                .background(tokens.canvas)
             transcriptView
         }
         .overlay(alignment: .bottom) {
@@ -47,7 +49,7 @@ struct NewConversationView: View {
                 NewMessagesComposer(
                     compose: compose, text: draft, placeholder: NewMessagesText.placeholder(thread, me: me, locale: locale),
                     sendLabel: NewMessagesText.recipients(thread, me: me, locale: locale),
-                    draftSaveFailed: navigation.replyDraftSaveFailed
+                    draftSaveFailed: navigation.replyDraftSaveFailed, focusesOnAppear: focusesReply
                 ) { animation in
                     await send(animation)
                 }
@@ -94,50 +96,48 @@ struct NewConversationView: View {
     // MARK: Header
 
     private func header(title: String) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: Space.s8) {
             if let back {
-                NewHomeButton(radius: 9, action: back) {
-                    Image(systemName: Symbol.back).font(.system(size: 14, weight: .semibold)).frame(width: 30, height: 30)
-                }
-                .accessibilityLabel("Back to conversations")
-                .padding(.leading, -8)
-                .padding(.trailing, -4)
+                NewMessagesBackButton(action: back)
             }
             NewMessagesBadge(badge: NewMessagesText.badge(thread, me: me, locale: locale), colorSeed: thread.threadId,
-                             size: 36)
-            VStack(alignment: .leading, spacing: 1) {
+                             size: 32)
+            VStack(alignment: .leading, spacing: Space.s2) {
                 Text(title)
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(NewUITokens.font(.subheading, .semibold))
                     .lineLimit(1)
                     .accessibilityAddTraits(.isHeader)
                 if let subtitle = NewMessagesText.subtitle(thread, me: me, locale: locale) {
-                    Text(subtitle).font(NewUITokens.font(.menu)).foregroundStyle(tokens.muted).lineLimit(1)
+                    Text(subtitle).font(NewUITokens.font(.caption)).foregroundStyle(tokens.muted).lineLimit(1)
                 }
             }
-            Spacer(minLength: 8)
+            Spacer(minLength: Space.s8)
             if !draft.wrappedValue.isEmpty || !compose.attachments.files.isEmpty {
-                NewHomeButton(radius: 9, action: discardDraft) {
-                    Image(systemName: Symbol.trash).font(.system(size: 14))
+                // Named in words: a lone trash glyph, the same as a message's Delete, read as deleting the conversation.
+                NewHomeButton(radius: Radius.m, action: discardDraft) {
+                    Text("Discard draft")
+                        .font(NewUITokens.font(.secondary, .medium))
                         .foregroundStyle(tokens.muted)
-                        .frame(width: 30, height: 30)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, Space.s8)
+                        .frame(height: Size.control)
                 }
                 .disabled(compose.action.isRunning || compose.attachments.isLoading)
-                .help("Discard draft")
-                .accessibilityLabel("Discard draft")
+                .help("Clear this reply and its files")
             }
             if NewMessagesText.isGroup(thread) {
-                NewHomeButton(selected: showsPeople, radius: 9, action: { showsPeople.toggle() }) {
-                    Image(systemName: Symbol.people).symbolRenderingMode(.hierarchical).font(.system(size: 14)).foregroundStyle(tokens.muted).frame(width: 30, height: 30)
+                NewHomeButton(selected: showsPeople, radius: Radius.m, action: { showsPeople.toggle() }) {
+                    Image(systemName: Symbol.people).symbolRenderingMode(.hierarchical).font(.system(size: GlyphSize.control)).foregroundStyle(tokens.muted)
+                        .frame(width: Size.control, height: Size.control)
                 }
                 .help("People")
                 .accessibilityLabel("Everyone in the conversation")
                 .popover(isPresented: $showsPeople, arrowEdge: .bottom) { NewMessagesPeople(people: thread.participants ?? [], me: me) }
             }
         }
-        .padding(.leading, 20)
-        .padding(.trailing, 10)
-        .padding(.bottom, 10)
-        .frame(minHeight: 46)
+        .padding(.horizontal, Space.pageEdge)
+        .frame(height: NewMessagesBackButton.barHeight)
     }
 
     private func discardDraft() {
@@ -179,7 +179,7 @@ struct NewConversationView: View {
                                 let frame = geometry.frame(in: .scrollView)
                                 let height = geometry.bounds(of: .scrollView)?.height ?? 0
                                 return view.opacity(scrolls ? NewMessagesTranscript.rowOpacity(
-                                    frame: frame, viewportHeight: height, bottomClearance: bottomClearance
+                                    frame: frame, visibleHeight: height, bottomClearance: bottomClearance
                                 ) : 1)
                             }
                     }
@@ -187,8 +187,7 @@ struct NewConversationView: View {
                         .accessibilityHidden(true)
                 }
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
-                .frame(maxWidth: 760)
-                .padding(.horizontal, 20)
+                .padding(.horizontal, Space.pageEdge)
                 .frame(maxWidth: .infinity)
             }
             .contentMargins(.top, NewMessagesTranscript.headerFadeHeight + NewMessagesTranscript.rowFadeDistance,
@@ -197,7 +196,7 @@ struct NewConversationView: View {
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewportHeight = $0 }
             .scrollIndicators(.automatic)
             .overlay(alignment: .top) {
-                LinearGradient(colors: [tokens.updatesCanvas, tokens.updatesCanvas.opacity(0)],
+                LinearGradient(colors: [tokens.canvas, tokens.canvas.opacity(0)],
                                startPoint: .top, endPoint: .bottom)
                     .frame(height: NewMessagesTranscript.headerFadeHeight)
                     .allowsHitTesting(false)
@@ -240,21 +239,21 @@ struct NewConversationView: View {
         switch item {
         case .stamp(let date):
             Text(NewMessagesText.stamp(date, calendar: calendar, locale: locale))
-                .font(NewUITokens.font(.secondary, .medium))
+                .font(NewUITokens.font(.caption, .medium))
                 .foregroundStyle(tokens.muted)
                 .monospacedDigit()
                 .frame(maxWidth: .infinity)
-                .padding(.top, 18)
-                .padding(.bottom, 8)
+                .padding(.top, Space.s16)
+                .padding(.bottom, Space.s8)
                 .help(date.formatted(date: .complete, time: .shortened))
         case .newDivider:
-            HStack(spacing: 10) {
+            HStack(spacing: Space.s8) {
                 Rectangle().fill(tokens.text.opacity(0.22)).frame(height: 0.5)
-                Text("New").font(NewUITokens.font(.secondary, .semibold))
+                Text("New").font(NewUITokens.font(.caption, .semibold))
                 Rectangle().fill(tokens.text.opacity(0.22)).frame(height: 0.5)
             }
-            .padding(.top, 16)
-            .padding(.bottom, 2)
+            .padding(.top, Space.s16)
+            .padding(.bottom, Space.s2)
             .accessibilityElement(children: .combine)
         case .notice(let message):
             Text(RichTextCache.preview(message.text ?? ""))

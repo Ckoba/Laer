@@ -13,6 +13,23 @@ import Testing
 @Suite(.serialized)
 @MainActor
 struct CollectionRefreshSpecTests {
+    /// Coming back to the app reads courses, tasks and the open course's updates at once: one round trip, not three.
+    @Test func comingBackReadsStaleCollectionsTogether() async throws {
+        let routes: Set<String> = [Kind.courses.route, Kind.tasks.route, Kind.updates.route]
+        let network = NetworkLoadTransport { routes.contains($0.routeTemplate) }
+        try await withTestModel(transport: network) { model in
+            model.navigation.show(.course(Kind.courseId))
+            let refresh = Task { await model.refreshIfStale() }
+            await network.waitUntilHeld(routes.count)
+            #expect(network.heldCount == routes.count)
+            network.releaseHeld()
+            await refresh.value
+            #expect(model.coursesState.lastSuccess != nil)
+            #expect(model.tasksState.lastSuccess != nil)
+            #expect(model.updatesState[Kind.courseId]?.lastSuccess != nil)
+        }
+    }
+
     /// A collection AppModel keeps, with the call a screen makes to show it.
     enum Kind: String, CaseIterable, CustomTestStringConvertible {
         case courses, tasks, updates, plans, folder
@@ -90,7 +107,7 @@ struct CollectionRefreshSpecTests {
                 let saved = Array(records.prefix(1))
                 try #require(saved.count < records.count)
                 try await store.save(saved, collection: key, coverage: coverage, checkpoint: nil, at: date,
-                                     recordVersion: self == .plans ? 1 : nil)
+                                     recordVersion: self == .plans ? PlanPreview.recordVersion : nil)
                 return (saved.map { $0[keyPath: ids] }, records.map { $0[keyPath: ids] })
             }
             switch self {

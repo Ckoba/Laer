@@ -10,25 +10,34 @@ struct NewCourseView: View {
     @State private var query: String
     @State private var visited: Set<CourseTab> = []
     @State private var todayRequests = 0
+    @State private var showDescriptions = false
 
     let course: Course
-    /// Where a snapshot starts; a person starts with an empty field, the overview closed and no folder open.
+    /// Where a snapshot starts; a person starts with an empty field, the overview open and no folder open.
     let initialOverviewOpen: Bool
     let initialOpenFolders: Set<String>
     let initialUpdatesShowTasks: Bool
 
     init(
-        course: Course, initialQuery: String = "", initialOverviewOpen: Bool = false, initialOpenFolders: Set<String> = [],
-        initialUpdatesShowTasks: Bool = false
+        course: Course, initialQuery: String = "", initialOverviewOpen: Bool = true, initialOpenFolders: Set<String> = [],
+        initialUpdatesShowTasks: Bool = false, initialDescriptionsExpanded: Bool = false
     ) {
         self.course = course
         self.initialOverviewOpen = initialOverviewOpen
         self.initialOpenFolders = initialOpenFolders
         self.initialUpdatesShowTasks = initialUpdatesShowTasks
+        _showDescriptions = State(initialValue: initialDescriptionsExpanded)
         _query = State(initialValue: initialQuery)
     }
 
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
+
+    /// The plans are read, or failed, and there is nothing for Today to go to.
+    private var hasNoPlans: Bool {
+        guard (model.plans[course.courseId] ?? []).isEmpty, let state = model.plansState[course.courseId] else { return false }
+        if case .failed = state.phase { return true }
+        return state.lastSuccess != nil
+    }
 
     var body: some View {
         let selected = navigation.tab(for: course.courseId)
@@ -55,11 +64,12 @@ struct NewCourseView: View {
                     title: course.shortTitle, tabs: tabs, selection: selected,
                     select: { navigation.selectCourseTab($0, courseId: course.courseId) },
                     query: $query, searchLabel: searchLabel(for: selected),
-                    showsToday: selected == .plans && !isSearching, today: { todayRequests += 1 },
+                    showsToday: selected == .plans && !isSearching && !hasNoPlans, today: { todayRequests += 1 },
                     hasWebsite: model.absoluteURL(course.url) != nil,
                     openWebsite: { if let url = model.absoluteURL(course.url) { NSWorkspace.shared.open(url) } },
                     edge: NewCourseMetrics.edge(for: width), findsOnCommandF: selected == .plans,
-                    searchInMenu: selected == .plans
+                    searchInMenu: selected == .plans, showDescriptions: selected == .plans ? $showDescriptions : nil,
+                    paletteIsOpen: navigation.isPaletteOpen, paletteDismissals: navigation.paletteDismissals
                 )
                 .zIndex(3)
             }
@@ -113,7 +123,7 @@ struct NewCourseView: View {
         case .plans:
             NewCoursePlansView(
                 course: course, query: query, width: width, height: height, todayRequests: todayRequests,
-                overviewOpen: initialOverviewOpen
+                overviewOpen: initialOverviewOpen, showDescriptions: showDescriptions
             )
         case .materials:
             let reading = navigation.folder(for: course.id).reading
@@ -131,7 +141,7 @@ struct NewCourseView: View {
         case .updates:
             NewCourseUpdatesView(course: course, width: width, showTasks: initialUpdatesShowTasks)
         case .calendar:
-            legacy { CourseCalendarView(course: course) }
+            NewCourseCalendarView(course: course, width: width)
         case .grades:
             legacy { GradesView(course: course) }
         case .participants:
@@ -145,5 +155,59 @@ struct NewCourseView: View {
             .environment(\.pageBackground, tokens.canvas)
             .padding(.top, NewCourseHead.band)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
+/// What a course tab shows in place of its rows, the same on every tab (lead, 10 Dec 2026): the shared empty-state
+/// glyph and title at one position, one wording pattern ("No plans", "Plans couldn’t be loaded"), a spinner only
+/// while a first load runs, and Retry on every failed first load, as the Updates feed has. Retry is a read.
+/// A failed refresh over a saved copy keeps the saved rows and the freshness line instead.
+struct NewCourseTabState: View {
+    enum Content {
+        case message(LocalizedStringKey)
+        case collection(CollectionState, empty: LocalizedStringKey, failed: LocalizedStringKey)
+    }
+
+    let icon: String
+    let content: Content
+    var retry: (() async -> Void)? = nil
+    @State private var retrying = false
+
+    var body: some View {
+        Group {
+            switch content {
+            case .message(let title):
+                NewUIEmptyState(icon: icon, title: title, titleSize: .content) {}
+            case .collection(let state, let empty, let failed):
+                if state.lastSuccess != nil {
+                    NewUIEmptyState(icon: icon, title: empty, titleSize: .content) {}
+                } else {
+                    switch state.phase {
+                    case .loading:
+                        ProgressView().controlSize(.small)
+                    case .failed(AppModel.signedOutMessage):
+                        // The session banner says it, with its own Sign in.
+                        EmptyView()
+                    case .failed:
+                        NewUIEmptyState(icon: icon, title: failed, titleSize: .content) {
+                            if let retry {
+                                NewUIEmptyAction(title: "Retry") {
+                                    retrying = true
+                                    Task { await retry(); retrying = false }
+                                }
+                                .disabled(retrying)
+                                .accessibilityIdentifier("course.retry")
+                            }
+                        }
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("course.failed")
+                    case .idle:
+                        NewUIEmptyState(icon: icon, title: "Unavailable until the next refresh", titleSize: .content) {}
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 60)
     }
 }

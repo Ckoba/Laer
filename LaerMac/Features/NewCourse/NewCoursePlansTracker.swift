@@ -148,6 +148,14 @@ struct NewCoursePlansTracker {
     private(set) var jump: Jump?
     private(set) var held: Held?
     private(set) var published = Published()
+    /// A scroll changes the reading line, never the positions in the document. Rebuild once after
+    /// a batch of measurements (resize, disclosure, fold, refresh) and binary search between them.
+    private var geometryChanged = true
+    private var starts: [(id: Int, offset: CGFloat)] = []
+    #if DEBUG
+    /// Full layout passes, counted separately from scroll steps.
+    private(set) var geometryPasses = 0
+    #endif
     /// The marker the last landing or jump put under the head, and the line it aimed for.
     private(set) var landed: Jump?
     /// The person has scrolled since: the cover goes for good once it has thinned or shrunk away.
@@ -173,6 +181,7 @@ struct NewCoursePlansTracker {
     mutating func plan(_ id: Int, offset: CGFloat?, spaceAbove: CGFloat = 0) -> Bool {
         let marker = offset.map { $0 + spaceAbove }
         guard planOffsets[id] != offset || planMarkerOffsets[id] != marker else { return false }
+        geometryChanged = true
         planOffsets[id] = offset
         planMarkerOffsets[id] = marker
         return true
@@ -182,6 +191,7 @@ struct NewCoursePlansTracker {
     @discardableResult
     mutating func header(_ marker: String, offset: CGFloat?) -> Bool {
         guard headerOffsets[marker] != offset else { return false }
+        geometryChanged = true
         headerOffsets[marker] = offset
         return true
     }
@@ -198,6 +208,7 @@ struct NewCoursePlansTracker {
     @discardableResult
     mutating func layoutChanged(_ outline: Outline) -> Bool {
         guard self.outline != outline else { return false }
+        geometryChanged = true
         self.outline = outline
         // A jump aims at a plan or header of the list it started on: searching or the marker leaving ends it.
         if let jump, outline.isSearching || !outline.holds(jump.marker) { self.jump = nil }
@@ -254,9 +265,11 @@ struct NewCoursePlansTracker {
     /// none). A scroll asked for before the list is laid out would be carried out by the list after it, over
     /// anything the person did meanwhile. `plan`, the plan jumped to, stays the one in view while it stands
     /// where the jump leaves it. Returns the scroll to make now, if any.
-    mutating func startJump(marker: String, line: CGFloat, isRow: Bool, plan: Int? = nil) -> Scroll? {
+    /// `covers`: canvas hides what is above the marker; off when returning to a place mid-list, where the rows
+    /// above it are part of what was on screen.
+    mutating func startJump(marker: String, line: CGFloat, isRow: Bool, plan: Int? = nil, covers: Bool = true) -> Scroll? {
         held = plan.map { Held(planID: $0, top: nil, waitsLeft: Self.maxWaits) }
-        landed = Jump(marker: marker, line: line, scrollsLeft: 0, waitsLeft: 0)
+        landed = covers ? Jump(marker: marker, line: line, scrollsLeft: 0, waitsLeft: 0) : nil
         coverReleases = false
         arriving = true
         let isLaidOut = top(ofMarker: marker) != nil && height > 0
@@ -281,11 +294,21 @@ struct NewCoursePlansTracker {
         let scroll = aimJump(edges: edges)
         holdJumpedPlan()
         var next = published
+        if geometryChanged {
+            #if DEBUG
+            geometryPasses += 1
+            #endif
+            starts = planOffsets.map { (id: $0.key, offset: $0.value) }.sorted { a, b in
+                if a.offset != b.offset { return a.offset < b.offset }
+                return (outline.order[a.id] ?? a.id) < (outline.order[b.id] ?? b.id)
+            }
+            next.rooms = rooms()
+            geometryChanged = false
+        }
         let inView = held?.planID ?? planInView()
         if inView != next.current, !awaitsLanding || next.current == nil { next.current = inView }
         next.cover = cover()
         if next.cover == nil, coverReleases { landed = nil }
-        next.rooms = rooms()
         if jump == nil, !isGliding { arriving = false }
         guard next != published else { return (nil, scroll) }
         published = next
@@ -348,29 +371,43 @@ struct NewCoursePlansTracker {
         }
     }
 
-    /// The plan crossing a line a third of the way down the list is the one in view: the lowest plan starting
-    /// above the line, or the first below it when none does. Only plans the list holds have a top, so this
-    /// looks at a screenful of plans. When the list holds none, as under a pinned group taller than the
-    /// screen, the plans all come below, and the first is next.
+    /// Last start at or above the reading line, or the first below it. Equal starts are
+    /// ordered by reading order, independent of the order SwiftUI reported their frames.
     private func planInView() -> Int? {
-        let line = band + (height - band) / 3
-        var above: (id: Int, top: CGFloat)?
-        var below: (id: Int, top: CGFloat)?
-        for (id, offset) in planOffsets {
-            let top = offset - scrollOffset
-            if top <= line {
-                if above.map({ isLater(id, top, than: $0) }) ?? true { above = (id, top) }
-            } else if below.map({ !isLater(id, top, than: $0) }) ?? true {
-                below = (id, top)
-            }
-        }
-        return above?.id ?? below?.id ?? outline.firstPlanRow
+        guard !starts.isEmpty else { return outline.firstPlanRow }
+        return starts[index(at: scrollOffset + band + (height - band) / 3)].id
     }
 
-    /// Lower down the list, or level and later in reading order, so the report order never decides.
-    private func isLater(_ id: Int, _ top: CGFloat, than other: (id: Int, top: CGFloat)) -> Bool {
-        if top != other.top { return top > other.top }
-        return (outline.order[id] ?? id) > (outline.order[other.id] ?? other.id)
+    /// Where the list is scrolled: the first plan starting on screen, or the one that fills it. Nil until the
+    /// list has come to rest where it opened, and while searching, whose results are not the course.
+    var place: PlansPlace? {
+        guard hasLanded, jump == nil, !outline.isSearching, !starts.isEmpty else { return nil }
+        let first = index(at: scrollOffset)
+        return [first, first + 1].compactMap { index -> PlansPlace? in
+            guard starts.indices.contains(index), let top = planMarkerOffsets[starts[index].id] else { return nil }
+            return PlansPlace(planID: starts[index].id, top: top - scrollOffset)
+        }.first { $0.top >= 0 && $0.top < height } ?? planMarkerOffsets[starts[first].id].map {
+            PlansPlace(planID: starts[first].id, top: $0 - scrollOffset)
+        }
+    }
+
+    /// Keep a viewport on either side ready before a flick reaches it. Include the plan that
+    /// crosses the upper edge even if its own start is several screens above it.
+    var nearbyPlans: Set<Int> {
+        guard !starts.isEmpty else { return [] }
+        let first = index(at: scrollOffset - height)
+        let last = index(at: scrollOffset + 2 * height)
+        return Set(starts[first...last].map(\.id))
+    }
+
+    private func index(at line: CGFloat) -> Int {
+        var low = 0
+        var high = starts.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if starts[mid].offset <= line { low = mid + 1 } else { high = mid }
+        }
+        return max(0, low - 1)
     }
 
     /// How far each laid-out topic header may slide down while it sticks: up to whatever starts next after its

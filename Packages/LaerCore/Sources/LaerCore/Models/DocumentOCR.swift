@@ -27,14 +27,20 @@ public enum DocumentOCR {
     private static let maxSourcePixels = 64_000_000.0
 
     public static func read(from url: URL, startPage: Int) throws -> DocumentOCRBatch {
+        try read(from: url, startPage: startPage, recognize: recognizeText)
+    }
+
+    static func read(
+        from url: URL, startPage: Int, recognize: (CGImage) throws -> String
+    ) throws -> DocumentOCRBatch {
         if url.pathExtension.lowercased() == "pdf" {
-            return try readPDF(from: url, startPage: startPage)
+            return try readPDF(from: url, startPage: startPage, recognize: recognize)
         }
         try Task.checkCancellation()
         let finished = DocumentOCRBatch(startPage: startPage, pages: [], nextPage: nil)
         guard startPage == 0, formats.contains(url.pathExtension.lowercased()), isReadableFile(url),
               let raster = rasterizeImage(url) else { return finished }
-        let recognized = try? recognizeText(raster)
+        let recognized = try? recognize(raster)
         try Task.checkCancellation()
         guard let text = recognized?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return finished }
         let page = DocumentSearchPage(index: nil, text: String(text.prefix(maxRecognizedCharacters)))

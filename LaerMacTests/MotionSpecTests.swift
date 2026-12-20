@@ -60,7 +60,7 @@ struct MotionSpecTests {
         let tuesday = week.addingTimeInterval(86_400)
         let direction = PeriodSlideDirection()
         let shown = direction.show(tuesday, at: tuesday, group: NewCalendarMode.day)
-        // ⌘2 from Day: the same grid updates in place, so a focused event keeps its button.
+        // ⌃⌘2 from Day: the same grid updates in place, so a focused event keeps its button.
         #expect(direction.show(week, at: week, group: NewCalendarMode.week) == shown)
         // The next week in the Week view is a new page.
         let next = week.addingTimeInterval(7 * 86_400)
@@ -123,13 +123,13 @@ struct MotionSpecTests {
             defer { window.contentView = nil }
             try await settle(host)
 
-            // Keyboard: ⌘→ moves a week and ⌘3 shows the month, both at once.
+            // Keyboard: ⌘→ moves a week and ⌃⌘3 shows the month, both at once.
             let start = shown.date
             probe.clear()
             #expect(host.performKeyEquivalent(with: try key("\u{F703}", code: 124, modifiers: [.command, .numericPad, .function], in: window)))
             try await settle(host)
             #expect(shown.date != start)
-            #expect(host.performKeyEquivalent(with: try key("3", code: 20, modifiers: .command, in: window)))
+            #expect(host.performKeyEquivalent(with: try key("3", code: 20, modifiers: [.control, .command], in: window)))
             try await settle(host)
             #expect(shown.mode == .month)
             #expect(probe.segment == 0 && probe.schedule == 0)

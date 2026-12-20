@@ -56,7 +56,7 @@ final class ReaderCitationLinks: NSObject, @preconcurrency PDFViewDelegate {
             NotificationCenter.default.removeObserver(observer)
             visiblePagesObserver = nil
         }
-        if view?.delegate === self { view?.delegate = nil }
+        if let view, view.delegate === self { view.delegate = view.linkPolicy }
         open = nil
         document = nil
         readings = []
@@ -77,7 +77,8 @@ final class ReaderCitationLinks: NSObject, @preconcurrency PDFViewDelegate {
         }
         if underlines.superview == nil { view.addSubview(underlines, positioned: .above, relativeTo: nil) }
         underlines.frame = view.bounds
-        underlines.show(rects.map { underlines.convert($0, from: view) })
+        let blend: PDFFindMarkOverlay.Blend = view.usesDarkPages ? .tint(NSColor(NewUITokens(scheme: .dark).schoolLinkInk)) : .multiply
+        underlines.show(rects.map { underlines.convert($0, from: view) }, blend: blend)
     }
 
     private func clearAnnotations() {
@@ -145,7 +146,7 @@ final class ReaderCitationLinks: NSObject, @preconcurrency PDFViewDelegate {
         if url.scheme == Self.scheme {
             if let citation = destinations[url] { open?(citation) }
         } else {
-            NSWorkspace.shared.open(url)
+            ReaderPDFLinkPolicy.open(url)
         }
     }
 }

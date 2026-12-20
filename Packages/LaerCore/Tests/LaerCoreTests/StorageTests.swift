@@ -2,12 +2,9 @@ import Foundation
 import Testing
 @testable import LaerCore
 
-/// A fresh, empty directory under the system temporary directory.
+/// A fresh, empty directory that is removed when the test process exits.
 func makeTemporaryRoot() throws -> URL {
-    let url = FileManager.default.temporaryDirectory
-        .appendingPathComponent("LaerCoreTests-\(UUID().uuidString)", isDirectory: true)
-    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-    return url
+    try processTemporarySandbox.makeRoot()
 }
 
 struct SampleRecord: Codable, Sendable, Equatable {
@@ -110,11 +107,12 @@ struct SampleRecord: Codable, Sendable, Equatable {
         #expect(await second.load(SampleRecord.self, collection: "c") == nil)
     }
 
-    @Test func schemaMismatchIsDiscarded() async throws {
+    @Test(arguments: [(999, "c"), (SnapshotStore.schemaVersion, "other")])
+    func aFileWithAnotherSchemaOrCollectionIsDiscarded(schemaVersion: Int, collection: String) async throws {
         let store = SnapshotStore(rootDirectory: try makeTemporaryRoot(), accountKey: "a")
         try await store.save([SampleRecord(id: 1, title: "A")], collection: "c", coverage: .complete, checkpoint: nil, at: date)
         let url = await store.fileURL(for: "c")
-        let json = #"{"schemaVersion":999,"accountKey":"a","collectionKey":"c","records":[],"lastSuccess":0,"coverage":"complete"}"#
+        let json = #"{"schemaVersion":\#(schemaVersion),"accountKey":"a","collectionKey":"\#(collection)","records":[],"lastSuccess":0,"coverage":"complete"}"#
         try Data(json.utf8).write(to: url)
         #expect(await store.load(SampleRecord.self, collection: "c") == nil)
     }

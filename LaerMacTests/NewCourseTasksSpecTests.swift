@@ -43,6 +43,32 @@ struct NewCourseTasksSpecTests {
         }
     }
 
+    @Test func `a row in the assignments list words a task like the course's own row`() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let transport = specTransport { request in
+            guard request.routeTemplate == "tasks/v1" else { return nil }
+            let tasks = [
+                task(1, "Past", deadline: now.addingTimeInterval(-3600)),
+                task(2, "Past and submitted", deadline: now.addingTimeInterval(-3600), status: "Submitted"),
+                task(3, "Ahead", deadline: now.addingTimeInterval(3600)),
+                task(4, "Open ended", deadline: nil),
+            ]
+            return .json(FixtureResponses.page(tasks.joined(separator: ","), count: tasks.count))
+        }
+        try await withTestModel(transport: transport) { model in
+            await model.loadTasks()
+            let course = NewCourseTasks(model.tasks, courseID: 11, now: now, calendar: .current)
+            for task in model.tasks {
+                let row = NewCourseTasks.Row(task: task, now: now)
+                let courseRow = try #require(course.rows.first { $0.task.taskId == task.taskId })
+                #expect(row.status == courseRow.status)
+                #expect(row.isOverdue == courseRow.isOverdue)
+            }
+            let overdue = model.tasks.filter { NewCourseTasks.Row(task: $0, now: now).isOverdue }
+            #expect(overdue.map(\.taskId) == [1])
+        }
+    }
+
     @Test func `opening a task keeps the course and returns to its updates`() async throws {
         try await withTestModel(transport: FixtureTransport()) { model in
             await model.loadTasks()

@@ -20,8 +20,17 @@ enum FixtureSession {
             }
             await start(model)
             await model.refreshAll()
+            if defaults.bool(forKey: "LaerFixtureOpenReader") { await openReader(in: model) }
         }
         return model
+    }
+
+    /// `-LaerFixtureOpenReader YES` opens the fixture syllabus (or the `-LaerFixturePDF` file) in the
+    /// reader once the fixture account has loaded, so a live check of the reader starts there.
+    static func openReader(in model: AppModel) async {
+        let courseId = model.courses.first?.courseId
+        if let courseId { model.navigation.show(.course(courseId), tab: .materials) }
+        await model.open(Resource(elementId: 702, elementType: "LearningToolElement", title: "Syllabus.pdf", courseId: courseId))
     }
 
     fileprivate static func makeModel(
@@ -29,7 +38,7 @@ enum FixtureSession {
         quick: Bool = false
     ) -> AppModel {
         let sessionExpired = OSAllocatedUnfairLock(initialState: signedOut)
-        let root = FileManager.default.temporaryDirectory.appending(path: "LaerFixture-\(UUID().uuidString)")
+        let root = FixtureStorage.newRoot()
         return AppModel(
             site: FixtureTransport.site,
             transport: transport ?? FixtureTransport(
@@ -48,6 +57,28 @@ enum FixtureSession {
     }
 }
 
+/// Every fixture model keeps its saved data in a folder of its own. They all sit under one folder per process,
+/// which is deleted when the process exits, so tests and live checks leave nothing behind. A hosted test run is
+/// ended without running exit handlers, so the test target also calls `removeAll()` when the run finishes
+/// (`just clean-caches` sweeps the folder of a process that was killed).
+enum FixtureStorage {
+    nonisolated(unsafe) private static var folderToRemove: URL?
+    private static let folder: URL = {
+        let url = FileManager.default.temporaryDirectory.appending(path: "LaerFixture-\(UUID().uuidString)", directoryHint: .isDirectory)
+        folderToRemove = url
+        atexit { FixtureStorage.removeAll() }
+        return url
+    }()
+
+    fileprivate static func newRoot() -> URL {
+        folder.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+    }
+
+    static func removeAll() {
+        if let url = folderToRemove { try? FileManager.default.removeItem(at: url) }
+    }
+}
+
 extension AppModel {
     static func forTesting(
         signedOut: Bool = false, transport: (any ReadTransport)? = nil, fileFetcher: FileOpen.Fetch? = nil
@@ -56,6 +87,11 @@ extension AppModel {
         let model = FixtureSession.makeModel(
             signedOut: signedOut, transport: transport, fileFetcher: fileFetcher, quick: true)
         await FixtureSession.start(model)
+        // A spec's shortcut changes never reach the test host's real preferences.
+        model.shortcuts = ShortcutStore(defaults: nil)
+        // Specs and snapshots draw the standard look whatever this Mac's display settings are.
+        NewUIAccessibility.shared.increaseContrast = false
+        NewUIAccessibility.shared.reduceTransparency = false
         return model
     }
 }
@@ -137,8 +173,16 @@ struct FixtureTransport: ReadTransport {
             showcase: defaults.bool(forKey: "LaerFixtureShowcase"),
             stress: defaults.bool(forKey: "LaerFixtureStress"),
             paginatedMessages: defaults.bool(forKey: "LaerFixturePaginatedMessages"),
-            manyTopics: defaults.bool(forKey: "LaerFixtureManyTopics")
+            manyTopics: defaults.bool(forKey: "LaerFixtureManyTopics"),
+            semester: SemesterFixtures.requested
         )
+    }
+}
+
+extension SemesterFixtures {
+    /// The semester chosen with `-LaerFixtureSemester teaching` or `exams`.
+    static var requested: SemesterFixtures? {
+        UserDefaults.standard.string(forKey: "LaerFixtureSemester").flatMap(Phase.init(rawValue:)).map { SemesterFixtures(phase: $0) }
     }
 }
 
@@ -196,8 +240,25 @@ final class FixtureWrites: @unchecked Sendable {
 enum FixtureFiles {
     @MainActor
     static func fetch(_ resource: Resource, _: FileAcquirer.PDFPageReady?) async throws -> FileAcquirer.Staged {
+        // `-LaerFixturePDF <name>` serves that file from the app's temporary folder instead, for live
+        // checks of the reader on long or unusual documents. `tools/live launch --pdf` copies it there.
+        let chosen = UserDefaults.standard.string(forKey: "LaerFixturePDF")
+        return try stage(resource, chosenPDF: chosen.map { FileManager.default.temporaryDirectory.appending(path: $0) })
+    }
+
+    @MainActor
+    static func stage(_ resource: Resource, chosenPDF: URL?) throws -> FileAcquirer.Staged {
+        if let file = SemesterFixtures.requested?.files[resource.elementId] {
+            let staged = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            try SemesterFiles.pdf(file).write(to: staged, options: .atomic)
+            return .init(file: staged, suggestedName: file.name, contentType: "application/pdf")
+        }
         guard [702, 704].contains(resource.elementId) else { throw FileAcquirerError.websiteOnly }
         let staged = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        if let chosenPDF {
+            try FileManager.default.copyItem(at: chosenPDF, to: staged)
+            return .init(file: staged, suggestedName: "\(resource.title).pdf", contentType: "application/pdf")
+        }
         let scannedPage = UserDefaults.standard.bool(forKey: "LaerFixtureScannedPDF") ? 2 : nil
         try pdf(title: resource.title, scannedPage: scannedPage).write(to: staged, options: .atomic)
         return .init(file: staged, suggestedName: "\(resource.title).pdf", contentType: "application/pdf")

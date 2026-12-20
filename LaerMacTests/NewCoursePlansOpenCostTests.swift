@@ -31,6 +31,13 @@ enum ShapedHostedCourse {
                     #"{"CourseId": 44, "Title": "Example course", "Url": "/main.aspx?CourseID=44"}"#, count: 1))
             case "course/{id}/plans/all/v1":
                 return .json(FixtureResponses.plansPage(plans))
+            case "course/{id}/plans/{planId}/v2":
+                // Uneven reading lists in about two thirds of the plans, alongside notes and files.
+                let id = Int(request.path.split(separator: "/").dropLast().last ?? "") ?? 0
+                guard !id.isMultiple(of: 3) else { return .json(#"{"fields":[]}"#) }
+                let lines = Array(repeating: "Example author. Example chapter, pages 30–58.", count: id % 13 + 1)
+                let reading = lines.joined(separator: #"\n"#)
+                return .json(#"{"fields":[{"headingText":"Readings","text":"\#(reading)","isPlainText":true,"type":0}]}"#)
             case "courses/{id}/topics/v1":
                 return .json(FixtureResponses.page(topics.joined(separator: ","), count: topics.count))
             default:
@@ -86,7 +93,7 @@ struct NewCoursePlansOpenCostTests {
         NewCourseRenders.reset()
         var cost = Cost()
         let start = ContinuousClock.now
-        let host = NSHostingView(rootView: NewCourseView(course: course)
+        let host = NSHostingView(rootView: NewCourseView(course: course, initialDescriptionsExpanded: true)
             .environment(model).environment(model.navigation)
             .transaction { $0.disablesAnimations = true }
             .frame(width: size.width, height: size.height))
@@ -98,6 +105,9 @@ struct NewCoursePlansOpenCostTests {
         let layout = NewCoursePlansLayout.make(
             plans: model.plans[courseId] ?? [], topics: model.topics[courseId] ?? [], now: Date(), timeZone: model.profileTimeZone ?? .current
         )
+        if courseId == ShapedHostedCourse.courseId {
+            try #require(layout.entriesInOrder.filter { $0.plan.columns?.isEmpty == false }.count > 30)
+        }
         let landing = try #require(layout.landingPlanID)
         // Landed: the landing plan has stood still for three passes after the list landed.
         var last: CGFloat?
@@ -115,7 +125,7 @@ struct NewCoursePlansOpenCostTests {
         cost.plans = NewCourseRenders.counts[.plan, default: 0]
         cost.files = NewCourseRenders.counts[.file, default: 0]
 
-        let scroll = try #require(Self.scrollView(in: host))
+        let scroll = try #require(NewCourseRenders.positions?.scrollView)
         NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scroll)
         let from = scroll.contentView.bounds.minY
         let bottom = (scroll.documentView?.frame.height ?? 0) - scroll.contentView.bounds.height
@@ -140,10 +150,5 @@ struct NewCoursePlansOpenCostTests {
 
     private static func ms(_ duration: Duration) -> Double {
         Double(duration.components.seconds) * 1_000 + Double(duration.components.attoseconds) / 1e15
-    }
-
-    private static func scrollView(in view: NSView) -> NSScrollView? {
-        if let scroll = view as? NSScrollView, scroll.documentView.map({ $0.frame.height > 1_000 }) == true { return scroll }
-        return view.subviews.lazy.compactMap { scrollView(in: $0) }.first
     }
 }

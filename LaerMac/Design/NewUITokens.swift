@@ -5,20 +5,37 @@ struct NewUITokens {
     let scheme: ColorScheme
     private let courseColorSlots: [Int: Int]
 
-    init(scheme: ColorScheme, courseColorSlots: [Int: Int] = [:]) {
+    /// Increase Contrast: hairlines and borders reach 3:1 and muted text steps up.
+    let increaseContrast: Bool
+    /// Reduce Transparency: glass tints become their solid surface.
+    let reduceTransparency: Bool
+
+    @MainActor init(
+        scheme: ColorScheme, courseColorSlots: [Int: Int] = [:],
+        increaseContrast: Bool = NewUIAccessibility.shared.increaseContrast,
+        reduceTransparency: Bool = NewUIAccessibility.shared.reduceTransparency
+    ) {
         self.scheme = scheme
         self.courseColorSlots = courseColorSlots
+        self.increaseContrast = increaseContrast
+        self.reduceTransparency = reduceTransparency
     }
 
     private var dark: Bool { scheme == .dark }
+    /// The dark action pill's fill, and the ink on it (sign-in, the search palette, onboarding).
+    var primaryFill: Color { dark ? Color(white: 0.94) : Color(white: 0.11) }
+    var primaryInk: Color { dark ? .black : .white }
     // Home uses the stage’s --panel and scoped --card.
     var canvas: Color { dark ? color(0x1E1E20) : color(0xF5F5F4) }
     var card: Color { dark ? color(0x38383B) : .white }
     var updatesCanvas: Color { dark ? color(0x161617) : color(0xF1F1F0) }
     var updatesPost: Color { dark ? color(0x232325) : .white }
     var text: Color { dark ? color(0xF2F2F4) : color(0x1C1C1E) }
-    var muted: Color { dark ? color(0xB8B8BC) : color(0x56565B) }
-    var cardMuted: Color { dark ? color(0xC9C9CD) : muted }
+    var muted: Color {
+        if increaseContrast { return dark ? color(0xD8D8DC) : color(0x3A3A3E) }
+        return dark ? color(0xB8B8BC) : color(0x56565B)
+    }
+    var cardMuted: Color { dark ? color(increaseContrast ? 0xE0E0E4 : 0xC9C9CD) : muted }
     var schoolLinkInk: Color { dark ? color(0x9CC2F5) : color(0x3064A0) }
 
     func fileKindColor(fileName: String, isFolder: Bool = false, isLink: Bool = false, past: Bool = false) -> Color {
@@ -27,11 +44,20 @@ struct NewUITokens {
         if kind == .page { kind = .other }
         return courseKindColor(kind, past: past)
     }
-    var hairline: Color { ink.opacity(dark ? 0.07 : 0.06) }
+    var hairline: Color { increaseContrast ? contrastLine : ink.opacity(dark ? 0.07 : 0.06) }
+    /// Under Increase Contrast every hairline and border reaches 3:1 on the canvas, cards and the popover.
+    private var contrastLine: Color { ink.opacity(dark ? 0.42 : 0.46) }
+    /// The schedule's hour lines and axis: a step stronger than `hairline`, so an hour can be followed
+    /// across the week.
+    var scheduleLine: Color { increaseContrast ? contrastLine : ink.opacity(dark ? 0.12 : 0.10) }
     var hover: Color { ink.opacity(dark ? 0.06 : 0.045) }
     var press: Color { ink.opacity(dark ? 0.10 : 0.08) }
     var tint: Color { ink.opacity(dark ? 0.07 : 0.05) }
-    var focus: Color { ink.opacity(0.12) } // --control-focus
+    /// Keyboard focus is a hover-like fill and never outranks a selection: a focused row stays lighter than
+    /// the selected one beside it (docs/ui-redesign.md, "No rings"; lead, 10 Dec 2026, over the mockup's 12%).
+    var focus: Color { hover }
+    /// The grey circle behind a notification from a person with no colour of their own.
+    var notificationNeutralAvatar: Color { ink.opacity(0.12) }
     var selection: Color { text.opacity(0.08) } // --state-fill on expanded rows
     var focusedSelection: Color { text.opacity(0.14) }
     /// Laid over a `selection` pill, it gives `focusedSelection`.
@@ -40,33 +66,51 @@ struct NewUITokens {
     /// The document's dark text stays on top of both.
     var findMatch: Color { color(0xFFFF54) }
     var findCurrentMatch: Color { color(0xF19B4A) }
-    var glass: Color { dark ? color(0x2C2C2E).opacity(0.62) : color(0xFAFAFA).opacity(0.66) }
-    var glassHairline: Color { ink.opacity(dark ? 0.12 : 0.10) }
+    var glass: Color { glassSolid.opacity(reduceTransparency ? 1 : dark ? 0.62 : 0.66) }
+    /// What glass stands for when Reduce Transparency turns it solid.
+    var glassSolid: Color { dark ? color(0x2C2C2E) : color(0xFAFAFA) }
+    var glassHairline: Color { increaseContrast ? contrastLine : ink.opacity(dark ? 0.12 : 0.10) }
     /// The light tint under a text-heavy floating panel's glass (the plan overview, the rail preview): at most
     /// a little under half, so plans scrolling beneath show through "a lil" while the text stays readable (owner,
     /// 8 Dec 2026; a fifth let plan text compete with the panel's own).
-    var glassPanelTint: Color { dark ? color(0x2C2C2E).opacity(0.46) : color(0xFAFAFA).opacity(0.44) }
+    var glassPanelTint: Color { glassSolid.opacity(reduceTransparency ? 1 : dark ? 0.46 : 0.44) }
     // The search palette floats over busy content, so its glass is thicker than a control's.
-    var paletteGlass: Color { dark ? color(0x262629).opacity(0.9) : color(0xF9F9F8).opacity(0.9) }
+    var paletteGlass: Color { (dark ? color(0x262629) : color(0xF9F9F8)).opacity(reduceTransparency ? 1 : 0.9) }
     var paletteScrim: Color { dark ? .black.opacity(0.44) : color(0x141416).opacity(0.20) }
     /// The highlighted result; the field always has focus, so there is no unfocused state.
     var paletteSelection: Color { text.opacity(dark ? 0.11 : 0.085) }
     var paletteMark: Color { text.opacity(dark ? 0.14 : 0.08) }
     var notificationEmptyIcon: Color { dark ? color(0xA1A1A8) : muted }
     func notificationSearchPlaceholder(inPopover: Bool) -> Color {
-        dark && inPopover ? color(0xD6D6DB) : muted
+        dark && inPopover ? color(increaseContrast ? 0xEAEAEE : 0xD6D6DB) : muted
     }
 
-    var notificationSearchSeparator: Color { dark ? ink.opacity(0.20) : glassHairline }
+    var notificationSearchSeparator: Color { dark && !increaseContrast ? ink.opacity(0.20) : glassHairline }
+
+    /// The filter bar's unselected icons. The dark popover's glass is lighter than Home's, so they take its rows'
+    /// stronger ink there.
+    func notificationBarIcon(inPopover: Bool) -> Color {
+        dark && inPopover ? notificationRowSecondary(inPopover: true) : muted
+    }
+
+    /// How strongly rows show while they pass under the notification filter bar. Its glass lets them through, and
+    /// Dark's light text at full strength leaves the bar's icons under 3:1 where they cross.
+    var notificationRowUnderBar: Double { dark ? 0.45 : 1 }
 
     var now: Color { dark ? color(0xE0443B) : color(0xD72C20) }
     var nowOverEvent: Color { dark ? color(0xFF8A80) : now }
     var bellBadgeInk: Color { dark ? color(0x161617) : canvas }
     var today: Color { dark ? color(0xD1342B) : color(0xC92C23) }
-    func notificationRowFill(expanded: Bool, focused: Bool, hovered: Bool) -> Color {
+    func notificationRowFill(expanded: Bool, focused: Bool, hovered: Bool, inPopover: Bool = false) -> Color {
+        if dark && inPopover {
+            // The dark popover's surface is already a light grey, so row states darken it instead: the one overdue
+            // red keeps 4.5:1 under every fill, and the expanded (selected) row stays the strongest.
+            if expanded { return .black.opacity(focused ? 0.18 : 0.12) }
+            return focused || hovered ? .black.opacity(0.06) : .clear
+        }
         if expanded { return text.opacity(focused ? 0.17 : 0.08) }
-        if focused { return focusedSelection }
-        return hovered ? text.opacity(0.05) : .clear
+        // Focus is hover-like, so an expanded (selected) row always stays the strongest fill.
+        return focused || hovered ? text.opacity(0.05) : .clear
     }
 
     var notificationPopoverSurface: Color { dark ? color(0x3E3E41) : Color(white: 0.98) }
@@ -80,14 +124,15 @@ struct NewUITokens {
 
     func notificationRowPress(expanded: Bool, focused: Bool, hovered: Bool, inPopover: Bool) -> Color {
         guard dark else {
-            // The focused row fill already darkens the canvas behind the timestamp.
-            return expanded && focused && !inPopover ? .black.opacity(0.02) : press
+            // The focused, expanded row fill already darkens the surface behind the timestamp and the overdue red.
+            return expanded && focused ? .black.opacity(0.02) : press
         }
         if expanded { return .black.opacity(0.08) }
 
         let environment = EnvironmentValues()
         let base = (inPopover ? notificationPopoverSurface : canvas).resolve(in: environment)
-        let fill = notificationRowFill(expanded: false, focused: focused, hovered: hovered).resolve(in: environment)
+        let fill = notificationRowFill(expanded: false, focused: focused, hovered: hovered, inPopover: inPopover)
+            .resolve(in: environment)
 
         // The mockup subtracts 7.65 from each sRGB channel of the row fill.
         func pressedChannel(_ base: Float, _ overlay: Float) -> Float {
@@ -103,9 +148,10 @@ struct NewUITokens {
             // Dark: as light as the label's 4.5:1 allows, and a step deeper with focus.
             return dark ? color(focused ? 0x5E5E62 : 0x6A6A6E) : Color(white: focused ? 0.91 : 1)
         }
-        if focused { return dark ? color(0x626266) : focus }
-        if hovered && dark { return ink.opacity(0.12) }
-        return pressed || hovered ? press : .clear
+        if pressed && !dark { return press }
+        // Focus is the filter's own hover, never a raised pill (docs/ui-redesign.md).
+        if focused || hovered { return dark ? ink.opacity(0.12) : press }
+        return pressed ? press : .clear
     }
 
     func notificationFilterInk(selected: Bool, focused: Bool, hovered: Bool) -> Color {
@@ -120,6 +166,17 @@ struct NewUITokens {
         let ink: Color
         let fill: Color
         let pressedFill: Color
+
+        /// A button on a solid fill: its own ink lightens a little, more when pressed.
+        init(onSolid ink: Color) {
+            self.init(ink: ink, fill: ink.opacity(0.18), pressedFill: ink.opacity(0.24))
+        }
+
+        init(ink: Color, fill: Color, pressedFill: Color) {
+            self.ink = ink
+            self.fill = fill
+            self.pressedFill = pressedFill
+        }
     }
 
     func notificationActionFocus(inPopover: Bool) -> FocusAppearance {
@@ -136,14 +193,18 @@ struct NewUITokens {
 
     static let spacing: CGFloat = 16
     static let inset: CGFloat = 24
-    static let lectureRadius: CGFloat = 24
+    /// A screen's one raised card (`Radius.card`).
+    static let lectureRadius: CGFloat = Radius.card
     static let lectureHeight: CGFloat = 368
     static var proseMeasure: CGFloat {
         ("0" as NSString).size(withAttributes: [.font: nativeFont(.content)]).width * 68
     }
     static let detailRadius: CGFloat = 24
     static let notificationRadius: CGFloat = 18
-    static let controlRadius: CGFloat = 9
+    static let controlRadius: CGFloat = Radius.m
+
+    /// The top of a card's edge: in dark a faint light rim, which Increase Contrast turns into the 3:1 hairline.
+    var cardTopEdge: Color { dark && !increaseContrast ? .white.opacity(0.08) : hairline }
 
     func cardBackground(radius: CGFloat, compact: Bool = false) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
@@ -162,7 +223,7 @@ struct NewUITokens {
             }
             shape.fill(card).overlay {
                 shape.strokeBorder(
-                    LinearGradient(colors: [dark ? .white.opacity(0.08) : hairline, hairline],
+                    LinearGradient(colors: [cardTopEdge, hairline],
                                    startPoint: .top, endPoint: .bottom),
                     lineWidth: 0.5
                 )
@@ -236,7 +297,7 @@ struct NewUITokens {
     }
 
     func eventHairline(_ state: EventState) -> Color {
-        guard dark else { return hairline }
+        guard dark, !increaseContrast else { return hairline }
         return ink.opacity(state == .selected ? 0.10 : 0.06)
     }
 
@@ -262,11 +323,23 @@ struct NewUITokens {
         }
     }
 
-    enum TextSize: CGFloat {
-        case title = 26
-        case content = 14
-        case secondary = 12
-        case menu = 13
+    /// The owner's ladder on the one type scale (`TypeScale`). `title`, `content`, `secondary` and `menu`
+    /// are the original names and stay as aliases.
+    struct TextSize: Equatable, Sendable {
+        let rawValue: CGFloat
+
+        static let display = TextSize(rawValue: TypeScale.display)
+        static let heading = TextSize(rawValue: TypeScale.heading)
+        static let subheading = TextSize(rawValue: TypeScale.subheading)
+        static let body = TextSize(rawValue: TypeScale.body)
+        static let control = TextSize(rawValue: TypeScale.control)
+        static let caption = TextSize(rawValue: TypeScale.caption)
+        static let micro = TextSize(rawValue: TypeScale.micro)
+
+        static let title = display
+        static let content = body
+        static let secondary = caption
+        static let menu = control
     }
 
     static func font(_ size: TextSize, _ weight: Font.Weight = .regular) -> Font {

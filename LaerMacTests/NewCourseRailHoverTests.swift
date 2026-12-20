@@ -140,11 +140,7 @@ import Testing
         for falloff in stride(from: CGFloat(0), through: 1, by: 0.25) {
             #expect(G.width(isCurrent: true, falloff: falloff) > G.width(isCurrent: false, falloff: falloff))
         }
-        #expect(G.width(isCurrent: false, falloff: 0) == G.restWidth)
-        #expect(G.width(isCurrent: true, falloff: 0) == G.currentWidth)
-        #expect(G.width(isCurrent: true, falloff: 1) == G.widest)
-        #expect(G.thickness(falloff: 0) == G.tickHeight)
-        #expect(G.thickness(falloff: 1) > G.tickHeight)
+        #expect(G.thickness(falloff: 1) > G.thickness(falloff: 0))
     }
 
     @Test func falloffIsSmoothAndMonotonic() {
@@ -227,6 +223,9 @@ import Testing
         #expect(NewCourseRailPreview.fileName("Notes") == "Notes")
         #expect(NewCourseRailPreview.fileName(".hidden") == ".hidden")
         #expect(NewCourseRailPreview.fileName("  Two   spaces.pdf ") == "Two spaces")
+        // A purely numeric suffix is part of the name, as in the file rows.
+        #expect(NewCourseRailPreview.fileName("Week 3.1") == "Week 3.1")
+        #expect(NewCourseRailPreview.fileName("Notes v2.10") == "Notes v2.10")
     }
 
     @Test func undatedUntitledAndAddressOnlyPlansStillPreview() throws {

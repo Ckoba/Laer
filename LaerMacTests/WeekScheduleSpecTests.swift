@@ -9,6 +9,40 @@ import Testing
 @Suite(.serialized)
 @MainActor
 struct WeekScheduleSpecTests {
+    /// The month grid reads its weeks at once, so opening a month costs one round trip, not one per week.
+    /// A week that fails still says so while the others show.
+    @Test func monthReadsItsWeeksTogetherAndKeepsAFailedWeekFailed() async throws {
+        let failures = OSAllocatedUnfairLock(initialState: 0)
+        let base = RecordingTransport(fallback: FixtureTransport()) { request in
+            guard request.routeTemplate == "calendar/events/v1" else { return nil }
+            // The first week read is refused; which week that is does not matter.
+            let fails = failures.withLock { count in
+                defer { count += 1 }
+                return count == 0
+            }
+            return fails ? ReadResponse(status: 403, contentType: "application/json", body: Data("{}".utf8)) : nil
+        }
+        let network = NetworkLoadTransport(base: base) { $0.routeTemplate == "calendar/events/v1" }
+        try await withTestModel(transport: network) { model in
+            let calendar = Calendar.current
+            let position = NewCalendarPosition(mode: .month, date: WeekSchedule.defaultWeek(), selection: .none)
+            let requests = position.weeks(now: WeekSchedule.defaultWeek(), calendar: calendar).map {
+                ScheduleWeeks.Request(weekContaining: $0, model: model, calendar: calendar)
+            }
+            #expect(requests.count >= 4)
+            let load = Task { await model.scheduleWeeks.loadCalendar(requests, using: model) }
+            await network.waitUntilHeld(requests.count)
+            #expect(network.heldCount == requests.count)
+            network.releaseHeld()
+            await load.value
+
+            let weeks = requests.map { model.scheduleWeeks.week($0, on: .redesignedCalendar) }
+            let failed = weeks.filter { if case .failed = $0.state.phase { true } else { false } }
+            #expect(failed.count == 1)
+            #expect(weeks.filter(\.hasResult).count == requests.count - 1)
+        }
+    }
+
     @Test func showsAllDayWeekendColumnOnlyInCalendar() async throws {
         let fixture = try WeekFixture()
         try await withTestModel(transport: fixture.transport(answer: .json(fixture.completePage))) { model in

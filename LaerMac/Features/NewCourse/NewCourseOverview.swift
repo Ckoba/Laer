@@ -24,34 +24,40 @@ struct NewCourseOverviewRow: Identifiable, Equatable {
     var title: String
     var kind: Kind
     var planID: Int?
+    var date: String?
+    var topic: String?
 }
 
 extension NewCoursePlansLayout {
     /// One row per plan, no numbers and no count. Pinned shortcuts are left out: pinned plans are listed in their place.
-    func overviewRows(order: NewCourseOverviewOrder) -> [NewCourseOverviewRow] {
+    func overviewRows(order: NewCourseOverviewOrder, compact: Bool = false) -> [NewCourseOverviewRow] {
         func planRow(_ entry: NewCoursePlanEntry) -> NewCourseOverviewRow {
             NewCourseOverviewRow(
                 id: "plan-\(entry.id)", title: entry.oneLineTitle,
                 kind: .plan(isPast: entry.phase == .past, isDim: entry.title.isEmpty || entry.isCancelled),
-                planID: entry.id
+                planID: entry.id, date: entry.when.date
             )
         }
         let nowRow = NewCourseOverviewRow(id: "now", title: "", kind: .now, planID: nil)
         var rows: [NewCourseOverviewRow] = []
+        let showsTopics = !topicsOnlyRepeatTitles
         switch order {
         case .topic:
             if !undated.isEmpty {
                 rows.append(.init(id: "heading-undated", title: String(localized: "Undated"), kind: .heading(isPast: false), planID: nil))
                 rows += undated.map(planRow)
+                if !showsTopics { rows.append(.init(id: "separator", title: "", kind: .separator, planID: nil)) }
             }
             for section in sections {
                 if now == .beforeSection(section.id) { rows.append(nowRow) }
-                if let name = section.name {
+                if showsTopics, let name = section.name {
                     rows.append(.init(id: "heading-\(section.id)", title: name, kind: .heading(isPast: section.isPast), planID: nil))
                 }
                 for (position, entry) in section.entries.enumerated() {
                     if now == .beforeEntry(sectionID: section.id, index: position) { rows.append(nowRow) }
-                    rows.append(planRow(entry))
+                    var row = planRow(entry)
+                    if compact, showsTopics { row.topic = section.name }
+                    rows.append(row)
                 }
             }
         case .date:
@@ -67,7 +73,17 @@ extension NewCoursePlansLayout {
                 }
             }
         }
-        return rows
+        return compact ? rows.filter { $0.planID != nil } : rows
+    }
+
+    /// A course where every topic is one session named after it ("Fieldwork" over "4. Fieldwork"), so its
+    /// headings would say each title twice. One topic that adds something keeps them all: without its own
+    /// heading a plan would read as part of the topic above it.
+    private var topicsOnlyRepeatTitles: Bool {
+        !sections.isEmpty && sections.allSatisfy { section in
+            guard let name = section.name, section.entries.count == 1, let entry = section.entries.first else { return false }
+            return entry.oneLineTitle.localizedStandardContains(name)
+        }
     }
 
     /// The plans the rail draws as ticks, in order, with where the red mark goes and where topics part.

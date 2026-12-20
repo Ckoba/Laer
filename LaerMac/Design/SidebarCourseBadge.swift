@@ -30,7 +30,7 @@ struct SidebarCourseBadgeView: View {
     var body: some View {
         let tokens = model.newUITokens(scheme: colorScheme)
         Text(badge.text)
-            .font(.system(size: badge.isCollision ? 9.5 : 11, weight: .semibold))
+            .font(.system(size: badge.isCollision ? TypeScale.badgeCollision : TypeScale.micro, weight: .semibold))
             .monospacedDigit()
             .foregroundStyle(tokens.sidebarCourseBadgeInk(for: courseID))
             .lineLimit(1)
@@ -38,7 +38,7 @@ struct SidebarCourseBadgeView: View {
             .padding(.horizontal, Space.s2)
             .frame(width: Size.sidebarIconSlot, height: Size.sidebarIconSlot)
             .background(tokens.sidebarCourseBadgeFill(for: courseID),
-                        in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        in: RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
             .accessibilityHidden(true)
     }
 }

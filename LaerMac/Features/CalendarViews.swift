@@ -46,16 +46,7 @@ private struct EventRow: View {
     var courseNames: [String] = []
     var action: (() -> Void)?
 
-    /// The event's own title, or, when that only repeats the course, its location or "Class".
-    private var title: String {
-        let own = event.title ?? ""
-        let repeatsCourse = courseNames.contains { own.compare($0, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame }
-        guard !courseNames.isEmpty, own.isEmpty || repeatsCourse else {
-            return own.isEmpty ? String(localized: "Untitled event") : own
-        }
-        if let location = event.displayLocation, !location.isEmpty { return location }
-        return String(localized: "Class")
-    }
+    private var title: String { CourseEventText.title(event, courseNames: courseNames) }
 
     /// The location as a second line, unless it is already the title.
     private var locationLine: String? {
@@ -79,7 +70,7 @@ private struct EventRow: View {
             // As wide as the widest range in this locale, so 12-hour times stay on one line
             // and every title starts at the same edge.
             ZStack(alignment: .leading) {
-                Text(Self.widestRange).hidden()
+                Text(CourseEventText.widestRange).hidden()
                 Text(timeText)
             }
             .font(Type.t12)
@@ -109,13 +100,31 @@ private struct EventRow: View {
         }
     }
 
-    private static let widestRange: String = {
+    private var timeText: String { CourseEventText.time(event) }
+}
+
+/// How an event reads in a course's list, shared by the classic and the redesigned course Calendar.
+enum CourseEventText {
+    /// The event's own title, or, when that only repeats the course, its location or "Class".
+    static func title(_ event: CalendarEvent, courseNames: [String]) -> String {
+        let own = event.title ?? ""
+        let repeatsCourse = courseNames.contains { own.compare($0, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame }
+        guard !courseNames.isEmpty, own.isEmpty || repeatsCourse else {
+            return own.isEmpty ? String(localized: "Untitled event") : own
+        }
+        if let location = event.displayLocation, !location.isEmpty { return location }
+        return String(localized: "Class")
+    }
+
+    /// The widest time range in this locale, for a time column that keeps every title on one edge.
+    static let widestRange: String = {
         let day = Calendar.current.startOfDay(for: Date())
         let start = day.addingTimeInterval(22 * 3600 + 45 * 60)
         return StudyDates.timeRange(start, start.addingTimeInterval(3600))
     }()
 
-    private var timeText: String {
+    /// The start and end time, the start alone, or "All day".
+    static func time(_ event: CalendarEvent) -> String {
         guard let start = event.fromDate else { return "" }
         guard let end = event.toDate, end > start else {
             return StudyDates.time(start)

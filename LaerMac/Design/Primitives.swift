@@ -306,13 +306,19 @@ struct ErrorLine: View {
 /// One muted line for an empty state. No illustration, no box.
 struct EmptyLine: View {
     private let text: String
-    init(_ text: String) { self.text = text }
+    private let wraps: Bool
+    /// `wraps` lets a narrow column show the whole line rather than cut it ("Unavailable until the next…").
+    init(_ text: String, wraps: Bool = false) {
+        self.text = text
+        self.wraps = wraps
+    }
 
     var body: some View {
         Text(text)
             .font(Type.t13)
             .foregroundStyle(Color.textMuted)
-            .lineLimit(1)
+            .lineLimit(wraps ? nil : 1)
+            .fixedSize(horizontal: false, vertical: wraps)
     }
 }
 
@@ -722,6 +728,12 @@ struct WebsiteMark: View {
     }
 }
 
+extension EnvironmentValues {
+    /// Rows that cannot fit their title and metadata on one line put the metadata under it (opt-in, so
+    /// every other list keeps its two-line title beside the date).
+    @Entry var stacksListRowMeta = false
+}
+
 /// One row of a list: optional leading accessory, a 13pt title (medium when `emphasised`), an
 /// optional 12pt secondary subtitle that can start with a course dot, a right-aligned 12pt
 /// metadata column. At least 44pt tall. With an `action` the
@@ -744,6 +756,7 @@ struct ListRow<Leading: View, Meta: View>: View {
     /// Width of the leading column; 20 for icons and dots, 28 for avatars.
     private let leadingColumn: CGFloat
     @Environment(\.listGroupActive) private var inGroup
+    @Environment(\.stacksListRowMeta) private var stacksMeta
 
     init(
         title: String,
@@ -791,6 +804,45 @@ struct ListRow<Leading: View, Meta: View>: View {
         .accessibilityElement(children: .combine)
     }
 
+    private var sideBySide: some View {
+        HStack(alignment: .firstTextBaseline, spacing: Space.s8) {
+            titleBlock
+            Spacer(minLength: Space.s8)
+            if Meta.self != EmptyView.self {
+                metaBlock(alignment: .trailing)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+    }
+
+    private var titleBlock: some View {
+        VStack(alignment: .leading, spacing: Space.s2) {
+            Text(title)
+                .font(emphasised ? Type.t13 : Type.body)
+                .foregroundStyle(Color.text)
+                .lineLimit(2)
+            if let subtitle {
+                HStack(spacing: Space.s6) {
+                    if let subtitleDot {
+                        Circle().fill(subtitleDot).frame(width: 6, height: 6).accessibilityHidden(true)
+                    }
+                    Text(subtitle)
+                        .font(Type.t12)
+                        .foregroundStyle(Color.textMuted)
+                        .lineLimit(1)
+                }
+            }
+        }
+    }
+
+    private func metaBlock(alignment: HorizontalAlignment) -> some View {
+        VStack(alignment: alignment, spacing: Space.s2) { meta }
+            .font(Type.t12)
+            .foregroundStyle(Color.textMuted)
+            .lineLimit(1)
+            .multilineTextAlignment(alignment == .leading ? .leading : .trailing)
+    }
+
     private var content: some View {
         // The leading accessory centres on the whole row; the date, status and chevron sit on the
         // title's first line, so a two-line row keeps them beside its title, not between its lines.
@@ -800,33 +852,18 @@ struct ListRow<Leading: View, Meta: View>: View {
                     .frame(width: leadingColumn)
                     .accessibilityHidden(true)
             }
-            HStack(alignment: .firstTextBaseline, spacing: Space.s8) {
-                VStack(alignment: .leading, spacing: Space.s2) {
-                    Text(title)
-                        .font(emphasised ? Type.t13 : Type.body)
-                        .foregroundStyle(Color.text)
-                        .lineLimit(2)
-                    if let subtitle {
-                        HStack(spacing: Space.s6) {
-                            if let subtitleDot {
-                                Circle().fill(subtitleDot).frame(width: 6, height: 6).accessibilityHidden(true)
-                            }
-                            Text(subtitle)
-                                .font(Type.t12)
-                                .foregroundStyle(Color.textMuted)
-                                .lineLimit(1)
-                        }
+            if stacksMeta, Meta.self != EmptyView.self {
+                // Where the title and the date cannot share a line, the date moves under the subtitle,
+                // so a narrow pane never shortens the title to a few letters.
+                ViewThatFits(in: .horizontal) {
+                    sideBySide
+                    VStack(alignment: .leading, spacing: Space.s2) {
+                        titleBlock
+                        metaBlock(alignment: .leading)
                     }
                 }
-                Spacer(minLength: Space.s8)
-                if Meta.self != EmptyView.self {
-                    VStack(alignment: .trailing, spacing: Space.s2) { meta }
-                        .font(Type.t12)
-                        .foregroundStyle(Color.textMuted)
-                        .lineLimit(1)
-                        .multilineTextAlignment(.trailing)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
+            } else {
+                sideBySide
             }
         }
         .padding(.vertical, Space.s8)

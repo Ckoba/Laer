@@ -106,7 +106,7 @@ struct NewUITokenContrastTests {
         var environment = EnvironmentValues()
         environment.colorScheme = scheme
         let stage = try SRGB(Color(Color.stage.resolve(in: environment)))
-        let received = try SRGB(tokens.receivedBubble).over(SRGB(tokens.updatesCanvas))
+        let received = try SRGB(tokens.receivedBubble).over(SRGB(tokens.canvas))
         let surfaces: [(String, SRGB)] = [
             ("canvas", try SRGB(tokens.canvas)),
             ("card", try SRGB(tokens.card)),
@@ -175,16 +175,33 @@ struct NewUITokenContrastTests {
         let success = Color(Color.success.resolve(in: environment))
         let canvas = try SRGB(tokens.canvas)
         let popover = try SRGB(tokens.notificationPopoverSurface)
-        let updatesCanvas = try SRGB(tokens.updatesCanvas)
         let updatesPost = try SRGB(tokens.updatesPost)
-        let glass = try SRGB(tokens.glass).over(updatesCanvas)
+        // Messages and Updates sit on the same canvas as Home.
+        let glass = try SRGB(tokens.glass).over(canvas)
         let selectedGlass = try SRGB(tokens.selection).over(glass)
-        let messageTint = try SRGB(tokens.tint).over(updatesCanvas)
+        let messageTint = try SRGB(tokens.tint).over(canvas)
 
         try check(tokens.unreadFilterBlue, on: glass, minimum: 3, "Messages unread filter icon on glass")
         try check(tokens.unreadFilterBlue, on: selectedGlass, minimum: 3, "Messages unread filter icon on selected glass")
-        try check(tokens.courseKindColor(.slides), on: updatesCanvas, minimum: 3, "Messages amber star on canvas")
+        try check(tokens.courseKindColor(.slides), on: canvas, minimum: 3, "Messages amber star on canvas")
         try check(tokens.courseOverdue, on: messageTint, minimum: 4.5, "Messages destructive Delete label")
+        // An overdue deadline in the bell, in the one overdue red, at rest and under every row fill, pressed or not,
+        // in Home's list and the popover.
+        for (inPopover, surface) in [(false, canvas), (true, popover)] {
+            for (expanded, focused, hovered) in [(false, false, false), (false, false, true), (true, false, false),
+                                                 (false, true, false), (true, true, false)] {
+                let row = try SRGB(tokens.notificationRowFill(
+                    expanded: expanded, focused: focused, hovered: hovered, inPopover: inPopover
+                )).over(surface)
+                let press = try SRGB(tokens.notificationRowPress(
+                    expanded: expanded, focused: focused, hovered: hovered, inPopover: inPopover
+                ))
+                for (pressed, background) in [(false, row), (true, press.over(row))] {
+                    try check(tokens.courseOverdue, on: background, minimum: 4.5,
+                              "Notification overdue line, popover \(inPopover), expanded \(expanded), focused \(focused), hovered \(hovered), pressed \(pressed)")
+                }
+            }
+        }
         try check(success, on: canvas, minimum: 3, "Notifications cleared icon on canvas")
         try check(success, on: popover, minimum: 3, "Notifications cleared icon in popover")
         for (index, course) in tokens.coursePalette.enumerated() {
@@ -194,6 +211,73 @@ struct NewUITokenContrastTests {
             try check(avatar.ink, on: fill, minimum: 4.5, "Person notification initials \(index + 1)")
             try check(avatar.fill, on: canvas, minimum: 3, "Person notification circle \(index + 1) on canvas")
             try check(avatar.fill, on: popover, minimum: 3, "Person notification circle \(index + 1) in popover")
+        }
+    }
+
+    /// Increase Contrast: every hairline and border reaches 3:1 on the surfaces it is drawn over, and muted text steps
+    /// up from its standard contrast while keeping 4.5:1 (lead, 10 Dec 2026).
+    @Test(arguments: [ColorScheme.light, .dark])
+    func increaseContrastLiftsLinesToThreeToOneAndMutedText(scheme: ColorScheme) throws {
+        let standard = NewUITokens(scheme: scheme, increaseContrast: false, reduceTransparency: false)
+        let tokens = NewUITokens(scheme: scheme, increaseContrast: true, reduceTransparency: false)
+        let surfaces = [("canvas", tokens.canvas), ("card", tokens.card), ("popover", tokens.notificationPopoverSurface),
+                        ("post", tokens.updatesPost), ("updates", tokens.updatesCanvas), ("glass", tokens.glassSolid)]
+        for (name, surface) in surfaces {
+            let background = try SRGB(surface)
+            for (role, line) in [("hairline", tokens.hairline), ("schedule line", tokens.scheduleLine),
+                                 ("glass hairline", tokens.glassHairline),
+                                 ("search separator", tokens.notificationSearchSeparator),
+                                 ("card top edge", tokens.cardTopEdge),
+                                 ("event hairline", tokens.eventHairline(.upcoming)),
+                                 ("selected event hairline", tokens.eventHairline(.selected))] {
+                try check(line, on: background, minimum: 3, "Increase Contrast \(role) on \(name)")
+            }
+            let muted = try SRGB(tokens.muted).over(background).contrast(with: background)
+            let before = try SRGB(standard.muted).over(background).contrast(with: background)
+            #expect(muted > before && muted >= 4.5, "Increase Contrast muted text on \(name): \(muted):1, was \(before):1")
+        }
+        // The popover's search placeholder steps up with the muted text.
+        let popover = try SRGB(tokens.notificationPopoverSurface)
+        let placeholder = try SRGB(tokens.notificationSearchPlaceholder(inPopover: true)).over(popover).contrast(with: popover)
+        let placeholderBefore = try SRGB(standard.notificationSearchPlaceholder(inPopover: true)).over(popover).contrast(with: popover)
+        #expect(placeholder > placeholderBefore, "Increase Contrast popover placeholder: \(placeholder):1, was \(placeholderBefore):1")
+    }
+
+    /// Reduce Transparency: the glass tints become the solid surface they stand for.
+    @Test(arguments: [ColorScheme.light, .dark])
+    func reduceTransparencyMakesGlassSolid(scheme: ColorScheme) throws {
+        let tokens = NewUITokens(scheme: scheme, increaseContrast: false, reduceTransparency: true)
+        for (role, tint) in [("glass", tokens.glass), ("panel tint", tokens.glassPanelTint), ("palette", tokens.paletteGlass)] {
+            #expect(try SRGB(tint).alpha == 1, "Reduce Transparency \(role) is solid")
+        }
+    }
+
+    /// Focus never outranks the selection (docs/ui-redesign.md): over the same surface a focused row is no
+    /// darker in light, or lighter in dark, than a resting selected one.
+    @Test(arguments: [ColorScheme.light, .dark])
+    func keyboardFocusStaysBelowTheSelection(scheme: ColorScheme) throws {
+        let tokens = NewUITokens(scheme: scheme)
+        for (inPopover, surface) in [(false, try SRGB(tokens.canvas)), (true, try SRGB(tokens.notificationPopoverSurface))] {
+            let surfaceName = inPopover ? "popover" : "canvas"
+            let selected = try SRGB(tokens.selection).over(surface).contrast(with: surface)
+            let focused = try SRGB(tokens.focus).over(surface).contrast(with: surface)
+            #expect(focused < selected, "List focus vs selection on \(surfaceName)")
+            // The bell's filter pills follow the same rule: a focused filter reads as hovered, below the chosen one.
+            let selectedFilter = try SRGB(tokens.notificationFilterFill(selected: true, focused: false, pressed: false, hovered: false))
+                .over(surface).contrast(with: surface)
+            let focusedFilter = try SRGB(tokens.notificationFilterFill(selected: false, focused: true, pressed: false, hovered: false))
+                .over(surface).contrast(with: surface)
+            let hoveredFilter = try SRGB(tokens.notificationFilterFill(selected: false, focused: false, pressed: false, hovered: true))
+                .over(surface).contrast(with: surface)
+            // Light's chosen filter is a raised white pill, lighter than the bar while hover darkens it, so the
+            // two are compared only in dark, where both lighten.
+            if scheme == .dark { #expect(focusedFilter < selectedFilter, "Filter focus vs selection on \(surfaceName)") }
+            #expect(focusedFilter == hoveredFilter, "Filter focus reads as hover on \(surfaceName)")
+            let expanded = try SRGB(tokens.notificationRowFill(expanded: true, focused: false, hovered: false, inPopover: inPopover))
+                .over(surface).contrast(with: surface)
+            let focusedRow = try SRGB(tokens.notificationRowFill(expanded: false, focused: true, hovered: false, inPopover: inPopover))
+                .over(surface).contrast(with: surface)
+            #expect(focusedRow < expanded, "Bell focus vs expanded row on \(surfaceName)")
         }
     }
 

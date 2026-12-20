@@ -27,29 +27,26 @@ struct NewMessagesNewConversation: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 12) {
+            HStack(spacing: Space.s8) {
                 if let back {
-                    NewHomeButton(radius: 9, action: back) {
-                        Image(systemName: Symbol.back).font(.system(size: 14, weight: .semibold)).frame(width: 30, height: 30)
-                    }
-                    .accessibilityLabel("Back to conversations")
-                    .padding(.leading, -8)
+                    NewMessagesBackButton(action: back)
                 }
-                Text("New message").font(.system(size: 16, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                Text("New message").font(NewUITokens.font(.subheading, .semibold)).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 0)
-                NewHomeButton(radius: 9, action: onClose) {
-                    Image(systemName: Symbol.close).font(.system(size: 12, weight: .medium)).foregroundStyle(tokens.muted)
-                        .frame(width: 30, height: 30)
+                NewHomeButton(radius: Radius.m, action: onClose) {
+                    Image(systemName: Symbol.close).font(.system(size: GlyphSize.control, weight: .medium)).foregroundStyle(tokens.muted)
+                        .frame(width: Size.control, height: Size.control)
                 }
                 .keyboardShortcut(.cancelAction)
                 .help("Close (Esc)")
                 .accessibilityLabel("Close new message")
             }
-            .padding(.leading, 20).padding(.trailing, 10).padding(.bottom, 10)
-            .frame(minHeight: 46)
+            .padding(.horizontal, Space.pageEdge)
+            .frame(height: NewMessagesBackButton.barHeight)
             toField
-                .padding(.horizontal, 20)
-                .overlay(alignment: .topLeading) { suggestions.padding(.top, 48).padding(.leading, 20) }
+                .padding(.horizontal, Space.pageEdge)
+                .padding(.top, Space.s12)
+                .overlay(alignment: .topLeading) { suggestions.padding(.top, 56).padding(.leading, Space.pageEdge) }
                 .zIndex(1)
             Spacer(minLength: 0)
         }
@@ -69,30 +66,32 @@ struct NewMessagesNewConversation: View {
 
     private var toField: some View {
         FlowTokens {
-            Text("To").font(NewUITokens.font(.content)).foregroundStyle(tokens.muted).padding(.trailing, 3).frame(height: 26)
+            Text("To").font(NewUITokens.font(.body)).foregroundStyle(tokens.muted).padding(.trailing, Space.s4).frame(height: Size.controlSmall)
             ForEach(recipients) { person in
-                HStack(spacing: 3) {
-                    Text(person.label ?? String(localized: "Unknown name")).font(NewUITokens.font(.menu, .medium)).lineLimit(1)
-                    NewHomeButton(radius: 9, action: {
+                HStack(spacing: Space.s2) {
+                    Text(person.label ?? String(localized: "Unknown name")).font(NewUITokens.font(.control, .medium)).lineLimit(1)
+                    NewHomeButton(radius: Radius.m, action: {
                         NewHomeInput.animate(chipAnimation) { recipients.removeAll { $0.id == person.id } }
                     }) {
-                        Image(systemName: Symbol.close).font(.system(size: 8, weight: .bold)).foregroundStyle(tokens.muted)
-                            .frame(width: 20, height: 20)
+                        Image(systemName: Symbol.close).font(.system(size: GlyphSize.micro, weight: .medium)).foregroundStyle(tokens.muted)
+                            .frame(width: Size.controlSmall, height: Size.controlSmall)
                     }
                     .accessibilityLabel("Remove \(person.label ?? String(localized: "recipient"))")
                 }
-                .padding(.leading, 9).padding(.trailing, 3)
-                .frame(height: 26)
-                .background(tokens.updatesPost, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .overlay { RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(tokens.hairline, lineWidth: 0.5) }
+                .padding(.leading, Space.s8).padding(.trailing, Space.s2)
+                .frame(height: Size.controlSmall)
+                .background(tokens.card, in: RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
+                .overlay { RoundedRectangle(cornerRadius: Radius.small, style: .continuous).strokeBorder(tokens.hairline, lineWidth: 0.5) }
                 .transition(.opacity.combined(with: .scale(0.92)))
             }
-            TextField(recipients.isEmpty ? String(localized: "Name") : "", text: $query)
+            // No prompt: one in the label's own grey read as a name already typed after "To". The caret and the
+            // "To" label say what the field wants, as in any mail app.
+            TextField("", text: $query)
                 .textFieldStyle(.plain)
-                .font(NewUITokens.font(.content))
+                .font(NewUITokens.font(.body))
                 .focused($toFocused)
                 .focusEffectDisabled()
-                .frame(minWidth: 90, minHeight: 26)
+                .frame(minWidth: 90, minHeight: Size.controlSmall)
                 .disabled(compose.action.isRunning)
                 .accessibilityLabel("To")
                 .onMoveCommand { direction in
@@ -103,9 +102,10 @@ struct NewMessagesNewConversation: View {
                 .onSubmit { if choices.indices.contains(highlighted) { add(choices[highlighted]) } }
             if recipientSearch.state.phase == .loading { ProgressView().controlSize(.mini) }
         }
-        .padding(.horizontal, 12).padding(.vertical, 6)
-        .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
-        .background(tokens.receivedBubble, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.horizontal, Space.s12).padding(.vertical, Space.s6)
+        .frame(maxWidth: .infinity, minHeight: Size.controlGlass, alignment: .leading)
+        .background(tokens.tint, in: RoundedRectangle(cornerRadius: Radius.m, style: .continuous))
+        .overlay { RoundedRectangle(cornerRadius: Radius.m, style: .continuous).strokeBorder(tokens.hairline, lineWidth: 0.5).allowsHitTesting(false) }
         .contentShape(Rectangle())
         .onTapGesture { toFocused = true }
     }

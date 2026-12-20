@@ -27,6 +27,7 @@ struct NewTabPage: View {
             .padding(.vertical, Space.s32)
             .frame(maxWidth: .infinity)
         }
+        // The tab sits inside the reader, so it keeps the reader's stage under its chrome.
         .background(Color.stage)
     }
 
@@ -57,7 +58,8 @@ struct NewTabPage: View {
             } else {
                 ForEach(shownRecent) { file in
                     ListRow(
-                        title: file.resource.title,
+                        // The redesign names files without their extension, as Home and Course do.
+                        title: usesNewUI ? NewMaterialFileRow.displayName(file.resource.title) : file.resource.title,
                         subtitle: courseTitle(file.resource.courseId),
                         action: { Task { await model.open(file.resource) } },
                         leading: {

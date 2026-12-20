@@ -11,31 +11,35 @@ struct NewArchivePopover: View {
     @State private var action = WriteAction()
     @State private var hoveredStar: Course.ID?
     @State private var starring: Course.ID?
+    /// The list's own height, so the popover fits a short list and scrolls a long one.
+    @State private var listHeight: CGFloat?
+    private static let maxListHeight: CGFloat = 374
 
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s8) {
             Text("Archived courses")
-                .font(Type.t15)
+                .font(Type.subheading)
                 .accessibilityAddTraits(.isHeader)
             search
             ScrollView {
                 let groups = NewArchiveGroup.matching(model.archivedCourses, query: query)
                 // The same initials as the sidebar, worked out over all courses so collisions resolve alike.
                 let badges = SidebarCourseInitials.make(for: model.courses, locale: locale)
-                LazyVStack(alignment: .leading, spacing: Space.s12) {
+                // Not lazy: the popover's height follows the whole list.
+                VStack(alignment: .leading, spacing: Space.s12) {
                     if groups.isEmpty {
-                        Text(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                             ? "No archived courses or projects" : "No matching courses or projects")
+                        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Text(text.isEmpty ? "No archived courses or projects" : "No results for “\(text)”")
                             .font(Type.t13)
                             .foregroundStyle(tokens.muted)
                             .padding(.vertical, Space.s8)
                     }
                     ForEach(groups) { group in
-                        VStack(alignment: .leading, spacing: Space.s4) {
+                        VStack(alignment: .leading, spacing: Space.s2) {
                             Text(group.title)
-                                .font(Type.t12.weight(.semibold))
+                                .font(Type.caption.weight(.semibold))
                                 .foregroundStyle(tokens.muted)
                                 .accessibilityAddTraits(.isHeader)
                             ForEach(group.courses) { course in
@@ -46,9 +50,10 @@ struct NewArchivePopover: View {
                         .transition(.opacity)
                     }
                 }
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeight = $0 }
             }
             .scrollBounceBehavior(.basedOnSize)
-            .frame(height: 374)
+            .frame(height: min(listHeight ?? Self.maxListHeight, Self.maxListHeight))
         }
         .padding(Space.s16)
         .frame(width: 374)
@@ -68,7 +73,7 @@ struct NewArchivePopover: View {
                 NewHomeButton(action: { query = "" }) {
                     Image(systemName: Symbol.clearField)
                         .symbolRenderingMode(.hierarchical)
-                        .font(.system(size: 14))
+                        .font(.system(size: GlyphSize.control))
                         .foregroundStyle(tokens.muted)
                         .frame(width: Size.controlSmall, height: Size.controlSmall)
                 }
@@ -79,6 +84,9 @@ struct NewArchivePopover: View {
         .padding(.horizontal, Space.s8)
         .background(tokens.tint, in: RoundedRectangle(cornerRadius: NewUITokens.controlRadius))
     }
+
+    /// A row like the sidebar's, the one-line pitch of the source list.
+    private static let rowHeight: CGFloat = 32
 
     private func row(_ course: Course, badge: SidebarCourseInitials?) -> some View {
         let isSelected = model.selection == .course(course.courseId)
@@ -92,12 +100,12 @@ struct NewArchivePopover: View {
                         SidebarCourseBadgeView(badge: badge, courseID: course.id)
                     }
                     Text(course.shortTitle)
-                        .font(Type.t13.weight(.semibold))
+                        .font(Type.control)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                 }
                 .padding(.horizontal, Space.s6)
-                .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: Self.rowHeight, alignment: .leading)
             }
             .help(course.displayTitle)
             .accessibilityLabel(course.displayTitle)
@@ -126,6 +134,8 @@ struct NewArchivePopover: View {
                 .disabled(action.isRunning)
             }
         }
+        // The hover fill reaches past the text, so badges line up with the title, field and group names.
+        .padding(.horizontal, -Space.s6)
         .contextMenu {
             if ParityGate.writes {
                 ActiveMenuItem(courseId: course.courseId, action: action) {

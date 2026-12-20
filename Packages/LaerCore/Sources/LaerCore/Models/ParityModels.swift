@@ -433,6 +433,9 @@ public struct Assignment: Codable, Sendable, Hashable, Identifiable {
 
     public var id: Int { elementId }
 
+    /// One answer handed in for a group. Any other or missing type says nothing about a group.
+    public var isForGroup: Bool { submissionType?.caseInsensitiveCompare("Group") == .orderedSame }
+
     enum CodingKeys: String, CodingKey {
         case elementId = "ElementId"
         case title = "Title"

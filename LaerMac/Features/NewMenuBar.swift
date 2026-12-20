@@ -193,7 +193,9 @@ final class NewMenuBar: NSObject, NSMenuDelegate {
 
     private func readingItem(_ reading: PlanPreview.Element, lecture: UpcomingLecture) -> NSMenuItem {
         let title = reading.title?.nonEmpty ?? String(localized: "Material")
-        let entry = openLectureItem(title, lecture: lecture, reading: reading)
+        // A file shows without its extension, as in every file row of the window; a link's title is shown as written.
+        let shown = reading.isResource == false ? title : NewMaterialFileRow.displayName(title)
+        let entry = openLectureItem(shown, lecture: lecture, reading: reading)
         let key = Resource(planElement: reading, courseId: lecture.course.courseId).id
         if model.downloadStates[key] == .downloading {
             entry.image = image(Symbol.appUpdate, description: String(localized: "Downloading"))

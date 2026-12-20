@@ -65,6 +65,64 @@ struct OfficeConversionsSpecTests {
         }
     }
 
+    @Test func slideTextFitsItsOwnBoxWithoutShrinkingOtherShapes() async throws {
+        // Quick Look emits a fixed-height table for vertically centred titles and
+        // a stack of paragraphs for the body, even when PowerPoint used AutoFit.
+        let preview = """
+            <html><style>
+            .slide {position:relative;overflow:hidden;width:640px;height:360px}
+            p {margin:0;line-height:1.08;font-family:Calibri;font-size:28px}
+            </style><body><div class="slide">
+            <div style="position:absolute;left:20px;top:10px;width:590px;height:70px">
+            <div style="display:table;width:590px;height:70px"><div style="display:table-cell;vertical-align:middle">
+            <p style="font: bold 36px Arial"><br>Geology and the changing landscape</p>
+            </div></div></div>
+            <div style="position:absolute;left:20px;top:90px;width:590px;height:210px"><div>
+            \((1...12).map { "<p><span>Observation number \($0)</span></p>" }.joined())
+            </div></div>
+            <div style="position:absolute;left:20px;top:310px;width:590px;height:50px">
+            <div><p style="font:24px Arial">Source notes</p></div></div>
+            </div></body></html>
+            """
+        try await withOffice(preview: preview) { office, _, files in
+            let source = try files.office("Fieldwork.pptx")
+            let pdf = try await office.convert(source, id: "fieldwork")
+            let document = try #require(PDFDocument(url: pdf))
+            let page = try #require(document.page(at: 0))
+            func selection(_ text: String) throws -> PDFSelection {
+                try #require(document.findString(text, withOptions: []).first)
+            }
+            let title = try selection("landscape")
+            let first = try selection("Observation number 1")
+            let last = try selection("Observation number 12")
+            let notes = try selection("Source notes")
+            #expect(title.bounds(for: page).minY > first.bounds(for: page).maxY)
+            #expect(last.bounds(for: page).minY > notes.bounds(for: page).maxY)
+            let font = try #require(first.attributedString?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
+            #expect(!font.fontName.contains("Times"))
+            let unchanged = try #require(notes.attributedString?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
+            #expect(abs(unchanged.pointSize - 24) < 0.1)
+        }
+    }
+
+    @Test func slidesRegenerateOldPreviewsAndKeepOriginalFileActions() async throws {
+        try await withOffice { office, helper, files in
+            let source = try files.office("Fieldwork.pptx")
+            let old = source.deletingLastPathComponent().deletingLastPathComponent()
+                .appending(path: "Cache/deck/Fieldwork.pptx.pdf")
+            try FileManager.default.createDirectory(at: old.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: old)
+            let pdf = try await office.convert(source, id: "deck")
+            #expect(helper.requestCount == 1)
+            #expect(PDFDocument(url: pdf)?.pageCount == 2)
+            office.setShowsOriginal(true, for: "deck")
+            #expect(office.shownURL(id: "deck", source: source) == source)
+            #expect(office.quickLookURL(id: "deck", source: source) == pdf)
+            let other = try files.office("Other.pptx")
+            #expect(office.quickLookURL(id: "deck", source: other) == other)
+        }
+    }
+
     @Test func wordPreviewPageHeightDoesNotAddABlankPage() async throws {
         // Quick Look pads its short Word previews to a full page using a wrapper div.
         let preview = """

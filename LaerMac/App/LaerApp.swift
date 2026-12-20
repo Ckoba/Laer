@@ -51,6 +51,7 @@ struct LaerApp: App {
         Window("Laer", id: "main") {
             LaerWindowContent(model: model, updater: updater)
                 .modifier(ConnectNewMenuBar(menuBar: newMenuBar))
+                .newUIAccessibility()
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1180, height: 760)
@@ -61,10 +62,13 @@ struct LaerApp: App {
         Settings {
             SettingsView()
                 .environment(model)
+                // Settings follows the display settings itself, so it stays current with the main window closed.
+                .newUIAccessibility()
         }
 
         MenuBarExtra(isInserted: menuBarInsertion.binding) {
             MenuBarView(model: model)
+                .newUIAccessibility()
         } label: {
             Image(systemName: Symbol.course)
                 .accessibilityLabel("Laer")
@@ -91,8 +95,10 @@ struct LaerWindowContent: View {
         if usesNewUI {
             switch authState {
             case .launching, .choosingSite, .signingIn: return 640
-            case .ready where selection == .home || selection == nil || selection == .updates || selection == .messages: return 640
-            case .ready: break
+            case .ready:
+                switch selection {
+                case nil, .home, .updates, .messages, .calendar, .upcoming, .course: return 640
+                }
             }
         }
         return 860

@@ -71,6 +71,13 @@ final class OfficeConversions {
         return pdf(for: id, source: source) ?? source
     }
 
+    /// Reopening a PowerPoint file directly in Quick Look repeats its uncorrected
+    /// layout. Only the preview uses the fitted pages. File actions keep the source.
+    func quickLookURL(id: String, source: URL) -> URL {
+        guard Self.isSlides(extension: source.pathExtension), source.pathExtension.lowercased() != "key" else { return source }
+        return pdf(for: id, source: source) ?? source
+    }
+
     /// The finished PDF of this exact file, if any.
     func pdf(for id: String, source: URL?) -> URL? {
         guard let match = finished[id], match.source == source else { return nil }
@@ -170,9 +177,13 @@ final class OfficeConversions {
         try? FileManager.default.removeItem(at: cacheRoot)
     }
 
-    private func cacheDirectory(for id: String, source: URL? = nil) -> URL {
+    func cacheDirectory(for id: String, source: URL? = nil) -> URL {
         let safe = id.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
         let directory = cacheRoot.appending(path: safe, directoryHint: .isDirectory)
+        // Rebuild slide PDFs captured before text fitting, leaving saved originals intact.
+        if let source, Self.isSlides(extension: source.pathExtension) {
+            return directory.appending(path: "slides-v2", directoryHint: .isDirectory)
+        }
         // Regenerate Word PDFs made before Quick Look's minimum page height was removed.
         return Self.isWord(source) ? directory.appending(path: "word-v2", directoryHint: .isDirectory) : directory
     }

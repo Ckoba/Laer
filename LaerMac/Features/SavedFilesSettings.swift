@@ -43,11 +43,13 @@ struct SavedFilesSettings<Location: View>: View {
             }
             if let storage, !storage.groups.isEmpty {
                 let badges = SidebarCourseInitials.make(for: model.courses, locale: locale)
+                // The course rows are a group of their own, like every other Settings row.
+                SettingsGroup {
                 ScrollView {
                     VStack(spacing: 0) {
                         ForEach(storage.groups) { group in
                             if group.id != storage.groups.first?.id { SettingsRule() }
-                            HStack(spacing: 12) {
+                            HStack(spacing: Space.s12) {
                                 if let course = model.courses.first(where: { $0.courseId == group.id }),
                                    let badge = badges[course.id] {
                                     SidebarCourseBadgeView(badge: badge, courseID: course.id)
@@ -56,14 +58,16 @@ struct SavedFilesSettings<Location: View>: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                 removalControls(.course(group.id), assets: group.assets, bytes: group.bytes)
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .frame(minHeight: 44)
+                            .padding(.horizontal, SettingsMetrics.inset)
+                            .padding(.vertical, Space.s6)
+                            .frame(minHeight: SettingsMetrics.rowHeight)
                         }
                     }
                 }
-                .frame(height: min(CGFloat(storage.groups.count) * 44.5, 222))
-                .padding(.top, 4)
+                .frame(height: min(CGFloat(storage.groups.count) * (SettingsMetrics.rowHeight + 0.5), 5 * SettingsMetrics.rowHeight))
+                .clipShape(RoundedRectangle(cornerRadius: Radius.popover, style: .continuous))
+                }
+                .padding(.top, Space.section)
             }
             if removalFailed {
                 ErrorLine("Some saved files couldn’t be removed.")
@@ -96,7 +100,7 @@ struct SavedFilesSettings<Location: View>: View {
                     }
                 } else {
                     Text(assets.isEmpty ? String(localized: "None") : SavedFileStorage.size(bytes))
-                        .font(.system(size: 13))
+                        .font(.system(size: TypeScale.control))
                         .monospacedDigit()
                         .contentTransition(.numericText(value: Double(bytes)))
                         .foregroundStyle(colors.ui.muted)
@@ -125,10 +129,10 @@ struct SavedFilesSettings<Location: View>: View {
     private func button(_ title: LocalizedStringKey, destructive: Bool = false, action: @escaping () -> Void) -> some View {
         SettingsButton(fill: colors.button, edge: colors.edge, action: action) {
             Text(title)
-                .font(.system(size: 13, weight: .medium))
+                .font(.system(size: TypeScale.control, weight: .medium))
                 .foregroundStyle(destructive ? colors.ui.courseOverdue : colors.ui.text)
-                .padding(.horizontal, 12)
-                .frame(height: 26)
+                .padding(.horizontal, Space.s12)
+                .frame(height: SettingsMetrics.buttonHeight)
         }
     }
 

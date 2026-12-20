@@ -23,7 +23,7 @@ struct PlansScrollingTests {
         #expect(!PlansView.showsTopicsKey.contains("."))
         let suite = "LaerPlansPreference.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { discardTestDefaults(defaults, suite: suite) }
 
         defaults.set(false, forKey: PlansView.legacyShowsTopicsKey)
         LaerScenePreferences.migrate(in: defaults)
@@ -64,7 +64,7 @@ struct PlansScrollingTests {
         h1.actions.back()
         #expect(calls.last == "b2")
 
-        let tabHandler = FileTabActions.Handler((close: { calls.append("c1") }, previous: {}, next: {}))
+        let tabHandler = FileTabActions.Handler((close: { calls.append("c1") }, previous: {}, next: {}, show: { _ in }))
         let t1 = FileTabActions(availability: false, handler: tabHandler)
         tabHandler.actions.close = { calls.append("c2") }
         let t2 = FileTabActions(availability: false, handler: tabHandler)
