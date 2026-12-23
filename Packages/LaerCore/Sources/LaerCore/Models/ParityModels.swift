@@ -572,6 +572,11 @@ public struct MessageThread: Codable, Sendable, Hashable, Identifiable {
 
     public var id: Int { threadId }
 
+    public init(threadId: Int, participants: [ParityPerson]? = nil) {
+        self.threadId = threadId
+        self.participants = participants
+    }
+
     /// Where a message's sender's picture is: the message's own avatar field, else the thread's
     /// participant with the sender's person id (or, without an id, the same name).
     public func senderImageURLString(for message: InstantMessage) -> String? {

@@ -1,4 +1,5 @@
 import Foundation
+import LaerCore
 
 /// Plain text rules for the redesigned Course screens: titles as the teacher wrote them, and the
 /// one search rule Plans and Resources share (a query word matches at the start of a word).
@@ -45,9 +46,7 @@ enum NewCourseText {
         }
     }
 
-    static func fold(_ text: String) -> String {
-        text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
-    }
+    static func fold(_ text: String) -> String { TextFold.fold(text) }
 
     private static func wordStarts(in text: String) -> [String.Index] {
         var starts: [String.Index] = []

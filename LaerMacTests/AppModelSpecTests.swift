@@ -309,8 +309,8 @@ struct AppModelSpecTests {
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { discardTestDefaults(defaults, suite: suite) }
         let keys = [
-            "recentFiles-1", NewCourseCollapsedTopics.key(courseId: 7), NewCoursePins.key(courseId: 7),
-            NewCourseHiddenResources.key(courseId: 7),
+            "recentFiles-1", CoursePreference.foldedTopics.key(courseId: 7, account: nil), CoursePreference.pinnedPlans.key(courseId: 7, account: nil),
+            CoursePreference.donePlans.key(courseId: 7, account: "1-2"), CoursePreference.hiddenResources.key(courseId: 7, account: nil),
         ]
         for key in keys { defaults.set("Example topic", forKey: key) }
         defaults.set("kept", forKey: "coursePlansOverviewOrder")
@@ -965,6 +965,28 @@ struct AppModelSpecTests {
         }
     }
 
+    /// Online answers were kept under the account store's address in memory, which the next account's store can get.
+    @Test func onlineAnswersAreNotReusedAfterTheAccountChanges() async throws {
+        let transport = specTransport { _ in nil }
+        try await withTestModel(transport: transport) { model in
+            let course = Course(courseId: 11, title: "Course one")
+            func reads() -> Int { transport.requests.count { $0.routeTemplate == "courses/{id}/resources/search/v1" } }
+            func search() async -> (reads: Int, answered: Int) {
+                let before = reads()
+                let summary = await model.onlineSearch("Syllabus", courses: [course], fileExtension: nil) { _ in }
+                return (reads() - before, summary.searched)
+            }
+            for person in 100..<110 {
+                await model.startIsolatedSession(person: Person(personId: person))
+                let first = await search()
+                #expect(first.answered == 1, "Account \(person) got no answer at all")
+                #expect(first.reads == 1, "Account \(person) got an earlier account's answer")
+                let again = await search()
+                #expect(again.answered == 1 && again.reads == 0, "The same account asks once")
+            }
+        }
+    }
+
     @Test func searchIndexesCoursesPlansSavedPDFPagesAndMergesOnlineHits() async throws {
         try await withTestModel { model in
             await model.waitForSearchReadyForTesting()
@@ -1017,6 +1039,24 @@ struct AppModelSpecTests {
         #expect(!FileManager.default.fileExists(atPath: ephemeral.path))
         #expect(!FileManager.default.fileExists(atPath: office.path))
         #expect(FileManager.default.fileExists(atPath: unrelated.path))
+    }
+
+    @Test func launchSweepsAbandonedDownloadsAndSignOutLeavesRunningOnes() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "LaerSweepTest-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let running = UUID().uuidString, folder = UUID().uuidString
+        let yesterday: [FileAttributeKey: Any] = [.modificationDate: Date(timeIntervalSinceNow: -25 * 3600)]
+        for name in [UUID().uuidString, "CFNetworkDownload_Ab12.tmp", "KeepMe", running] {
+            let file = dir.appending(path: name)
+            try Data("example".utf8).write(to: file)
+            if name != running { try FileManager.default.setAttributes(yesterday, ofItemAtPath: file.path) }
+        }
+        try FileManager.default.createDirectory(at: dir.appending(path: folder), withIntermediateDirectories: false, attributes: yesterday)
+        AppModel.sweepTemporarySessionFolders(in: dir)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).count == 5)
+        AppModel.sweepTemporarySessionFolders(in: dir, abandonedDownloads: true)
+        #expect(try Set(FileManager.default.contentsOfDirectory(atPath: dir.path)) == ["KeepMe", running, folder])
     }
 
     @Test func optionalFeaturesDefaultOffAndPersistOnboardingChoice() async throws {

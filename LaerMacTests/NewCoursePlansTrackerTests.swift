@@ -13,6 +13,8 @@ enum ShapedPlans {
     static var halfUndated: [PlanPreview] { make(dated: 24, topics: 6, undated: 23, seed: 2) }
     /// 9 plans, none dated: the list never lands.
     static var allUndated: [PlanPreview] { make(dated: 0, topics: 0, undated: 9, seed: 3) }
+    /// 30 plans in runs of 6: named topics with runs of plans that have no topic between them, first and last.
+    static var mixedNamed: [PlanPreview] { make(dated: 30, topics: 5, undated: 0, seed: 4, unnamed: [0, 2, 4]) }
 
     private static let sentence = "Read the example chapter before class and bring two questions about it. "
 
@@ -34,7 +36,8 @@ enum ShapedPlans {
         var files: [String]
     }
 
-    static func shapes(dated: Int, topics: Int, undated: Int, seed: Int, today: Date) -> [Shape] {
+    /// `unnamed`: the runs whose plans have no topic.
+    static func shapes(dated: Int, topics: Int, undated: Int, seed: Int, today: Date, unnamed: Set<Int> = []) -> [Shape] {
         var shapes: [Shape] = []
         func note(_ length: Int) -> String? {
             length == 0 ? nil : String(String(repeating: sentence, count: length / sentence.count + 1).prefix(length))
@@ -50,15 +53,15 @@ enum ShapedPlans {
             let start = today.addingTimeInterval(Double(index - dated * 2 / 3) * 3 * 86_400 + 9 * 3_600)
             let topic = topics == 0 ? nil : min(index * topics / max(dated, 1), topics - 1)
             shapes.append(Shape(id: 6_000 + index, title: "Session \(index + 1): an example heading", start: start,
-                                topic: topic.map { (700 + $0, "Example topic \($0 + 1)") }, note: note(length),
+                                topic: topic.flatMap { unnamed.contains($0) ? nil : (700 + $0, "Example topic \($0 + 1)") }, note: note(length),
                                 files: (0..<files).map { "Example slides \(index)-\($0).pdf" }))
         }
         return shapes
     }
 
-    static func make(dated: Int, topics: Int, undated: Int, seed: Int) -> [PlanPreview] {
+    static func make(dated: Int, topics: Int, undated: Int, seed: Int, unnamed: Set<Int> = []) -> [PlanPreview] {
         let today = Calendar(identifier: .gregorian).startOfDay(for: CoursePlanFixture.now)
-        return shapes(dated: dated, topics: topics, undated: undated, seed: seed, today: today).map { shape in
+        return shapes(dated: dated, topics: topics, undated: undated, seed: seed, today: today, unnamed: unnamed).map { shape in
             CoursePlanFixture.plan(
                 shape.id, shape.title, start: shape.start?.formatted(.iso8601),
                 stop: shape.start?.addingTimeInterval(7_200).formatted(.iso8601),
@@ -84,7 +87,7 @@ struct RecordedPlansList {
 
     init(_ layout: NewCoursePlansLayout, folded: Set<String> = [], pinnedHeight: CGFloat = 0) {
         self.layout = layout
-        var y = NewCourseHead.band + pinnedHeight
+        var y = pinnedHeight
         func plan(_ entry: NewCoursePlanEntry, spaceAbove: CGFloat) {
             // Exercise the fully expanded layout, including tall descriptions.
             let noteLines = (CGFloat(entry.note.count + entry.descriptionText.count) / 95).rounded(.up)
@@ -114,7 +117,7 @@ struct RecordedPlansList {
         NewCoursePlansTracker.Outline(
             undated: layout.undated.map(\.id),
             sections: layout.sections.map {
-                .init(id: $0.id, topicKey: $0.topicKey, name: $0.name, range: $0.range, isPast: $0.isPast, planIDs: $0.entries.map(\.id))
+                .init(id: $0.id, name: $0.name, planIDs: $0.entries.map(\.id))
             },
             isSearching: layout.isSearching, firstPlanRow: plans.first?.id, landingPlanID: layout.landingPlanID
         )
@@ -154,9 +157,7 @@ struct RecordedPlansList {
 @MainActor
 struct NewCoursePlansTrackerTests {
     static func tracker(_ list: RecordedPlansList) -> NewCoursePlansTracker {
-        var tracker = NewCoursePlansTracker(
-            band: NewCourseHead.band, landingLine: landingLine, headerHeight: NewCourseMetrics.topicHeaderHeight
-        )
+        var tracker = NewCoursePlansTracker()
         tracker.viewportChanged(height: list.height)
         tracker.layoutChanged(list.outline)
         return tracker
@@ -317,7 +318,7 @@ struct NewCoursePlansTrackerTests {
         #expect(never.jump == nil)
 
         // Nor does it aim while the viewport has no height yet.
-        var noViewport = NewCoursePlansTracker(band: NewCourseHead.band, landingLine: Self.landingLine, headerHeight: NewCourseMetrics.topicHeaderHeight)
+        var noViewport = NewCoursePlansTracker()
         noViewport.layoutChanged(list.outline)
         _ = noViewport.startJump(marker: "plan-\(target.id)", line: Self.landingLine, isRow: true)
         list.feed(&noViewport, at: 500, lazy: false)
@@ -471,7 +472,7 @@ struct NewCoursePlansTrackerTests {
         #expect(lands)
         let landsAgain = tracker.shouldLand()
         #expect(!landsAgain, "it lands once")
-        let line = NewCourseHead.band + (list.height - NewCourseHead.band) / 3
+        let line = list.height / 3
         var seen: [Int] = []
         for scroll in stride(from: 0, through: list.maxScroll, by: 25) {
             list.feed(&tracker, at: scroll)
@@ -533,189 +534,132 @@ struct NewCoursePlansTrackerTests {
         #expect(tracker.published.current == list.plans.first?.id)
     }
 
-    // MARK: Sticky topic headers
+    // MARK: Pinned topic headings
 
-    /// Each header's drawn top at `scroll`, as the screen draws it: where it sits in the list, slid down by the
-    /// sticky offset with the rooms the tracker published.
-    static func drawnHeaders(_ list: RecordedPlansList, _ tracker: NewCoursePlansTracker, at scroll: CGFloat) -> [CGFloat] {
-        list.headers.map { header in
-            let top = header.offset - scroll
-            return top + NewCourseStickyHeading.offset(top: top, room: tracker.published.rooms[header.marker])
-        }
-    }
-
-    /// Owner, 9 Dec 2026 ("have the topic be right above ... so it dont flicker like this"): the topic you are in
-    /// stays right above its plans, just under the head, and the next topic's header pushes it up. Down the whole
-    /// list and back up: the last header to reach the head sticks there, or rides right above the next header
-    /// pushing it; no header ever slides up or runs into the next; and the rooms behind it never change with
-    /// scrolling, so scrolling publishes nothing for the headers.
-    @Test(arguments: [ShapedPlans.large, ShapedPlans.halfUndated])
-    func theTopicHeaderSticksUnderTheHeadUntilTheNextPushesItUp(plans: [PlanPreview]) throws {
+    /// Owner's brief, 21 Dec 2026: one heading per section, pushed out by the next section's start. Each pinning
+    /// header (Undated's and every named topic's, told apart by section, not name) measures to the next section's
+    /// start in reading order, a section with no name included; the last measures to nothing.
+    @Test(arguments: [ShapedPlans.large, ShapedPlans.halfUndated, ShapedPlans.mixedNamed, ShapedPlans.allUndated])
+    func eachHeaderIsPushedByTheNextSectionsStart(plans: [PlanPreview]) throws {
         let list = RecordedPlansList(Self.layout(plans))
-        try #require(list.headers.count >= 5)
         var tracker = Self.tracker(list)
-        _ = tracker.shouldLand()
-        tracker.personScrolled()
-        let line = NewCoursePlanPositions.landingLine
-        let height = NewCourseMetrics.topicHeaderHeight
-        let gap = NewCoursePlansTracker.pushGap
         list.feed(&tracker, at: 0, lazy: false)
         _ = tracker.settle()
-        let rooms = tracker.published.rooms
-        try #require(rooms.count >= list.headers.count - 1)
-        var stuck = 0
-        let offsets = Array(stride(from: CGFloat(0), through: list.maxScroll, by: 7))
-        for scroll in offsets + offsets.reversed() {
-            list.feed(&tracker, at: scroll, lazy: false)
-            _ = tracker.settle()
-            #expect(tracker.published.rooms == rooms, "scrolling to \(scroll) changed the rooms")
-            let drawn = Self.drawnHeaders(list, tracker, at: scroll)
-            for (index, header) in list.headers.enumerated() {
-                let top = header.offset - scroll
-                #expect(drawn[index] >= top - 0.5, "\(header.marker) slid up at \(scroll)")
-                #expect(NewCourseStickyHeading.coversBand(top: top) == (top <= line + 0.5),
-                        "\(header.marker) band cover mismatch at \(top)")
-                if index + 1 < drawn.count {
-                    #expect(drawn[index] + height + gap <= drawn[index + 1] + 0.5, "\(header.marker) ran into the next at \(scroll)")
-                }
+        var starts: [(marker: String?, offset: CGFloat)] = []
+        for section in list.layout.sections {
+            if section.name != nil {
+                let header = try #require(list.headers.first { $0.marker == "section-\(section.id)" })
+                starts.append((header.marker, header.offset))
+            } else if let first = section.entries.first, let plan = list.plans.first(where: { $0.id == first.id }) {
+                starts.append((nil, plan.offset + plan.spaceAbove - NewCoursePlansTracker.cardReach))
             }
-            guard let last = list.headers.lastIndex(where: { $0.offset - scroll <= line }) else { continue }
-            let pushed = last + 1 < drawn.count && abs(drawn[last] + height + gap - drawn[last + 1]) <= 0.5
-            #expect(abs(drawn[last] - line) <= 0.5 || pushed, "\(list.headers[last].marker) drawn at \(drawn[last]) at \(scroll)")
-            if abs(drawn[last] - line) <= 0.5, list.headers[last].offset - scroll < line - 1 { stuck += 1 }
         }
-        #expect(stuck > offsets.count / 2, "a header stuck under the head at only \(stuck) offsets")
+        var expected: [String: CGFloat] = [:]
+        for (index, start) in starts.enumerated() where index + 1 < starts.count {
+            if let marker = start.marker { expected[marker] = starts[index + 1].offset - start.offset }
+        }
+        #expect(tracker.pushDistances.filter { $0.key != NewCoursePlansTracker.undatedMarker } == expected)
+        if let last = starts.last?.marker { #expect(tracker.pushDistances[last] == nil) }
+        #expect(tracker.pushDistances.values.allSatisfy { $0 > NewCoursePlansChrome.push })
     }
 
-    /// A jump or a landing onto a topic's first plan brings its header with it, standing where it then sticks;
-    /// into the middle of a topic the plan lands whole below its topic's stuck header. The list opening onto a
-    /// plan is a landing too. A search's results keep their topic headers, which stick the same way, so a jump to
-    /// a result in the middle of a topic lands below its header as well.
+    /// The heading's place is the scroll's alone: with its section until it reaches the pinned line, held there,
+    /// then pushed up as far as the next section comes, the same at every step whichever way the list moves.
+    @Test func aHeadingPinsAndIsPushedOutByTheScrollAlone() {
+        let pin: CGFloat = 7, push = NewCoursePlansChrome.push, distance: CGFloat = 300
+        let top = { (natural: CGFloat) in NewCoursePlansChrome.top(natural: natural, distance: distance, pin: pin) }
+        // Above the pin line it scrolls with its section.
+        #expect(top(120) == 120)
+        #expect(top(pin + 0.5) == pin + 0.5)
+        // Reaching it, it stays.
+        #expect(top(pin) == pin)
+        #expect(top(pin - 100) == pin)
+        // The next section's start reaches `push` below the pin line: from there it goes up with it, 1:1.
+        let pushStart = pin + push - distance
+        #expect(top(pushStart) == pin)
+        #expect(top(pushStart - 10) == pin - 10)
+        #expect(top(pushStart - push) == pin - push)
+        // Halfway through, it rests where it is, and reversing retraces the same places.
+        let halfway = pushStart - push / 2
+        #expect(top(halfway) == pin - push / 2)
+        let path = stride(from: CGFloat(150), through: -400, by: -5).map(top)
+        let back = stride(from: CGFloat(-400), through: 150, by: 5).map(top).reversed()
+        #expect(path == Array(back))
+        // Never a jump: each step moves it by at most the scroll's step.
+        #expect(zip(path, path.dropFirst()).allSatisfy { abs($0 - $1) <= 5 + 0.001 })
+        // Nothing after it: it stays pinned.
+        #expect(NewCoursePlansChrome.top(natural: -5_000, distance: nil, pin: pin) == pin)
+    }
+
+    /// Where topics pin: beside the name in the head's row when both fit, the name kept inside an open overview's
+    /// column; under the controls when they do not; under an index stacked above the list. A jump to a topic lands
+    /// its header where it pins, and to a plan clear of the pinned heading.
+    @Test func topicsPinBesideTheNameWhenThereIsRoom() {
+        let wide = NewCoursePlansChrome.make(leading: 260, controlsMinX: 728, indexWidth: 0, stackedIndex: false)
+        #expect(wide.place == .head)
+        #expect(wide.titleRoom == 260 - NewCoursePlansChrome.titleGap - Space.pageEdge)
+        #expect(wide.headingRoom == 728 - Space.s8 - 260)
+        #expect(wide.pinTop > 0 && wide.pinTop + NewCourseMetrics.topicHeaderHeight < NewCourseHead.band)
+        #expect(wide.headerLine == wide.pinTop - NewCourseHead.band)
+        #expect(wide.inset + wide.planLine >= wide.pinTop + NewCoursePlansChrome.push)
+
+        let overview = NewCoursePlansChrome.make(leading: 264 + 56, controlsMinX: 728, indexWidth: 264, stackedIndex: false)
+        #expect(overview.place == .head)
+        #expect(overview.titleRoom == 264 - Space.s12 - Space.pageEdge)
+
+        let half = NewCoursePlansChrome.make(leading: 56, controlsMinX: 300, indexWidth: 0, stackedIndex: false)
+        #expect(half.place == .belowHead)
+        #expect(half.titleRoom == nil && half.headingRoom == nil)
+        #expect(half.pinTop == NewCourseHead.band)
+        #expect(half.inset + half.planLine >= half.pinTop + NewCoursePlansChrome.push)
+
+        let searching = NewCoursePlansChrome.make(leading: 260, controlsMinX: 728, searchRoom: 228, indexWidth: 0, stackedIndex: false)
+        #expect(searching.place == .head && searching.pinTop == wide.pinTop)
+        #expect(searching.headingRoom == 728 - Space.s8 - 260 - 228)
+
+        // A field wider than the gap must never cover the topic, even at intermediate window widths.
+        let tight = NewCoursePlansChrome.make(leading: 320, controlsMinX: 520, searchRoom: 228, indexWidth: 264, stackedIndex: false)
+        #expect(tight.place == .belowHead)
+        #expect(tight.titleRoom == overview.titleRoom)
+
+        let crowded = NewCoursePlansChrome.make(leading: 260, controlsMinX: 380, indexWidth: 0, stackedIndex: false)
+        #expect(crowded.place == .belowHead)
+
+        let stacked = NewCoursePlansChrome.make(leading: 28, controlsMinX: 300, indexWidth: 0, stackedIndex: true)
+        #expect(stacked.place == .belowIndex && stacked.inset == 0)
+        #expect(stacked.planLine >= stacked.pinTop + NewCoursePlansChrome.push)
+    }
+
+    /// A jump or a landing onto a topic's first plan brings its header with it, right under the head, where the
+    /// head names no topic: the header itself is in view. Into the middle of a topic the plan itself comes first,
+    /// in the same place, and the head names its topic. Nothing of the rows above shows in the list either way.
+    /// The list opening onto a plan is a landing too, and a search's results land the same way.
     @Test(arguments: [(false, ""), (true, ""), (false, "session")])
-    func aJumpLandsWholeBelowItsTopicsStuckHeader(opening: Bool, query: String) throws {
+    func aJumpLandsRightUnderTheHead(opening: Bool, query: String) throws {
         let list = RecordedPlansList(Self.layout(ShapedPlans.large, query: query))
         try #require(list.layout.isSearching == !query.isEmpty)
         let section = try #require(list.layout.sections.dropFirst(2).first { $0.entries.count >= 3 && $0.name != nil })
-        let index = try #require(list.headers.firstIndex { $0.marker == "section-\(section.id)" })
-        for id in [section.entries[0].id, section.entries[1].id, section.entries[2].id] {
+        let header = try #require(list.headers.first { $0.marker == "section-\(section.id)" })
+        let line = NewCoursePlanPositions.landingLine
+        for (index, id) in [section.entries[0].id, section.entries[1].id, section.entries[2].id].enumerated() {
             var driver = NewCoursePlansJumpTests.Driver(list, at: 0)
             // A search never lands; its results are reached by a jump.
             let lands = driver.tracker.shouldLand()
             #expect(lands == query.isEmpty)
-            let (marker, line) = NewCoursePlanPositions.landing(on: id, in: list.layout)
+            let marker = NewCoursePlanPositions.landing(on: id, in: list.layout)
             driver.jump(toPlan: id, line: line, marker: marker, holds: !opening)
-            let drawn = Self.drawnHeaders(list, driver.tracker, at: driver.scroll)[index]
-            #expect(abs(drawn - NewCoursePlanPositions.landingLine) <= 0.5, "plan \(id): its header drawn at \(drawn)")
-            let top = try #require(driver.top(ofPlan: id))
-            #expect(top >= NewCourseStickyHeading.canvasFoot, "plan \(id) starts at \(top), under its header's canvas")
-            #expect(abs(top - NewCoursePlanPositions.planLine) <= 0.5, "plan \(id) starts at \(top), not where every plan of a topic lands")
-        }
-    }
-
-    // MARK: The cover
-
-    /// Owner, 8 Dec 2026 ("probs no" to the plan above showing faintly through the head): at rest after a
-    /// landing or a jump, nothing of the rows above the plan it put under the head shows in the head's band,
-    /// onto a topic's first plan or into the middle of one. Scrolling on down the rows above stay hidden as
-    /// they go; scrolling back up lets them show again, and the cover is gone for good. In a topic, the cover
-    /// reaches down to its stuck header, whose own canvas hides the rows above the plan below it.
-    @Test(arguments: [ShapedPlans.large, ShapedPlans.halfUndated])
-    func nothingAboveALandedPlanShowsThroughTheHead(plans: [PlanPreview]) throws {
-        let list = RecordedPlansList(Self.layout(plans))
-        let named = list.layout.sections.filter { $0.name != nil && $0.entries.count >= 2 }
-        let picks = named.prefix(4).flatMap { [$0.entries[0].id, $0.entries[1].id] }
-        try #require(!picks.isEmpty)
-        /// How far down the rows above `anchor` reach, of those still on screen at `scroll`.
-        func rowsAbove(_ anchor: CGFloat, at scroll: CGFloat) -> [CGFloat] {
-            let plans = list.plans.map { (top: $0.offset - scroll, foot: $0.offset + $0.spaceAbove + $0.height - scroll) }
-            let headers = list.headers.map { (top: $0.offset - scroll, foot: $0.offset + NewCourseMetrics.topicHeaderHeight - scroll) }
-            return (plans + headers).filter { $0.foot <= anchor + 0.5 && $0.foot > 0 }.map(\.foot)
-        }
-        for id in picks {
-            var driver = NewCoursePlansJumpTests.Driver(list, at: list.maxScroll / 2)
-            let (marker, line) = NewCoursePlanPositions.landing(on: id, in: list.layout)
-            driver.jump(toPlan: id, line: line, marker: marker)
-            let anchorOffset = try #require(marker.hasPrefix("plan-") ? list.markerOffset(ofPlan: id)
-                : list.headers.first { $0.marker == marker }?.offset)
-            let cover = try #require(driver.tracker.published.cover, "no cover after landing on \(id)")
-            #expect(cover.opacity == 1)
-            // Every pick sits in a named topic, whose header sticks right under the cover.
-            #expect(abs(cover.height - NewCoursePlanPositions.landingLine) <= 0.5, "the cover reaches \(cover.height)")
-            let hidden = NewCourseStickyHeading.canvasFoot
-            for foot in rowsAbove(anchorOffset - driver.scroll, at: driver.scroll) {
-                #expect(foot <= hidden + 0.5, "a row above \(id) reaches \(foot) pt down, hidden to \(hidden)")
+            let anchor: CGFloat
+            if index == 0 {
+                anchor = header.offset - driver.scroll
+                #expect(marker == header.marker)
+            } else {
+                anchor = try #require(driver.top(ofPlan: id))
             }
-            // The person scrolls on down a little: the cover follows and the rows above stay under it.
-            driver.tracker.personScrolled()
-            for scroll in stride(from: driver.scroll, through: min(driver.scroll + 90, list.maxScroll), by: 6) {
-                list.feed(&driver.tracker, at: scroll)
-                _ = driver.tracker.settle()
-                let height = driver.tracker.published.cover.map { $0.opacity == 1 ? $0.height : 0 } ?? 0
-                let hidden = height >= NewCoursePlanPositions.landingLine - 0.5 ? NewCourseStickyHeading.canvasFoot : height
-                for foot in rowsAbove(anchorOffset - scroll, at: scroll) where foot > 0.5 {
-                    #expect(foot <= hidden + 0.5, "scrolled to \(scroll), a row above \(id) reaches \(foot) pt, hidden to \(hidden)")
-                }
-            }
-            // Back up past where it landed: the cover thins out and goes, and stays gone.
-            list.feed(&driver.tracker, at: max(driver.scroll - 300, 0))
-            _ = driver.tracker.settle()
-            #expect(driver.tracker.published.cover == nil)
-            list.feed(&driver.tracker, at: driver.scroll)
-            _ = driver.tracker.settle()
-            #expect(driver.tracker.published.cover == nil, "the cover came back for \(id)")
+            #expect(abs(anchor - line) <= 0.5, "plan \(id): landed at \(anchor)")
+            let feet = list.plans.filter { $0.offset + $0.spaceAbove < anchor + driver.scroll - 0.5 }
+                .map { $0.offset + $0.spaceAbove + $0.height - driver.scroll }
+            #expect(feet.allSatisfy { $0 <= 0.5 }, "plan \(id): a row above reaches \(feet.max() ?? 0) pt into the list")
         }
-    }
-
-    /// The cover stays while the plan it was laid for stays put: folding or unfolding another topic below it
-    /// moves nothing above, so it keeps hiding the rows above the plan.
-    @Test func foldingAnotherTopicKeepsTheCover() throws {
-        let list = RecordedPlansList(Self.layout(ShapedPlans.large))
-        let named = list.layout.sections.filter { $0.name != nil && $0.entries.count >= 2 }
-        let section = try #require(named.first)
-        let below = try #require(named.dropFirst(2).first)
-        var driver = NewCoursePlansJumpTests.Driver(list, at: 0)
-        _ = driver.tracker.shouldLand()
-        let id = section.entries[1].id
-        let (marker, line) = NewCoursePlanPositions.landing(on: id, in: list.layout)
-        driver.jump(toPlan: id, line: line, marker: marker)
-        let cover = try #require(driver.tracker.published.cover)
-        // The person folds a topic further down: the list ends any jump, lays out again, and nothing above moves.
-        driver.tracker.endJump()
-        let folded = RecordedPlansList(list.layout, folded: [below.foldKey])
-        folded.feed(&driver.tracker, at: driver.scroll, lazy: false)
-        _ = driver.tracker.settle()
-        #expect(driver.top(ofPlan: id) == line)
-        #expect(driver.tracker.published.cover == cover)
-    }
-
-    /// While a jump glides to its plan, the cover never lays the canvas solid over the band before the plan has
-    /// arrived: it thickens only as the plan nears its line, from above as from below, and is whole once there.
-    @Test(arguments: [false, true]) func aGlidingJumpCoversTheBandOnlyAsItArrives(fromBelow: Bool) throws {
-        let list = RecordedPlansList(Self.layout(ShapedPlans.large))
-        let section = try #require(list.layout.sections.filter { $0.name != nil && $0.entries.count >= 2 }.dropFirst(3).first)
-        let id = section.entries[1].id
-        let (marker, line) = NewCoursePlanPositions.landing(on: id, in: list.layout)
-        let target = try #require(list.markerOffset(ofPlan: id)) - line
-        let start = fromBelow ? target - 600 : target + 600
-        var tracker = Self.tracker(list)
-        list.feed(&tracker, at: start, lazy: false)
-        _ = tracker.settle()
-        _ = tracker.shouldLand()
-        tracker.personScrolled()
-        _ = tracker.startJump(marker: marker, line: line, isRow: true, plan: id)
-        tracker.glide(true)
-        for step in 0...60 {
-            let scroll = start + (target - start) * CGFloat(step) / 60
-            list.feed(&tracker, at: scroll, lazy: false)
-            _ = tracker.settle()
-            let top = try #require(list.markerOffset(ofPlan: id)) - scroll
-            if let cover = tracker.published.cover, abs(top - line) > 0.5 {
-                #expect(cover.opacity < 1, "the plan \(top - line) pt off its line, the cover is solid")
-            }
-        }
-        tracker.glide(false)
-        _ = tracker.settle()
-        #expect(tracker.published.cover?.opacity == 1)
     }
 }
 
@@ -811,16 +755,16 @@ struct NewCoursePlansJumpTests {
         let list = RecordedPlansList(NewCoursePlansTrackerTests.layout(plans))
         var marked = 0
         for target in list.plans {
-            let (marker, line) = NewCoursePlanPositions.landing(on: target.id, in: list.layout)
+            let marker = NewCoursePlanPositions.landing(on: target.id, in: list.layout)
             var driver = Driver(list, at: list.maxScroll / 2)
             _ = driver.tracker.shouldLand()
-            driver.jump(toPlan: target.id, line: line, marker: marker)
+            driver.jump(toPlan: target.id, line: NewCoursePlanPositions.landingLine, marker: marker)
             for _ in 0..<3 {
                 list.feed(&driver.tracker, at: driver.scroll, lazy: false)
                 _ = driver.tracker.settle(edges: driver.edges)
             }
             let top = try #require(driver.top(ofPlan: target.id))
-            #expect(top >= NewCourseHead.band, "plan \(target.id) landed at \(top), under the head ending at \(NewCourseHead.band)")
+            #expect(top >= 0, "plan \(target.id) landed at \(top), above the list's top edge under the head")
             #expect(driver.tracker.published.current == target.id, "jumped to \(target.id), marked \(String(describing: driver.tracker.published.current))")
             if driver.tracker.published.current == target.id { marked += 1 }
             // The person scrolls on: the mark follows the reading line again.
@@ -829,16 +773,16 @@ struct NewCoursePlansJumpTests {
             guard scrolled > driver.scroll + 300 else { continue }
             list.feed(&driver.tracker, at: scrolled, lazy: false)
             _ = driver.tracker.settle()
-            let reading = NewCourseHead.band + (list.height - NewCourseHead.band) / 3
+            let reading = list.height / 3
             let expected = list.plans.last { $0.offset - scrolled <= reading }?.id
             #expect(driver.tracker.published.current == expected, "after scrolling on from \(target.id)")
         }
         #expect(marked == list.plans.count)
     }
 
-    /// A course whose plans have all ended opens on its last plan, at the end of the list, also when its plans
-    /// are tall, and stops aiming once it is there.
-    @Test func anEndedCourseOpensOnItsLastPlanAtTheEnd() throws {
+    /// A jump to the last plan of a list of tall plans stops at the end of the list, and stops aiming once it
+    /// is there.
+    @Test func aJumpToTheLastOfTallPlansStopsAtTheEnd() throws {
         let ended = ShapedPlans.make(dated: 17, topics: 0, undated: 4, seed: 5).map { plan -> PlanPreview in
             var plan = plan
             plan.start = plan.start?.addingTimeInterval(-200 * 86_400)
@@ -846,8 +790,7 @@ struct NewCoursePlansJumpTests {
             return plan
         }
         let list = RecordedPlansList(NewCoursePlansTrackerTests.layout(ended))
-        let landing = try #require(list.layout.landingPlanID)
-        #expect(landing == list.plans.last?.id)
+        let landing = try #require(list.plans.last?.id)
         var driver = Driver(list, at: 0)
         driver.jump(toPlan: landing, line: Self.line)
         #expect(abs(driver.scroll - list.maxScroll) <= 0.5, "at \(driver.scroll) of \(list.maxScroll)")
@@ -1004,18 +947,5 @@ struct NewCourseRailClearanceTests {
         let tickEnd = NewCourseMetrics.railInset + NewCourseRailGeometry.widest
         let chevrons = NewCourseMetrics.plansLeading(for: width) - NewCourseTopicHeading.chevronWidth
         #expect(tickEnd <= chevrons, "a grown tick ends at \(tickEnd), the chevrons start at \(chevrons)")
-    }
-
-    /// A search with no rail has nothing to keep clear of: below half screen the text starts where it ends, so the
-    /// card sits on the head's edge both sides. From half screen on the card stays centred as before.
-    @Test(arguments: [CGFloat(340), 420, 599])
-    func aRaillessSearchGivesTheGutterBackBelowHalfScreen(width: CGFloat) {
-        #expect(NewCourseMetrics.plansLeading(for: width, railless: true) == NewCourseMetrics.plansTrailing(for: width))
-        #expect(NewCourseMetrics.plansLeading(for: width, railless: true) < NewCourseMetrics.plansLeading(for: width))
-    }
-
-    @Test(arguments: [CGFloat(600), 760, 959])
-    func aRaillessSearchKeepsTheCentredCardFromHalfScreen(width: CGFloat) {
-        #expect(NewCourseMetrics.plansLeading(for: width, railless: true) == NewCourseMetrics.plansLeading(for: width))
     }
 }

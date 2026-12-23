@@ -539,10 +539,13 @@ struct CollectionRefreshSpecTests {
             #expect(!folderHits.isEmpty)
 
             let plansLoad = Task { await model.loadPlans(courseId: courseId) }
+            // The plans show twice: without their reading lists, then as read and saved.
             withObservationTracking {
                 _ = model.plans[courseId]
             } onChange: {
-                plansLoad.cancel()
+                MainActor.assumeIsolated {
+                    withObservationTracking { _ = model.plans[courseId] } onChange: { plansLoad.cancel() }
+                }
             }
             await plansLoad.value
 
@@ -680,6 +683,22 @@ struct CollectionRefreshSpecTests {
             if answer == .laterPageFails {
                 #expect(read.requests.contains { $0.routeTemplate == route && $0.query.contains { $0.name == "PageIndex" && $0.value == "1" } })
             }
+        }
+    }
+
+    /// Two screens ask for one folder, and the first is left before it arrives: the second still gets it.
+    @Test func aFolderIsReadForWhoeverStillWantsIt() async throws {
+        let transport = GatedTransport(route: Kind.folder.route)
+        try await withTestModel(transport: transport) { model in
+            transport.arm()
+            let left = Task { await model.loadFolder(courseId: Kind.courseId, folderId: nil) }
+            await transport.gate.waitUntilStarted()
+            let stays = Task { await model.loadFolder(courseId: Kind.courseId, folderId: nil) }
+            await Task.yield()
+            left.cancel()
+            transport.gate.resume()
+            _ = await (left.value, stays.value)
+            #expect(Kind.folder.shown(model)?.isEmpty == false)
         }
     }
 
@@ -830,7 +849,7 @@ struct CollectionRefreshSpecTests {
 }
 
 /// The fixture app's routes, where one armed route waits for the test before it answers.
-private final class GatedTransport: ReadTransport, Sendable {
+final class GatedTransport: ReadTransport, Sendable {
     let gate = SuspendedOperation()
     private let route: String
     private let armed = OSAllocatedUnfairLock(initialState: false)

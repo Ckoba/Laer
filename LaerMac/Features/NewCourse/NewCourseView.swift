@@ -8,9 +8,11 @@ struct NewCourseView: View {
     @Environment(Navigation.self) private var navigation
     @Environment(\.colorScheme) private var scheme
     @State private var query: String
+    @State private var searchEndings = 0
     @State private var visited: Set<CourseTab> = []
     @State private var todayRequests = 0
-    @State private var showDescriptions = false
+    @AppStorage private var showDescriptions: Bool
+    @State private var headLayout = NewCourseHeadLayout()
 
     let course: Course
     /// Where a snapshot starts; a person starts with an empty field, the overview open and no folder open.
@@ -26,9 +28,11 @@ struct NewCourseView: View {
         self.initialOverviewOpen = initialOverviewOpen
         self.initialOpenFolders = initialOpenFolders
         self.initialUpdatesShowTasks = initialUpdatesShowTasks
-        _showDescriptions = State(initialValue: initialDescriptionsExpanded)
+        _showDescriptions = AppStorage(wrappedValue: initialDescriptionsExpanded, Self.showDescriptionsKey)
         _query = State(initialValue: initialQuery)
     }
+
+    static let showDescriptionsKey = "coursePlansShowDescriptions"
 
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
 
@@ -37,6 +41,12 @@ struct NewCourseView: View {
         guard (model.plans[course.courseId] ?? []).isEmpty, let state = model.plansState[course.courseId] else { return false }
         if case .failed = state.phase { return true }
         return state.lastSuccess != nil
+    }
+
+    private var isFinished: Bool {
+        let plans = model.localPlans(courseId: course.courseId)
+        guard !plans.isEmpty, model.plansState[course.courseId]?.lastSuccess != nil else { return false }
+        return !PlanOrder.hasPlanAhead(plans, now: Date())
     }
 
     var body: some View {
@@ -59,17 +69,21 @@ struct NewCourseView: View {
                             .disabled(!isActive)
                     }
                 }
-                scrim
+                // Plans has a cover of its own, inside its list, so a pinned topic can sit in the head's row
+                // (`NewCourseHeadCover`).
+                if selected != .plans { scrim }
                 NewCourseHead(
                     title: course.shortTitle, tabs: tabs, selection: selected,
                     select: { navigation.selectCourseTab($0, courseId: course.courseId) },
-                    query: $query, searchLabel: searchLabel(for: selected),
+                    query: $query, searchEndings: searchEndings, searchLabel: searchLabel(for: selected),
                     showsToday: selected == .plans && !isSearching && !hasNoPlans, today: { todayRequests += 1 },
+                    hasToday: !isFinished,
                     hasWebsite: model.absoluteURL(course.url) != nil,
                     openWebsite: { if let url = model.absoluteURL(course.url) { NSWorkspace.shared.open(url) } },
                     edge: NewCourseMetrics.edge(for: width), findsOnCommandF: selected == .plans,
                     searchInMenu: selected == .plans, showDescriptions: selected == .plans ? $showDescriptions : nil,
-                    paletteIsOpen: navigation.isPaletteOpen, paletteDismissals: navigation.paletteDismissals
+                    paletteIsOpen: navigation.isPaletteOpen, paletteDismissals: navigation.paletteDismissals,
+                    layout: selected == .plans ? headLayout : nil
                 )
                 .zIndex(3)
             }
@@ -123,11 +137,13 @@ struct NewCourseView: View {
         case .plans:
             NewCoursePlansView(
                 course: course, query: query, width: width, height: height, todayRequests: todayRequests,
-                overviewOpen: initialOverviewOpen, showDescriptions: showDescriptions
+                overviewOpen: initialOverviewOpen, showDescriptions: showDescriptions, headLayout: headLayout,
+                endSearch: { query = ""; searchEndings += 1 }
             )
         case .materials:
             let reading = navigation.folder(for: course.id).reading
-            NewCourseResourcesView(course: course, query: query, width: width, openFolders: initialOpenFolders)
+            NewCourseResourcesView(course: course, account: model.accountKey, query: query, width: width, openFolders: initialOpenFolders,
+                                   endSearch: { if isSearching { query = ""; searchEndings += 1 } })
                 .opacity(reading == nil ? 1 : 0)
                 .allowsHitTesting(reading == nil)
                 .accessibilityHidden(reading != nil)

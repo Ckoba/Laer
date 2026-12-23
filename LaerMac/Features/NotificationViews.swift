@@ -252,12 +252,12 @@ struct BulletinsView: View {
         .task {
             let store = model.snapshots
             await loader.load(using: model)
-            await model.indexBulletins(loader.records, courseId: courseId, store: store)
+            await model.indexBulletins(loader.records, courseId: courseId, complete: loader.hasReadAll, store: store)
         }
         .courseRefresh {
             let store = model.snapshots
             await loader.refresh(using: model)
-            await model.indexBulletins(loader.records, courseId: courseId, store: store)
+            await model.indexBulletins(loader.records, courseId: courseId, complete: loader.hasReadAll, store: store)
         }
     }
 

@@ -52,7 +52,8 @@ public struct SemesterFixtures: Sendable {
     private let termLabel: String
     private(set) var courses: [Course] = []
 
-    public init(phase: Phase, now: Date = Date(), calendar: Calendar = .current) {
+    /// - Parameter questionsIn: days until one more session, with no files, in the methods course.
+    public init(phase: Phase, questionsIn days: Int? = nil, now: Date = Date(), calendar: Calendar = .current) {
         self.phase = phase
         self.now = now
         self.calendar = calendar
@@ -63,6 +64,10 @@ public struct SemesterFixtures: Sendable {
         let year = calendar.component(.year, from: now)
         termLabel = "autumn \(year)"
         courses = [governance(), economy(), methods(), environment(), archived()]
+        if let days, let day = calendar.date(byAdding: .day, value: days, to: today) {
+            courses[2].sessions.append(Session(id: 33_900, title: "Questions before the exam", topic: nil,
+                                               start: day.addingTimeInterval(10 * 3600), hours: 2, room: "D14", files: []))
+        }
     }
 
     /// Every file a course shows, by element ID.

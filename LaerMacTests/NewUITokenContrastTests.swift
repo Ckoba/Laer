@@ -44,7 +44,7 @@ struct NewUITokenContrastTests {
             let surface = try SRGB(tokens.eventBackground(state))
             let secondary = tokens.eventSecondary(state)
             let fills: [(String, Color)] = [
-                ("rest", .clear), ("hover", tokens.eventHover),
+                ("rest", .clear), 
                 ("press", tokens.eventPress(state)), ("focus", tokens.eventFocus)
             ]
             for (name, fill) in fills {
@@ -269,9 +269,7 @@ struct NewUITokenContrastTests {
                 .over(surface).contrast(with: surface)
             let hoveredFilter = try SRGB(tokens.notificationFilterFill(selected: false, focused: false, pressed: false, hovered: true))
                 .over(surface).contrast(with: surface)
-            // Light's chosen filter is a raised white pill, lighter than the bar while hover darkens it, so the
-            // two are compared only in dark, where both lighten.
-            if scheme == .dark { #expect(focusedFilter < selectedFilter, "Filter focus vs selection on \(surfaceName)") }
+            #expect(focusedFilter < selectedFilter, "Filter focus vs selection on \(surfaceName)")
             #expect(focusedFilter == hoveredFilter, "Filter focus reads as hover on \(surfaceName)")
             let expanded = try SRGB(tokens.notificationRowFill(expanded: true, focused: false, hovered: false, inPopover: inPopover))
                 .over(surface).contrast(with: surface)

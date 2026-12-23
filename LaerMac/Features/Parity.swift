@@ -59,6 +59,10 @@ final class CollectionLoader<Record: Codable & Sendable> {
     /// The last refresh's error, for screens that treat a specific error as an answer.
     private(set) var lastError: Error?
 
+    /// The latest `load` or `refresh` read all of it from the site, so what is not in `records` is gone. False when
+    /// what shows is an earlier copy, which says nothing about what was posted since.
+    private(set) var hasReadAll = false
+
     private let collection: SnapshotCollection<Record>
 
     init(_ collection: SnapshotCollection<Record>) {
@@ -81,6 +85,7 @@ final class CollectionLoader<Record: Codable & Sendable> {
     }
 
     func load(using model: AppModel, needsRefresh: ([Record]) -> Bool = { _ in false }) async {
+        hasReadAll = false
         guard !Task.isCancelled else { return }
         let session = await restore(using: model)
         guard session.isCurrent(model) else { return }
@@ -105,6 +110,7 @@ final class CollectionLoader<Record: Codable & Sendable> {
     }
 
     func refresh(using model: AppModel) async {
+        hasReadAll = false
         guard !Task.isCancelled else { return }
         let session = scope(to: model)
         let request = UUID()
@@ -127,6 +133,7 @@ final class CollectionLoader<Record: Codable & Sendable> {
             guard session.isCurrent(model), requestID == request, let saved = committed ?? shown else { return }
             records = saved.records
             state = CollectionState(saved)
+            hasReadAll = committed != nil && result.isComplete
             lastError = nil
         } catch is CancellationError {
             return
@@ -337,13 +344,6 @@ struct RichTextView: View {
 
 // MARK: - Shared rows
 
-/// A thin, muted divider between items in a page.
-struct ItemDivider: View {
-    var body: some View {
-        Rectangle().fill(Color.border).frame(height: 1)
-    }
-}
-
 /// Whether this site lets the signed-in person read the gradebook. Learned from one quiet read per
 /// launch; a refusal (403 or 404) hides the Grades tab and is never shown as an error.
 @MainActor
@@ -378,7 +378,6 @@ final class GradesAvailability {
     }
 
     private static func key(_ courseId: Int, _ model: AppModel) -> String? {
-        guard case .ready(let person) = model.authState, let site = model.site else { return nil }
-        return "\(site.customerId)-\(person.personId)-\(courseId)"
+        model.accountKey.map { "\($0)-\(courseId)" }
     }
 }

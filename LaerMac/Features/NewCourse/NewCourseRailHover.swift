@@ -4,10 +4,8 @@ import Foundation
 /// Where the collapsed Plans rail's ticks sit, which plan the pointer is on, how far a tick grows and where
 /// its preview goes. Pure, so it is specified without a view.
 enum NewCourseRailGeometry {
-    /// The rail above its first tick: the overview button, with the space around it.
+    /// The room kept above the first tick for the overview button.
     static let headerHeight: CGFloat = 34
-    /// The overview button's top inside the header.
-    static let buttonTop: CGFloat = 2
     /// Space above the first tick and below the last, inside the hover area.
     static let inset: CGFloat = 3
     static let tickHeight: CGFloat = 2
@@ -114,10 +112,10 @@ enum NewCourseRailGeometry {
         }?.1
     }
 
-    /// How far down its room the rail starts, so the overview button and the ticks under it sit together at
-    /// the room's middle (owner, 8 Dec 2026). `ticksHeight` is the ticks column's, inset included.
+    /// How far down its room the rail starts, so the ticks sit at the room's middle (owner, 8 Dec 2026), or right
+    /// under the overview button's room when they fill it. `ticksHeight` is the ticks column's, inset included.
     static func railTop(ticksHeight: CGFloat, room: CGFloat) -> CGFloat {
-        max(0, (room - (headerHeight - buttonTop + ticksHeight)) / 2 - buttonTop)
+        max(0, (room - ticksHeight) / 2 - headerHeight)
     }
 
     /// The top of the preview in the room's coordinates: centred on the tick of a rail starting `railTop` down
@@ -139,19 +137,16 @@ struct NewCourseRailPreview: Equatable {
 
     static let maxLines = 3
 
-    init(entry: NewCoursePlanEntry, now: Date, timeZone: TimeZone, locale: Locale) {
+    init(entry: NewCoursePlanEntry) {
         title = entry.oneLineTitle
-        let line = NewCoursePlanTime(entry.plan, now: now, timeZone: timeZone, locale: locale).line
-        when = line.isEmpty ? nil : line
+        when = entry.when.line.nonEmpty
         let preview = entry.note.isEmpty ? entry.descriptionText : entry.note
         lines = Self.lines(note: preview, files: entry.elements.compactMap(\.title))
         isNote = !Self.noteLines(preview).isEmpty
     }
 
     private static func noteLines(_ note: String) -> [String] {
-        note.split(whereSeparator: \.isNewline)
-            .map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
-            .filter { !$0.isEmpty }
+        NewCourseText.cleanTitle(note).split(separator: "\n").map(String.init)
     }
 
     /// The first lines of the note; else the file names, the last line counting those left out.
@@ -166,6 +161,6 @@ struct NewCourseRailPreview: Equatable {
 
     /// A file's name as the file rows show it: whitespace tidied, then the shared extension rule.
     static func fileName(_ title: String) -> String {
-        NewMaterialFileRow.displayName(title.split(whereSeparator: \.isWhitespace).joined(separator: " "))
+        NewMaterialFileRow.displayName(NewCourseText.oneLine(title))
     }
 }

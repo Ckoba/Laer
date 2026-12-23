@@ -309,6 +309,23 @@ struct OfficeConversionsSpecTests {
         }
     }
 
+    @Test func pdfsFromEarlierVersionsGoAndCurrentOnesStay() throws {
+        let caches = FileManager.default.temporaryDirectory.appending(path: "LaerOfficeSpec-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: caches) }
+        let root = caches.appending(path: "ConvertedOffice", directoryHint: .isDirectory)
+        func pdf(_ path: String) throws -> URL {
+            let url = caches.appending(path: path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("%PDF".utf8).write(to: url)
+            return url
+        }
+        let old = [try pdf("ConvertedOffice/deck/a.pptx.pdf"), try pdf("ConvertedSlides/a/a.pdf")]
+        let current = [try pdf("ConvertedOffice/deck/slides-v2/a.pptx.pdf"), try pdf("ConvertedOffice/notes/word-v2/b.docx.pdf")]
+        OfficeConversions.removeSuperseded(in: root)
+        #expect(old.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+        #expect(current.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+    }
+
     private func withOffice(preview: String? = nil, _ body: (OfficeConversions, FakePreviewHelper, Files) async throws -> Void) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "LaerOfficeSpec-\(UUID().uuidString)", directoryHint: .isDirectory)
         let sources = root.appending(path: "Sources", directoryHint: .isDirectory)

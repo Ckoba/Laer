@@ -393,6 +393,11 @@ final class RichNSTextView: NSTextView {
     /// instead of a ring around the whole body.
     var focusesLinks = false
     private(set) var focusedLinkRange: NSRange?
+    var fold: FoldClick?
+
+    override func mouseDown(with event: NSEvent) {
+        press(event, folding: fold) { super.mouseDown(with: $0) }
+    }
 
     /// The link runs in reading order, one range per link.
     private var linkRanges: [NSRange] {
@@ -562,6 +567,7 @@ struct CourseRichTextBody: View {
                     case .text(let text):
                         RichTextBody(blocks: text, tone: tone, hugsWidth: hugsWidth, images: images, open: open)
                             .environment(\.pageTextOrder, pageTextOrder + [offset])
+                            .transformEnvironment(\.foldClick) { if offset > 0 { $0 = nil } }
                     case .media(let media, let website, let title):
                         CourseMediaView(media: media, website: website, title: title, openSiteViewer: openSiteViewer,
                                         refreshSignedLink: refreshSignedLink)
@@ -663,6 +669,7 @@ struct CourseRichTextBody: View {
 }
 
 struct RichTextBody: NSViewRepresentable {
+    @Environment(\.foldClick) private var foldClick
     @Environment(\.pageTextFind) private var pageTextFind
     @Environment(\.pageTextOrder) private var pageTextOrder
     let blocks: [RichBlock]
@@ -697,6 +704,7 @@ struct RichTextBody: NSViewRepresentable {
     func updateNSView(_ view: RichNSTextView, context: Context) {
         let coordinator = context.coordinator
         coordinator.open = open
+        view.fold = foldClick
         let key = Coordinator.Key(blocks: blocks, images: images, tone: tone, darkInk: tone == .onAccent && RichTextLayout.accentInkIsDark)
         if coordinator.key != key || coordinator.find !== pageTextFind || coordinator.findOrder != pageTextOrder {
             coordinator.updateFind(pageTextFind, order: pageTextOrder, view: view)

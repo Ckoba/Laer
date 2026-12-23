@@ -115,6 +115,14 @@ struct LaerWindowContent: View {
             .frame(minWidth: minimumWidth, minHeight: 520)
             .background(UITestWindowSize())
             .modifier(RefreshOnActivation(refresh: model.refreshIfStale))
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                model.flushStudyLog()
+                model.navigation.flushReplyDrafts()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in
+                model.flushStudyLog()
+                model.navigation.flushReplyDrafts()
+            }
     }
 }
 

@@ -1,10 +1,7 @@
 import Foundation
 
-/// The Plans topic sections the person folded shut in one course, by section fold key. Kept on this Mac only.
+/// The Plans topic sections the person folded shut in one course, by section fold key (see `CoursePreference`).
 enum NewCourseCollapsedTopics {
-    /// A key without dots, so `@AppStorage` observes it directly.
-    static func key(courseId: Int) -> String { "courseCollapsedTopics\(courseId)" }
-
     /// The plans without a date fold as a topic does, under this key, which no section's can be: sections are
     /// keyed by their topic's id ("t" and digits, then "~" and a number after the first) or "other".
     static let undatedKey = "undated"

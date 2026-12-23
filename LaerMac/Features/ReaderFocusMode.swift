@@ -80,7 +80,8 @@ struct ReaderFocusTitleBar: View {
             // System Settings says.
             if showsStrip {
                 if let controller { ReaderFocusTitleFade(pdfView: controller.view) }
-                TitleBarArea()
+                // The corner is the button's that ends focus mode.
+                TitleBarArea().padding(.trailing, ReaderCornerReveal.size.width)
             }
             if let controller {
                 ReaderFocusPageTitle(title: title, fileURL: fileURL, controller: controller)
@@ -291,8 +292,10 @@ struct ReaderFocusWindowTitle: NSViewRepresentable {
 /// It comes in as the pages scroll from their rest (`LaerPDFView.titleFadeStrength`). Preview fades toward its own bar
 /// colour and so tints the empty canvas; this fades toward the canvas itself, so over the empty canvas there is nothing.
 ///
-/// Core Animation ignores background filters here, so the view draws the strip itself: PDFKit's drawing is masked out
-/// of it (see `LaerPDFView.titleFadeHeight`), and the canvas and the pages under it are drawn again, blurred and faded.
+/// PDFKit scrolls continuously beneath the fade. On screen it is two layers, a blur of what is under it and a tint over
+/// that, which the window server composites with the pages, so it never trails them and costs the main thread nothing as
+/// they move. (Drawing the strip again took 11 to 40 ms of every pinch step, 22 Dec 2026.) A view drawn into a bitmap has
+/// no compositor, so there, and if macOS drops the blur layer, the blurred pages are drawn under the tint instead.
 @MainActor
 final class PDFTitleFadeView: NSView {
     /// Measured against Preview in a dark appearance (10 Dec 2026) over a white page, its title and its text.
@@ -318,21 +321,80 @@ final class PDFTitleFadeView: NSView {
         static let shadowAlpha: CGFloat = 0.12
     }
 
-    private weak var pdfView: PDFView?
+    private weak var pdfView: LaerPDFView?
     /// Mixes in sRGB, where the fade was measured; in linear light a page under the title would stay much brighter.
     private static let context = CIContext(options: [.cacheIntermediates: false,
                                                      .workingColorSpace: CGColorSpace(name: CGColorSpace.sRGB) as Any])
 
     /// How far the fade has come in, from none to all of it.
     var strength: CGFloat = 1 {
-        didSet { if strength != oldValue { refresh() } }
+        didSet { if strength != oldValue { applyStrength() } }
     }
 
-    init(pdfView: PDFView) {
+    /// Blurs what the window shows under it. Nil draws the blurred pages instead.
+    let blur: CALayer?
+    private let blurMask = CAGradientLayer()
+    private let tint = CAGradientLayer()
+
+    init(pdfView: LaerPDFView, blur: CALayer? = PDFTitleFadeView.makeBlur()) {
         self.pdfView = pdfView
+        self.blur = blur
         super.init(frame: .zero)
         wantsLayer = true
         layer?.actions = ["contents": NSNull()]
+        layerContentsRedrawPolicy = blur == nil ? .onSetNeedsDisplay : .never
+        for gradient in [blurMask, tint] {
+            gradient.startPoint = CGPoint(x: 0.5, y: 1)
+            gradient.endPoint = CGPoint(x: 0.5, y: 0)
+        }
+        blurMask.colors = Look.blurMask.map { CGColor(gray: 0, alpha: $0.amount) }
+        blurMask.locations = Look.blurMask.map { $0.at as NSNumber }
+        tint.locations = Look.fade.map { $0.at as NSNumber }
+        if let blur {
+            blur.mask = blurMask
+            layer?.addSublayer(blur)
+        }
+        layer?.addSublayer(tint)
+    }
+
+    /// Core Animation's layer that filters what is behind it in the window (private, seen on macOS 27.3).
+    private static func makeBlur() -> CALayer? {
+        let make = NSSelectorFromString("filterWithType:")
+        guard let layerType = NSClassFromString("CABackdropLayer") as? CALayer.Type,
+              let filterType = NSClassFromString("CAFilter") as? NSObject.Type, filterType.responds(to: make),
+              let filter = filterType.perform(make, with: "gaussianBlur")?.takeUnretainedValue() as? NSObject,
+              let keys = filter.value(forKey: "inputKeys") as? [String],
+              keys.contains("inputRadius"), keys.contains("inputNormalizeEdges") else { return nil }
+        filter.setValue(Look.blur, forKey: "inputRadius")
+        // The window's top edge does not darken the blur.
+        filter.setValue(true, forKey: "inputNormalizeEdges")
+        let layer = layerType.init()
+        layer.filters = [filter]
+        return layer
+    }
+
+    private func withoutAnimation(_ change: () -> Void) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        change()
+        CATransaction.commit()
+    }
+
+    private func applyStrength() {
+        withoutAnimation {
+            blur?.opacity = Float(strength)
+            tint.opacity = Float(strength)
+        }
+    }
+
+    /// Places the layers and takes the canvas's colour for the tint.
+    private func layoutLayers() {
+        guard let pdfView else { return }
+        let canvas = canvas(of: pdfView), reach = isDark ? 1 : Look.lightFade
+        withoutAnimation {
+            for layer in [blur, blurMask, tint] { layer?.frame = bounds }
+            tint.colors = Look.fade.map { canvas.copy(alpha: min($0.amount * reach, 1)) ?? canvas }
+        }
     }
 
     required init?(coder: NSCoder) { nil }
@@ -341,11 +403,13 @@ final class PDFTitleFadeView: NSView {
 
     override func layout() {
         super.layout()
+        layoutLayers()
         refresh()
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        layoutLayers()
         refresh()
     }
 
@@ -356,27 +420,33 @@ final class PDFTitleFadeView: NSView {
 
     var isDark: Bool { effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua }
 
-    /// The strip from the pages under it now, drawn again only when something under it changed since.
+    /// The blurred pages under the title now, without the tint, drawn again only when something under it changed since.
     var image: CGImage? {
         if isStale {
             isStale = false
+            drawCount += 1
             drawn = pdfView.flatMap(render)
         }
         return drawn
     }
     private var drawn: CGImage?
+    /// How many times the blurred pages have been drawn, which takes longer than a frame.
+    private(set) var drawCount = 0
     private var isStale = true
 
-    /// Marks the strip to be drawn again from the pages under it. Call it whenever the pages move. It is drawn when the
-    /// window next displays, so a scroll that moves the pages several times in one frame draws it once.
+    /// Marks the blurred pages to be drawn again. Call it whenever the pages move. They are drawn when the window next
+    /// displays them, if it does, so a scroll that moves the pages several times in one frame draws it once.
     func refresh() {
         isStale = true
-        needsDisplay = true
+        if blur == nil { needsDisplay = true }
     }
 
     // Drawn rather than set as the layer's contents, so a view drawn into a bitmap (a snapshot) shows it too.
     override func draw(_ dirtyRect: NSRect) {
-        guard let image, let context = NSGraphicsContext.current?.cgContext else { return }
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        // Only a bitmap has a width in pixels; on screen the blur layer does this.
+        if blur != nil, context.width == 0 { return }
+        guard let image else { return }
         context.interpolationQuality = .none
         if isFlipped {
             context.translateBy(x: 0, y: bounds.height)
@@ -389,8 +459,8 @@ final class PDFTitleFadeView: NSView {
     /// reader's clear background) the text background colour, white in a light appearance and a dark grey in a dark
     /// one. Resolved here rather than read from PDFKit's scroll view layer: that layer takes the new appearance's
     /// colour only after this view hears of the change, and is not set at all before the view is first on screen.
-    private func canvas(of pdfView: PDFView) -> CGColor {
-        let scroll = pdfView.subviews.lazy.compactMap { $0 as? NSScrollView }.first
+    private func canvas(of pdfView: LaerPDFView) -> CGColor {
+        let scroll = pdfView.documentScrollView
         let given = scroll?.drawsBackground == true ? scroll?.backgroundColor ?? pdfView.backgroundColor : pdfView.backgroundColor
         let color = (given.usingColorSpace(.sRGB)?.alphaComponent ?? 1) > 0 ? given : NSColor.textBackgroundColor
         var resolved = CGColor.clear
@@ -400,7 +470,7 @@ final class PDFTitleFadeView: NSView {
         return resolved
     }
 
-    private func render(_ pdfView: PDFView) -> CGImage? {
+    private func render(_ pdfView: LaerPDFView) -> CGImage? {
         guard !isHidden, bounds.width > 0, bounds.height > 0 else { return nil }
         let scale = window?.backingScaleFactor ?? 2
         // Pages beyond the strip blur into it, so draw them too.
@@ -414,8 +484,7 @@ final class PDFTitleFadeView: NSView {
             let rect = convert(pdfView.convert(page.bounds(for: box), from: page), from: pdfView).standardized
             return rect.intersects(area) ? (page, rect) : nil
         }
-        // With no page near the title the strip is the canvas: one pixel of it, stretched.
-        guard !pages.isEmpty else { return Self.plain(canvas, in: space) }
+        guard !pages.isEmpty else { return nil }
         context.setFillColor(canvas)
         context.fill(CGRect(x: 0, y: 0, width: width, height: height))
         // The context runs up from the bottom, as this view does unless it is flipped.
@@ -446,32 +515,23 @@ final class PDFTitleFadeView: NSView {
             page.draw(with: box, to: context)
             context.restoreGState()
         }
-        // Find's marks sit on the pages, so under the title they blur and fade with them; the fade covers the sharp
-        // ones (see `LaerPDFView.didAddSubview`).
-        if let marked = pdfView as? LaerPDFView {
-            for marks in [marked.findMarks, marked.currentFindMark] where marks.superview === pdfView && !marks.rects.isEmpty {
-                marks.draw(PDFFindMarkOverlay.path(for: marks.rects.map { convert($0, from: marks) }), in: context)
-            }
+        // Find's marks sit on the pages, so under the title they blur and fade with them; the original marks
+        // remain visible beneath the tint.
+        for marks in [pdfView.findMarks, pdfView.currentFindMark] where marks.superview === pdfView && !marks.rects.isEmpty {
+            marks.draw(PDFFindMarkOverlay.path(for: marks.rects.map { convert($0, from: marks) }), in: context)
         }
         guard let drawn = context.makeImage() else { return nil }
 
         // In image pixels, up from the bottom.
         let top = (margin + bounds.height) * scale, bottom = margin * scale
-        let tint = canvas.converted(to: space, intent: .defaultIntent, options: nil) ?? canvas
-        let reach = (isDark ? 1 : Look.lightFade) * strength
+        let blurred = CIImage(cgImage: drawn).clampedToExtent().applyingGaussianBlur(sigma: Look.blur * scale)
         guard let mask = Self.ramp(Look.blurMask, from: top, to: bottom, height: height, in: space, color: {
-                  CGColor(srgbRed: $0, green: $0, blue: $0, alpha: 1)
-              }),
-              let blurred = CIFilter(name: "CIMaskedVariableBlur", parameters: [
-                  kCIInputImageKey: CIImage(cgImage: drawn).clampedToExtent(), "inputMask": mask,
-                  kCIInputRadiusKey: Look.blur * strength * scale,
-              ])?.outputImage,
-              let fade = Self.ramp(Look.fade, from: top, to: bottom, height: height, in: space, color: {
-                  tint.copy(alpha: min($0 * reach, 1)) ?? tint
+                  CGColor(srgbRed: 0, green: 0, blue: 0, alpha: $0 * strength)
               })
         else { return nil }
         let crop = CGRect(x: margin * scale, y: margin * scale, width: bounds.width * scale, height: bounds.height * scale)
-        return Self.context.createCGImage(fade.composited(over: blurred).cropped(to: crop), from: crop, format: .RGBA8, colorSpace: space)
+        let softPage = blurred.applyingFilter("CISourceInCompositing", parameters: [kCIInputBackgroundImageKey: mask])
+        return Self.context.createCGImage(softPage.cropped(to: crop), from: crop, format: .RGBA8, colorSpace: space)
     }
 
     /// A vertical ramp through `stops`, from the strip's top to its bottom (in image pixels, up from the bottom), as
@@ -489,13 +549,6 @@ final class PDFTitleFadeView: NSView {
     private static func bitmap(_ width: Int, _ height: Int, in space: CGColorSpace) -> CGContext? {
         CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: space,
                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-    }
-
-    private static func plain(_ color: CGColor, in space: CGColorSpace) -> CGImage? {
-        guard let context = bitmap(1, 1, in: space) else { return nil }
-        context.setFillColor(color)
-        context.fill(CGRect(x: 0, y: 0, width: 1, height: 1))
-        return context.makeImage()
     }
 
     private func nearbyPages(of pdfView: PDFView) -> [PDFPage] {

@@ -60,11 +60,12 @@ extension NewUITokens {
     /// near-black on the pale dark-mode red (white there is about 2:1; this is about 8:1).
     var courseOverdueMark: Color { courseDark ? hex(0x1E1E1E) : .white }
 
-    /// Past plans step back: topic, title, files, then notes and times, each quieter than the last.
+    /// Past plans step back: topics and titles share one ink, clear of the quieter notes and times under them
+    /// (owner, 22 Dec 2026).
     var coursePastTopic: Color { hex(courseDark ? 0xAEAEB6 : 0x44444A) }
-    var coursePastTitle: Color { hex(courseDark ? 0x9E9EA6 : 0x525258) }
+    var coursePastTitle: Color { coursePastTopic }
     var coursePastFile: Color { hex(courseDark ? 0x9A9AA2 : 0x5A5A60) }
-    var coursePastMuted: Color { increaseContrast ? coursePastTitle : hex(courseDark ? 0x8C8C94 : 0x68686E) }
+    var coursePastMuted: Color { increaseContrast ? hex(courseDark ? 0x9E9EA6 : 0x525258) : hex(courseDark ? 0x8C8C94 : 0x68686E) }
     /// Secondary text on the raised next-plan card, a step quieter than its files.
     /// Under Increase Contrast both take the stepped-up muted.
     var courseCardMuted: Color { courseDark && !increaseContrast ? hex(0xB8B8BE) : muted }

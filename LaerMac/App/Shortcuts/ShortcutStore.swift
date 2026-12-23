@@ -7,6 +7,7 @@ import SwiftUI
 @MainActor @Observable
 final class ShortcutStore {
     static let defaultsKey = "LaerKeyboardShortcuts"
+    static let yieldedKey = "keyboardShortcutsYieldedReaderKeys"
 
     /// What is wrong with a shortcut a person is trying, or `ok`.
     enum Validation: Equatable {
@@ -58,6 +59,19 @@ final class ShortcutStore {
     init(defaults: UserDefaults? = .standard) {
         self.defaults = defaults
         overrides = Self.load(from: defaults)
+        yieldNewDefaults()
+    }
+
+    /// Commands added after the pane shipped: a shortcut the person had already given to something else stays theirs.
+    /// Once only, so a clash chosen later with Keep Both is left alone.
+    private func yieldNewDefaults() {
+        guard let defaults, !defaults.bool(forKey: Self.yieldedKey) else { return }
+        defaults.set(true, forKey: Self.yieldedKey)
+        for command in [ShortcutCommand.reopenClosedTab, .zoomIn, .zoomOut, .goToPage] where overrides[command] == nil {
+            guard let binding = command.defaultBinding, overrides.values.contains(.binding(binding)) else { continue }
+            overrides[command] = .cleared
+            save()
+        }
     }
 
     // MARK: Reading

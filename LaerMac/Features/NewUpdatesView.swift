@@ -219,13 +219,14 @@ private struct UpdatesPostView: View {
                             .foregroundStyle(tokens.muted)
                     }
                 }
-                let body = remaining + media(after: remaining)
+                let body = remaining + post.bulletin.media(after: remaining)
                 if !body.isEmpty {
                     RichTextView(blocks: body, tone: .updates, courseID: post.course.id)
                         .frame(maxWidth: NewUITokens.proseMeasure, alignment: .leading)
                 }
                 if (post.bulletin.resourcesCount ?? 0) > 0 {
-                    UpdatesPostAttachments(post: post, feed: loader)
+                    UpdatesPostAttachments(bulletinID: post.bulletin.id, courseID: post.course.id,
+                                           count: post.bulletin.resourcesCount ?? 0, feed: loader)
                 }
             }
         }
@@ -247,8 +248,11 @@ private struct UpdatesPostView: View {
         else { return (nil, blocks) }
         return (title, Array(blocks.dropFirst()))
     }
+}
 
-    private func media(after blocks: [RichBlock]) -> [RichBlock] {
+extension Bulletin {
+    /// The pictures and the embedded page posted with the text, but not in it.
+    func media(after blocks: [RichBlock]) -> [RichBlock] {
         let sources = Set(blocks.flatMap { block -> [String] in
             switch block {
             case .image(let source, _), .embed(let source): [source]
@@ -258,14 +262,14 @@ private struct UpdatesPostView: View {
         })
         var seen = sources
         var media: [RichBlock] = []
-        for image in post.bulletin.attachedImages ?? [] {
+        for image in attachedImages ?? [] {
             let urls = [image.previewFileUrl?.nonEmpty, image.originalFileUrl?.nonEmpty].compactMap { $0 }
             if let source = urls.first, seen.isDisjoint(with: urls) {
                 media.append(.image(source: source, alt: nil))
             }
             seen.formUnion(urls)
         }
-        if let source = post.bulletin.embedUrl?.nonEmpty, !seen.contains(source) {
+        if let source = embedUrl?.nonEmpty, !seen.contains(source) {
             media.append(.embed(source: source))
         }
         return media
@@ -302,30 +306,34 @@ struct UpdatesPostTimestamp: View {
     }
 }
 
-private struct UpdatesPostAttachments: View {
+/// A post's files, read when it shows them.
+struct UpdatesPostAttachments: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(AppModel.self) private var model
     @Environment(Navigation.self) private var navigation
     @State private var openedFileID: String?
     @State private var hoveredFileID: String?
     @FocusState private var focusedFileID: String?
-    let post: UpdatesFeed.Post
+    let bulletinID: Int
+    let courseID: Int
+    /// How many the post says it has.
+    let count: Int
     let feed: UpdatesFeedLoader
 
-    private var loader: CollectionLoader<BulletinElement> { feed.attachments(for: post.bulletin.id) }
+    private var loader: CollectionLoader<BulletinElement> { feed.attachments(for: bulletinID) }
 
     var body: some View {
         let tokens = NewUITokens(scheme: scheme)
         VStack(alignment: .leading, spacing: 2) {
             ForEach(loader.records) { file in
-                let resource = file.courseResource(courseId: post.course.id)
+                let resource = file.courseResource(courseId: courseID)
                 let title = resource.title
                 let hovered = hoveredFileID == resource.id
                 HStack(spacing: 0) {
                     NewHomeButton(keyboardFocused: focusedFileID == resource.id,
                                   itemFocus: ($focusedFileID, resource.id), hoverFill: .clear) {
                         openedFileID = resource.id
-                        navigation.openFilesRow(resource, courseId: post.course.id)
+                        navigation.openFilesRow(resource, courseId: courseID)
                     } label: {
                         HStack(spacing: Space.s6) {
                             Image(systemName: Symbol.file(fileName: title))
@@ -368,12 +376,14 @@ private struct UpdatesPostAttachments: View {
                         .font(NewUITokens.font(.secondary))
                         .foregroundStyle(tokens.muted)
                     NewUIEmptyAction(title: "Retry", small: true) {
-                        Task { await feed.retryAttachments(for: post.bulletin.id, using: model) }
+                        Task { await feed.retryAttachments(for: bulletinID, using: model) }
                     }
                 }
             }
         }
-        .task { await feed.loadAttachments(for: post.bulletin.id, using: model) }
+        .task { await feed.loadAttachments(for: bulletinID, using: model) }
+        // The teacher added or removed one while the post was open.
+        .onChange(of: count) { Task { await feed.retryAttachments(for: bulletinID, using: model) } }
         .onChange(of: model.viewerItem?.id) { previous, current in
             if current == nil, let previous, previous == openedFileID {
                 focusedFileID = previous
@@ -423,7 +433,7 @@ private struct UpdatesCourseFilter: View {
         let course = courses.first { $0.id == courseID }
         let initials = SidebarCourseInitials.make(for: model.courses, locale: locale)
         let title = course?.shortTitle ?? String(localized: "All courses")
-        NewHomeButton(selected: isOpen, keyboardFocused: focused, radius: Radius.m, action: toggle) {
+        NewHomeButton(selected: isOpen, keyboardFocused: focused, shaped: true, radius: Radius.m, action: toggle) {
             HStack(spacing: Space.s6) {
                 if let course { UpdatesCourseBadge(course: course, initials: initials[course.id], size: 18) }
                 Text(title)

@@ -14,7 +14,7 @@ enum CoursePlanFixture {
         _ id: Int, _ title: String?, start: String? = nil, stop: String? = nil, topic: (Int, String)? = nil,
         note: String? = nil, files: [String] = []
     ) -> PlanPreview {
-        var record: [String: Any] = ["id": id, "courseId": 1]
+        var record: [String: Any] = ["id": id, "courseId": 1, "fields": [Any]()]
         if let title { record["title"] = title }
         if let start { record["start"] = start }
         if let stop { record["stop"] = stop }
@@ -52,17 +52,23 @@ enum CoursePlanFixture {
     }
 
     static func layout(
-        _ plans: [PlanPreview]? = nil, topics: [LaerCore.Topic] = [], pinned: Set<Int> = [], query: String = ""
+        _ plans: [PlanPreview]? = nil, topics: [LaerCore.Topic] = [], pinned: Set<Int> = [], query: String = "",
+        lastOpened: [String] = []
     ) -> NewCoursePlansLayout {
         NewCoursePlansLayout.make(
             plans: plans ?? course, topics: topics, now: now, pinned: pinned, query: query,
-            timeZone: .gmt, locale: Locale(identifier: "en_US")
+            zones: .init(mac: .gmt), locale: Locale(identifier: "en_US"), lastOpened: lastOpened
         )
     }
 }
 
 @Suite struct NewCoursePlansSpecTests {
     typealias F = CoursePlanFixture
+    private var gmt: Calendar {
+        var calendar = Calendar.current
+        calendar.timeZone = .gmt
+        return calendar
+    }
 
     @Test func groupsPlansByTopicInDateOrderWhateverOrderTheCourseListsTopics() throws {
         let topics = try JSONDecoder().decode([LaerCore.Topic].self, from: Data(
@@ -92,9 +98,14 @@ enum CoursePlanFixture {
         #expect(untitled?.title == "")
         #expect(untitled?.displayTitle == "Untitled plan")
         #expect(entries.first { $0.id == 12 }?.isCancelled == true)
-        // A cancelled plan with nothing in it says nothing; an empty plan says so.
+        // A cancelled or past plan with nothing in it says nothing; a coming one says so.
         #expect(entries.first { $0.id == 12 }?.showsEmptyLine == false)
-        #expect(entries.first { $0.id == 13 }?.showsEmptyLine == true)
+        #expect(entries.first { $0.id == 13 }?.showsEmptyLine == false)
+        let coming = F.plan(90, "Coming", start: "2026-11-03T10:00:00Z", stop: "2026-11-03T12:00:00Z")
+        #expect(F.layout([coming]).entriesInOrder.first?.showsEmptyLine == true)
+        var unread = coming
+        unread.columns = nil
+        #expect(F.layout([unread]).entriesInOrder.first?.showsEmptyLine == false, "its reading list may still come")
         // The same slot twice keeps both, in the order the site gave them.
         #expect(entries.filter { [14, 15].contains($0.id) }.map(\.id) == [14, 15])
         // Duplicate names in one plan are kept.
@@ -132,6 +143,31 @@ enum CoursePlanFixture {
         #expect(entry.readings.compactMap { $0.link?.path } == ["/week/1", "/a", "/b", "/exercises"])
         #expect(entry.readings.first?.link?.query == "part=2&view=full")
         #expect(!entry.note.contains("example.itslearning.com"))
+    }
+
+    /// A teacher writes what a link is on the line above it: "Video:" and then the address.
+    @Test func linesEndingInAColonNameTheLinkAfterThem() throws {
+        var plan = F.plan(1, "Seminar")
+        plan.columns = [.init(heading: "Readings", text: """
+        Video feature:<br>A talk on how reefs recover:<br>\
+        <a href="https://example.itslearning.com/talk">https://example.itslearning.com/talk</a><br>\
+        Slides:<br><a href="https://example.itslearning.com/s">Part one</a><br>Questions to prepare:<br>Chapter two
+        """, isPlainText: false)]
+        let entry = try #require(F.layout([plan]).undated.first)
+        #expect(entry.readings.map(\.title) == [
+            "Video feature: A talk on how reefs recover", "Slides: Part one", "Questions to prepare:", "Chapter two"
+        ])
+        #expect(entry.readings.map { $0.link?.path } == ["/talk", "/s", nil, nil])
+    }
+
+    @Test func aColonLineAboveSeveralLinksStaysAHeading() throws {
+        var plan = F.plan(1, "Seminar")
+        plan.columns = [.init(heading: "Readings", text: """
+        Literature:<br><a href="https://example.itslearning.com/a">Alpha</a><br>\
+        <a href="https://example.itslearning.com/b">Beta</a><br><a href="https://example.itslearning.com/c">Gamma</a>
+        """, isPlainText: false)]
+        let entry = try #require(F.layout([plan]).undated.first)
+        #expect(entry.readings.map(\.title) == ["Literature:", "Alpha", "Beta", "Gamma"])
     }
 
     @Test func descriptionSearchRevealsTheMatchEvenAcrossFields() throws {
@@ -189,12 +225,29 @@ enum CoursePlanFixture {
         #expect(F.layout(plans).landingPlanID == 1)
     }
 
-    @Test func landingIsTheLastPlanWhenEverythingHasPassed() {
+    @Test func aFinishedCourseOpensAtThePlanOfTheLastFileOpenedThereElseAtTheFirst() throws {
         let plans = [
-            F.plan(1, "Old", start: "2026-09-01T08:00:00Z", stop: "2026-09-01T10:00:00Z"),
-            F.plan(2, "Older", start: "2026-09-08T08:00:00Z", stop: "2026-09-08T10:00:00Z"),
+            F.plan(1, "Old", start: "2026-09-01T08:00:00Z", stop: "2026-09-01T10:00:00Z", files: ["A.pdf"]),
+            F.plan(2, "Older", start: "2026-09-08T08:00:00Z", stop: "2026-09-08T10:00:00Z", files: ["B.pdf"]),
+            F.plan(3, "Oldest", start: "2026-09-15T08:00:00Z", stop: "2026-09-15T10:00:00Z", files: ["C.pdf"]),
         ]
-        #expect(F.layout(plans).landingPlanID == 2)
+        #expect(F.layout(plans).landingPlanID == 1)
+        let held = try #require(plans[1].elements?.first)
+        let file = Resource(planElement: held, courseId: 1).id
+        #expect(F.layout(plans, lastOpened: ["Element:999999", file]).landingPlanID == 2)
+    }
+
+    @Test func theOverviewStartsInDateWhenNearlyEveryLectureIsItsOwnTopicAndKeepsAChoice() {
+        func plans(_ topics: [Int]) -> [PlanPreview] {
+            topics.enumerated().map { index, topic in
+                F.plan(index, "Lecture", start: "2026-09-0\(index + 1)T08:00:00Z", topic: (topic, "Topic \(topic)"))
+            }
+        }
+        #expect(NewCourseOverviewOrder.effective(stored: "", plans: plans([1, 2, 3, 4, 5])) == .date)
+        #expect(NewCourseOverviewOrder.effective(stored: "", plans: plans([1, 2, 3, 4, 4])) == .date)
+        #expect(NewCourseOverviewOrder.effective(stored: "", plans: plans([1, 1, 2, 2, 3])) == .topic)
+        #expect(NewCourseOverviewOrder.effective(stored: "", plans: plans([1, 2, 3])) == .topic)
+        #expect(NewCourseOverviewOrder.effective(stored: "topic", plans: plans([1, 2, 3, 4, 5])) == .topic)
     }
 
     @Test func aTopicShowsTheSpanOfItsPlans() {
@@ -204,19 +257,22 @@ enum CoursePlanFixture {
         #expect(F.layout().sections.first { $0.name == "Growth" }?.range == "Oct 20")
     }
 
-    /// A topic header writes its dates as its plans do: one order, the year only outside this one.
-    @Test func aTopicSpanNamesTheYearOnlyOutsideThisOneInThePlansDateOrder() {
+    /// A topic header writes its dates as its plans do: one order, the year only on a day that could be another's.
+    @Test func aTopicSpanNamesTheYearOnlyWhereItIsInDoubt() {
         let plans = [
             F.plan(30, "Last of the year", start: "2026-12-29T10:00:00Z", stop: "2026-12-29T12:00:00Z", topic: (5, "Winter")),
             F.plan(31, "First of the next", start: "2027-01-05T10:00:00Z", stop: "2027-01-05T12:00:00Z", topic: (5, "Winter")),
             F.plan(32, "Presentations", start: "2027-01-12T10:00:00Z", stop: "2027-01-12T12:00:00Z", topic: (6, "Talks")),
             F.plan(33, "Workshop", start: "2027-02-02T10:00:00Z", stop: "2027-02-02T12:00:00Z", topic: (7, "Spring")),
             F.plan(34, "Closing", start: "2027-02-16T10:00:00Z", stop: "2027-02-16T12:00:00Z", topic: (7, "Spring")),
+            F.plan(35, "Field week", start: "2027-08-10T10:00:00Z", stop: "2027-08-10T12:00:00Z", topic: (8, "Summer")),
+            F.plan(36, "Report", start: "2027-08-24T10:00:00Z", stop: "2027-08-24T12:00:00Z", topic: (8, "Summer")),
         ]
         let sections = F.layout(plans).sections
-        #expect(sections.first { $0.name == "Winter" }?.range == "Dec 29–Jan 5, 2027")
-        #expect(sections.first { $0.name == "Talks" }?.range == "Jan 12, 2027")
-        #expect(sections.first { $0.name == "Spring" }?.range == "Feb 2–Feb 16, 2027", "One shared year is named once")
+        #expect(sections.first { $0.name == "Winter" }?.range == "Dec 29–Jan 5")
+        #expect(sections.first { $0.name == "Talks" }?.range == "Jan 12")
+        #expect(sections.first { $0.name == "Spring" }?.range == "Feb 2–Feb 16")
+        #expect(sections.first { $0.name == "Summer" }?.range == "Aug 10–Aug 24, 2027", "One shared year is named once")
     }
 
     @Test func pinnedPlansAlsoStayInTheirTopic() {
@@ -224,6 +280,37 @@ enum CoursePlanFixture {
         #expect(layout.pinned.map(\.id) == [2, 21])
         #expect(layout.undated.map(\.id).contains(2))
         #expect(layout.sections.flatMap(\.entries).map(\.id).contains(21))
+    }
+
+    /// The topics are the only order such a course has.
+    @Test func aCourseWithNoDatesKeepsItsTopicsInTheTeachersOrder() {
+        let plans = [
+            F.plan(1, "Tides", topic: (1, "Water")), F.plan(2, "Dunes", topic: (2, "Sand")),
+            F.plan(3, "Currents", topic: (1, "Water")), F.plan(4, "Practical notes"),
+        ]
+        let layout = F.layout(plans)
+        #expect(layout.undated.isEmpty)
+        #expect(layout.sections.map(\.name) == ["Water", "Sand", nil])
+        #expect(layout.sections.map { $0.entries.map(\.id) } == [[1, 3], [2], [4]])
+        #expect(layout.landingPlanID == 1)
+        #expect(layout.now == nil)
+        // One dated plan makes the rest the exceptions again.
+        #expect(F.layout(plans + [F.plan(5, "Field day", start: "2026-11-20T08:00:00Z")]).undated.map(\.id) == [1, 2, 3, 4])
+    }
+
+    @Test func searchFindsADayByItsMonthAndNeverByANumberAlone() {
+        let plans = [
+            F.plan(1, "Lecture 7", start: "2026-10-01T08:00:00Z"), F.plan(2, "Lecture 3", start: "2026-10-07T08:00:00Z"),
+            F.plan(3, "Seminar", start: "2026-09-07T08:00:00Z"),
+        ]
+        func hits(_ query: String) -> [Int] { F.layout(plans, query: query).entriesInOrder.map(\.id) }
+        #expect(hits("lecture 7") == [1])
+        #expect(hits("7 oct") == [2], "Lecture 7 is on another day")
+        #expect(hits("1 oct") == [1], "The 1st, not the 10th to 19th")
+        #expect(hits("7. october") == [2])
+        #expect(hits("lecture 7 oct") == [2])
+        #expect(hits("september") == [3])
+        #expect(hits("lecture oct") == [1, 2])
     }
 
     @Test func searchMatchesAtTheStartOfAWordOnly() {
@@ -309,6 +396,19 @@ enum CoursePlanFixture {
         #expect(date.first { $0.planID == 10 }?.kind == .plan(isPast: true, isDim: true))
     }
 
+    @Test func overviewKeepsATopicTogetherWhenTopicsOverlapInTime() {
+        let layout = F.layout([
+            F.plan(1, "Lecture 1", start: "2026-09-01T08:00:00Z", topic: (1, "Lectures")),
+            F.plan(2, "Exercise 1", start: "2026-09-02T08:00:00Z", topic: (2, "Exercises")),
+            F.plan(3, "Lecture 2", start: "2026-09-08T08:00:00Z", topic: (1, "Lectures")),
+            F.plan(4, "Exercise 2", start: "2026-12-09T08:00:00Z", topic: (2, "Exercises")),
+        ])
+        #expect(layout.sections.count == 4)
+        let rows = layout.overviewRows(order: .topic)
+        #expect(rows.map(\.title) == ["Lectures", "Lecture 1", "Lecture 2", "Exercises", "Exercise 1", "Exercise 2"])
+        #expect(layout.overviewRows(order: .date).compactMap(\.planID) == [1, 2, 3, 4])
+    }
+
     /// With a file open the index marks the plan that holds it, wherever the list is scrolled.
     @Test func indexMarksThePlanHoldingTheOpenFile() throws {
         let layout = F.layout([
@@ -318,10 +418,10 @@ enum CoursePlanFixture {
         ])
         let element = try #require(layout.entriesInOrder.first { $0.id == 1 }?.elements.first)
         let file = Resource(planElement: element, courseId: 1).id
-        #expect(layout.markedPlanID(openFile: file, courseId: 1, inView: 3) == 1)
-        #expect(layout.markedPlanID(openFile: nil, courseId: 1, inView: 3) == 3)
+        #expect(layout.markedPlanID(openFile: file, inView: 3) == 1)
+        #expect(layout.markedPlanID(openFile: nil, inView: 3) == 3)
         // A file from Resources, or another course's, is in none of these plans.
-        #expect(layout.markedPlanID(openFile: "LearningToolElement-999999", courseId: 1, inView: 3) == 3)
+        #expect(layout.markedPlanID(openFile: "LearningToolElement-999999", inView: 3) == 3)
     }
 
     /// A course where every session is a topic named after it lists each title once. One topic that adds
@@ -356,12 +456,34 @@ enum CoursePlanFixture {
         #expect(NewCoursePins.decode(stored) == [3, 7])
         stored = NewCoursePins.toggling(7, in: stored)
         #expect(NewCoursePins.decode(stored) == [3])
-        #expect(!NewCoursePins.key(courseId: 5).contains("."))
+    }
+
+    /// Up to version 0.1.9 two classmates on one Mac shared their pins. The first to sign in keeps those, once.
+    @Test func whatWasKeptPerCourseMovesToOneAccount() throws {
+        let suite = "course-preferences-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { discardTestDefaults(defaults, suite: suite) }
+        let own = CoursePreference.foldedTopics.key(courseId: 7, account: "1-2")
+        defaults.set("3,7", forKey: "coursePinnedPlans5")
+        defaults.set("Folder-1", forKey: "courseHiddenResources5")
+        defaults.set("t1", forKey: "courseCollapsedTopics7")
+        defaults.set("t2", forKey: own)
+        CoursePreference.adopt(for: "1-2", in: defaults)
+        CoursePreference.adopt(for: "1-3", in: defaults)
+        #expect(defaults.string(forKey: CoursePreference.pinnedPlans.key(courseId: 5, account: "1-2")) == "3,7")
+        #expect(defaults.string(forKey: CoursePreference.hiddenResources.key(courseId: 5, account: "1-2")) == "Folder-1")
+        #expect(defaults.string(forKey: own) == "t2", "what the account already has stays")
+        for preference in CoursePreference.allCases {
+            for course in [5, 7] { #expect(defaults.object(forKey: preference.key(courseId: course, account: "1-3")) == nil) }
+        }
+        #expect(defaults.object(forKey: "coursePinnedPlans5") == nil)
+        // A dot would keep `@AppStorage` from seeing changes.
+        #expect(!own.contains("."))
     }
 
     @Test func aPlansTimeComesBeforeItsDateWithNoWeekday() {
         let locale = Locale(identifier: "en_US")
-        let time = NewCoursePlanTime(F.course.first { $0.planId == 20 }!, now: F.now, timeZone: .gmt, locale: locale)
+        let time = NewCoursePlanTime(F.course.first { $0.planId == 20 }!, now: F.now, calendar: gmt, locale: locale)
         #expect(time.date == "Oct 27")
         #expect(time.time?.hasPrefix("10:15") == true)
         #expect(time.line.hasSuffix("· Oct 27"))
@@ -370,15 +492,56 @@ enum CoursePlanFixture {
 
     @Test func aPlanThatFillsTheDayShowsItsDateOnlyAndAnUndatedPlanNothing() {
         let locale = Locale(identifier: "en_US")
-        let reading = NewCoursePlanTime(F.course.first { $0.planId == 13 }!, now: F.now, timeZone: .gmt, locale: locale)
+        let reading = NewCoursePlanTime(F.course.first { $0.planId == 13 }!, isWholeDay: true, now: F.now, calendar: gmt, locale: locale)
         #expect(reading.time == nil)
         #expect(reading.line == "Sep 22")
-        #expect(NewCoursePlanTime(F.course[0], now: F.now, timeZone: .gmt, locale: locale).line == "")
+        #expect(NewCoursePlanTime(F.course[0], now: F.now, calendar: gmt, locale: locale).line == "")
+    }
+
+    /// Decision 0031: Home, Calendar and Plans tell one time, the Mac's. A day the school gives over to something is
+    /// that date for a student abroad too.
+    @Test func aStudentAbroadSeesTheMacsClockAndTheSchoolsWholeDays() throws {
+        let zones = NewCoursePlanZones(mac: try #require(TimeZone(identifier: "Asia/Tokyo")), school: .gmt)
+        let late = F.plan(41, "Late lecture", start: "2026-10-27T16:00:00Z", stop: "2026-10-27T18:00:00Z", topic: (1, "Markets"))
+        let whole = F.plan(42, "Reading day", start: "2026-10-28T00:00:00Z", stop: "2026-10-28T23:59:00Z", topic: (1, "Markets"))
+        func layout(_ query: String = "") -> NewCoursePlansLayout {
+            NewCoursePlansLayout.make(plans: [late, whole], now: F.now, query: query, zones: zones, locale: Locale(identifier: "en_US"))
+        }
+        let times = Dictionary(uniqueKeysWithValues: layout().entriesInOrder.map { ($0.id, $0.when) })
+        #expect(times[41]?.date == "Oct 28" && times[41]?.time?.hasPrefix("1:00") == true)
+        #expect(times[42]?.line == "Oct 28")
+        #expect(layout().sections.map(\.range) == ["Oct 28"])
+        #expect(Set(layout("28 oct").entriesInOrder.map(\.id)) == [41, 42])
+    }
+
+    /// New York, four hours behind the school: the lecture at 2:00 there is still the evening of the 27th here.
+    @Test func aWholeDayAtTheSchoolIsThatWholeDayOnTheMac() throws {
+        let zones = NewCoursePlanZones(mac: try #require(TimeZone(identifier: "America/New_York")), school: .gmt)
+        let whole = F.plan(42, "Reading day", start: "2026-10-28T00:00:00Z", stop: "2026-10-28T23:59:00Z", topic: (1, "Markets"))
+        let evening = F.plan(43, "Lecture", start: "2026-10-28T02:00:00Z", stop: "2026-10-28T03:00:00Z", topic: (1, "Markets"))
+        func layout(at now: String) throws -> NewCoursePlansLayout {
+            NewCoursePlansLayout.make(plans: [whole, evening], now: try #require(ISO8601DateFormatter().date(from: now)),
+                                      zones: zones, locale: Locale(identifier: "en_US"))
+        }
+        let before = try layout(at: "2026-10-20T12:00:00Z")
+        #expect(before.entriesInOrder.map(\.id) == [43, 42])
+        #expect(before.sections.map(\.range) == ["Oct 27–Oct 28"])
+        // London moves its clocks during this day, so it ends an hour earlier there than in UTC.
+        let london = NewCoursePlanZones(mac: .gmt, school: TimeZone(identifier: "Europe/London"))
+        let changing = F.plan(45, "Reading day", start: "2026-03-29T00:00:00Z", stop: "2026-03-29T22:59:00Z")
+        #expect(london.plan(changing).stop == ISO8601DateFormatter().date(from: "2026-03-29T23:59:00Z"))
+        // A day-long assignment at the school keeps its hours, though it begins at midnight here.
+        let assignment = F.plan(44, "Assignment", start: "2026-10-26T04:00:00Z", stop: "2026-10-27T05:00:00Z")
+        let told = NewCoursePlansLayout.make(plans: [assignment], now: F.now, zones: zones, locale: Locale(identifier: "en_US"))
+        #expect(told.entriesInOrder.first?.when.time?.hasPrefix("12:00") == true)
+        // Nine in the evening of the 28th here, one in the morning of the 29th there.
+        let evenings = try layout(at: "2026-10-29T01:00:00Z").entriesInOrder.first { $0.id == 42 }
+        #expect(evenings?.phase == .next)
     }
 
     @Test func theYearShowsOnlyWhenItIsNotThisYear() {
         let earlier = F.plan(40, "Old", start: "2025-03-04T08:00:00Z", stop: "2025-03-04T10:00:00Z")
-        let time = NewCoursePlanTime(earlier, now: F.now, timeZone: .gmt, locale: Locale(identifier: "en_US"))
+        let time = NewCoursePlanTime(earlier, now: F.now, calendar: gmt, locale: Locale(identifier: "en_US"))
         #expect(time.date == "Mar 4, 2025")
     }
 }

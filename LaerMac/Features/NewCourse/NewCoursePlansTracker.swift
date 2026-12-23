@@ -1,9 +1,8 @@
 import CoreGraphics
 import Foundation
 
-/// Where the Plans list's rows sit, and what follows from it: the plan in view, how far each topic header may
-/// stick under the head, what a landing hides under the head, whether the list has landed, and a jump still
-/// being aimed.
+/// Where the Plans list's rows sit, and what follows from it: the plan in view, how far each topic's heading
+/// stays pinned before the next section pushes it out, whether the list has landed, and a jump still being aimed.
 ///
 /// Plain data, fed recorded positions: rows only report where they sit in the content (or that they are
 /// gone), the list how far it is scrolled, layout changes and scrolling by the person. `settle` then works out, once for everything
@@ -14,11 +13,8 @@ struct NewCoursePlansTracker {
     struct Outline: Equatable {
         struct Section: Equatable {
             var id: String
-            var topicKey: String
             /// The topic's name; nil for plans with no topic, which have no header.
             var name: String?
-            var range: String?
-            var isPast: Bool
             var planIDs: [Int]
         }
 
@@ -33,6 +29,7 @@ struct NewCoursePlansTracker {
         /// Whether a plan or topic header marker belongs to this outline.
         func holds(_ marker: String) -> Bool {
             if marker.hasPrefix("plan-") { return Int(marker.dropFirst(5)).map { order[$0] != nil } ?? false }
+            if marker == NewCoursePlansTracker.undatedMarker { return !undated.isEmpty }
             return sections.contains { NewCoursePlansTracker.headerMarker(sectionID: $0.id) == marker }
         }
 
@@ -57,24 +54,12 @@ struct NewCoursePlansTracker {
 
     /// The scroll marker of a topic's header in the list.
     static func headerMarker(sectionID: String) -> String { "section-" + sectionID }
+    /// The Undated group's header, which pins as a topic's does.
+    static let undatedMarker = headerMarker(sectionID: "undated")
 
-    /// The canvas a landing or a jump lays over the head's band, so nothing of the row above the plan it put
-    /// under the head shows through (owner, 8 Dec 2026). It follows that plan: scrolling on down takes the
-    /// rows above away with it, scrolling back up thins it out.
-    struct Cover: Equatable {
-        /// How far down from the scroller's top edge it reaches.
-        var height: CGFloat
-        var opacity: CGFloat
-    }
-
-    /// What the overview, the topic headers and the cover show.
+    /// What the overview shows.
     struct Published: Equatable {
         var current: Int?
-        /// How far each topic header (by its marker) may slide down from where it sits in the list while it
-        /// sticks under the head, before it would run into what follows its topic: the next topic's header
-        /// pushes it up. Missing for the last, which sticks to the end. Changes only when the layout does.
-        var rooms: [String: CGFloat] = [:]
-        var cover: Cover?
     }
 
     /// A scroll to perform: put `target` (a scroll marker, or the row id of one not laid out yet) at
@@ -125,15 +110,6 @@ struct NewCoursePlansTracker {
     static func planMarker(_ id: Int) -> String { "plan-\(id)" }
     static func rowID(_ marker: String) -> String { "row-" + marker }
 
-    /// The head's band: what scrolls under the head.
-    let band: CGFloat
-    /// Where a jump puts its marker: under the head's band and fade.
-    let landingLine: CGFloat
-    /// A topic header's row, below its scroll marker.
-    let headerHeight: CGFloat
-    /// The clear space a stuck header keeps above whatever pushes it up.
-    static let pushGap: CGFloat = 8
-
     /// Where each plan the list has built starts (its row, above the space over it), below the content's top.
     private(set) var planOffsets: [Int: CGFloat] = [:]
     /// Where each built plan's scroll marker sits in the content: its start plus the space above it.
@@ -150,24 +126,15 @@ struct NewCoursePlansTracker {
     private(set) var published = Published()
     /// A scroll changes the reading line, never the positions in the document. Rebuild once after
     /// a batch of measurements (resize, disclosure, fold, refresh) and binary search between them.
-    private var geometryChanged = true
+    private(set) var geometryChanged = true
     private var starts: [(id: Int, offset: CGFloat)] = []
+    /// How far below each pinning header (by marker) the next section starts in the content: its header, or the
+    /// first plan of a section with no name. A header with nothing after it is missing. Worked out once per layout.
+    private(set) var pushDistances: [String: CGFloat] = [:]
     #if DEBUG
     /// Full layout passes, counted separately from scroll steps.
     private(set) var geometryPasses = 0
     #endif
-    /// The marker the last landing or jump put under the head, and the line it aimed for.
-    private(set) var landed: Jump?
-    /// The person has scrolled since: the cover goes for good once it has thinned or shrunk away.
-    private var coverReleases = false
-    /// A landing or a jump is moving the list and has not yet come to rest.
-    private var arriving = false
-
-    init(band: CGFloat, landingLine: CGFloat, headerHeight: CGFloat) {
-        self.band = band
-        self.landingLine = landingLine
-        self.headerHeight = headerHeight
-    }
 
     // MARK: Inputs
 
@@ -187,7 +154,7 @@ struct NewCoursePlansTracker {
         return true
     }
 
-    /// A topic header's scroll marker moved in the content, or (with a nil offset) the list let go of it.
+    /// Only the marker matters. Its offset already includes the space above the heading.
     @discardableResult
     mutating func header(_ marker: String, offset: CGFloat?) -> Bool {
         guard headerOffsets[marker] != offset else { return false }
@@ -213,7 +180,6 @@ struct NewCoursePlansTracker {
         // A jump aims at a plan or header of the list it started on: searching or the marker leaving ends it.
         if let jump, outline.isSearching || !outline.holds(jump.marker) { self.jump = nil }
         if let held, outline.isSearching || !outline.holds(Self.planMarker(held.planID)) { self.held = nil }
-        if let landed, outline.isSearching || !outline.holds(landed.marker) { self.landed = nil }
         return true
     }
 
@@ -229,12 +195,21 @@ struct NewCoursePlansTracker {
         jump = nil
         held = nil
         isGliding = false
-        coverReleases = true
-        arriving = false
     }
 
-    /// The person folded or unfolded a topic: a jump still waiting is not theirs any more. The cover stays while
-    /// the plan it was laid for stays put; a fold that takes the plan's marker away ends it in `layoutChanged`.
+    /// Where jumps aim moved (the head's controls were measured, the overview opened): a jump still being aimed
+    /// aims at its marker's new line. Returns whether one was.
+    @discardableResult
+    mutating func moveJumpLine(plan: CGFloat, header: CGFloat) -> Bool {
+        guard let jump else { return false }
+        let line = jump.marker.hasPrefix("plan-") ? plan : header
+        guard line != jump.line else { return false }
+        self.jump?.line = line
+        if self.jump?.scrollsLeft == 0 { self.jump?.scrollsLeft = 1 }
+        return true
+    }
+
+    /// The person folded or unfolded a topic: a jump still waiting is not theirs any more.
     mutating func endJump() {
         jump = nil
         held = nil
@@ -265,13 +240,8 @@ struct NewCoursePlansTracker {
     /// none). A scroll asked for before the list is laid out would be carried out by the list after it, over
     /// anything the person did meanwhile. `plan`, the plan jumped to, stays the one in view while it stands
     /// where the jump leaves it. Returns the scroll to make now, if any.
-    /// `covers`: canvas hides what is above the marker; off when returning to a place mid-list, where the rows
-    /// above it are part of what was on screen.
-    mutating func startJump(marker: String, line: CGFloat, isRow: Bool, plan: Int? = nil, covers: Bool = true) -> Scroll? {
+    mutating func startJump(marker: String, line: CGFloat, isRow: Bool, plan: Int? = nil) -> Scroll? {
         held = plan.map { Held(planID: $0, top: nil, waitsLeft: Self.maxWaits) }
-        landed = covers ? Jump(marker: marker, line: line, scrollsLeft: 0, waitsLeft: 0) : nil
-        coverReleases = false
-        arriving = true
         let isLaidOut = top(ofMarker: marker) != nil && height > 0
         guard isRow else {
             jump = nil
@@ -284,7 +254,7 @@ struct NewCoursePlansTracker {
     // MARK: Settling
 
     /// Works out what everything reported since the last call means. `publish` is set only when what the
-    /// overview, the headers or the cover show changed; `scroll` when a pending jump needs aiming again.
+    /// overview or the head show changed; `scroll` when a pending jump needs aiming again.
     mutating func settle(edges: Edges = Edges()) -> (publish: Published?, scroll: Scroll?) {
         // A glide is over once the list has brought its marker to its line, or as near as the list goes,
         // whenever the animation reports.
@@ -302,14 +272,11 @@ struct NewCoursePlansTracker {
                 if a.offset != b.offset { return a.offset < b.offset }
                 return (outline.order[a.id] ?? a.id) < (outline.order[b.id] ?? b.id)
             }
-            next.rooms = rooms()
+            pushDistances = sectionDistances()
             geometryChanged = false
         }
         let inView = held?.planID ?? planInView()
         if inView != next.current, !awaitsLanding || next.current == nil { next.current = inView }
-        next.cover = cover()
-        if next.cover == nil, coverReleases { landed = nil }
-        if jump == nil, !isGliding { arriving = false }
         guard next != published else { return (nil, scroll) }
         published = next
         return (next, scroll)
@@ -359,23 +326,24 @@ struct NewCoursePlansTracker {
     }
 
     /// Keeps the plan a jump went to while the jump is under way and, once it is over, while the plan stands
-    /// where it came to rest; anything that moves it (the person scrolling, a layout change) lets it go.
+    /// where it came to rest, on screen; anything that moves it (the person scrolling, a layout change) lets it go.
     private mutating func holdJumpedPlan() {
         guard let held, jump == nil else { return }
         let top = top(ofMarker: Self.planMarker(held.planID))
         switch (held.top, top) {
-        case (nil, let top?): self.held?.top = top
+        // Off the bottom, under a long plan the list opened on, it is not the one in view.
+        case (nil, let top?): if top < height { self.held?.top = top } else { self.held = nil }
         case (nil, nil): if held.waitsLeft > 0 { self.held?.waitsLeft -= 1 } else { self.held = nil }
-        case (let rest?, let top?) where abs(top - rest) <= 0.5: break
+        case (let rest?, let top?) where abs(top - rest) <= 0.5 && top < height: break
         default: self.held = nil
         }
     }
 
-    /// Last start at or above the reading line, or the first below it. Equal starts are
-    /// ordered by reading order, independent of the order SwiftUI reported their frames.
+    /// Last start at or above the reading line, a third of the way down the list, or the first below it. Equal
+    /// starts are ordered by reading order, independent of the order SwiftUI reported their frames.
     private func planInView() -> Int? {
         guard !starts.isEmpty else { return outline.firstPlanRow }
-        return starts[index(at: scrollOffset + band + (height - band) / 3)].id
+        return starts[index(at: scrollOffset + height / 3)].id
     }
 
     /// Where the list is scrolled: the first plan starting on screen, or the one that fills it. Nil until the
@@ -410,35 +378,29 @@ struct NewCoursePlansTracker {
         return max(0, low - 1)
     }
 
-    /// How far each laid-out topic header may slide down while it sticks: up to whatever starts next after its
-    /// topic (the next header's title, or the first plan of a section with no header), less its own height and
-    /// a little clear space. Only offsets in the content are read, so scrolling never changes it.
-    private func rooms() -> [String: CGFloat] {
-        var rooms: [String: CGFloat] = [:]
-        let sections = outline.sections
-        for (index, section) in sections.enumerated() where section.name != nil {
-            let marker = Self.headerMarker(sectionID: section.id)
-            guard let top = headerOffsets[marker] else { continue }
-            let next = sections.dropFirst(index + 1).lazy.compactMap { later -> CGFloat? in
-                later.name != nil ? headerOffsets[Self.headerMarker(sectionID: later.id)]
-                    : later.planIDs.first.flatMap { planOffsets[$0] }
-            }.first
-            if let next { rooms[marker] = max(next - top - headerHeight - Self.pushGap, 0) }
-        }
-        return rooms
-    }
+    /// The most a plan's raised card reaches above its text.
+    static let cardReach: CGFloat = 18
 
-    /// The cover over the head's band while the last landing or jump holds: down to the marker it put under
-    /// the head, and no further than the band and its soft edge, fully there while the marker stands at or
-    /// above its line and thinning out over one band's height as the list scrolls back up past it. Before the
-    /// jump has brought it there, as through a glide, it thins out over a band's height either side of its line,
-    /// so the canvas is never solid over the band while the rows above it are still passing through.
-    private func cover() -> Cover? {
-        guard let anchor = landed, !outline.isSearching, let top = top(ofMarker: anchor.marker) else { return nil }
-        let height = min(max(top, 0), landingLine)
-        let off = arriving ? abs(top - anchor.line) : top - anchor.line
-        let opacity = min(max(1 - off / landingLine, 0), 1)
-        guard height > 0.5, opacity > 0.01 else { return nil }
-        return Cover(height: height, opacity: opacity)
+    /// Where each section begins in the content, in reading order: Undated's header, then each topic's header or,
+    /// for plans with no topic, their first plan's text. Each pinning header's distance is to the next one laid out.
+    /// Sections are told apart by their id, so two topics of one name are two sections.
+    private func sectionDistances() -> [String: CGFloat] {
+        var starts: [(marker: String?, offset: CGFloat)] = []
+        if let offset = headerOffsets[Self.undatedMarker], !outline.undated.isEmpty { starts.append((Self.undatedMarker, offset)) }
+        for section in outline.sections {
+            if section.name != nil {
+                let marker = Self.headerMarker(sectionID: section.id)
+                if let offset = headerOffsets[marker] { starts.append((marker, offset)) }
+            } else if let offset = section.planIDs.first.flatMap({ planMarkerOffsets[$0] }) {
+                // From the edge of a raised card, which reaches past the plan's text.
+                starts.append((nil, offset - Self.cardReach))
+            }
+        }
+        var distances: [String: CGFloat] = [:]
+        for (index, start) in starts.enumerated() {
+            guard let marker = start.marker, starts.indices.contains(index + 1) else { continue }
+            distances[marker] = starts[index + 1].offset - start.offset
+        }
+        return distances
     }
 }

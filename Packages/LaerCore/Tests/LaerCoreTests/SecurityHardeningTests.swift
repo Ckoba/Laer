@@ -225,6 +225,11 @@ final class RedirectingProtocol: URLProtocol, @unchecked Sendable {
         _ = try await commit(store, root: root, key: "mid", at: 3, prefetched: true)
         _ = try await commit(store, root: root, key: "new", at: 4, prefetched: true)
 
+        // The coming lectures' own files stay, even over the limit.
+        #expect(try await store.evictAutoPrefetchedIfNeeded(maxBytes: 0, keeping: ["old", "mid", "new"]).isEmpty)
+        #expect(try await store.evictAutoPrefetchedIfNeeded(maxBytes: 200, keeping: ["old", "mid"]) == ["new"])
+        _ = try await commit(store, root: root, key: "new", at: 4, prefetched: true)
+
         let evicted = try await store.evictAutoPrefetchedIfNeeded(maxBytes: 200)
         #expect(evicted == ["old"])
         #expect(await store.asset(for: "old") == nil)

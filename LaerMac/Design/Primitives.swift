@@ -972,65 +972,6 @@ struct DisclosureRow<Title: View, Trailing: View, Children: View>: View {
     }
 }
 
-/// A row title with a chevron right after it that turns when the row is open.
-struct DisclosureTitle: View {
-    let title: String
-    var font: Font = Type.t13
-    let isExpanded: Bool
-    /// The chevron shows at rest only when open; otherwise on hover.
-    var showsChevronAtRest = true
-
-    var body: some View {
-        HStack(spacing: Space.s6) {
-            Text(title)
-                .font(font)
-                .foregroundStyle(Color.text)
-                .lineLimit(2)
-            Image(systemName: Symbol.disclosure)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(Color.textMuted)
-                .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                .opacity(showsChevronAtRest || isExpanded ? 1 : 0)
-                .accessibilityHidden(true)
-        }
-    }
-}
-
-// MARK: - Card
-
-/// A raised surface. A card inside a card draws as plain content, so cards never nest.
-struct Card<Content: View>: View {
-    @Environment(\.isInsideCard) private var isInsideCard
-    private let content: Content
-
-    init(@ViewBuilder content: () -> Content) {
-        self.content = content()
-    }
-
-    var body: some View {
-        if isInsideCard {
-            content
-        } else {
-            content
-                .padding(Space.s16)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: Radius.l, style: .continuous).fill(Color.raised))
-                .environment(\.isInsideCard, true)
-        }
-    }
-}
-
-private struct InsideCardKey: EnvironmentKey {
-    static let defaultValue = false
-}
-
-extension EnvironmentValues {
-    fileprivate var isInsideCard: Bool {
-        get { self[InsideCardKey.self] }
-        set { self[InsideCardKey.self] = newValue }
-    }
-}
-
 /// The box behind a plain text field: `stage` with a hairline, and the accent edge while it has focus,
 /// since the plain style drops the system focus ring.
 private struct FieldChrome: ViewModifier {

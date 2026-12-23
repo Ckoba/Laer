@@ -887,8 +887,8 @@ private struct FilesAhead: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .task(id: [place] + resources.map(\.id)) { model.lookUpLinksAhead(for: resources, place: place) }
-            .onDisappear { model.stopLinksAhead(place: place) }
+            .task(id: [place] + resources.map(\.id)) { model.links.open(place, showing: resources) }
+            .onDisappear { model.links.leave(place) }
     }
 }
 
@@ -938,7 +938,7 @@ private struct PlanElementRow: View {
             }
         }
         .accessibilityElement(children: .combine)
-        .onHover { if opensInApp { model.pointer(resource, isOver: $0) } }
+        .onHover { if opensInApp { model.links.pointer(resource, isOver: $0) } }
         .contextMenu {
             MaterialActions(resource: resource, allowsSaving: allowsSaving, openSaved: open, openUnsaved: open)
         }
@@ -1019,10 +1019,18 @@ struct UpcomingView: View {
         return PageScroll(spacing: 0, lazy: true) {
             PageHeader(title: "Assignments") {
                 if model.archivedCourses.isEmpty == false {
-                    SectionTabs(
-                        selection: $onlyActive,
-                        items: [(true, "Active courses", Symbol.star), (false, "All courses", Symbol.course)]
-                    )
+                    if usesNewUI {
+                        NewSegmentSwitch(
+                            tokens: NewUITokens(scheme: scheme), selection: $onlyActive,
+                            items: [(true, String(localized: "Active courses")), (false, String(localized: "All courses"))],
+                            identifier: { "tab.\($0)" }
+                        )
+                    } else {
+                        SectionTabs(
+                            selection: $onlyActive,
+                            items: [(true, "Active courses", Symbol.star), (false, "All courses", Symbol.course)]
+                        )
+                    }
                 }
             }
             FreshnessLine(state: state)
@@ -1045,7 +1053,7 @@ struct UpcomingView: View {
                 // A plain heading like the others; its rows are always shown.
                 ListGroup(title: "No deadline", count: sections.noDeadline.count) {
                     ForEach(sections.noDeadline) { task in
-                        TaskRow(task: task, now: now)
+                        TaskRow(task: task, now: now, underNoDeadline: true)
                     }
                 }
                 .padding(.top, Self.groupTopAdjustment(isFirst: firstGroup == "No deadline"))
@@ -1070,6 +1078,8 @@ struct TaskRow: View {
     var isOverdue = false
     /// The clock for the new interface's "Overdue" wording; the list passes its minute.
     var now: Date = .now
+    /// The row is listed under "No deadline", which the new interface's row then leaves unsaid.
+    var underNoDeadline = false
     @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
     @Environment(\.colorScheme) private var scheme
     @State private var action = WriteAction()
@@ -1096,7 +1106,8 @@ struct TaskRow: View {
         let name = model.courses.first(where: { $0.courseId == task.courseId })?.shortTitle ?? task.courseTitle
         let label = NewTaskRowLabel(
             row: NewCourseTasks.Row(task: task, now: now), now: now,
-            course: name.map { NewTaskRowLabel.Course(id: task.courseId, title: $0) }
+            course: name.map { NewTaskRowLabel.Course(id: task.courseId, title: $0) },
+            underNoDeadline: underNoDeadline
         )
         let leavesApp: Bool = { if case .website = destination { return true } else { return false } }()
         let content = HStack(alignment: .top, spacing: Space.s8) {

@@ -8,13 +8,12 @@ struct NewCourseUpdatesView: View {
     @Environment(Navigation.self) private var navigation
     @Environment(\.colorScheme) private var scheme
     @Environment(\.calendar) private var calendar
-    @Environment(\.locale) private var locale
-    @Environment(\.timeZone) private var timeZone
     @Environment(\.courseTabActive) private var courseTabActive
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var filter: Filter
     @State private var bulletins: CollectionLoader<Bulletin>
     @State private var openComments: Set<Int> = []
+    @State private var files = UpdatesFeedLoader()
     @FocusState private var focusedFilter: Filter?
 
     let course: Course
@@ -80,15 +79,10 @@ struct NewCourseUpdatesView: View {
                 if !visible { filter = .all }
             }
         }
-        .task(id: session) {
-            async let tasks: Void = model.loadTasks()
-            await loadUpdates()
-            await tasks
-        }
+        .task(id: session) { await load() }
+        .onChange(of: model.staleChecks) { Task { await loadUpdates() } }
         .refreshAction(active: courseTabActive && openTask == nil) {
-            async let tasks: Void = model.refreshTasks()
-            await loadUpdates(refreshing: true)
-            await tasks
+            await load(refreshing: true)
         }
         .accessibilityIdentifier("course.updates")
     }
@@ -163,7 +157,7 @@ struct NewCourseUpdatesView: View {
         .padding(Space.s2)
         .frame(height: NewCourseHead.controlHeight)
         .fixedSize(horizontal: true, vertical: false)
-        .newUIGlass(in: Capsule())
+        .background(Capsule().fill(tokens.tint))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Filter course updates")
     }
@@ -228,7 +222,7 @@ struct NewCourseUpdatesView: View {
 
     private func bulletinRow(_ bulletin: Bulletin, isLast: Bool, isExpanded: Bool = false) -> some View {
         NewCourseBulletinRow(
-            bulletin: bulletin, courseID: course.courseId, isLast: isLast,
+            bulletin: bulletin, courseID: course.courseId, isLast: isLast, files: files,
             showsComments: Binding(
                 get: { openComments.contains(bulletin.id) },
                 set: { if $0 { openComments.insert(bulletin.id) } else { openComments.remove(bulletin.id) } }
@@ -252,17 +246,22 @@ struct NewCourseUpdatesView: View {
             icon: Symbol.announcements,
             content: .collection(state, empty: "No updates", failed: "Updates couldn’t be loaded")
         ) {
-            async let tasks: Void = model.refreshTasks()
-            await loadUpdates(refreshing: true)
-            await tasks
+            await load(refreshing: true)
         }
+    }
+
+    /// The tab's updates and tasks together.
+    private func load(refreshing: Bool = false) async {
+        async let tasks: Void = refreshing ? model.refreshTasks() : model.loadTasks()
+        await loadUpdates(refreshing: refreshing)
+        await tasks
     }
 
     private func loadUpdates(refreshing: Bool = false) async {
         if ParityGate.bulletins {
             let store = model.snapshots
             if refreshing { await bulletins.refresh(using: model) } else { await bulletins.load(using: model) }
-            await model.indexBulletins(bulletins.records, courseId: course.courseId, store: store)
+            await model.indexBulletins(bulletins.records, courseId: course.courseId, complete: bulletins.hasReadAll, store: store)
         } else if refreshing {
             await model.refreshUpdates(courseId: course.courseId)
         } else {
@@ -272,17 +271,13 @@ struct NewCourseUpdatesView: View {
 
     @ViewBuilder private func taskRow(_ row: NewCourseTasks.Row, now: Date) -> some View {
         if case .unavailable = navigation.taskDestination(for: row.task) {
-            taskLabel(row, now: now)
+            NewTaskRowLabel(row: row, now: now)
                 .accessibilityElement(children: .combine)
         } else {
             NewHomeButton(radius: Radius.m, action: { navigation.openTask(row.task) }) {
-                taskLabel(row, now: now)
+                NewTaskRowLabel(row: row, now: now)
             }
         }
-    }
-
-    private func taskLabel(_ row: NewCourseTasks.Row, now: Date) -> some View {
-        NewTaskRowLabel(row: row, now: now)
     }
 
     @ViewBuilder private func detail(_ task: StudyTask, elementId: Int) -> some View {
@@ -307,8 +302,11 @@ struct NewCourseBulletinRow: View {
     let bulletin: Bulletin
     let courseID: Int
     let isLast: Bool
+    /// Keeps what each post's files read, so opening a post again does not read them again.
+    let files: UpdatesFeedLoader
     @Binding var showsComments: Bool
     @State var isExpanded = false
+    @State private var media: [RichBlock] = []
 
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
     private var displayCalendar: Calendar {
@@ -318,21 +316,25 @@ struct NewCourseBulletinRow: View {
         return calendar
     }
     private var preview: String { RichTextCache.preview(bulletin.text ?? "") }
-    private var disclosureAnimation: Animation? {
-        NewHomeInput.pointerAnimation(Motion.disclosure, pointer: NewHomeInput.isPointer, reduceMotion: reduceMotion)
-    }
+    private static let avatarSize: CGFloat = 28
+    private static let lineHeight = ceil(NSLayoutManager().defaultLineHeight(for: NewUITokens.nativeFont(.body)))
+    private static let previewHeight = 2 * lineHeight
 
-    private func commentsLabel(_ count: Int) -> LocalizedStringKey { count == 1 ? "1 comment" : "\(count) comments" }
+    private func toggle() { NewHomeInput.animate(NewCourseMotion.disclosureAnimation(reduceMotion: reduceMotion)) { isExpanded.toggle() } }
+
+    private var fileCount: Int { bulletin.resourcesCount ?? 0 }
+    private func commentsLabel(_ count: Int) -> String {
+        count == 1 ? String(localized: "1 comment") : String(localized: "\(count.formatted()) comments")
+    }
 
     var body: some View {
         let count = bulletin.commentsCount ?? 0
         VStack(alignment: .leading, spacing: 0) {
-            NewHomeButton(radius: Radius.m, clearsHoverOnAction: true, action: {
-                NewHomeInput.animate(disclosureAnimation) { isExpanded.toggle() }
-            }) {
+            // Open, the row is the top of a text, so it takes no hover fill.
+            NewHomeButton(shaped: isExpanded, radius: Radius.m, clearsHoverOnAction: true, action: { toggle() }) {
                 HStack(alignment: .top, spacing: Space.s8) {
                     Avatar(
-                        name: bulletin.publishedBy?.fullName, imageURL: bulletin.publishedBy?.imageURLString, size: 28,
+                        name: bulletin.publishedBy?.fullName, imageURL: bulletin.publishedBy?.imageURLString, size: Self.avatarSize,
                         colors: tokens.messageAvatar(for: Avatar.tintSeed(bulletin.publishedBy?.fullName))
                     )
                     VStack(alignment: .leading, spacing: Space.s2) {
@@ -363,8 +365,9 @@ struct NewCourseBulletinRow: View {
                                 .fixedSize(horizontal: false, vertical: true)
                                 // A post's text keeps a readable line inside the full-width row.
                                 .frame(maxWidth: NewUITokens.proseMeasure, alignment: .leading)
-                            if count > 0 {
-                                Text(commentsLabel(count))
+                            if fileCount > 0 || count > 0 {
+                                Text([fileCount > 0 ? fileCountLabel(fileCount) : nil, count > 0 ? commentsLabel(count) : nil]
+                                    .compactMap(\.self).joined(separator: " · "))
                                     .font(NewUITokens.font(.caption))
                                     .foregroundStyle(tokens.muted)
                             }
@@ -379,12 +382,21 @@ struct NewCourseBulletinRow: View {
             if isExpanded {
                 VStack(alignment: .leading, spacing: Space.s6) {
                     RichTextView(html: bulletin.text ?? "", tone: .updates)
+                        // The closed row's two lines of preview: a click there closes the post again.
+                        .environment(\.foldClick, FoldClick(height: Self.previewHeight + Space.s8, action: { toggle() }))
                         .frame(maxWidth: NewUITokens.proseMeasure, alignment: .leading)
+                    if !media.isEmpty {
+                        RichTextView(blocks: media, tone: .updates, courseID: courseID)
+                            .frame(maxWidth: NewUITokens.proseMeasure, alignment: .leading)
+                    }
+                    if fileCount > 0 {
+                        UpdatesPostAttachments(bulletinID: bulletin.id, courseID: courseID, count: fileCount, feed: files)
+                    }
                     if count > 0 || (ParityGate.writes && bulletin.allowComments == true) {
                         HStack(spacing: Space.s12) {
                             if count > 0 {
                                 NewHomeButton(selected: showsComments, radius: Radius.small, action: {
-                                    NewHomeInput.animate(disclosureAnimation) { showsComments.toggle() }
+                                    NewHomeInput.animate(NewCourseMotion.disclosureAnimation(reduceMotion: reduceMotion)) { showsComments.toggle() }
                                 }) {
                                     Text(commentsLabel(count))
                                         .font(NewUITokens.font(.caption, .medium))
@@ -396,7 +408,7 @@ struct NewCourseBulletinRow: View {
                             }
                             if ParityGate.writes, bulletin.allowComments == true {
                                 NewHomeButton(radius: Radius.small, action: {
-                                    NewHomeInput.animate(disclosureAnimation) { showsComments = true }
+                                    NewHomeInput.animate(NewCourseMotion.disclosureAnimation(reduceMotion: reduceMotion)) { showsComments = true }
                                 }) {
                                     Label("Comment", systemImage: Symbol.comment)
                                         .font(NewUITokens.font(.caption, .medium))
@@ -412,15 +424,22 @@ struct NewCourseBulletinRow: View {
                             .transition(.opacity)
                     }
                 }
-                .padding(.leading, Space.rowInset + 28 + Space.s8)
+                .task(id: bulletin) {
+                    let html = bulletin.text ?? ""
+                    let blocks = await RichTextCache.loadBlocks(html, key: RichTextCache.key(for: html))
+                    if !Task.isCancelled { media = bulletin.media(after: blocks) }
+                }
+                .padding(.leading, Space.rowInset + Self.avatarSize + Space.s8)
                 .padding(.trailing, Space.rowInset)
                 .padding(.bottom, Space.s8)
+                // The text starts where its preview did, beside the avatar and not under it.
+                .padding(.top, Space.s2 + Self.lineHeight - Self.avatarSize - Space.s8)
                 .transition(.opacity)
             }
             if !isLast {
                 Rectangle().fill(tokens.hairline)
                     .frame(height: 0.5)
-                    .padding(.leading, Space.rowInset + 28 + Space.s8)
+                    .padding(.leading, Space.rowInset + Self.avatarSize + Space.s8)
                     .padding(.trailing, Space.rowInset)
                     .accessibilityHidden(true)
             }

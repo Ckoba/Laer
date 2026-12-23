@@ -105,8 +105,9 @@ enum NewMessagesText {
     static func preview(_ thread: MessageThread, me: Int?, matching query: String) -> String? {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return preview(thread, me: me) }
+        let folded = TextFold.fold(query)
         return messages(of: thread).reversed()
-            .first { searchText(of: $0).localizedCaseInsensitiveContains(query) }
+            .first { TextFold.fold(searchText(of: $0)).contains(folded) }
             .flatMap { preview(of: $0, in: thread, me: me) }
     }
 
@@ -157,12 +158,12 @@ enum NewMessagesText {
     static func visible(
         _ threads: [MessageThread], query: String, unreadOnly: Bool, keeping keptID: Int?, me: Int?, locale: Locale = .current
     ) -> [MessageThread] {
-        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = TextFold.fold(query.trimmingCharacters(in: .whitespacesAndNewlines))
         return threads.filter { thread in
             if unreadOnly, !thread.hasUnread, thread.threadId != keptID { return false }
             guard !query.isEmpty else { return true }
-            if title(thread, me: me, locale: locale).localizedCaseInsensitiveContains(query) { return true }
-            return messages(of: thread).contains { searchText(of: $0).localizedCaseInsensitiveContains(query) }
+            if TextFold.fold(title(thread, me: me, locale: locale)).contains(query) { return true }
+            return messages(of: thread).contains { TextFold.fold(searchText(of: $0)).contains(query) }
         }
     }
 

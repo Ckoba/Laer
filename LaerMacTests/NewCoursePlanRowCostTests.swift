@@ -23,7 +23,7 @@ struct NewCoursePlanRowCostTests {
             defer { NewHoverFlag.made = nil }
             let host = NSHostingView(rootView: NewCoursePlanBlock(
                 entry: entry, course: course,
-                showsSpine: true, bleed: 18, isPinned: false
+                showsSpine: true, bleed: 18
             ).environment(model).environment(model.navigation).frame(width: 700, height: 300))
             let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 700, height: 300), styleMask: .titled, backing: .buffered, defer: false)
             window.contentView = host

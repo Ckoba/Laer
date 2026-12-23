@@ -11,7 +11,7 @@ struct WhatsNewChip: View {
 
     var body: some View {
         let tokens = NewUITokens(scheme: scheme)
-        NewHomeButton(radius: 14, hoverFill: tokens.press, action: use) {
+        NewHomeButton(shaped: true, radius: 14, action: use) {
             Label {
                 Text("Use new UI")
             } icon: {

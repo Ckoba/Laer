@@ -7,12 +7,6 @@ import Testing
 /// Pointer-driven changes animate; keyboard changes and Reduce Motion snap (docs/ui-redesign.md, "Motion and polish").
 @MainActor
 struct MotionSpecTests {
-    @Test func segmentPillSlidesOnlyForAPointerChangeWithMotionOn() {
-        #expect(SegmentSlide.slides(pointer: true, reduceMotion: false))
-        #expect(!SegmentSlide.slides(pointer: false, reduceMotion: false))
-        #expect(!SegmentSlide.slides(pointer: true, reduceMotion: true))
-        #expect(!SegmentSlide.slides(pointer: false, reduceMotion: true))
-    }
 
     @Test func periodSlideRunsOnlyForAPointerChangeWithMotionOn() {
         #expect(PeriodSlide.transaction(.schedule, pointer: true, reduceMotion: false).pageSlide == .schedule)

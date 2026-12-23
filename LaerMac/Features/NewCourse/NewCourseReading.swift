@@ -6,6 +6,8 @@ import LaerCore
 struct NewCourseReading: Equatable {
     var title: String
     var link: URL?
+    /// The teacher's own heading over the lines or files below it ("Readings:"), not something to read.
+    var isLabel: Bool { link == nil && title.hasSuffix(":") }
 
     static func rows(in column: PlanPreview.Column, site: URL?) -> [Self] {
         var rows: [Self] = []
@@ -36,7 +38,30 @@ struct NewCourseReading: Equatable {
             }
             appendRow()
         }
-        return rows
+        return naming(rows)
+    }
+
+    /// Lines ending in a colon say what the link below them is, so they become its name rather than rows of
+    /// their own. With no link after them, or several, they head what follows and stay as written.
+    private static func naming(_ rows: [Self]) -> [Self] {
+        var named: [Self] = []
+        var labels: [Self] = []
+        for (index, row) in rows.enumerated() {
+            if row.isLabel {
+                labels.append(row)
+                continue
+            }
+            var row = row
+            if row.link != nil, !labels.isEmpty, rows.dropFirst(index + 1).first?.link == nil {
+                let label = labels.map(\.title).joined(separator: " ")
+                row.title = row.title == String(localized: "Open link") ? String(label.dropLast()) : label + " " + row.title
+            } else {
+                named += labels
+            }
+            labels = []
+            named.append(row)
+        }
+        return named + labels
     }
 
     private static let linkSeparators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "·|"))

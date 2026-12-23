@@ -4,19 +4,35 @@ import SwiftUI
 
 /// The Plans list's position logic (`NewCoursePlansTracker`) wired to the screen. Rows only record where they
 /// sit; the tracker settles once a run-loop pass, after every row that moved in it has reported, and only a
-/// real change to the plan in view, the headers' rooms or the cover is published. Only the overview reads
-/// `current`, only the topic headers `rooms` and only the cover `cover`, so none of them redraws the list.
+/// real change to the plan in view is published. Only the overview reads `current`, so it does not redraw the list.
 @MainActor @Observable final class NewCoursePlanPositions {
-    /// Where a jump puts its marker, below the scroller's top edge: under the head's band and fade. A topic
-    /// header sticks here too, so a topic's first plan lands with its header where the header then stays.
-    nonisolated static let landingLine = NewCourseHead.band + NewCourseHead.fade
-    /// Where a plan in the middle of a topic lands: below its topic's header, stuck at the landing line, as far
-    /// as a topic's first plan sits below its header, so every plan of a topic comes to rest in the same place.
-    nonisolated static let planLine = landingLine + NewCourseMetrics.topicHeaderHeight + 20
+    /// The least space between the head's lower edge (the content's top line) and a plan a jump puts there.
+    nonisolated static let landingLine = Space.s6
 
-    @ObservationIgnored private(set) var tracker = NewCoursePlansTracker(
-        band: NewCourseHead.band, landingLine: landingLine, headerHeight: NewCourseMetrics.topicHeaderHeight
-    )
+    @ObservationIgnored private(set) var tracker = NewCoursePlansTracker()
+    /// Where a jump puts a plan and a topic's header, below the content's top line (see `NewCoursePlansChrome`).
+    @ObservationIgnored private(set) var planLine = landingLine
+    @ObservationIgnored private(set) var headerLine = landingLine
+
+    /// The lines moved: a jump still being aimed (as a cold open's, before the head was measured) aims at the new one.
+    func setLines(plan: CGFloat, header: CGFloat) {
+        planLine = plan
+        headerLine = header
+        if jumpFollowsLines, tracker.moveJumpLine(plan: plan, header: header) { schedule() }
+    }
+
+    /// The current jump aims at the default lines, not a place of its own (Back returning to where the list was).
+    @ObservationIgnored private var jumpFollowsLines = false
+    /// Each pinning heading's distance to the next section, which only that heading reads.
+    @ObservationIgnored private var stickySlots: [String: NewCourseStickySlot] = [:]
+
+    func stickySlot(for marker: String) -> NewCourseStickySlot {
+        if let slot = stickySlots[marker] { return slot }
+        let slot = NewCourseStickySlot()
+        slot.distance = tracker.pushDistances[marker]
+        stickySlots[marker] = slot
+        return slot
+    }
     /// Performs a scroll the tracker asks for: at once, or gliding with `animation` and calling `done` when it ends.
     @ObservationIgnored var perform: (NewCoursePlansTracker.Scroll, _ animation: Animation?, _ done: @escaping () -> Void) -> Void
         = { _, _, done in done() }
@@ -42,6 +58,14 @@ import SwiftUI
     /// window of measured plans does no work in the row views.
     @ObservationIgnored private var slots: [Int: NewCoursePlanSlot] = [:]
     @ObservationIgnored private var active = Set<Int>()
+
+    /// Where the list was when a search took it over.
+    @ObservationIgnored private var beforeSearch: PlansPlace?
+
+    func takePlaceBeforeSearch() -> PlansPlace? {
+        defer { beforeSearch = nil }
+        return beforeSearch
+    }
 
     @ObservationIgnored private var showDescriptions: Bool
     @ObservationIgnored private var lastReading: (id: Int, top: CGFloat)?
@@ -82,15 +106,14 @@ import SwiftUI
         let slot = NewCoursePlanSlot()
         slot.showsDescription = showDescriptions
         slots[id] = slot
-        active.insert(id)
         return slot
     }
 
     private func updateWindow() {
         guard tracker.height > 0, !tracker.awaitsLanding else { return }
-        // Keep all rows through the initial landing. Once measured, even a jump across
-        // the course has real markers to aim at and only its destination needs building.
-        if tracker.jump != nil && active.count == slots.count { return }
+        // Measure all rows without interactive controls through the initial landing jump,
+        // then attach controls only to the rows around where the list came to rest.
+        if tracker.jump != nil && active.isEmpty { return }
         let nearby = tracker.nearbyPlans
         guard nearby != active else { return }
         for id in active.subtracting(nearby) { slots[id]?.nearby = false }
@@ -99,8 +122,6 @@ import SwiftUI
     }
 
     var current: Int?
-    var rooms: [String: CGFloat] = [:]
-    var cover: NewCoursePlansTracker.Cover?
     /// The person is scrolling the list. Its rows take no pointer meanwhile: rows sliding under a still pointer
     /// otherwise make SwiftUI test every hover area of the list on every frame, the scroll's largest cost
     /// (owner, 9 Dec 2026: "scrolling really aint smooth").
@@ -128,8 +149,12 @@ import SwiftUI
     func holdText(_ flag: NewHoverFlag) {
         guard !flag.holdsText else { return }
         flag.holdsText = true
+        lastHeld = flag
         heldText.append(flag)
     }
+
+    /// The plan under a still pointer: its text is selectable again once the scroll that let it go has ended.
+    @ObservationIgnored private weak var lastHeld: NewHoverFlag?
 
     private func releaseText() {
         heldText.forEach { $0.holdsText = false }
@@ -139,7 +164,7 @@ import SwiftUI
     private func scrolling(_ on: Bool) {
         guard isScrolling != on else { return }
         isScrolling = on
-        if on { releaseText() }
+        if on { releaseText() } else if let lastHeld, lastHeld.isOn { holdText(lastHeld) }
     }
 
     /// A wheel or trackpad step over the list: scrolling until the wheel rests a moment, or a live scroll ends.
@@ -158,15 +183,14 @@ import SwiftUI
         }
     }
 
-    /// Where a jump to a plan aims: its start whole under the head. The first plan of a topic brings its header
-    /// with it; any other plan of a topic lands below that topic's header, stuck under the head.
-    static func landing(on id: Int, in layout: NewCoursePlansLayout) -> (marker: String, line: CGFloat) {
-        // A search's results keep their topic headers, which stick as they do in the whole list.
-        guard let section = layout.section(containing: id), section.name != nil else {
-            return (NewCoursePlansTracker.planMarker(id), landingLine)
+    /// Where a jump to a plan aims: its start at the landing line, right under the head. The first plan of a
+    /// named topic (in a search's results too) brings its header with it; any other plan comes first, and the
+    /// head names its topic.
+    static func landing(on id: Int, in layout: NewCoursePlansLayout) -> String {
+        guard let section = layout.section(containing: id), section.name != nil, section.entries.first?.id == id else {
+            return NewCoursePlansTracker.planMarker(id)
         }
-        guard section.entries.first?.id == id else { return (NewCoursePlansTracker.planMarker(id), planLine) }
-        return (NewCoursePlansTracker.headerMarker(sectionID: section.id), landingLine)
+        return NewCoursePlansTracker.headerMarker(sectionID: section.id)
     }
 
     /// A plan's top below the scroller's top edge, while the list holds it.
@@ -174,7 +198,6 @@ import SwiftUI
     var tops: [Int: CGFloat] { tracker.tops }
     var headerTops: [String: CGFloat] { tracker.headerTops }
     var pendingJump: NewCoursePlansTracker.Jump? { tracker.jump }
-    var hasLanded: Bool { tracker.hasLanded }
     var place: PlansPlace? { tracker.place }
     /// The list will land once it is laid out, and has not yet.
     var awaitsLanding: Bool { tracker.awaitsLanding }
@@ -192,8 +215,8 @@ import SwiftUI
         trimEndRoom()
     }
 
-    /// Empty room after the list's end, kept so a topic folded under its stuck header can leave the header
-    /// where it stands when too little is left below to scroll there. It goes as the person scrolls back up,
+    /// Empty room after the list's end, kept so a topic folded from the head can bring its header
+    /// to rest under the head when too little is left below to scroll there. It goes as the person scrolls back up,
     /// only ever the part below the window's bottom edge, so nothing on screen moves.
     private(set) var endRoom: CGFloat = 0
     /// Where the list's own content ends, before the room.
@@ -216,6 +239,7 @@ import SwiftUI
     }
 
     func layoutChanged(_ outline: NewCoursePlansTracker.Outline) {
+        if outline.isSearching, let place = tracker.place { beforeSearch = place }
         if tracker.layoutChanged(outline) {
             reflowAnchor = nil
             if !outline.isSearching {
@@ -266,9 +290,11 @@ import SwiftUI
 
     /// `plan`: the plan jumped to, which stays the one in view while it stands where the jump leaves it.
     /// `glide`: the jump's first scroll glides there (a pointer click, owner 8 Dec 2026); any correction after it cuts.
-    func jump(to marker: String, line: CGFloat, isRow: Bool, plan: Int? = nil, covers: Bool = true, glide: Animation? = nil) {
+    func jump(to marker: String, line: CGFloat? = nil, isRow: Bool, plan: Int? = nil, glide: Animation? = nil) {
+        jumpFollowsLines = line == nil
+        let line = line ?? (marker.hasPrefix("plan-") ? planLine : headerLine)
         self.glide = glide
-        if let scroll = tracker.startJump(marker: marker, line: line, isRow: isRow, plan: plan, covers: covers) { run(scroll) }
+        if let scroll = tracker.startJump(marker: marker, line: line, isRow: isRow, plan: plan) { run(scroll) }
         // Look again once the list has moved, or at once when it had nothing to move: the jump ends there.
         if tracker.jump != nil { schedule() }
     }
@@ -296,6 +322,11 @@ import SwiftUI
         if let scrollView, let document = scrollView.documentView {
             if let anchor = reflowAnchor, tracker.jump == nil, let offset = tracker.planOffsets[anchor.id] {
                 let clip = scrollView.contentView
+                // On a busy Mac the rows can say where they are now before the scroll view has grown to hold them, and
+                // the list would stop at its old end.
+                if offset - anchor.top > document.frame.height - clip.bounds.height {
+                    (scrollView.window?.contentView ?? scrollView.superview)?.layoutSubtreeIfNeeded()
+                }
                 let y = max(0, min(offset - anchor.top, document.frame.height - clip.bounds.height))
                 clip.scroll(to: CGPoint(x: clip.bounds.minX, y: y))
                 scrollView.reflectScrolledClipView(clip)
@@ -307,7 +338,13 @@ import SwiftUI
             edges.atEnd = bounds.maxY >= document.frame.height - 0.5
         }
         NewCourseRenders.note(.settle)
+        let layoutChanged = tracker.geometryChanged
         let (changed, scroll) = tracker.settle(edges: edges)
+        if layoutChanged {
+            for (marker, slot) in stickySlots where slot.distance != tracker.pushDistances[marker] {
+                slot.distance = tracker.pushDistances[marker]
+            }
+        }
         updateWindow()
         if let changed { publish(changed) }
         if let current, let top = top(of: current) { lastReading = (current, top) }
@@ -334,8 +371,6 @@ import SwiftUI
 
     private func publish(_ state: NewCoursePlansTracker.Published) {
         if current != state.current { current = state.current }
-        if rooms != state.rooms { rooms = state.rooms }
-        if cover != state.cover { cover = state.cover }
     }
 }
 
@@ -474,12 +509,15 @@ struct NewCoursePlansView: View {
     let todayRequests: Int
     var overviewOpen = true
     var showDescriptions = false
+    var headLayout: NewCourseHeadLayout?
+    var endSearch: () -> Void = {}
 
     var body: some View {
         NewCoursePlansList(
-            course: course, plans: model.plans[course.courseId] ?? [], topics: model.topics[course.courseId] ?? [],
+            course: course, account: model.accountKey, plans: model.plans[course.courseId] ?? [], topics: model.topics[course.courseId] ?? [],
             state: model.plansState[course.courseId] ?? CollectionState(), query: query, width: width, height: height,
-            todayRequests: todayRequests, overviewOpen: overviewOpen, showDescriptions: showDescriptions
+            todayRequests: todayRequests, overviewOpen: overviewOpen, showDescriptions: showDescriptions,
+            headLayout: headLayout, endSearch: endSearch
         )
     }
 }
@@ -519,21 +557,22 @@ struct NewCoursePlansList: View {
     @Environment(Navigation.self) private var navigation
     @Environment(\.colorScheme) private var scheme
     @Environment(\.locale) private var locale
+    @Environment(\.timeZone) private var timeZone
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage("coursePlansOverviewOrder") private var overviewOrder = NewCourseOverviewOrder.topic.rawValue
+    @Environment(\.courseTabActive) private var isTabActive
+    /// Empty until the person picks one.
+    @AppStorage("coursePlansOverviewOrder") private var overviewOrder = ""
     @AppStorage private var pinnedStored: String
     @AppStorage private var collapsedStored: String
     @State private var memo = Memo<LayoutKey, NewCoursePlansLayout>()
     @State private var positions: NewCoursePlanPositions
-    @State private var overviewOpen: Bool
+    @AppStorage private var overviewOpen: Bool
     let showDescriptions: Bool
     /// How the next fold or unfold plays: set by a pointer click, nil for the keyboard and a jump.
     @State private var foldAnimation: Animation?
     @FocusState private var focusedRow: String?
-    /// Below the topic header stuck under the head.
-    @State private var cursor = NewCourseListCursor(
-        topInset: NewCoursePlanPositions.landingLine + NewCourseMetrics.topicHeaderHeight
-    )
+    /// A row reached by keyboard comes to rest where a jump puts a plan.
+    @State private var cursor = NewCourseListCursor(topInset: NewCoursePlanPositions.landingLine)
 
     let course: Course
     let plans: [PlanPreview]
@@ -550,18 +589,25 @@ struct NewCoursePlansList: View {
     private var indexHeight: CGFloat {
         guard hasIndex, stacked else { return 0 }
         let rows: CGFloat = paneHeight >= NewCourseMetrics.half ? 3 : 2
-        let order = NewCourseOverviewOrder(rawValue: overviewOrder) ?? .topic
         return NewCourseOverview.toolbarHeight + rows * NewCourseOverview.stackedRowHeight(order: order)
     }
+    private var order: NewCourseOverviewOrder { .effective(stored: overviewOrder, plans: plans) }
     private var width: CGFloat { paneWidth - indexWidth }
-    private var height: CGFloat { paneHeight - indexHeight }
+    /// The list's height below the head's lower edge, its content's top line, and any index stacked above it.
+    /// The scroller itself reaches the canvas's top (see `NewCoursePlansChrome`), unless an index is stacked above.
+    private var height: CGFloat { max(paneHeight - NewCourseHead.band - indexHeight, 0) }
     let todayRequests: Int
+    let headLayout: NewCourseHeadLayout?
+    let endSearch: () -> Void
 
     init(
-        course: Course, plans: [PlanPreview], topics: [LaerCore.Topic], state: CollectionState, query: String,
-        width: CGFloat, height: CGFloat, todayRequests: Int, overviewOpen: Bool, showDescriptions: Bool = false
+        course: Course, account: String?, plans: [PlanPreview], topics: [LaerCore.Topic], state: CollectionState, query: String,
+        width: CGFloat, height: CGFloat, todayRequests: Int, overviewOpen: Bool, showDescriptions: Bool = false,
+        headLayout: NewCourseHeadLayout? = nil, endSearch: @escaping () -> Void = {}
     ) {
-        _overviewOpen = State(initialValue: overviewOpen)
+        self.headLayout = headLayout
+        self.endSearch = endSearch
+        _overviewOpen = AppStorage(wrappedValue: overviewOpen, Self.overviewOpenKey)
         self.showDescriptions = showDescriptions
         _positions = State(initialValue: NewCoursePlanPositions(showDescriptions: showDescriptions))
         self.course = course
@@ -572,8 +618,8 @@ struct NewCoursePlansList: View {
         paneWidth = width
         paneHeight = height
         self.todayRequests = todayRequests
-        _pinnedStored = AppStorage(wrappedValue: "", NewCoursePins.key(courseId: course.courseId))
-        _collapsedStored = AppStorage(wrappedValue: "", NewCourseCollapsedTopics.key(courseId: course.courseId))
+        _pinnedStored = AppStorage(wrappedValue: "", CoursePreference.pinnedPlans.key(courseId: course.courseId, account: account))
+        _collapsedStored = AppStorage(wrappedValue: "", CoursePreference.foldedTopics.key(courseId: course.courseId, account: account))
     }
 
     private struct LayoutKey: Equatable {
@@ -582,13 +628,14 @@ struct NewCoursePlansList: View {
         var minute: Date
         var pinned: String
         var query: String
-        var timeZone: TimeZone
+        var zones: NewCoursePlanZones
         var locale: Locale
         var site: URL?
+        var lastOpened: [String]
     }
 
     private var tokens: NewUITokens { model.newUITokens(scheme: scheme) }
-    private var timeZone: TimeZone { model.profileTimeZone ?? .current }
+    private var zones: NewCoursePlanZones { .init(mac: timeZone, school: model.profileTimeZone) }
     private var showsSpine: Bool { width >= NewCourseMetrics.wide }
     private var column: NewCoursePlansColumn {
         NewCoursePlansColumn(
@@ -598,14 +645,15 @@ struct NewCoursePlansList: View {
     }
 
     private func layout(now: Date) -> NewCoursePlansLayout {
+        let opened = model.recentFiles.filter { $0.resource.courseId == course.courseId }.map(\.resource.id)
         let key = LayoutKey(
             plans: plans, topics: topics, minute: now, pinned: pinnedStored,
-            query: query, timeZone: timeZone, locale: locale, site: model.site?.baseURL
+            query: query, zones: zones, locale: locale, site: model.site?.baseURL, lastOpened: opened
         )
         return memo.value(for: key) {
             NewCoursePlansLayout.make(
                 plans: key.plans, topics: key.topics, now: now, pinned: NewCoursePins.decode(key.pinned),
-                query: key.query, timeZone: key.timeZone, locale: locale, site: key.site
+                query: key.query, zones: key.zones, locale: locale, site: key.site, lastOpened: key.lastOpened
             )
         }
     }
@@ -616,17 +664,22 @@ struct NewCoursePlansList: View {
             let _ = NewCourseRenders.note(.minute)
             content(layout(now: now))
         }
-        .task {
-            async let plans: Void = model.loadPlans(courseId: course.courseId)
-            async let topics: Void = model.loadTopics(courseId: course.courseId)
-            _ = await (plans, topics)
+        .task { await load() }
+        // Left open since the morning, the list still shows what the teacher has changed by now. Every plan is a read
+        // of its own, so only a list on screen asks, and once an hour.
+        .onChange(of: model.staleChecks) {
+            guard isTabActive, !model.viewerIsFull, !model.readerIsFocused,
+                  SnapshotFreshness.isDue(lastSuccess: state.lastSuccess, after: 3600) else { return }
+            Task { await load() }
         }
-        .courseRefresh { [courseId = course.courseId] in
-            async let plans: Void = model.loadPlans(courseId: courseId, force: true)
-            async let topics: Void = model.loadTopics(courseId: courseId, force: true)
-            _ = await (plans, topics)
-        }
+        .courseRefresh { await load(force: true) }
         .accessibilityIdentifier("course.plans")
+    }
+
+    private func load(force: Bool = false) async {
+        async let plans: Void = model.loadPlans(courseId: course.courseId, force: force)
+        async let topics: Void = model.loadTopics(courseId: course.courseId, force: force)
+        _ = await (plans, topics)
     }
 
     // MARK: Content
@@ -646,14 +699,24 @@ struct NewCoursePlansList: View {
                 },
                 open: { item, openURL in
                     guard let row = Self.files(rows(layout), courseId: course.courseId).first(where: { $0.item == item }) else { return }
+                    cursor.opened = item.id
                     row.file.open(courseId: course.courseId, plan: row.plan, navigation: navigation, openURL: openURL)
                 }
             ))
+            // Only the scroll indicator stays clear of the head.
+            .contentMargins(.top, chrome.inset, for: .scrollIndicators)
             .coordinateSpace(name: Self.scrollSpace)
             .onChange(of: height, initial: true) {
                 positions.viewportChanged(height: height)
                 bind(proxy)
             }
+            .onChange(of: chrome(layout), initial: true) { _, chrome in
+                positions.setLines(plan: chrome.planLine, header: chrome.headerLine)
+                cursor.topInset = chrome.coveredTop
+                bind(proxy)
+                if headLayout?.titleRoom != chrome.titleRoom { headLayout?.titleRoom = chrome.titleRoom }
+            }
+            .onDisappear { headLayout?.titleRoom = nil }
             .onChange(of: outline(layout), initial: true) { _, outline in positions.layoutChanged(outline) }
             .onChange(of: layout.landingPlanID, initial: true) { _, _ in
                 bind(proxy)
@@ -662,7 +725,7 @@ struct NewCoursePlansList: View {
                 navigation.showsPlans(positions, courseId: course.courseId)
                 // Back returns to where the person was, ahead of the plan they first opened there.
                 if let place = navigation.takeReturningPlans(courseId: course.courseId), isRow(place.planID, in: layout) {
-                    positions.jump(to: NewCoursePlansTracker.planMarker(place.planID), line: place.top, isRow: true, covers: false)
+                    positions.jump(to: NewCoursePlansTracker.planMarker(place.planID), line: place.top, isRow: true)
                     return
                 }
                 // A plan opened from elsewhere before this list existed is where it lands.
@@ -676,30 +739,39 @@ struct NewCoursePlansList: View {
             .onChange(of: layout.isSearching && layout.entriesInOrder.count > 5, initial: true) { _, many in
                 hasSearchIndex = many
             }
+            .onChange(of: layout.isSearching) { _, searching in
+                positions.layoutChanged(outline(layout))
+                if searching {
+                    cursor.opened = nil
+                } else {
+                    leaveSearch(layout, proxy: proxy)
+                }
+            }
             .onChange(of: column.textWidth) { positions.keepReadingPlace() }
+            // A refresh, or the reading lists of a course read for the first time, can make the plans above taller.
+            .onChange(of: plans) { positions.keepReadingPlace() }
             .onChange(of: showDescriptions) { _, shown in
                 positions.setDescriptions(shown)
             }
             .onChange(of: todayRequests) { land(layout, proxy: proxy, glide: pointerGlide) }
             .background(NewCoursePlanRequestWatch(courseId: course.courseId) { jump(to: $0, layout: layout, proxy: proxy) })
-            .overlay(alignment: .top) { NewCoursePlansCover(positions: positions, tokens: tokens) }
             .padding(.leading, indexWidth)
-            .padding(.top, indexHeight)
+            // Only an index stacked above keeps the list below it: the index is a panel of its own across the pane.
+            .padding(.top, chrome(layout).place == .belowIndex ? NewCourseHead.band + indexHeight : 0)
             .overlay(alignment: .topLeading) {
                 if !layout.isEmpty && (!layout.isSearching || hasSearchIndex) {
                     NewCourseOverview(
                         courseId: course.courseId, layout: layout, positions: positions,
                         hue: tokens.courseColors(for: course.courseId), isOpen: $overviewOpen,
-                        order: Binding(get: { NewCourseOverviewOrder(rawValue: overviewOrder) ?? .topic },
+                        order: Binding(get: { order },
                                        set: { overviewOrder = $0.rawValue }),
                         availableHeight: hasIndex ? (stacked ? indexHeight : max(paneHeight - NewCourseHead.band, 0))
-                            : max(height - NewCourseHead.band - Space.s24, 120),
+                            : max(height - Space.s24, 120),
                         stacked: stacked,
                         select: { jump(to: $0, layout: layout, proxy: proxy, glide: pointerGlide) }
                     )
                     .frame(width: hasIndex ? (stacked ? paneWidth : indexWidth) : nil)
-                    .padding(.top, NewCourseHead.band + (hasIndex ? 0 : Space.s6))
-                    .padding(.leading, hasIndex ? 0 : NewCourseMetrics.railInset)
+                    .padding(.top, NewCourseHead.band)
                 }
             }
         }
@@ -712,6 +784,7 @@ struct NewCoursePlansList: View {
     static let minute: TimeInterval = 60
     #endif
 
+    static let overviewOpenKey = "coursePlansOverviewOpen"
     nonisolated static let scrollSpace = "course-plans-scroll"
     /// The list's own content: rows report where they sit in it, which changes only when the layout does.
     nonisolated static let contentSpace = "course-plans-content"
@@ -721,17 +794,37 @@ struct NewCoursePlansList: View {
         NewCoursePlansTracker.Outline(
             undated: layout.undated.map(\.id),
             sections: layout.sections.map {
-                .init(id: $0.id, topicKey: $0.topicKey, name: $0.name, range: $0.range, isPast: $0.isPast,
+                .init(id: $0.id, name: $0.name,
                       planIDs: $0.entries.map(\.id))
             },
             isSearching: layout.isSearching, firstPlanRow: firstPlanRow(layout), landingPlanID: layout.landingPlanID
         )
     }
 
-    /// Scrolls the position logic asks for go through this list's proxy, anchored for its height.
+    /// Where the plans' text starts across the course pane, where a pinned topic's text starts too.
+    private var topicLeading: CGFloat { indexWidth + column.textLeading }
+
+    /// How the list's top meets the head, and where its topics pin.
+    private var chrome: NewCoursePlansChrome {
+        NewCoursePlansChrome.make(leading: topicLeading, controlsMinX: headLayout?.controlsMinX,
+                                  searchRoom: headLayout?.searchRoom ?? 0, indexWidth: indexWidth,
+                                  stackedIndex: hasIndex && stacked)
+    }
+
+    /// With no heading that pins (no named topic and nothing undated), the name has nothing to make room for.
+    private func chrome(_ layout: NewCoursePlansLayout) -> NewCoursePlansChrome {
+        var chrome = chrome
+        if layout.undated.isEmpty, !layout.sections.contains(where: { $0.name != nil }) {
+            chrome.titleRoom = indexWidth > 0 ? indexWidth - Space.s12 - Space.pageEdge : nil
+        }
+        return chrome
+    }
+
+    /// Scrolls the position logic asks for go through this list's proxy, anchored for its height. A line is
+    /// below the content's top line, which is `inset` below the scroller's own top.
     private func bind(_ proxy: ScrollViewProxy) {
-        positions.perform = { [height] scroll, animation, done in
-            let anchor = UnitPoint(x: 0, y: scroll.line / max(height, 1))
+        positions.perform = { [height, inset = chrome.inset] scroll, animation, done in
+            let anchor = UnitPoint(x: 0, y: (inset + scroll.line) / max(height + inset, 1))
             if let animation {
                 withAnimation(animation) { proxy.scrollTo(scroll.target, anchor: anchor) }
                 // An animated scroll's completion comes at once, before the list has moved: the glide ends when
@@ -751,19 +844,32 @@ struct NewCoursePlansList: View {
 
     private func land(_ layout: NewCoursePlansLayout, proxy: ScrollViewProxy, glide: Animation? = nil) {
         guard let id = layout.landingPlanID else { return }
-        positions.mark(layout.nextPlanID)
-        reveal(id, layout: layout, proxy: proxy, glide: glide)
+        // The list opens on the plan before the next one, but the next is the one the course is at.
+        let mark = layout.nextPlanID ?? id
+        positions.mark(mark)
+        reveal(id, layout: layout, proxy: proxy, holding: mark, glide: glide)
+    }
+
+    /// A cleared search leaves the list where it was, or at the plan whose file was opened from the results.
+    private func leaveSearch(_ layout: NewCoursePlansLayout, proxy: ScrollViewProxy) {
+        let place = positions.takePlaceBeforeSearch()
+        if let plan = cursor.opened.flatMap({ Int($0.prefix { $0 != "/" }) }) {
+            jump(to: plan, layout: layout, proxy: proxy)
+        } else if let place, isRow(place.planID, in: layout) {
+            bind(proxy)
+            positions.jump(to: NewCoursePlansTracker.planMarker(place.planID), line: place.top, isRow: true)
+        }
     }
 
     private func jump(to planID: Int, layout: NewCoursePlansLayout, proxy: ScrollViewProxy, glide: Animation? = nil) {
         positions.mark(planID)
-        reveal(planID, layout: layout, proxy: proxy, holds: true, glide: glide)
+        reveal(planID, layout: layout, proxy: proxy, holding: planID, glide: glide)
     }
 
     /// Scrolls to a plan. A folded topic that holds it opens first, and the scroll waits for its plans to be laid out.
-    /// `holds`: the plan stays the one in view while it stands where the scroll leaves it.
+    /// `holding`: the plan that stays the one in view while it stands where the scroll leaves it.
     private func reveal(
-        _ planID: Int, layout: NewCoursePlansLayout, proxy: ScrollViewProxy, holds: Bool = false, glide: Animation? = nil
+        _ planID: Int, layout: NewCoursePlansLayout, proxy: ScrollViewProxy, holding: Int?, glide: Animation? = nil
     ) {
         if let key = Self.foldKey(of: planID, in: layout), folded(layout).contains(key) {
             foldAnimation = nil
@@ -773,18 +879,18 @@ struct NewCoursePlansList: View {
             Task { @MainActor in
                 await Task.yield()
                 await Task.yield()
-                scroll(toPlan: planID, layout: layout, proxy: proxy, holds: holds, glide: glide)
+                scroll(toPlan: planID, layout: layout, proxy: proxy, holding: holding, glide: glide)
             }
         } else {
-            scroll(toPlan: planID, layout: layout, proxy: proxy, holds: holds, glide: glide)
+            scroll(toPlan: planID, layout: layout, proxy: proxy, holding: holding, glide: glide)
         }
     }
 
-    /// A plan's start goes whole under the head. The first plan of a topic brings its header with it.
-    private func scroll(toPlan id: Int, layout: NewCoursePlansLayout, proxy: ScrollViewProxy, holds: Bool, glide: Animation?) {
-        let (marker, line) = NewCoursePlanPositions.landing(on: id, in: layout)
+    /// A plan's start goes right under the head. The first plan of a topic brings its header with it.
+    private func scroll(toPlan id: Int, layout: NewCoursePlansLayout, proxy: ScrollViewProxy, holding: Int?, glide: Animation?) {
+        let marker = NewCoursePlanPositions.landing(on: id, in: layout)
         // A laid-out row is reached by its marker, which lands exactly; one not laid out yet only by its row.
-        aim(at: marker, line: line, isRow: isRow(id, in: layout), plan: holds ? id : nil, proxy: proxy, glide: glide)
+        aim(at: marker, isRow: isRow(id, in: layout), plan: holding, proxy: proxy, glide: glide)
     }
 
     /// Whether the list holds the plan as a row: it is there, and not in a folded topic.
@@ -792,27 +898,25 @@ struct NewCoursePlansList: View {
         Self.foldKey(of: id, in: layout).map { !folded(layout).contains($0) } ?? (layout.section(containing: id) != nil)
     }
 
-    /// Scrolls so a marker sits `line` below the scroller's top edge. The head's band is part of the anchor:
-    /// what comes before sits behind the head.
-    private func aim(
-        at marker: String, line: CGFloat, isRow: Bool, plan: Int? = nil, proxy: ScrollViewProxy, glide: Animation? = nil
-    ) {
+    /// Scrolls so a marker sits at the landing line, below the scroller's top edge.
+    private func aim(at marker: String, isRow: Bool, plan: Int? = nil, proxy: ScrollViewProxy, glide: Animation? = nil) {
         bind(proxy)
-        positions.jump(to: marker, line: line, isRow: isRow, plan: plan, glide: glide)
+        positions.jump(to: marker, isRow: isRow, plan: plan, glide: glide)
     }
 
     private func toggleFold(_ foldKey: String, marker: String?) {
         positions.endJump()
-        // A header stuck under the head stays where it stands as its plans fold away under it, at once:
-        // otherwise they fold away taking the header up out of sight with them.
-        if let marker, let top = positions.headerTops[marker], top < NewCoursePlanPositions.landingLine - 0.5,
+        // A header scrolled up out of sight (folded from the head, which names its topic) comes to rest right
+        // under the head as its plans fold away, at once: otherwise they fold away leaving the list wherever
+        // the next topic happens to land.
+        if let marker, let top = positions.headerTops[marker], top < positions.headerLine - 0.5,
            !NewCourseCollapsedTopics.decode(collapsedStored).contains(foldKey) {
             foldAnimation = nil
             NewHomeInput.animate(nil) {
                 positions.keepRoomBelow()
                 collapsedStored = NewCourseCollapsedTopics.toggling(foldKey, in: collapsedStored)
             }
-            positions.jump(to: marker, line: NewCoursePlanPositions.landingLine, isRow: true)
+            positions.jump(to: marker, isRow: true)
             return
         }
         // The stored value reaches the view after this transaction, so the list animates on it.
@@ -822,15 +926,31 @@ struct NewCoursePlansList: View {
 
     private func list(_ layout: NewCoursePlansLayout, proxy: ScrollViewProxy) -> some View {
         let _ = NewCourseRenders.track(positions)
+        let chrome = chrome(layout)
         // Keep the markers and measured heights in document coordinates, even when a plan's
         // controls are out of range. Never ask a lazy stack to estimate variable-height rows.
-        // Make the stack the scroll view's direct content, and carry the top inset as a row, so scrollTo
-        // uses the same coordinates as the rows.
+        // Make the stack the scroll view's direct content, so scrollTo uses the same coordinates as the rows.
+        // The content starts below the head's band: what the list reads is measured from there.
         return VStack(alignment: .leading, spacing: 0) {
-            Color.clear.frame(height: NewCourseHead.band)
-                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.scrollSpace)).minY } action: { top in
-                    positions.scrolled(to: -top)
+            Color.clear.frame(height: chrome.inset).accessibilityHidden(true)
+            listRows(layout, proxy: proxy, chrome: chrome)
+        }
+    }
+
+    private func listRows(_ layout: NewCoursePlansLayout, proxy: ScrollViewProxy, chrome: NewCoursePlansChrome) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Color.clear.frame(height: 0)
+                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.scrollSpace)).minY } action: { [inset = chrome.inset] top in
+                    positions.scrolled(to: inset - top)
                 }
+                .overlay(alignment: .top) {
+                    // Under an index stacked above, the scroller starts below the head: only the gap above the
+                    // pinned heading is left to cover.
+                    NewCourseHeadCover(tokens: tokens, height: chrome.place == .belowIndex ? chrome.pinTop : chrome.inset,
+                                       space: Self.scrollSpace)
+                }
+                // Over the plans, under the pinned heading, which shares the head's row where there is room.
+                .zIndex(0.5)
             ForEach(rows(layout)) { row in
                 Group {
                     switch row {
@@ -847,7 +967,7 @@ struct NewCoursePlansList: View {
                             }
                     case .heading(_, let title, let range, let past, let topSpace, let fold, let marker, let contents):
                         heading(title, range: range, past: past, topSpace: topSpace, fold: fold, marker: marker,
-                                contents: contents)
+                                contents: contents, chrome: chrome)
                     case .now(_, let spaceAbove):
                         nowLine(spaceAbove: spaceAbove)
                     case .plan(let entry, let spaceAbove):
@@ -856,7 +976,7 @@ struct NewCoursePlansList: View {
                     }
                 }
                 .modifier(row.isEmptyState ? column.forState : column)
-                // A stuck topic header draws over the plans scrolling under it.
+                // A pinned heading passes over the plans scrolling under it.
                 .zIndex(row.isHeading ? 1 : 0)
             }
             Color.clear.frame(height: 80)
@@ -883,12 +1003,12 @@ struct NewCoursePlansList: View {
         case now(id: String, spaceAbove: CGFloat)
         case plan(NewCoursePlanEntry, spaceAbove: CGFloat)
 
-        var isHeading: Bool {
-            if case .heading = self { true } else { false }
-        }
-
         var isEmptyState: Bool {
             if case .empty = self { true } else { false }
+        }
+
+        var isHeading: Bool {
+            if case .heading = self { true } else { false }
         }
 
         var id: String {
@@ -940,7 +1060,8 @@ struct NewCoursePlansList: View {
             let isFolded = !layout.isSearching && folded.contains(key)
             rows.append(.heading(id: "undated", title: String(localized: "Undated"), range: nil, past: false,
                                  topSpace: layout.pinned.isEmpty ? 0 : 38,
-                                 fold: layout.isSearching ? nil : (isOpen: !isFolded, foldKey: key), marker: nil,
+                                 fold: layout.isSearching ? nil : (isOpen: !isFolded, foldKey: key),
+                                 marker: NewCoursePlansTracker.undatedMarker,
                                  contents: isFolded ? NewCourseTopicContents(layout.undated) : nil))
             if !isFolded { rows += layout.undated.map { .plan($0, spaceAbove: 20) } }
         }
@@ -1008,19 +1129,15 @@ struct NewCoursePlansList: View {
     @ViewBuilder private func emptyState(state: CollectionState) -> some View {
         let text = query.trimmingCharacters(in: .whitespaces)
         // Only a list that was read, or a saved one shown offline, can have no results; before that, its load
-        // (or its failure) shows instead, as in Resources.
-        let hasPlans = !(model.plans[course.courseId] ?? []).isEmpty
-        if !text.isEmpty, hasPlans || state.lastSuccess != nil {
+        // (or its failure) shows instead, as in Resources. Plans whose reading lists are unread are not that yet.
+        let isRead = model.plans[course.courseId]?.contains { $0.columns != nil } == true
+        if !text.isEmpty, state.lastSuccess != nil || isRead {
             NewCourseTabState(icon: Symbol.search, content: .message("No results for “\(text)”"))
         } else {
             NewCourseTabState(
                 icon: Symbol.plans,
                 content: .collection(state, empty: "No plans", failed: "Plans couldn’t be loaded")
-            ) { [courseId = course.courseId] in
-                async let plans: Void = model.loadPlans(courseId: courseId, force: true)
-                async let topics: Void = model.loadTopics(courseId: courseId, force: true)
-                _ = await (plans, topics)
-            }
+            ) { await load(force: true) }
         }
     }
 
@@ -1028,18 +1145,35 @@ struct NewCoursePlansList: View {
 
     /// A heading. A topic's carries a leading chevron hung in the margin, so the title keeps the plans' edge,
     /// and folding it hides its plans but not its name or date span.
+    /// A heading with a marker pins (see `NewCoursePlansChrome`): it is the one heading of its section, in the list
+    /// and pinned alike, so it fits the room it pins into before it moves and never changes on pinning.
     @ViewBuilder
     private func heading(
         _ title: String, range: String?, past: Bool, topSpace: CGFloat, fold: (isOpen: Bool, foldKey: String)? = nil,
-        marker: String? = nil, contents: NewCourseTopicContents? = nil
+        marker: String? = nil, contents: NewCourseTopicContents? = nil, chrome: NewCoursePlansChrome? = nil
     ) -> some View {
+        let room = marker == nil ? nil : chrome?.headingRoom
+        let textWidth = [showsSpine ? nil : column.textWidth, room].compactMap { $0 }.min()
         VStack(alignment: .leading, spacing: 0) {
             Color.clear.frame(height: topSpace)
             if let marker { scrollMarker(marker) }
-            NewCourseTopicHeading(tokens: tokens, title: title, range: range, past: past, fold: fold,
-                                  toggle: { toggleFold($0, marker: marker) },
-                                  textWidth: showsSpine ? nil : column.textWidth, contents: contents)
-                .modifier(NewCourseStickyHeading(marker: marker, positions: positions, canvas: tokens.canvas, width: width))
+            let heading = NewCourseTopicHeading(tokens: tokens, title: title, range: range, past: past, fold: fold,
+                                                toggle: { toggleFold($0, marker: marker) },
+                                                textWidth: textWidth, contents: contents)
+            if let marker, let chrome {
+                heading
+                    // Across the whole line it may take, so a plan's longer lines never show beside its words.
+                    .frame(maxWidth: room ?? .infinity, alignment: .leading)
+                    .background(alignment: .leading) {
+                        NewCourseTitleBacking(tokens: tokens)
+                            .padding(.leading, fold == nil ? 0 : -NewCourseTopicHeading.chevronWidth)
+                            .padding(.top, -chrome.backingAbove)
+                    }
+                    .modifier(NewCourseStickyHeading(slot: positions.stickySlot(for: marker), pin: chrome.pinTop,
+                                                     reach: chrome.backingAbove, space: Self.scrollSpace))
+            } else {
+                heading
+            }
         }
         .modifier(HeaderTop(marker: marker, topSpace: topSpace) { marker, top in
             positions.header(marker, offset: top)
@@ -1091,9 +1225,13 @@ struct NewCoursePlansList: View {
                 block: NewCoursePlanBlock(
                     entry: entry, course: course,
                     showsSpine: showsSpine, bleed: NewCourseMetrics.cardBleed(for: width),
-                    isPinned: NewCoursePins.decode(pinnedStored).contains(entry.id), positions: positions, slot: slot,
+                    positions: positions, slot: slot,
                     fileLines: width < NewCourseOverview.panelWidth ? 4 : 2,
-                    textWidth: showsSpine ? nil : column.textWidth, cursor: cursor
+                    textWidth: showsSpine ? nil : column.textWidth, cursor: cursor,
+                    showInCourse: NewCourseText.words(query).isEmpty ? nil : {
+                        cursor.opened = "\(entry.id)/"
+                        endSearch()
+                    }
                 )
             )
         }
@@ -1136,16 +1274,10 @@ struct NewCoursePlansList: View {
 /// One plan: its title as written (the most prominent text), time and date, note and files. The next plan
 /// is the one raised card; past plans step back; a pin button shows on hover or when pinned.
 struct NewCoursePlanBlock: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.colorScheme) private var scheme
-    /// Written on hover and read only by the pin, so the pointer passing over a plan redraws the pin alone.
-    @StateObject private var hover = NewHoverHolder()
-
     let entry: NewCoursePlanEntry
     let course: Course
     let showsSpine: Bool
     let bleed: CGFloat
-    let isPinned: Bool
     /// The list the plan sits in, which makes its text selectable once the pointer reaches it.
     var positions: NewCoursePlanPositions?
     var slot: NewCoursePlanSlot?
@@ -1155,195 +1287,265 @@ struct NewCoursePlanBlock: View {
     var textWidth: CGFloat?
     /// The keyboard's place in the list's files.
     var cursor: NewCourseListCursor?
+    /// In search results: leaves the search for the plan's own place in the course.
+    var showInCourse: (() -> Void)?
 
-    private var tokens: NewUITokens { model.newUITokens(scheme: scheme) }
-    private var isNext: Bool { entry.phase == .next }
-    private var isPast: Bool { entry.phase == .past }
+    var body: some View { Interactive(block: self) }
 
-    private var titleInk: Color {
-        if entry.title.isEmpty || entry.isCancelled { return tokens.coursePastMuted }
-        return isPast ? tokens.coursePastTitle : tokens.text
-    }
+    /// The same layout and height without buttons, focus responders, hover tracking, menus or accessibility nodes,
+    /// for measuring an offscreen plan.
+    var measuringOnly: some View { Content(block: self, hover: nil).accessibilityHidden(true) }
 
-    private var mutedInk: Color {
-        isNext ? tokens.courseCardMuted : isPast ? tokens.coursePastMuted : tokens.muted
-    }
+    private struct Interactive: View {
+        /// Written on hover and read only by the pin, so the pointer passing over a plan redraws the pin alone.
+        @StateObject private var hover = NewHoverHolder()
+        let block: NewCoursePlanBlock
 
-    private var titleWeight: Font.Weight { entry.title.isEmpty || entry.isCancelled ? .medium : .semibold }
-
-    /// A narrow column takes the pin tight against the title, and steps the title down just far enough that
-    /// its longest word stays whole beside the pin's place. The pin's room is kept when it is hidden, so
-    /// the title never moves when the pointer arrives.
-    private var titleGap: CGFloat { isNarrow ? 0 : Space.s4 }
-    private var isNarrow: Bool { textWidth.map { $0 < NewCoursePlanType.narrow } ?? false }
-
-    private var titleSize: CGFloat {
-        let role: NewCoursePlanType.Role = isNext ? .next : .plan
-        guard let textWidth else { return NewCoursePlanType.steps(role)[0] }
-        return NewCoursePlanType.size(
-            role, title: entry.displayTitle, weight: titleWeight == .semibold ? .semibold : .medium,
-            room: textWidth - Size.controlSmall - titleGap
-        )
-    }
-
-    var body: some View {
-        let _ = NewCourseRenders.note(.plan, item: String(entry.id))
-        let time = entry.when
-        let card = isNext
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: titleGap) {
-                Text(entry.displayTitle)
-                    .font(.system(size: titleSize, weight: titleWeight))
-                    .foregroundStyle(titleInk)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .modifier(NewCourseSelectableOnceHovered(hover: hover.flag))
-                    .accessibilityAddTraits(.isHeader)
-                NewCoursePlanPin(
-                    planID: entry.id, courseId: course.courseId, isPinned: isPinned,
-                    hue: tokens.courseColors(for: course.courseId).hue, muted: tokens.muted, hover: hover.flag
-                )
-            }
-            if !time.line.isEmpty {
-                // The date sits in the margin at full width and inline everywhere else.
-                timeText(time)
-                    .font(NewUITokens.font(.caption))
-                    .monospacedDigit()
-                    .foregroundStyle(isNext ? tokens.courseCardTime : mutedInk)
-                    .padding(.top, Space.s4)
-                    .opacity(showsSpine && time.time == nil ? 0 : 1)
-                    .frame(height: showsSpine && time.time == nil ? 0 : nil)
-            }
-            if !entry.descriptionText.isEmpty {
-                if let slot, !entry.revealsDescription {
-                    NewHomeButton(radius: Radius.m, action: { slot.showsDescription.toggle() }) {
-                        HStack(spacing: Space.s4) {
-                            Image(systemName: slot.showsDescription ? Symbol.expand : Symbol.disclosure)
-                                .font(.system(size: GlyphSize.micro, weight: .semibold))
-                                .frame(width: GlyphSize.micro)
-                            Text("Description")
-                                .font(NewUITokens.font(.caption, .medium))
-                            // Folded, its opening words still say what matters most often: a
-                            // cancellation or a room change, in whatever language the teacher writes.
-                            if !slot.showsDescription, let opening = entry.descriptionText
-                                .split(whereSeparator: \.isNewline).first.map(String.init) {
-                                Text(verbatim: opening)
-                                    .font(NewUITokens.font(.caption))
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                    .padding(.leading, Space.s4)
-                            }
-                        }
-                        .foregroundStyle(mutedInk)
-                        .padding(.horizontal, Space.s4)
-                        .frame(minHeight: Size.controlSmall)
-                    }
-                    .padding(.leading, -Space.s4)
-                    .padding(.top, Space.s4)
-                    .accessibilityLabel(slot.showsDescription ? "Hide description" : "Show description")
-                    .accessibilityIdentifier("course.description.\(entry.id)")
+        var body: some View {
+            Content(block: block, hover: hover.flag)
+                // The whole plan, gaps and empty width included, is the pin's hover area: hover over text alone dropped
+                // in the gap between the title and the pin, which hid the pin before the pointer reached it (owner, 8 Dec 2026).
+                .contentShape(Rectangle())
+                .onHover { over in
+                    hover.flag.isOn = over
+                    if over { block.positions?.holdText(hover.flag) }
                 }
-                if entry.revealsDescription || slot?.showsDescription == true {
-                    Text(verbatim: entry.descriptionText)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("course.plan.\(block.entry.id)")
+        }
+    }
+
+    private struct Content: View {
+        @Environment(AppModel.self) private var model
+        @Environment(\.colorScheme) private var scheme
+
+        let block: NewCoursePlanBlock
+        let hover: NewHoverFlag?
+
+        private var entry: NewCoursePlanEntry { block.entry }
+        private var course: Course { block.course }
+        private var showsSpine: Bool { block.showsSpine }
+        private var bleed: CGFloat { block.bleed }
+        private var slot: NewCoursePlanSlot? { block.slot }
+        private var fileLines: Int { block.fileLines }
+        private var textWidth: CGFloat? { block.textWidth }
+        private var cursor: NewCourseListCursor? { block.cursor }
+        private var showInCourse: (() -> Void)? { block.showInCourse }
+
+        private var tokens: NewUITokens { model.newUITokens(scheme: scheme) }
+        private var isNext: Bool { entry.phase == .next }
+        private var isPast: Bool { entry.phase == .past }
+
+        private var titleInk: Color {
+            if entry.title.isEmpty || entry.isCancelled { return tokens.coursePastMuted }
+            return isPast ? tokens.coursePastTitle : tokens.text
+        }
+
+        private var mutedInk: Color {
+            isNext ? tokens.courseCardMuted : isPast ? tokens.coursePastMuted : tokens.muted
+        }
+
+        private var titleWeight: Font.Weight { entry.title.isEmpty || entry.isCancelled ? .medium : .semibold }
+
+        /// A narrow column takes the pin tight against the title, and steps the title down just far enough that
+        /// its longest word stays whole beside the buttons' place. Their room is kept when they are hidden, so
+        /// the title never moves when the pointer arrives.
+        private var titleGap: CGFloat { isNarrow ? 0 : Space.s4 }
+        private var isNarrow: Bool { textWidth.map { $0 < NewCoursePlanType.narrow } ?? false }
+
+        private var titleSize: CGFloat {
+            let role: NewCoursePlanType.Role = isNext ? .next : .plan
+            guard let textWidth else { return NewCoursePlanType.steps(role)[0] }
+            return NewCoursePlanType.size(
+                role, title: entry.displayTitle, weight: titleWeight == .semibold ? .semibold : .medium,
+                room: textWidth - (Size.controlSmall + titleGap) * (showInCourse == nil ? 2 : 3)
+            )
+        }
+
+        var body: some View {
+            let _ = NewCourseRenders.note(hover == nil ? .planMeasure : .plan, item: String(entry.id))
+            let time = entry.when
+            let card = isNext
+            let core = VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .firstTextBaseline, spacing: titleGap) {
+                    Text(entry.displayTitle)
+                        .font(.system(size: titleSize, weight: titleWeight))
+                        .foregroundStyle(titleInk)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .modifier(NewCourseSelectableOnceHovered(hover: hover))
+                        .accessibilityAddTraits(.isHeader)
+                    if let hover {
+                        if let showInCourse {
+                            NewCoursePlanTitleButton(
+                                planID: entry.id, symbol: Symbol.showInCourse, label: "Show in course", ink: tokens.muted, hover: hover, action: showInCourse
+                            )
+                            .accessibilityIdentifier("course.showInCourse.\(entry.id)")
+                        }
+                        NewCoursePlanMark(
+                            .done, planID: entry.id, key: CoursePreference.donePlans.key(courseId: course.courseId, account: model.accountKey),
+                            ink: .success, muted: tokens.muted, hover: hover
+                        )
+                        NewCoursePlanMark(
+                            .pin, planID: entry.id, key: CoursePreference.pinnedPlans.key(courseId: course.courseId, account: model.accountKey),
+                            ink: tokens.courseColors(for: course.courseId).hue, muted: tokens.muted, hover: hover
+                        )
+                    } else {
+                        let count = showInCourse == nil ? 2 : 3
+                        Image(systemName: Symbol.planPin)
+                            .font(.system(size: GlyphSize.row))
+                            .hidden()
+                            .frame(
+                                width: Size.controlSmall * CGFloat(count) + titleGap * CGFloat(count - 1),
+                                height: Size.controlSmall
+                            )
+                    }
+                }
+                if !time.line.isEmpty {
+                    // The date sits in the margin at full width and inline everywhere else.
+                    timeText(time)
+                        .font(NewUITokens.font(.caption))
+                        .monospacedDigit()
+                        .foregroundStyle(isNext ? tokens.courseCardTime : mutedInk)
+                        .padding(.top, Space.s4)
+                        .opacity(showsSpine && time.time == nil ? 0 : 1)
+                        .frame(height: showsSpine && time.time == nil ? 0 : nil)
+                }
+                if !entry.descriptionText.isEmpty {
+                    NewCourseDescription(
+                        planID: entry.id, text: entry.descriptionText, ink: mutedInk, strongInk: tokens.text,
+                        isOpen: showsDescriptionText, hover: hover,
+                        toggle: entry.revealsDescription ? nil : slot.map { slot in { slot.showsDescription.toggle() } }
+                    )
+                    // The row's fill lines up with the files' below.
+                    .padding(.horizontal, -Space.rowInset)
+                    .padding(.top, Space.s4)
+                }
+                materials
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if hover != nil {
+                core
+                    .padding(card ? bleed : 0)
+                    .background { if card { tokens.cardBackground(radius: Radius.card, compact: true) } }
+                    .padding(card ? -bleed : 0)
+                    .overlay(alignment: Alignment(horizontal: .leading, vertical: .firstTextBaseline)) { if showsSpine { spine(time) } }
+            } else {
+                core
+            }
+        }
+
+        private var showsDescriptionText: Bool {
+            !entry.descriptionText.isEmpty && (entry.revealsDescription || slot?.showsDescription == true)
+        }
+
+        /// The time and date: in the margin spine only the time. In a narrow column a pair that does not fit one line
+        /// takes one line each, so the separator never dangles at a line's end.
+        @ViewBuilder private func timeText(_ time: NewCoursePlanTime) -> some View {
+            if showsSpine {
+                if hover != nil {
+                    Text(time.time ?? "").accessibilityLabel(time.line)
+                } else {
+                    Text(time.time ?? "")
+                }
+            } else if isNarrow, let clock = time.time, let date = time.date {
+                ViewThatFits(in: .horizontal) {
+                    Text(time.line).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(clock)
+                        Text(date)
+                    }
+                }
+            } else {
+                Text(time.line)
+            }
+        }
+
+        private func spine(_ time: NewCoursePlanTime) -> some View {
+            Text(time.date ?? "")
+                .font(NewUITokens.font(.content, isNext ? .medium : .regular))
+                .monospacedDigit()
+                .foregroundStyle(isNext ? tokens.text : mutedInk)
+                .multilineTextAlignment(.trailing)
+                .frame(width: NewCourseMetrics.spineWidth, alignment: .trailing)
+                // On the title's first baseline, so the date and the title read as one line at either size.
+                .offset(x: -(NewCourseMetrics.spineWidth + NewCourseMetrics.spineGap))
+                // The time under the title says the date too; only a day with no time needs this one read.
+                .accessibilityHidden(time.time != nil)
+        }
+
+        @ViewBuilder private var materials: some View {
+            let rows = entry.elements
+            if rows.isEmpty, entry.noteLink == nil, entry.readings.isEmpty {
+                if entry.showsEmptyLine {
+                    Text("No materials posted.")
                         .font(NewUITokens.font(.body))
                         .foregroundStyle(mutedInk)
-                        .lineSpacing(3)
-                        .frame(maxWidth: NewUITokens.proseMeasure, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .modifier(NewCourseSelectableOnceHovered(hover: hover.flag))
-                        .padding(.top, Space.s4)
+                        .padding(.top, Space.s8)
                 }
-            }
-            materials
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(card ? bleed : 0)
-        .background { if card { tokens.cardBackground(radius: Radius.card, compact: true) } }
-        .padding(card ? -bleed : 0)
-        .overlay(alignment: Alignment(horizontal: .leading, vertical: .firstTextBaseline)) { if showsSpine { spine(time) } }
-        // The whole plan, gaps and empty width included, is the pin's hover area: hover over text alone dropped
-        // in the gap between the title and the pin, which hid the pin before the pointer reached it (owner, 8 Dec 2026).
-        .contentShape(Rectangle())
-        .onHover { over in
-            hover.flag.isOn = over
-            if over { positions?.holdText(hover.flag) }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("course.plan.\(entry.id)")
-    }
-
-    /// The time and date: in the margin spine only the time. In a narrow column a pair that does not fit one line
-    /// takes one line each, so the separator never dangles at a line's end.
-    @ViewBuilder private func timeText(_ time: NewCoursePlanTime) -> some View {
-        if showsSpine {
-            Text(time.time ?? "")
-        } else if isNarrow, let clock = time.time, let date = time.date {
-            ViewThatFits(in: .horizontal) {
-                Text(time.line).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+            } else {
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(clock)
-                    Text(date)
-                }
-            }
-        } else {
-            Text(time.line)
-        }
-    }
-
-    private func spine(_ time: NewCoursePlanTime) -> some View {
-        Text(time.date ?? "")
-            .font(NewUITokens.font(.content, isNext ? .medium : .regular))
-            .monospacedDigit()
-            .foregroundStyle(isNext ? tokens.text : mutedInk)
-            .frame(width: NewCourseMetrics.spineWidth, alignment: .trailing)
-            // On the title's first baseline, so the date and the title read as one line at either size.
-            .offset(x: -(NewCourseMetrics.spineWidth + NewCourseMetrics.spineGap))
-            .accessibilityHidden(true)
-    }
-
-    @ViewBuilder private var materials: some View {
-        let rows = entry.elements
-        if rows.isEmpty, entry.noteLink == nil, entry.readings.isEmpty {
-            if entry.showsEmptyLine {
-                Text("No materials posted.")
-                    .font(NewUITokens.font(.body))
-                    .foregroundStyle(mutedInk)
-                    .padding(.top, Space.s8)
-            }
-        } else {
-            VStack(alignment: .leading, spacing: 0) {
-                if let link = entry.noteLink {
-                    webRow(NewCoursePlanEntry.webFile(String(localized: "Open link"), link: link), id: entry.noteLinkRowID)
-                }
-                ForEach(Array(entry.readings.enumerated()), id: \.offset) { index, reading in
-                    // A citation keeps every word, whatever the width: its page range sits at its end.
-                    if let link = reading.link {
-                        webRow(NewCoursePlanEntry.webFile(reading.title, link: link), id: entry.readingRowID(index), whole: true)
-                    } else {
-                        NewCourseMaterialLabel(title: reading.title, symbol: Symbol.course, tint: mutedInk, titleLines: nil)
-                            .modifier(NewCourseSelectableOnceHovered(hover: hover.flag))
-                            .help(reading.title)
+                    if let link = entry.noteLink {
+                        webRow(NewCoursePlanEntry.webFile(String(localized: "Open link"), link: link), id: entry.noteLinkRowID)
+                    }
+                    ForEach(Array(entry.readings.enumerated()), id: \.offset) { index, reading in
+                        // A citation keeps every word, whatever the width: its page range sits at its end.
+                        if let link = reading.link {
+                            webRow(NewCoursePlanEntry.webFile(reading.title, link: link), id: entry.readingRowID(index), whole: true)
+                        } else if reading.isLabel {
+                            // No icon and the quieter ink, on the title's edge: a label heads its list, a reading is in it.
+                            Text(verbatim: reading.title)
+                                .font(NewUITokens.font(.body))
+                                .foregroundStyle(mutedInk)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .modifier(NewCourseSelectableOnceHovered(hover: hover))
+                                .padding(.horizontal, Space.rowInset)
+                                .padding(.top, index == 0 ? 0 : Space.s8)
+                                .padding(.bottom, Space.s2)
+                        } else {
+                            let label = NewCourseMaterialLabel(title: reading.title, symbol: Symbol.course, tint: mutedInk, titleLines: nil)
+                            if let hover {
+                                label
+                                    .modifier(NewCourseSelectableOnceHovered(hover: hover))
+                                    .help(reading.title)
+                            } else {
+                                label
+                            }
+                        }
+                    }
+                    ForEach(Array(rows.enumerated()), id: \.offset) { index, element in
+                        let file = NewCourseFile(
+                            resource: Resource(planElement: element, courseId: course.courseId), element: element
+                        )
+                        if hover != nil {
+                            NewCourseFileRow(
+                                file: file, courseId: course.courseId, plan: entry.plan, isPast: isPast, titleLines: fileLines,
+                                keys: cursor.map { ($0, entry.fileRowID(index)) }
+                            )
+                        } else {
+                            NewCourseFileRow.Measure(
+                                file: file, courseId: course.courseId, isPast: isPast, titleLines: fileLines
+                            )
+                        }
                     }
                 }
-                ForEach(Array(rows.enumerated()), id: \.offset) { index, element in
-                    NewCourseFileRow(
-                        file: NewCourseFile(
-                            resource: Resource(planElement: element, courseId: course.courseId), element: element
-                        ),
-                        courseId: course.courseId, plan: entry.plan, isPast: isPast, titleLines: fileLines,
-                        keys: cursor.map { ($0, entry.fileRowID(index)) }
-                    )
-                }
+                .padding(.horizontal, -Space.rowInset)
+                .padding(.top, Space.s8)
             }
-            .padding(.horizontal, -Space.rowInset)
-            .padding(.top, Space.s4)
         }
-    }
 
-    private func webRow(_ file: NewCourseFile, id: String, whole: Bool = false) -> some View {
-        NewCourseFileRow(
-            file: file, courseId: course.courseId, isPast: isPast, titleLines: whole ? nil : fileLines,
-            keys: cursor.map { ($0, id) }
-        )
+        @ViewBuilder private func webRow(_ file: NewCourseFile, id: String, whole: Bool = false) -> some View {
+            if hover != nil {
+                NewCourseFileRow(
+                    file: file, courseId: course.courseId, isPast: isPast, titleLines: whole ? nil : fileLines,
+                    keys: cursor.map { ($0, id) }
+                )
+            } else {
+                NewCourseFileRow.Measure(
+                    file: file, courseId: course.courseId, isPast: isPast, titleLines: whole ? nil : fileLines
+                )
+            }
+        }
     }
 }
 
@@ -1395,10 +1597,11 @@ extension NewCoursePlanEntry {
 /// out of sight, the largest cost of a fast scroll, so only plans the pointer reached carry one. A plan stays
 /// selectable after the pointer leaves, so text selected in it can still be copied.
 struct NewCourseSelectableOnceHovered: ViewModifier {
-    let hover: NewHoverFlag
+    /// Nil while measuring an offscreen plan.
+    let hover: NewHoverFlag?
 
     func body(content: Content) -> some View {
-        if hover.holdsText {
+        if hover?.holdsText == true {
             content.textSelection(.enabled)
         } else {
             content
@@ -1414,49 +1617,79 @@ struct NewCourseSelectableOnceHovered: ViewModifier {
     nonisolated var objectWillChange: Empty<Void, Never> { Empty(completeImmediately: false) }
 }
 
-/// A plan's pin button: shown on hover of its plan, and always on a pinned plan. It writes the course's pins
-/// through the same app storage the list reads them from, so the pinned group and the pin agree.
-private struct NewCoursePlanPin: View {
+/// A plan's pin or done button: shown on hover of its plan, and always once set. It writes the course's set through
+/// the same app storage the list reads, so the pinned group and the pin agree.
+private struct NewCoursePlanMark: View {
+    enum Kind: String {
+        case pin
+        /// The person's own tick that they are through with a plan (decision 0031): it says nothing Laer worked out
+        /// by itself, stays on this Mac and shows only here.
+        case done
+    }
+
+    let kind: Kind
     let planID: Int
-    let isPinned: Bool
-    let hue: Color
+    let ink: Color
     let muted: Color
     let hover: NewHoverFlag
-    @AppStorage private var pinned: String
-    @Environment(\.colorScheme) private var scheme
-    @State private var overPin = false
-    @FocusState private var focused: Bool
+    @AppStorage private var marked: String
 
-    init(planID: Int, courseId: Int, isPinned: Bool, hue: Color, muted: Color, hover: NewHoverFlag) {
+    init(_ kind: Kind, planID: Int, key: String, ink: Color, muted: Color, hover: NewHoverFlag) {
+        self.kind = kind
         self.planID = planID
-        self.isPinned = isPinned
-        self.hue = hue
+        self.ink = ink
         self.muted = muted
         self.hover = hover
-        _pinned = AppStorage(wrappedValue: "", NewCoursePins.key(courseId: courseId))
+        _marked = AppStorage(wrappedValue: "", key)
     }
+
+    var body: some View {
+        let isOn = NewCoursePins.decode(marked).contains(planID)
+        let (symbol, label): (String, LocalizedStringKey) = switch kind {
+        case .pin: isOn ? (Symbol.planPinned, "Unpin") : (Symbol.planPin, "Pin")
+        case .done: isOn ? (Symbol.planDone, "Mark as not done") : (Symbol.planNotDone, "Mark as done")
+        }
+        NewCoursePlanTitleButton(
+            planID: planID, symbol: symbol, label: label, ink: isOn ? ink : muted, staysShown: isOn, hover: hover
+        ) { marked = NewCoursePins.toggling(planID, in: marked) }
+        .accessibilityIdentifier("course.\(kind.rawValue).\(planID)")
+    }
+}
+
+/// A round button beside a plan's title, shown while the pointer is anywhere on its plan, while it has keyboard
+/// focus and always with VoiceOver, which has no pointer to find it with. Its room is kept when it is hidden.
+private struct NewCoursePlanTitleButton: View {
+    let planID: Int
+    let symbol: String
+    let label: LocalizedStringKey
+    let ink: Color
+    var staysShown = false
+    let hover: NewHoverFlag
+    let action: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @State private var isOver = false
+    @FocusState private var focused: Bool
 
     var body: some View {
         let _ = NewCourseRenders.note(.pin, item: String(planID))
         let tokens = NewUITokens(scheme: scheme)
-        Button { pinned = NewCoursePins.toggling(planID, in: pinned) } label: {
-            Image(systemName: isPinned ? Symbol.planPinned : Symbol.planPin)
+        Button(action: action) {
+            Image(systemName: symbol)
                 .symbolRenderingMode(.hierarchical)
                 .font(.system(size: GlyphSize.row))
-                .foregroundStyle(isPinned ? hue : muted)
+                .foregroundStyle(ink)
                 .frame(width: Size.controlSmall, height: Size.controlSmall)
-                .background { Circle().fill(focused ? tokens.focus : overPin ? tokens.hover : .clear) }
+                .background { Circle().fill(focused ? tokens.focus : isOver ? tokens.hover : .clear) }
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
         .focused($focused)
-        .highlightOnHover { overPin = $0 }
-        // Shown while the pointer is anywhere on its plan, and while it has keyboard focus.
-        .opacity(isPinned || hover.isOn || focused ? 1 : 0)
-        .accessibilityLabel(isPinned ? "Unpin" : "Pin")
-        .help(isPinned ? "Unpin" : "Pin")
-        .accessibilityIdentifier("course.pin.\(planID)")
+        .highlightOnHover { isOver = $0 }
+        .opacity(staysShown || hover.isOn || focused || voiceOver ? 1 : 0)
+        .accessibilityLabel(label)
+        .help(label)
     }
 }
 
@@ -1541,6 +1774,8 @@ struct NewCoursePlansColumn: ViewModifier {
     }
 
     var textWidth: CGFloat { showsSpine ? NewCourseMetrics.planColumn : width - leading - trailing }
+    /// Where the text starts across the list: in the centred column at full width, else after the leading inset.
+    var textLeading: CGFloat { showsSpine ? max(width - NewCourseMetrics.planColumn, 0) / 2 : leading }
 
     /// The empty or failed state takes the column every course tab centres its state in, not the plans' own.
     var isState = false
@@ -1574,7 +1809,6 @@ struct NewCourseTopicHeading: View {
     let past: Bool
     let fold: (isOpen: Bool, foldKey: String)?
     let toggle: (String) -> Void
-    var identifierPrefix = "course.topic."
     /// The width of the plans' text where the column is narrower than the full layout: a title that would not
     /// fit it on one line steps down in size before it is cut. nil keeps the full size.
     var textWidth: CGFloat?
@@ -1600,8 +1834,8 @@ struct NewCourseTopicHeading: View {
 
     nonisolated private static let tracking: CGFloat = -0.3
 
-    /// A smaller title keeps the header's height and its baseline where the full size sits, so a header that
-    /// sticks under the head and the plans measured below it stay where they are.
+    /// A smaller title keeps the header's height and its baseline where the full size sits, so the header is
+    /// the same height whatever its size, and the plans measured below it stay where they are.
     private func holdingLine<Content: View>(_ size: CGFloat, _ content: Content) -> some View {
         let drop = NSFont.systemFont(ofSize: TypeScale.heading, weight: .semibold).ascender
             - NSFont.systemFont(ofSize: size, weight: .semibold).ascender
@@ -1614,12 +1848,13 @@ struct NewCourseTopicHeading: View {
 
     private func row(_ size: CGFloat) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 0) {
-            // One line, so a header that sticks under the head never grows over the plans below it; the whole
+            // One line, so a header keeps the height the list and the head measure it by; the whole
             // name is in its tooltip.
             Text(verbatim: title)
                 .font(.system(size: size, weight: .semibold))
                 .tracking(Self.tracking)
-                .foregroundStyle(past ? tokens.coursePastTopic : tokens.text)
+                // Past or not, a topic's name is in the text ink: pinned, it names where the reader is.
+                .foregroundStyle(tokens.text)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .accessibilityAddTraits(.isHeader)
@@ -1674,102 +1909,9 @@ struct NewCourseTopicHeading: View {
             .accessibilityLabel(title)
             .accessibilityValue(fold.isOpen ? Text("Expanded")
                 : contents.map { Text("Collapsed, \($0.spokenText)") } ?? Text("Collapsed"))
-            .accessibilityIdentifier(identifierPrefix + fold.foldKey)
+            .accessibilityIdentifier("course.topic." + fold.foldKey)
         } else {
             label(size)
-        }
-    }
-}
-
-/// A topic header sticks right under the head while its plans scroll beneath it, and the next topic's header
-/// pushes it up (owner, 9 Dec 2026, replacing the topic title rolling into the head). The header stays the
-/// one view it is in the list, slid down by a visual effect read from its own place, so scrolling redraws
-/// nothing and there is never a second copy to swap, fade or flicker. While it is slid down it lays canvas
-/// behind itself, the full width of the pane, so the plans passing under it do not show through. Headers that
-/// do not stick (Pinned, Undated) pass through unchanged.
-struct NewCourseStickyHeading: ViewModifier {
-    let marker: String?
-    let positions: NewCoursePlanPositions
-    let canvas: Color
-    let width: CGFloat
-
-    /// How far the header slides down when its title's top sits `top` below the scroller's top edge: to the
-    /// landing line and no further than `room`, the space its topic leaves before what follows it.
-    /// How far below the scroller's top edge a stuck header's canvas reaches: a plan that lands below its
-    /// topic's stuck header starts below this.
-    nonisolated static let canvasFoot = NewCoursePlanPositions.landingLine + NewCourseMetrics.topicHeaderHeight + canvasBelow
-    nonisolated private static let canvasBelow: CGFloat = 10
-
-    nonisolated static func offset(top: CGFloat, room: CGFloat?) -> CGFloat {
-        let stuck = max(NewCoursePlanPositions.landingLine - top, 0)
-        return room.map { min(stuck, $0) } ?? stuck
-    }
-
-    /// True once the header reaches the landing line and sticks (or is pushed up above it), so its canvas
-    /// extends up to the scroller's top and hides scrolling plans in the head band.
-    nonisolated static func coversBand(top: CGFloat) -> Bool {
-        top <= NewCoursePlanPositions.landingLine + 0.5
-    }
-
-    func body(content: Content) -> some View {
-        if let marker {
-            let room = positions.rooms[marker]
-            content
-                // Canvas behind the header and its top fade, feathered at the bottom so plans scrolling under
-                // the stuck header dissolve softly instead of getting sliced hard.
-                .background {
-                    VStack(spacing: 0) {
-                        canvas
-                        LinearGradient(colors: [canvas, canvas.opacity(0)], startPoint: .top, endPoint: .bottom)
-                            .frame(height: Self.canvasBelow)
-                    }
-                    .padding(.horizontal, -width)
-                    .padding(.top, -NewCourseHead.fade)
-                    .padding(.bottom, -Self.canvasBelow)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                }
-                // While stuck, extend solid canvas all the way up to the scroller's top so nothing peeks
-                // through the gap between the course name and the stuck topic header.
-                .background(alignment: .top) {
-                    Color.clear
-                        .frame(height: 0)
-                        .overlay(alignment: .bottom) {
-                            canvas
-                                .frame(height: NewCourseHead.band)
-                                .padding(.horizontal, -width)
-                                .padding(.bottom, NewCourseHead.fade)
-                        }
-                        .visualEffect { shield, proxy in
-                            let top = proxy.frame(in: .named(NewCoursePlansList.scrollSpace)).minY
-                            return shield.opacity(Self.coversBand(top: top) ? 1 : 0)
-                        }
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
-                .visualEffect { content, proxy in
-                    content.offset(y: Self.offset(top: proxy.frame(in: .named(NewCoursePlansList.scrollSpace)).minY, room: room))
-                }
-        } else {
-            content
-        }
-    }
-}
-
-/// The canvas a landing or a jump lays over the head's band, down to the plan it put there, so nothing of the
-/// row above shows through the head at rest (owner, 8 Dec 2026). The head's controls still float on it.
-struct NewCoursePlansCover: View {
-    let positions: NewCoursePlanPositions
-    let tokens: NewUITokens
-
-    var body: some View {
-        if let cover = positions.cover {
-            tokens.canvas
-                .frame(height: cover.height)
-                .opacity(cover.opacity)
-                .frame(maxWidth: .infinity)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
         }
     }
 }

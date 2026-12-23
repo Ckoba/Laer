@@ -73,6 +73,11 @@ struct ReaderExpandZoomTests {
             try await reader.settle()
             #expect(abs(reader.pdf.bounds.width - width) < 1)
             #expect(abs(reader.pdf.scaleFactor - narrow) < 0.001)
+
+            // Back in the split the page fits its pane again.
+            reader.window.setContentSize(CGSize(width: 1000, height: 800))
+            try await reader.settle()
+            #expect(reader.pdf.scaleFactor < narrow - 0.01)
         }
     }
 
@@ -102,6 +107,44 @@ struct ReaderExpandZoomTests {
             reader.model.viewerIsFull = true
             try await reader.settle()
             #expect(document.index(for: try #require(reader.pdf.currentPage)) == page)
+        }
+    }
+
+    @Test func keysFollowTheTabThatIsShown() async throws {
+        try await withReader { reader in
+            let url = FileManager.default.temporaryDirectory.appending(component: "\(UUID()).pdf")
+            try readerFindFixture(pages: 2).write(to: url)
+            defer { try? FileManager.default.removeItem(at: url) }
+            #expect(reader.window.makeFirstResponder(reader.pdf))
+            reader.model.viewerItem = ViewerItem(id: "reader-second", title: "Second.pdf", fileURL: url)
+            for _ in 0..<200 where reader.window.firstResponder === reader.pdf { try await reader.settle(10) }
+            let shown = try #require(reader.window.firstResponder as? LaerPDFView)
+            #expect(shown.document?.documentURL == url)
+
+            reader.model.showTab(number: 1)
+            for _ in 0..<200 where reader.window.firstResponder === shown { try await reader.settle(10) }
+            #expect(reader.window.firstResponder === reader.pdf)
+        }
+    }
+
+    @Test func backReturnsToThePageAJumpLeft() async throws {
+        try await withReader { reader in
+            let document = try #require(reader.pdf.document)
+            let controller = try #require(document.documentURL.flatMap(PDFControllers.controller(for:)))
+            @MainActor func page() -> Int { reader.pdf.currentPage.map(document.index(for:)) ?? -1 }
+            @MainActor func jump(to index: Int) async throws {
+                reader.model.navigation.leavesPage(in: controller, for: index)
+                reader.pdf.go(to: try #require(document.page(at: index)))
+                for _ in 0..<100 where page() != index { try await reader.settle(10) }
+                #expect(page() == index)
+            }
+            try await jump(to: 4)
+            try await jump(to: 2)
+            for expected in [4, 0] {
+                reader.model.navigation.goBack()
+                for _ in 0..<100 where page() != expected { try await reader.settle(10) }
+                #expect(page() == expected)
+            }
         }
     }
 

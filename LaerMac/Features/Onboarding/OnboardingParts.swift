@@ -225,7 +225,7 @@ struct OnboardingPill: View {
     var body: some View {
         let tokens = NewUITokens(scheme: scheme)
         let ink: Color = done ? .white : tokens.primaryInk
-        NewHomeButton(radius: height / 2, focusAppearance: .init(onSolid: ink), pressScale: 0.97, action: action) {
+        NewHomeButton(shaped: true, radius: height / 2, focusAppearance: .init(onSolid: ink), pressScale: 0.97, action: action) {
             ZStack {
                 if done {
                     Image(systemName: Symbol.checkmark)

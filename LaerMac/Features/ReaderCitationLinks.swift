@@ -68,11 +68,18 @@ final class ReaderCitationLinks: NSObject, @preconcurrency PDFViewDelegate {
             underlines.removeFromSuperview()
             return
         }
+        // Links are added a page at a time, so each page is placed once.
+        var placed: (page: PDFPage, transform: CGAffineTransform, isShown: Bool)?
         let rects = annotations.compactMap { annotation -> CGRect? in
             guard let page = annotation.page else { return nil }
+            if placed?.page !== page {
+                let transform = view.transform(from: page)
+                placed = (page, transform, view.bounds.intersects(page.bounds(for: view.displayBox).applying(transform)))
+            }
+            guard let placed, placed.isShown else { return nil }
             let bounds = annotation.bounds
             let line = CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: 1.2)
-            let rect = view.convert(line, from: page)
+            let rect = line.applying(placed.transform)
             return view.bounds.intersects(rect) ? rect : nil
         }
         if underlines.superview == nil { view.addSubview(underlines, positioned: .above, relativeTo: nil) }

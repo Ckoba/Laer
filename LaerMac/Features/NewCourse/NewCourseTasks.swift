@@ -72,6 +72,9 @@ struct NewTaskRowLabel: View {
     let row: NewCourseTasks.Row
     let now: Date
     var course: Course?
+    /// The row sits under a "No deadline" heading, which already says so: it repeats neither that nor the
+    /// default "Not submitted".
+    var underNoDeadline = false
 
     /// The glyph's column; a row's title starts `textLeading` in from the label's leading edge.
     static let glyphWidth: CGFloat = 28
@@ -92,7 +95,7 @@ struct NewTaskRowLabel: View {
                 HStack(alignment: .firstTextBaseline, spacing: Space.s12) {
                     titleBlock(compact: true)
                     Spacer(minLength: Space.s12)
-                    detailLine.fixedSize()
+                    if let parts = detailParts { detailText(parts).fixedSize() }
                 }
                 VStack(alignment: .leading, spacing: Space.s2) {
                     titleBlock(compact: false)
@@ -117,10 +120,7 @@ struct NewTaskRowLabel: View {
                 .lineLimit(compact ? 1 : 2)
                 .fixedSize(horizontal: compact, vertical: true)
             if compact, let course {
-                HStack(alignment: .firstTextBaseline, spacing: Space.s6) {
-                    courseDot(course)
-                    Text(course.title).foregroundStyle(tokens.muted)
-                }
+                courseLine(course)
                 .lineLimit(1)
                 .fixedSize()
             }
@@ -128,45 +128,55 @@ struct NewTaskRowLabel: View {
     }
 
     /// "Overdue · date" and the status: whole parts, so a narrow pane breaks between them, never inside one.
-    private var detailParts: (due: Text, status: Text) {
-        (deadlineLabel.foregroundStyle(row.isOverdue ? tokens.courseOverdue : tokens.muted),
-         Text(row.status).foregroundStyle(tokens.muted))
+    /// Nil where the "No deadline" heading leaves the line nothing to add.
+    private var detailParts: (due: Text?, status: Text)? {
+        let status = Text(row.status).foregroundStyle(tokens.muted)
+        if underNoDeadline, row.deadline == nil {
+            return StudyDates.statusText(row.task.status) == nil ? nil : (nil, status)
+        }
+        return (deadlineLabel.foregroundStyle(row.isOverdue ? tokens.courseOverdue : tokens.muted), status)
     }
 
-    private var detailLine: some View { detailText(detailParts) }
+    private func detailText(_ parts: (due: Text?, status: Text)) -> some View {
+        detailJoined(parts).monospacedDigit()
+    }
 
-    private func detailText(_ parts: (due: Text, status: Text)) -> some View {
-        Text("\(parts.due) · \(parts.status)").monospacedDigit()
+    private func detailJoined(_ parts: (due: Text?, status: Text)) -> Text {
+        if let due = parts.due { Text("\(due) · \(parts.status)") } else { parts.status }
+    }
+
+    @ViewBuilder private var flow: some View {
+        if let parts = detailParts {
+            // The parts stack as whole lines when the pane cannot hold them on one.
+            ViewThatFits(in: .horizontal) {
+                detailText(parts).fixedSize()
+                VStack(alignment: .leading, spacing: 0) {
+                    parts.due?.monospacedDigit()
+                    parts.status.monospacedDigit()
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 
     /// The line under the title when the row is narrow.
     private var detail: some View {
-        let parts = detailParts
-        let line = detailText(parts)
-        // The parts stack as whole lines when the pane cannot hold them on one.
-        let flow = ViewThatFits(in: .horizontal) {
-            line.fixedSize()
-            VStack(alignment: .leading, spacing: 0) {
-                parts.due.monospacedDigit()
-                parts.status.monospacedDigit()
-            }
-            .fixedSize(horizontal: false, vertical: true)
-        }
-        return Group {
+        Group {
             if let course {
                 // One line when it fits; in a narrow pane the course sits over the date and state.
                 ViewThatFits(in: .horizontal) {
                     HStack(alignment: .firstTextBaseline, spacing: Space.s6) {
                         courseDot(course)
-                        Text("\(Text(course.title).foregroundStyle(tokens.muted)) · \(parts.due) · \(parts.status)")
-                            .monospacedDigit()
+                        if let parts = detailParts {
+                            Text("\(Text(course.title).foregroundStyle(tokens.muted)) · \(detailJoined(parts))")
+                                .monospacedDigit()
+                        } else {
+                            Text(course.title).foregroundStyle(tokens.muted)
+                        }
                     }
                     .fixedSize()
                     VStack(alignment: .leading, spacing: Space.s2) {
-                        HStack(alignment: .firstTextBaseline, spacing: Space.s6) {
-                            courseDot(course)
-                            Text(course.title).foregroundStyle(tokens.muted)
-                        }
+                        courseLine(course)
                         flow
                     }
                     .fixedSize(horizontal: false, vertical: true)
@@ -174,6 +184,13 @@ struct NewTaskRowLabel: View {
             } else {
                 flow
             }
+        }
+    }
+
+    private func courseLine(_ course: Course) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: Space.s6) {
+            courseDot(course)
+            Text(course.title).foregroundStyle(tokens.muted)
         }
     }
 

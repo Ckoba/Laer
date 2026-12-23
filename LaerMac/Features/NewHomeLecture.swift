@@ -10,25 +10,32 @@ struct NewHomeLecture {
     let plan: PlanPreview?
     let event: CalendarEvent?
     let room: String?
+    /// Teaching has ended and Home shows this lecture again to be read: its date matters, its hour does not.
+    var isOver = false
+    /// Files outside every plan, shown in place of a lecture's: the one read last, named in the title, and its
+    /// neighbours.
+    var loose: (title: String, files: [Resource])?
 
-    var title: String { plan?.name ?? event?.title ?? courseTitle }
-    var files: [PlanPreview.Element] { plan?.elements ?? [] }
+    var title: String { loose?.title ?? plan?.name ?? event?.title ?? courseTitle }
+    var files: [PlanPreview.Element] { loose?.files.map(PlanPreview.Element.init(file:)) ?? plan?.elements ?? [] }
     /// The teacher's description. Text columns such as a reading list are `readings`, shown as rows
     /// beside the files the way Plans shows them.
     var description: String? { plan?.planDescription.map(PlainText.tidied)?.nonEmpty }
     func readings(site: URL?) -> [NewCourseReading] {
         (plan?.columns ?? []).flatMap { NewCourseReading.rows(in: $0, site: site) }
     }
-    var showsEmptyPlan: Bool { plan != nil && files.isEmpty && description == nil && readings(site: nil).isEmpty }
+    var showsEmptyPlan: Bool { plan?.columns != nil && files.isEmpty && description == nil && readings(site: nil).isEmpty }
 
     var planKey: String? {
-        guard let courseId, let plan else { return nil }
-        return "\(courseId)/\(plan.id)"
+        guard let courseId else { return nil }
+        if let file = loose?.title { return "\(courseId)/file/\(file)" }
+        return plan.map { "\(courseId)/\($0.id)" }
     }
 
     @MainActor
     func fileRows(in navigation: Navigation) -> [(element: PlanPreview.Element, resource: Resource)] {
-        files.map { element in
+        if let loose { return zip(files, loose.files).map { ($0, $1) } }
+        return files.map { element in
             var resource = navigation.resource(for: element, courseId: courseId)
             resource.title = element.title ?? "Material"
             return (element, resource)
@@ -54,6 +61,9 @@ struct NewHomeLecture {
 
     func time(now: Date, calendar: Calendar, locale: Locale) -> String? {
         guard let start else { return nil }
+        if isOver {
+            return NewCoursePlanTime.day(start, month: .wide, now: now, calendar: calendar, locale: locale)
+        }
         let end = end.flatMap { $0 > start ? $0 : nil }
         if let end, start <= now, now < end { return nil }
 
@@ -65,6 +75,7 @@ struct NewHomeLecture {
 
         let style = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
         let day = start.formatted(style.weekday(.wide))
+        if event == nil, let plan, NewCoursePlanZones.isWholeDay(plan, in: calendar.timeZone) { return day }
         let clock = style.hour().minute()
         let from = start.formatted(clock)
         guard let end else { return "\(day) \(from)" }
@@ -110,10 +121,29 @@ struct NewHomeLectureCard: View {
     /// In Home's narrow column beside the reader: a smaller title and a tighter inset, so the title and
     /// the file names get the card's width rather than three lines of display type.
     var compact = false
+    /// The file last read in this lecture, whose page stands at the card's trailing edge.
+    var resumed: RecentFile?
+    /// Where the student stopped in it.
+    var position: StudyLog.Position?
+    /// The most the page takes of the card's width, so file names keep theirs in a narrow window.
+    var pageWidth: CGFloat = 240
+    var showsPage = false
+    @State private var cover: (url: URL, index: Int, page: CGImage)?
+    @Environment(\.displayScale) private var displayScale
 
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
     private var contentInset: CGFloat { compact ? Space.s16 : Self.contentInset }
     private static let contentInset = Space.pageEdge
+    /// The page's room.
+    private var coverSize: CGSize { CGSize(width: pageWidth, height: height - 2 * contentInset) }
+    private var resumedFileURL: URL? {
+        showsPage ? resumed.flatMap { model.localFileURL(for: $0.id) } : nil
+    }
+    private var resumedPage: Int { position?.page ?? 0 }
+    private struct CoverRequest: Equatable {
+        let url: URL?
+        let index: Int
+    }
     private static let scrollSpace = "home.lecture.scroll"
     private static let briefTop = "home.lecture.brief.top"
     private static let cardEnd = "home.lecture.end"
@@ -134,6 +164,8 @@ struct NewHomeLectureCard: View {
 
     var body: some View {
         if let lecture {
+            // Kept from the start when the file is on this Mac, so the words never rewrap as its page arrives.
+            let coverRoom = resumedFileURL == nil ? 0 : coverSize.width + Space.s24
             // A newly chosen plan slides in from the side of time it lies on; the card stays.
             ScrollViewReader { proxy in
                 ScrollView {
@@ -143,6 +175,7 @@ struct NewHomeLectureCard: View {
                         Color.clear.frame(height: contentInset).id(Self.cardEnd)
                     }
                     .padding([.top, .horizontal], contentInset)
+                    .padding(.trailing, coverRoom)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     // What does not fit the fixed card scrolls inside it; its cut edge fades, as the search
                     // palette's does, so a line sliced by the card's edge reads as "more below".
@@ -154,6 +187,21 @@ struct NewHomeLectureCard: View {
                 .coordinateSpace(name: Self.scrollSpace)
                 .scrollIndicators(.automatic)
                 .modifier(NewPaletteScrollEdges(enabled: true, edges: scrollEdges))
+                .overlay(alignment: .topTrailing) {
+                    if let resumed, let url = resumedFileURL,
+                       let page = cover.flatMap({ $0.url == url && $0.index == resumedPage ? $0.page : nil })
+                        ?? NewHomeResumeCover.ready(url, index: resumedPage) {
+                        NewHomeResumeCover(file: resumed, page: page, size: coverSize)
+                            .padding(contentInset)
+                    }
+                }
+                .task(id: CoverRequest(url: resumedFileURL, index: resumedPage)) {
+                    let index = resumedPage
+                    guard let url = resumedFileURL,
+                          let page = await NewHomeResumeCover.page(index, of: url, fitting: coverSize, scale: displayScale)
+                    else { return }
+                    cover = (url, index, page)
+                }
                 .pageSlide(.lecture, page: lecture.planKey ?? lecture.event.map { "event/\($0.eventId)" },
                            at: lecture.start, direction: slideDirection)
                 .frame(height: height)
@@ -250,16 +298,24 @@ struct NewHomeLectureCard: View {
 
     /// The title opens the lecture's plan, or its calendar event when there is no plan.
     @ViewBuilder private func titleView(_ lecture: NewHomeLecture) -> some View {
+        // Material read again is there for its files: one smaller size, whether or not a page stands beside it.
         let title = Text(lecture.title)
-            .font(NewUITokens.font(compact ? .heading : .title, .semibold))
+            .font(NewUITokens.font(compact || lecture.isOver ? .heading : .title, .semibold))
             .lineLimit(3)
             .fixedSize(horizontal: false, vertical: true)
         if let plan = lecture.plan, let courseId = lecture.courseId {
             NewHomeTextLink(
                 label: String(localized: "Open plan: \(lecture.title)"),
-                help: String(localized: "Open the plan"), isHeader: true
+                help: lecture.isOver ? lecture.title : String(localized: "Open the plan"), isHeader: true
             ) {
                 navigation.open(plan, courseId: courseId)
+            } content: { title }
+        } else if lecture.loose != nil, let courseId = lecture.courseId {
+            NewHomeTextLink(
+                label: String(localized: "Show in Resources: \(lecture.title)"),
+                help: String(localized: "Show in Resources"), isHeader: true
+            ) {
+                navigation.openResources(courseId: courseId)
             } content: { title }
         } else if let event = lecture.event {
             // With no plan, the title opens the event's plan if one matches, else the calendar, as the old Open event pill did.
@@ -280,11 +336,12 @@ struct NewHomeLectureCard: View {
     @ViewBuilder private func metadata(_ lecture: NewHomeLecture) -> some View {
         let metadata = lecture.metadata(now: now, calendar: calendar, locale: locale)
         let line = HStack(spacing: 4) {
-            metadataCourse(lecture, name: metadata.course)
+            // No course: it is named by the chosen tab above the card.
+            if !metadata.course.isEmpty { metadataCourse(lecture, name: metadata.course) }
             // Measured first: left to share the line evenly, the room is cut while the line has space.
-            metadataWhen(metadata, separated: true).layoutPriority(1)
+            metadataWhen(metadata, separated: !metadata.course.isEmpty).layoutPriority(1)
         }
-        if compact, metadata.time != nil || metadata.room != nil {
+        if compact || resumedFileURL != nil, !metadata.course.isEmpty, metadata.time != nil || metadata.room != nil {
             ViewThatFits(in: .horizontal) {
                 line
                 VStack(alignment: .leading, spacing: 0) {
@@ -314,7 +371,7 @@ struct NewHomeLectureCard: View {
             } else {
                 course
             }
-            if model.hasNewHomeMaterial(in: lecture.plan, courseId: lecture.courseId) {
+            if !lecture.isOver, model.hasNewHomeMaterial(in: lecture.plan, courseId: lecture.courseId) {
                 Image(systemName: Symbol.material)
                     .font(.system(size: GlyphSize.micro))
                     .accessibilityLabel("New material")
@@ -355,15 +412,26 @@ struct NewHomeLectureCard: View {
             ForEach(Array(lecture.fileRows(in: navigation).enumerated()), id: \.offset) { _, row in
                 let (element, resource) = row
                 NewHomeLectureFile(
-                    element: element, resource: resource, focusedFile: $focusedFile
+                    element: element, resource: resource, focusedFile: $focusedFile,
+                    note: resumed.flatMap { $0.id == resource.id ? resumedNote($0) : nil }
                 ) {
-                    if navigation.openPlanElement(element, courseId: courseId, plan: lecture.plan) != nil {
+                    let opening = lecture.loose == nil
+                        ? navigation.openPlanElement(element, courseId: courseId, plan: lecture.plan)
+                        : navigation.openStudyFile(resource, courseId: courseId)
+                    if opening != nil {
                         lastOpenedFile = resource.id
                     }
                 }
             }
         }
         .padding(.horizontal, -10)
+    }
+
+    /// "Page 3 of 4 · yesterday"
+    private func resumedNote(_ file: RecentFile) -> String {
+        let when = NewHomeDateStamp.inSentence(file.openedAt, now: now, calendar: calendar, locale: locale)
+        guard let position, position.page > 0 else { return String(localized: "Opened \(when)") }
+        return String(localized: "Page \(position.page + 1) of \(position.pageCount) · \(when)")
     }
 
     private func timeHelp(_ lecture: NewHomeLecture) -> String {
@@ -422,6 +490,8 @@ struct NewHomeLectureFile: View {
     let element: PlanPreview.Element
     let resource: Resource
     let focusedFile: FocusState<String?>.Binding
+    /// A quiet line under the name, such as the page reading stopped on.
+    var note: String?
     let open: () -> Void
 
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
@@ -431,9 +501,9 @@ struct NewHomeLectureFile: View {
     private var canFetchFile: Bool {
         classification.opensAsFile && element.isResource != false && model.downloadStates[resource.id] != .websiteOnly
     }
-    private var localFile: URL? {
-        guard let asset = model.savedAssets[resource.id] else { return nil }
-        return model.downloads?.fileURLIfPresent(for: asset)
+    private var localFile: URL? { model.localFileURL(for: resource.id) }
+    private var failure: String? {
+        if case .failed(let message) = model.downloadStates[resource.id] { message } else { nil }
     }
     private var hasLink: Bool { !resource.isFolder && !classification.showsFileActions && localFile == nil }
     private var title: String {
@@ -467,7 +537,8 @@ struct NewHomeLectureFile: View {
                             let glyph = Text(Image(systemName: marker.symbol))
                                 .font(.system(size: 11))
                                 .foregroundColor(tokens.cardMuted)
-                            return Text("\(name)  \(glyph)")
+                            // No break before the mark: it wraps with the last word, never alone.
+                            return Text("\(name)\u{00A0}\u{00A0}\(glyph)")
                         }
                             .lineLimit(2)
                             .truncationMode(.middle)
@@ -477,8 +548,9 @@ struct NewHomeLectureFile: View {
                             ProgressView().controlSize(.mini).accessibilityLabel("Downloading")
                         }
                     }
-                    if case .failed(let message) = model.downloadStates[resource.id] {
+                    if let message = failure ?? note {
                         Text(message)
+                            .monospacedDigit()
                             .font(NewUITokens.font(.secondary))
                             .foregroundStyle(tokens.cardMuted)
                     }
@@ -491,7 +563,7 @@ struct NewHomeLectureFile: View {
         }
         .help(resource.title)
         .contextMenu { actions }
-        .onHover { model.pointer(resource, isOver: $0) }
+        .onHover { model.links.pointer(resource, isOver: $0) }
     }
 
     private var fileMarkers: [(symbol: String, label: String)] {
@@ -745,6 +817,15 @@ private struct NewHomeLectureReading: View {
                 label(symbol: Symbol.link, tint: tokens.fileKindColor(fileName: "", isFolder: false, isLink: true), tokens: tokens)
             }
             .help(link.absoluteString)
+        } else if reading.isLabel {
+            Text(verbatim: reading.title)
+                .font(NewUITokens.font(.content))
+                .foregroundStyle(tokens.cardMuted)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10)
+                .padding(.vertical, Space.s2)
         } else {
             label(symbol: Symbol.course, tint: tokens.cardMuted, tokens: tokens)
                 .help(reading.title)

@@ -16,6 +16,11 @@ struct OfflineFilePlan {
     let session: CollectionSession
     let files: [Resource]
     let skipped: Int
+    /// Folders, posts or plans that could not be read in full, so files of theirs may be missing here. One the
+    /// student may not open on the site either does not count: nothing in it is theirs to save.
+    var unread = 0
+    /// The posts whose files it looked through.
+    var posts: [Int] = []
     var downloadCount = 0
     var knownBytes: Int64 = 0
     var unknownSizes = 0
@@ -51,7 +56,7 @@ struct OfflineFilePlan {
 
     /// "41 files · 28 KB", the size left out when nothing about it is known.
     var filesLine: String {
-        let count = files.count == 1 ? String(localized: "1 file") : String(localized: "\(files.count.formatted()) files")
+        let count = fileCountLabel(files.count)
         return totalSize.map { "\(count) · \($0)" } ?? count
     }
 
@@ -80,15 +85,21 @@ final class OfflineFileSaves {
     struct Record: Codable, Identifiable, Sendable {
         var id: OfflineFileScope
         var keys: [String]
+        /// See `OfflineFilePlan.unread`. Absent from records saved before it was counted.
+        var unread: Int?
+        /// The posts whose files the save looked through. Absent from records saved before they were kept.
+        var posts: [Int]?
 
         func isReady(with copies: [LocalAsset]) -> Bool {
-            !keys.isEmpty && keys.count == copies.count && copies.allSatisfy { !$0.isAutoPrefetched }
+            !keys.isEmpty && (unread ?? 0) == 0 && keys.count == copies.count && copies.allSatisfy { !$0.isAutoPrefetched }
         }
     }
 
     private(set) var progress: Progress?
     private(set) var incomplete: Set<OfflineFileScope> = []
     private var records: [OfflineFileScope: Record] = [:]
+    /// The posts with files saved on this Mac for each course, and those of their files read so far.
+    private var posts: [Int: (ids: Set<Int>, files: [Resource])] = [:]
     @ObservationIgnored private var transfer: Task<Void, Never>?
 
     func record(for scope: OfflineFileScope) -> Record? { records[scope] }
@@ -109,6 +120,25 @@ final class OfflineFileSaves {
         for record in cached?.records ?? [] where records[record.id] == nil {
             records[record.id] = record
         }
+        // What was posted since the save is told from the listings, which may not be in memory yet.
+        for scope in records.keys where scope.courseId == courseId {
+            await model.restoreListings(courseId: courseId, from: [scope.folderId])
+        }
+        guard records[OfflineFileScope(courseId: courseId)] != nil else { return }
+        let posts = await store.savedPostFiles(courseId: courseId)
+        if session.isCurrent(model) { self.posts[courseId] = posts }
+    }
+
+    /// Whether the course now lists a file that it did not when `scope` was saved.
+    func hasNewFiles(in scope: OfflineFileScope, using model: AppModel) -> Bool {
+        guard let record = records[scope] else { return false }
+        let known = Set(record.keys)
+        if scope.folderId == nil, let posts = posts[scope.courseId] {
+            // A post that came after the save has files nobody has looked at yet.
+            if let seen = record.posts, !posts.ids.isSubset(of: seen) { return true }
+            if posts.files.contains(where: { !known.contains($0.id) && model.canSaveOffline($0) }) { return true }
+        }
+        return model.knownFiles(in: scope).contains { !known.contains($0.id) && model.canSaveOffline($0) }
     }
 
     private static func key(_ courseId: Int) -> String { "offline-files-\(courseId)" }
@@ -121,7 +151,7 @@ final class OfflineFileSaves {
         let scope = plan.scope
         let session = CollectionSession(model)
         let keys = plan.files.map(\.id)
-        let record = Record(id: scope, keys: keys)
+        let record = Record(id: scope, keys: keys, unread: plan.unread, posts: plan.posts)
         records[scope] = record
         incomplete.remove(scope)
         progress = Progress(scope: scope, total: keys.count)
@@ -157,11 +187,12 @@ final class OfflineFileSaves {
         transfer = nil
         progress = nil
         records = [:]
+        posts = [:]
         incomplete = []
     }
 }
 
-private enum OfflineReadError: Error { case incomplete }
+private enum OfflineReadError: Error { case nothingRead }
 
 extension AppModel {
     func prepareOfflineFiles(_ scope: OfflineFileScope) async throws -> OfflineFilePlan {
@@ -170,9 +201,27 @@ extension AppModel {
         var candidates: [Resource] = []
         var linkedFiles: [Resource] = []
         var websiteOnly: Set<String> = []
+        var posts: [Int] = []
         var folders: [Int?] = [scope.folderId]
+        var unread = 0
+        var closed = 0
+        /// One folder or post that cannot be read costs its own files, never the rest of the course.
+        func read<Record>(_ collection: SnapshotCollection<Record>) async throws -> [Record] {
+            do {
+                let (result, _) = try await readAndCommit(collection, session: session, savePartial: false)
+                if result.isComplete { return result.items }
+                unread += 1
+                return result.items
+            } catch let error as APIError where error == .forbidden || error == .notFound {
+                closed += 1
+                return []
+            } catch let error as APIError where error.isAboutOneRead {
+                unread += 1
+                return await session.store?.saved(collection)?.records ?? []
+            }
+        }
         if scope.folderId == nil {
-            let plans = try await completeOfflineRead(.plans(courseId: courseId), session: session)
+            let plans = try await read(.plans(courseId: courseId))
             for element in plans.flatMap({ $0.elements ?? [] }) {
                 let resource = Resource(planElement: element, courseId: courseId)
                 if resource.isFolder { folders.append(resource.elementId) }
@@ -182,9 +231,10 @@ extension AppModel {
                 }
             }
 
-            let updates = try await completeOfflineRead(.bulletins(courseId: courseId), session: session)
+            let updates = try await read(.bulletins(courseId: courseId))
             for post in updates where (post.resourcesCount ?? 0) > 0 {
-                let attachments = try await completeOfflineRead(.bulletinElements(bulletinId: post.id), session: session)
+                posts.append(post.id)
+                let attachments = try await read(.bulletinElements(bulletinId: post.id))
                 linkedFiles += attachments.map { $0.courseResource(courseId: courseId) }
             }
         }
@@ -194,7 +244,7 @@ extension AppModel {
             let folder = folders[index]
             index += 1
             guard seen.insert(folder).inserted else { continue }
-            let listing = try await completeOfflineRead(.folder(courseId: courseId, folderId: folder), session: session)
+            let listing = try await read(.folder(courseId: courseId, folderId: folder))
             for var resource in listing {
                 resource.courseId = courseId
                 if resource.isFolder { folders.append(resource.elementId) }
@@ -209,6 +259,10 @@ extension AppModel {
         var plan = OfflineFilePlan(scope: scope, session: session, candidates: candidates + linkedFiles) {
             !websiteOnly.contains($0.id) && canSaveOffline($0)
         }
+        // With nothing to save, what could not be read is the whole answer.
+        guard unread + closed == 0 || !plan.files.isEmpty else { throw OfflineReadError.nothingRead }
+        plan.unread = unread
+        plan.posts = posts
         for file in plan.files {
             guard session.isCurrent(self) else { throw CancellationError() }
             if let asset = savedAssets[file.id], downloads?.fileURLIfPresent(for: asset) != nil {
@@ -221,9 +275,58 @@ extension AppModel {
         return plan
     }
 
-    private func completeOfflineRead<Record>(_ collection: SnapshotCollection<Record>, session: CollectionSession) async throws -> [Record] {
-        let (result, _) = try await readAndCommit(collection, session: session, savePartial: false)
-        guard result.isComplete else { throw OfflineReadError.incomplete }
-        return result.items
+    /// The files of `scope` in the listings and plans now in memory: what a save of it would find, without asking the site.
+    fileprivate func knownFiles(in scope: OfflineFileScope) -> [Resource] {
+        var files: [Resource] = []
+        var folders: [Int?] = [scope.folderId]
+        if scope.folderId == nil {
+            for element in (plans[scope.courseId] ?? []).flatMap({ $0.elements ?? [] }) {
+                let resource = Resource(planElement: element, courseId: scope.courseId)
+                if resource.isFolder { folders.append(resource.elementId) }
+                else if element.isResource != false { files.append(resource) }
+            }
+        }
+        var seen: Set<Int?> = []
+        while let folder = folders.popLast() {
+            guard seen.insert(folder).inserted else { continue }
+            for var resource in resources[Self.folderKey(courseId: scope.courseId, folderId: folder)] ?? [] {
+                resource.courseId = scope.courseId
+                if resource.isFolder { folders.append(resource.elementId) } else { files.append(resource) }
+            }
+        }
+        return files.filter { $0.elementId > 0 }
+    }
+
+    /// Brings the saved listings of `folders`, and of every folder in them that `isWanted`, into memory without
+    /// reading the site.
+    func restoreListings(courseId: Int, from folders: [Int?], isWanted: (Resource) -> Bool = { _ in true }) async {
+        var folders = folders
+        var seen: Set<Int?> = []
+        while let folder = folders.popLast() {
+            guard !Task.isCancelled else { return }
+            guard seen.insert(folder).inserted else { continue }
+            await restoreFolder(courseId: courseId, folderId: folder)
+            folders += (resources[Self.folderKey(courseId: courseId, folderId: folder)] ?? [])
+                .filter { $0.isFolder && isWanted($0) }.map(\.elementId)
+        }
+    }
+}
+
+private extension SnapshotStore {
+    /// The course's saved posts that have files, and the files of those opened or saved before.
+    func savedPostFiles(courseId: Int) -> (ids: Set<Int>, files: [Resource]) {
+        let ids = (saved(.bulletins(courseId: courseId))?.records ?? []).filter { ($0.resourcesCount ?? 0) > 0 }.map(\.id)
+        let files = ids.flatMap { saved(.bulletinElements(bulletinId: $0))?.records ?? [] }
+        return (Set(ids), files.map { $0.courseResource(courseId: courseId) })
+    }
+}
+
+extension APIError {
+    /// Says nothing about other reads, unlike being signed out, offline or slowed down.
+    var isAboutOneRead: Bool {
+        switch self {
+        case .forbidden, .notFound, .server, .unexpectedStatus, .notJSON, .schema: true
+        case .signedOut, .throttled, .offline: false
+        }
     }
 }

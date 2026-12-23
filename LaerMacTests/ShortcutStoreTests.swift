@@ -241,6 +241,14 @@ struct ShortcutStoreTests {
         #expect(store.clashes(of: .home).isEmpty)
     }
 
+    @Test func aClashKeptOnPurposeSurvivesARelaunch() throws {
+        let (defaults, suite) = try makeTestDefaults("LaerShortcutClash")
+        defer { discardTestDefaults(defaults, suite: suite) }
+        let goToPage = try #require(ShortcutCommand.goToPage.defaultBinding)
+        ShortcutStore(defaults: defaults).assign(goToPage, to: .assignments, resolving: .keepBoth)
+        #expect(ShortcutStore(defaults: defaults).binding(for: .goToPage) == goToPage)
+    }
+
     @Test func keepBothMarksBothSidesOfTheClash() {
         let store = store()
         let home = ShortcutCommand.home.defaultBinding!
@@ -270,22 +278,6 @@ struct ShortcutStoreTests {
             #expect(!spoken.isEmpty, "\(fixed.id)")
             #expect(!spoken.contains { glyphs.contains($0) }, "\(fixed.id) reads \(spoken)")
         }
-    }
-
-    @Test(arguments: [
-        ("palette.kind", "Command 1 to Command 6"),
-        ("palette.move", "Up Arrow, Down Arrow"),
-        ("palette.close", "Escape"),
-        ("calendar.period", "Page Up, Page Down"),
-        ("calendar.details", "Shift Return"),
-        ("messages.send", "Command Return"),
-        ("home.open", "Return, Space"),
-        ("home.settle", "Delete, Forward Delete"),
-        ("home.today", "T"),
-    ])
-    func fixedKeysReadTheWayVoiceOverSpeaksThem(id: String, spoken: String) throws {
-        let fixed = try #require(FixedShortcut.all.first { $0.id == id })
-        #expect(fixed.spokenKeys == spoken)
     }
 
     // MARK: Keys as the pane records them

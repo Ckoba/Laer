@@ -338,9 +338,8 @@ final class SearchSession {
                 parts.append("Saved copy")
                 if position.recognizedText == true { parts.append("OCR · may contain errors") }
             }
-            if let detail = detail ?? course, !detail.isEmpty {
-                parts.append(detail.replacingOccurrences(of: " / ", with: " › ").replacingOccurrences(of: ", ", with: " › "))
-            }
+            let path = materialPath(hit, in: courses.first { $0.courseId == hit.courseId })
+            if !path.isEmpty { parts.append(path) }
         case .announcement:
             // Who, where and when; the text itself is already the title.
             if let author = hit.author, !author.isEmpty { parts.append(author) }
@@ -351,6 +350,28 @@ final class SearchSession {
         }
         let line = parts.joined(separator: " · ")
         return line.isEmpty || Self.sameText(line, hit.title) ? nil : line
+    }
+
+    /// The folders a file sits in, the course named once at the start (not at all while the search is limited to
+    /// it). The site begins the path with the course's full title, whose term follows a comma, so that title is
+    /// taken off whole before the rest is split into folders.
+    private func materialPath(_ hit: SearchHit, in course: Course?) -> String {
+        // The site's paths and course titles differ in spacing, and a path may open with a separator.
+        func evenly(_ text: String) -> String { text.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+        var rest = evenly(hit.detail ?? "").drop { " /›".contains($0) }
+        let names = [course?.title, course?.displayTitle, course?.shortTitle].compactMap { $0.map(evenly) }
+            .filter { !$0.isEmpty }.sorted { $0.count > $1.count }
+        for name in names {
+            guard let found = rest.range(of: name, options: [.anchored, .caseInsensitive, .diacriticInsensitive]),
+                  rest[found.upperBound...].first.map({ " /,›".contains($0) }) ?? true else { continue }
+            rest = rest[found.upperBound...].drop { " /,›·-–".contains($0) }
+            break
+        }
+        let folders = String(rest).replacingOccurrences(of: " / ", with: " › ").replacingOccurrences(of: ", ", with: " › ")
+            .split(separator: "›").map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " /")) }
+            .filter { !$0.isEmpty }
+        let short = scopedCourse == nil ? course?.shortTitle : nil
+        return ([short].compactMap { $0?.nonEmpty } + folders).joined(separator: " › ")
     }
 
     /// The hit's detail without a leading name of the course the search is limited to.

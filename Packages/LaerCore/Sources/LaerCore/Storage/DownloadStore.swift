@@ -207,19 +207,20 @@ public actor DownloadStore {
     /// Files the person saved are never touched and do not count towards the limit.
     /// Returns the resource keys that were removed.
     @discardableResult
-    public func evictAutoPrefetchedIfNeeded(maxBytes: UInt64) throws -> [String] {
+    public func evictAutoPrefetchedIfNeeded(maxBytes: UInt64, keeping kept: Set<String> = []) throws -> [String] {
         var current = loadEntries()
         let prefetched = current.values.filter(\.isAutoPrefetched)
         var total = prefetched.reduce(UInt64(0)) { $0 + UInt64(max(0, $1.byteCount)) }
         guard total > maxBytes else { return [] }
         guard !manifestBlocked else { throw DownloadError.writeFailed }
         var evicted: [LocalAsset] = []
-        for asset in prefetched.sorted(by: { ($0.downloadedAt, $0.id) < ($1.downloadedAt, $1.id) }) {
+        for asset in prefetched.filter({ !kept.contains($0.id) }).sorted(by: { ($0.downloadedAt, $0.id) < ($1.downloadedAt, $1.id) }) {
             guard total > maxBytes else { break }
             current.removeValue(forKey: asset.id)
             evicted.append(asset)
             total -= UInt64(max(0, asset.byteCount))
         }
+        guard !evicted.isEmpty else { return [] }
         // The manifest goes first, so a failure leaves every file usable.
         do {
             try writeManifest(current)

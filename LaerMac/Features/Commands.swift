@@ -35,6 +35,7 @@ struct LaerCommandContent: DynamicProperty {
     @FocusedValue(\.fileTabs) private var fileTabs
     @FocusedValue(\.readerFind) private var readerFind
     @FocusedValue(\.pageFind) private var pageFind
+    @FocusedValue(\.readerPage) private var readerPage
     @AppStorage(LaerScenePreferences.showsMenuBarKey) private var showsMenuBarExtra = true
     @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
     @AppStorage(LaerScenePreferences.showsReaderControlsKey) private var showsReaderControls = true
@@ -63,6 +64,9 @@ struct LaerCommandContent: DynamicProperty {
         Button(Self.title(.newTab)) { model.openNewTab() }
             .shortcut(.newTab, in: model.shortcuts)
             .disabled(!isReady)
+        Button(Self.title(.reopenClosedTab)) { model.reopenClosedTab() }
+            .shortcut(.reopenClosedTab, in: model.shortcuts)
+            .disabled(!isReady || !model.canReopenClosedTab)
     }
 
     /// ⌘W closes the showing tab in the main window, and otherwise the front window (Settings, or the
@@ -177,6 +181,16 @@ struct LaerCommandContent: DynamicProperty {
                 .disabled(!model.readerIsFocused && !model.canFocusReader)
         }
         Divider()
+        Group {
+            Button(Self.title(.zoomIn)) { readerPage?.actions.zoom(.larger) }
+                .shortcut(.zoomIn, in: model.shortcuts)
+            Button(Self.title(.zoomOut)) { readerPage?.actions.zoom(.smaller) }
+                .shortcut(.zoomOut, in: model.shortcuts)
+            Button(Self.title(.zoomToFit)) { readerPage?.actions.zoom(.fit) }
+                .shortcut(.zoomToFit, in: model.shortcuts)
+        }
+        .disabled(readerPage == nil)
+        Divider()
         Picker("PDF Page Appearance", selection: $pageAppearance) {
             ForEach(ReaderPageAppearance.allCases, id: \.self) { choice in
                 Text(choice.title).tag(choice)
@@ -197,6 +211,9 @@ struct LaerCommandContent: DynamicProperty {
         Button(Self.title(.search)) { openPalette?.actions() }
             .shortcut(.search, in: model.shortcuts)
             .disabled(!isReady || openPalette == nil)
+        Button(Self.title(.goToPage)) { readerPage?.actions.goToPage() }
+            .shortcut(.goToPage, in: model.shortcuts)
+            .disabled(readerPage == nil)
         Divider()
         Button(Self.title(.home)) { model.navigation.show(.home) }
             .shortcut(.home, in: model.shortcuts)

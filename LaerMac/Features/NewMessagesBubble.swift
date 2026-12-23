@@ -11,7 +11,6 @@ struct NewMessageBubble: View {
     @Environment(\.locale) private var locale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var action = WriteAction()
-    @State private var starred: Bool?
     @State private var starBounce = 0
     @State private var pointerStar = false
     @State private var confirmingDelete = false
@@ -20,12 +19,14 @@ struct NewMessageBubble: View {
     let entry: NewMessagesTranscript.Entry
     let threadId: Int
     let imageURL: String?
+    /// What the person just did to it, shown at once wherever in the conversation it is.
+    let changed: (InstantMessage) -> Void
     let onChange: () async -> Void
 
     private var message: InstantMessage { entry.placement.message }
     private var isMine: Bool { entry.placement.isMine }
     private var isDeleted: Bool { message.isDeleted == true }
-    private var isStarred: Bool { starred ?? message.isStarred ?? false }
+    private var isStarred: Bool { message.isStarred ?? false }
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
     /// A group's received runs reserve the 28 pt picture and its 8 pt gap before the bubble.
     private static let avatarColumn: CGFloat = 36
@@ -248,13 +249,13 @@ struct NewMessageBubble: View {
     private var confirmation: some View {
         HStack(spacing: 6) {
             Text("Delete for everyone?").font(NewUITokens.font(.secondary))
-            NewHomeButton(radius: 12, role: .destructive, action: { Task { await delete() } }) {
+            NewHomeButton(shaped: true, radius: 12, role: .destructive, action: { Task { await delete() } }) {
                 Text("Delete").font(NewUITokens.font(.secondary, .semibold))
                     .foregroundStyle(tokens.courseOverdue)
                     .padding(.horizontal, 10).frame(minHeight: 24)
                     .background(tokens.tint, in: Capsule())
             }
-            NewHomeButton(radius: 12, action: { showConfirmation(false) }) {
+            NewHomeButton(shaped: true, radius: 12, action: { showConfirmation(false) }) {
                 Text("Cancel").font(NewUITokens.font(.secondary, .medium)).padding(.horizontal, 10).frame(minHeight: 24)
                     .background(tokens.tint, in: Capsule())
             }
@@ -282,10 +283,11 @@ struct NewMessageBubble: View {
         let id = message.messageId
         var result: Bool?
         if await action.run({ result = try await model.write { try await $0.toggleMessageStar(messageId: id) }.isStarred }) {
-            let next = result ?? !isStarred
+            var starred = message
+            starred.isStarred = result ?? !isStarred
             pointerStar = pointer
             NewHomeInput.animate(animation) {
-                starred = next
+                changed(starred)
                 if pointer && !reduceMotion { starBounce += 1 }
             }
         }
@@ -295,7 +297,11 @@ struct NewMessageBubble: View {
         let id = message.messageId
         let deleted = await action.run { _ = try await model.write { try await $0.deleteMessage(messageId: id) } }
         confirmingDelete = false
-        if deleted { await onChange() }
+        guard deleted else { return }
+        var gone = message
+        gone.isDeleted = true
+        changed(gone)
+        await onChange()
     }
 
     private var spokenLabel: String {

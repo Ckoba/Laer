@@ -231,6 +231,15 @@ public struct PlanPreview: Codable, Sendable, Hashable, Identifiable {
         public var isFolder: Bool?
         public var isResource: Bool?
         public var isHomework: Bool?
+
+        /// A course file shown the way a plan's own files are.
+        public init(file: Resource) {
+            id = file.elementId
+            title = file.title
+            type = file.elementType
+            url = file.url
+            isResource = true
+        }
     }
 
     /// One of the plan's own text columns, such as a reading list a teacher keeps in a column named
@@ -282,7 +291,8 @@ public struct PlanPreview: Codable, Sendable, Hashable, Identifiable {
     public var isCurrentPlan: Bool?
     public var topic: Topic?
     public var elements: [Element]?
-    /// The plan's own text columns with something in them, in the course's column order.
+    /// The plan's own text columns with something in them, in the course's column order. Nil until they are read:
+    /// a plan known only from the course's list cannot be called empty.
     public var columns: [Column]?
 
     public var id: Int { planId }
@@ -366,10 +376,21 @@ public enum PlainText {
         guard source.contains("<") || source.contains("&") else {
             return source.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return RichText.lines(RichText.blocks(fromHTML: source))
+        if let known = parsed.object(forKey: source as NSString) { return known as String }
+        let text = RichText.lines(RichText.blocks(fromHTML: source))
             .joined(separator: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        parsed.setObject(text as NSString, forKey: source as NSString, cost: source.utf16.count + text.utf16.count)
+        return text
     }
+
+    /// Lists of posts ask for the same texts at every redraw. The system empties it when memory is short. `NSCache` is
+    /// safe to use from any thread.
+    nonisolated(unsafe) private static let parsed: NSCache<NSString, NSString> = {
+        let cache = NSCache<NSString, NSString>()
+        cache.totalCostLimit = 4 << 20
+        return cache
+    }()
 
     /// Text for reading: edge spaces and breaks trimmed, and any run of blank lines kept as one blank
     /// line, so stray `<br><br><br>` or empty paragraphs from itslearning leave no gaps. One line break stays.

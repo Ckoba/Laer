@@ -6,6 +6,7 @@ struct NewCalendarMonth: View {
     @Environment(\.locale) private var locale
     @Environment(\.colorScheme) private var scheme
     @Environment(AppModel.self) private var model
+    @FocusState private var focused: String?
 
     let weeks: [ScheduleWeek]
     let anchor: Date
@@ -56,7 +57,65 @@ struct NewCalendarMonth: View {
             }
         }
         .frame(height: height)
+        .onMoveCommand { move($0, track: track, rowHeight: rowHeight) }
         .accessibilityLabel("Month schedule")
+    }
+
+    /// The chips a day shows, and how many more it has.
+    private func shown(_ day: ScheduleDay, extraSpans: Int, capacity: Int) -> (items: ArraySlice<NewCalendarChip.Item>, hidden: Int) {
+        let entries = day.blocks.filter { !$0.isAllDay }.map(NewCalendarChip.Item.event)
+            + (deadlines[day.date] ?? []).map(NewCalendarChip.Item.task)
+        let hidden = entries.count + extraSpans > capacity ? max(0, entries.count - capacity + 1) + extraSpans : extraSpans
+        return (entries.prefix(hidden == 0 ? capacity : capacity - 1), hidden)
+    }
+
+    /// Only the days an all-day span crosses keep its lane; the rest start their chips under the date.
+    private func room(for index: Int, spans: [ScheduleWeek.AllDaySpan], height: CGFloat) -> (hasAllDay: Bool, extraSpans: Int, capacity: Int) {
+        let crossing = spans.filter { ($0.first...$0.last).contains(index) }
+        let hasAllDay = crossing.contains { $0.row == 0 }
+        return (hasAllDay, crossing.count { $0.row > 0 }, max(1, Int((height - 28) / 25) - (hasAllDay ? 1 : 0)))
+    }
+
+    /// The arrow keys move between the chips on screen and select them, taking an open popover along, as in Week and Day.
+    private func move(_ direction: MoveCommandDirection, track: CGFloat, rowHeight: CGFloat) {
+        var chips: [String: (item: NewCalendarChip.Item, frame: CGRect, week: Int)] = [:]
+        for (row, week) in weeks.enumerated() {
+            let spans = ScheduleWeek.allDaySpans(in: week.days)
+            let top = CGFloat(row) * rowHeight
+            func add(_ item: NewCalendarChip.Item, days: ClosedRange<Int>, line: Int) {
+                let frame = CGRect(x: CGFloat(days.lowerBound) * (track + gap), y: top + 27 + CGFloat(line) * 25,
+                                   width: CGFloat(days.count) * (track + gap) - gap, height: 24)
+                chips[item.focusID] = (item, frame, row)
+            }
+            for span in spans where span.row == 0 { add(.event(span.block), days: span.first...span.last, line: 0) }
+            for (index, day) in week.days.enumerated() {
+                let room = room(for: index, spans: spans, height: rowHeight)
+                let items = shown(day, extraSpans: room.extraSpans, capacity: room.capacity).items
+                for (line, item) in items.enumerated() { add(item, days: index...index, line: line + (room.hasAllDay ? 1 : 0)) }
+            }
+        }
+        guard let focused, let from = chips[focused] else { return }
+        // Up and down keep to the weekday, left and right to the week, while either has more that way.
+        let near = chips.filter { _, chip in
+            direction == .up || direction == .down
+                ? chip.frame.minX < from.frame.maxX && chip.frame.maxX > from.frame.minX : chip.week == from.week
+        }
+        guard let id = [near, chips].lazy.compactMap({
+                  NewHomeScheduleLayout.neighbor(from: from.frame, toward: .init(direction), in: $0.mapValues(\.frame))
+              }).first,
+              let item = chips[id]?.item else { return }
+        NewHomeInput.animate(nil) {
+            self.focused = id
+            let isOpen = actions.details.wrappedValue != nil
+            switch item {
+            case .event(let block):
+                actions.selectEvent(block)
+                if isOpen { actions.details.wrappedValue = .event(block.id) }
+            case .task(let task):
+                actions.selectTask(task)
+                if isOpen { actions.details.wrappedValue = .task(task.id) }
+            }
+        }
     }
 
     /// The month, with its year only outside this one, as every other date in the new interface.
@@ -180,7 +239,6 @@ struct NewCalendarMonth: View {
 
     private func weekRow(_ week: ScheduleWeek, width: CGFloat, height: CGFloat, form: NewCalendarChipForm) -> some View {
         let spans = ScheduleWeek.allDaySpans(in: week.days)
-        let rows = max(1, Int((height - 28) / 25))
         let weekNumber = calendar.component(.weekOfYear, from: week.start)
         return ZStack(alignment: .topLeading) {
             HStack(alignment: .top, spacing: gap) {
@@ -192,17 +250,15 @@ struct NewCalendarMonth: View {
                 }
                 .accessibilityLabel("Open week \(weekNumber)")
                 ForEach(Array(week.days.enumerated()), id: \.element.date) { index, day in
-                    // Only the days an all-day span crosses keep its lane; the rest start their chips under the date.
-                    let hasAllDay = spans.contains { $0.row == 0 && ($0.first...$0.last).contains(index) }
-                    dayCell(day, extraSpans: spans.count { $0.row > 0 && ($0.first...$0.last).contains(index) },
-                            hasAllDay: hasAllDay, capacity: max(1, rows - (hasAllDay ? 1 : 0)), form: form)
+                    let room = room(for: index, spans: spans, height: height)
+                    dayCell(day, extraSpans: room.extraSpans, hasAllDay: room.hasAllDay, capacity: room.capacity, form: form)
                         .frame(width: width, height: height, alignment: .topLeading)
                 }
             }
             ForEach(spans.filter { $0.row == 0 }) { span in
                 let block = span.block
                 NewCalendarChip(item: .event(block), isSelected: selected == .event(block.event.id),
-                                actions: actions, showsTime: false, showsFill: true)
+                                actions: actions, showsTime: false, showsFill: true, focus: $focused)
                     .frame(width: CGFloat(span.last - span.first + 1) * (width + gap) - gap)
                     .offset(x: axis + gap + (width + gap) * CGFloat(span.first), y: 27)
             }
@@ -214,10 +270,7 @@ struct NewCalendarMonth: View {
     ) -> some View {
         let today = calendar.isDate(day.date, inSameDayAs: now)
         let inMonth = calendar.isDate(day.date, equalTo: anchor, toGranularity: .month)
-        let entries = day.blocks.filter { !$0.isAllDay }.map(NewCalendarChip.Item.event)
-            + (deadlines[day.date] ?? []).map(NewCalendarChip.Item.task)
-        let hidden = entries.count + extraSpans > capacity ? max(0, entries.count - capacity + 1) + extraSpans : extraSpans
-        let shows = hidden == 0 ? capacity : capacity - 1
+        let (items, hidden) = shown(day, extraSpans: extraSpans, capacity: capacity)
         return VStack(alignment: .leading, spacing: 1) {
             NewHomeButton(radius: 12, action: { actions.openDay(day.date) }) {
                 Text(NewHomeScheduleLayout.dayNumber(day.date, today: today, style: format, calendar: calendar))
@@ -231,8 +284,9 @@ struct NewCalendarMonth: View {
             }
             .accessibilityLabel(day.date.formatted(format.weekday(.wide).month(.wide).day()))
             if hasAllDay { Color.clear.frame(height: 24).accessibilityHidden(true) }
-            ForEach(Array(entries.prefix(shows).enumerated()), id: \.offset) { _, item in
-                NewCalendarChip(item: item, isSelected: isSelected(item), actions: actions, lectureForm: form, now: now)
+            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                NewCalendarChip(item: item, isSelected: isSelected(item), actions: actions, lectureForm: form, now: now,
+                                focus: $focused)
             }
             if hidden > 0 {
                 NewCalendarMore(count: hidden) { actions.openDay(day.date) }

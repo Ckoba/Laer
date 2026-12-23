@@ -11,6 +11,7 @@ enum Symbol {
     static let close = "xmark"
     static let clearField = "xmark.circle.fill"
     static let refresh = "arrow.clockwise"
+    static let refreshFailed = "exclamationmark.arrow.circlepath"
     static let settings = "gearshape"
     static let settingsFilled = "gearshape.fill"
     static let keyboard = "keyboard"
@@ -74,6 +75,10 @@ enum Symbol {
     /// than the bare slanted pin (owner, 8 Dec 2026: "very ugly icon").
     static let planPin = "pin.circle"
     static let planPinned = "pin.circle.fill"
+    static let planDone = "checkmark.circle.fill"
+    static let planNotDone = "checkmark.circle"
+    /// From a plan found by searching to where it sits in the course.
+    static let showInCourse = "arrow.right.circle"
     static let lecture = "clock"
     static let edit = "pencil"
     static let markup = "pencil.tip.crop.circle"

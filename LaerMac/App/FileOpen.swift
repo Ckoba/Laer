@@ -56,6 +56,11 @@ enum FileOpen {
 }
 
 extension AppModel {
+    /// The page reading stopped on, for a file opened again; nil for one left on its first page.
+    func pageStopped(in id: String) -> Int? {
+        studyLog.positions[id].flatMap { $0.page > 0 ? $0.page : nil }
+    }
+
     /// Shows a file at once, in a tab that fills in when the bytes arrive.
     @discardableResult
     func open(
@@ -66,16 +71,16 @@ extension AppModel {
         Perf.mark("file open requested")
         let store = snapshots
         let focusSession = readerFocusForOpen
+        let startPage = pageStopped(in: resource.id)
         if let url = await savedFileURL(for: resource, keep: true) {
             guard !Task.isCancelled, store === snapshots else { return .unavailable }
-            let openingID = viewerTabs.first {
-                $0.id == resource.id && ($0.fileURL == nil || $0.fileURL == url)
-            }?.openingID
-            showOpenedFile(
-                ViewerItem(id: resource.id, title: resource.title, fileURL: url, openingID: openingID,
-                           courseId: resource.courseId, planReadings: planReadings),
-                focusSession: focusSession
-            )
+            let tab = viewerTabs.first { $0.id == resource.id && ($0.fileURL == nil || $0.fileURL == url) }
+            // A file already open in a tab stays on the page it shows.
+            var item = tab.flatMap { $0.fileURL == nil ? nil : $0 }
+                ?? ViewerItem(id: resource.id, title: resource.title, fileURL: url, startPage: startPage, openingID: tab?.openingID)
+            item.courseId = resource.courseId
+            item.planReadings = planReadings
+            showOpenedFile(item, focusSession: focusSession)
             if let asset = savedAssets[resource.id] { queueDocumentSearch(asset, resource: resource) }
             noteRecent(resource)
             Perf.mark("saved file shown")
@@ -101,6 +106,7 @@ extension AppModel {
             var opening = pending ?? ViewerItem(id: resource.id, title: resource.title, fileURL: nil, openingID: openingID)
             opening.courseId = resource.courseId
             opening.planReadings = planReadings
+            opening.startPage = startPage
             showOpenedFile(opening, focusSession: focusSession)
             if OfficeConversions.converts(named: resource.title) {
                 onPDFPage = nil
@@ -134,7 +140,8 @@ extension AppModel {
         if openingID == nil || viewerTabs.contains(where: { $0.openingID == openingID }) {
             if let url {
                 let opening = openingID.flatMap { id in viewerTabs.first { $0.openingID == id } }
-                let item = ViewerItem(id: resource.id, title: resource.title, fileURL: url, openingID: openingID,
+                let item = ViewerItem(id: resource.id, title: resource.title, fileURL: url,
+                                      startPage: opening?.startPage ?? startPage, openingID: openingID,
                                       courseId: opening?.courseId ?? resource.courseId,
                                       planReadings: opening?.planReadings ?? planReadings)
                 if opening != nil {

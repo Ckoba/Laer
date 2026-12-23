@@ -190,7 +190,7 @@ private struct MenuLectureCard: View {
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                if let when = StudyDates.lecture(lecture.plan, timeZone: model.profileTimeZone) {
+                if let when = StudyDates.lecture(lecture.plan) {
                     Text(when)
                         .font(Type.t12.weight(.regular))
                         .foregroundStyle(Color.textMuted)

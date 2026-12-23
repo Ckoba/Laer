@@ -659,7 +659,7 @@ struct HomeView: View {
                             if !tiles.lecturesThisWeek.isEmpty {
                                 HomeList {
                                     ForEach(tiles.lecturesThisWeek) { entry in
-                                        lectureRow(entry, label: StudyDates.lecture(entry.plan, now: now, timeZone: model.profileTimeZone))
+                                        lectureRow(entry, label: StudyDates.lecture(entry.plan, now: now))
                                     }
                                 }
                                 .padding(.top, Space.s8)
@@ -698,7 +698,6 @@ struct HomeView: View {
             note: showsNote ? model.lectureNote(for: lecture.plan, course: lecture.course) : nil,
             readingLimit: readingLimit,
             now: now,
-            timeZone: model.profileTimeZone,
             openLecture: { openPlan(lecture) },
             openReading: { openReading($0, courseId: courseId) }
         )
@@ -720,7 +719,7 @@ struct HomeView: View {
                         .foregroundStyle(Color.textMuted)
                         .lineLimit(1)
                 }
-                if let when = StudyDates.lecture(lecture.plan, now: now, timeZone: model.profileTimeZone) {
+                if let when = StudyDates.lecture(lecture.plan, now: now) {
                     Text(when)
                         .font(Type.t12)
                         .foregroundStyle(Color.textMuted)
@@ -2386,7 +2385,6 @@ private struct UpNextCard: View {
     let note: LectureNote?
     var readingLimit: Int = 3
     let now: Date
-    let timeZone: TimeZone?
     let openLecture: () -> Void
     let openReading: (PlanPreview.Element) -> Void
     @State private var isHovering = false
@@ -2409,7 +2407,7 @@ private struct UpNextCard: View {
                             Text("·")
                             Text(topic).lineLimit(1).layoutPriority(-1)
                         }
-                        if let start = lecture.start, let when = StudyDates.lecture(lecture.plan, now: now, timeZone: timeZone) {
+                        if let start = lecture.start, let when = StudyDates.lecture(lecture.plan, now: now) {
                             Text("·")
                             Text(when)
                                 .monospacedDigit()

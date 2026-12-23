@@ -239,7 +239,7 @@ struct SignInOverlay: View {
         }
         .frame(maxWidth: .infinity)
         .frame(height: 44)
-        return NewHomeButton(radius: 22, focusAppearance: focus, pressScale: 0.97, action: beginSignIn) { content }
+        return NewHomeButton(shaped: true, radius: 22, focusAppearance: focus, pressScale: 0.97, action: beginSignIn) { content }
             .allowsHitTesting(isAction)
             .keyboardShortcut(isAction ? .defaultAction : nil)
             .foregroundStyle(ink)
@@ -524,7 +524,7 @@ struct SignInOverlay: View {
     }
 
     private func primary(_ title: LocalizedStringKey, action: @escaping () -> Void) -> some View {
-        return NewHomeButton(radius: 22, focusAppearance: .init(onSolid: tokens.primaryInk), pressScale: 0.97, action: action) {
+        return NewHomeButton(shaped: true, radius: 22, focusAppearance: .init(onSolid: tokens.primaryInk), pressScale: 0.97, action: action) {
             Label(title, systemImage: Symbol.website)
                 .labelStyle(SignInActionLabelStyle())
                 .font(NewUITokens.font(.content, .semibold))

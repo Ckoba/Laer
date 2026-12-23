@@ -210,7 +210,7 @@ jobs:
           rm -rf "$stage" "$OUT" && mkdir -p "$stage" "$OUT"
           ditto "$APP" "$stage/Laer.app"
           ln -s /Applications "$stage/Applications"
-          DMG="$OUT/Laer-$VERSION.dmg"
+          DMG="$OUT/Laer.dmg"  # the same name every time: the README links to releases/latest/download/Laer.dmg
           hdiutil create -volname Laer -srcfolder "$stage" -fs HFS+ -format UDZO -ov "$DMG"
           codesign --sign "$SIGN_IDENTITY" --keychain "$SIGN_KEYCHAIN" --timestamp "$DMG"
           codesign --verify --strict --verbose=2 "$DMG"
@@ -292,7 +292,7 @@ jobs:
           rm -rf "$stage" && mkdir -p "$stage"
           cp "$DMG" "$stage/"
           notes="$RUNNER_TEMP/release-notes.md"
-          if [[ -s "$notes" ]]; then cp "$notes" "$stage/Laer-$VERSION.md"; fi
+          if [[ -s "$notes" ]]; then cp "$notes" "$stage/Laer.md"; fi
           "$tool" --embed-release-notes --ed-key-file "$SECRETS_DIR/sparkle_ed25519" \
             --download-url-prefix "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/" \
             --link "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" \
@@ -304,7 +304,7 @@ jobs:
       - name: Write SHA256SUMS
         run: |
           cd "$OUT"
-          files=("Laer-$VERSION.dmg")
+          files=(Laer.dmg)
           [[ -f appcast.xml ]] && files+=(appcast.xml)
           shasum -a 256 "${files[@]}" > SHA256SUMS
           shasum -a 256 -c SHA256SUMS
@@ -322,17 +322,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd "$OUT"
-          assets=("Laer-$VERSION.dmg" SHA256SUMS)
+          assets=(Laer.dmg SHA256SUMS)
           [[ -f appcast.xml ]] && assets+=(appcast.xml)
           notes="$RUNNER_TEMP/release-notes.md"
           [[ -s "$notes" ]] || echo "Laer $VERSION." > "$notes"
           {
             echo
+            echo "**To install:** download \`Laer.dmg\` below, open it and drag Laer into Applications."
+            echo
             echo "## Verify"
             echo
             echo '```bash'
             echo 'shasum -a 256 -c SHA256SUMS'
-            echo "gh attestation verify Laer-$VERSION.dmg --repo $GITHUB_REPOSITORY"
+            echo "gh attestation verify Laer.dmg --repo $GITHUB_REPOSITORY"
             echo '```'
           } >> "$notes"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then

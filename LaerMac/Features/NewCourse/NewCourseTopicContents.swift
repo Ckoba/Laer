@@ -49,7 +49,7 @@ struct NewCourseTopicContents: Equatable {
         case .document: n == 1 ? String(localized: "1 document") : String(localized: "\(n) documents")
         case .sheet: n == 1 ? String(localized: "1 spreadsheet") : String(localized: "\(n) spreadsheets")
         case .video: n == 1 ? String(localized: "1 video") : String(localized: "\(n) videos")
-        default: n == 1 ? String(localized: "1 file") : String(localized: "\(n) files")
+        default: fileCountLabel(n)
         }
     }
 }

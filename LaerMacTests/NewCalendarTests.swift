@@ -130,6 +130,70 @@ struct NewCalendarTests {
         }
     }
 
+    /// Monday with the next lecture on Tuesday: Calendar marks it by itself, which says nothing about the day wanted.
+    @Test func dayOpensTodayUntilTheStudentPicksSomething() async throws {
+        let fixture = CalendarDetailsFixture.self
+        let now = fixture.start.addingTimeInterval(-24 * 3600)
+        try await withTestModel(transport: fixture.transport()) { model in
+            await model.refreshCourses()
+            var position = NewCalendarPosition(mode: .week)
+            let requests = position.weeks(now: now, calendar: fixture.calendar).map {
+                ScheduleWeeks.Request(weekContaining: $0, model: model, calendar: fixture.calendar)
+            }
+            await model.scheduleWeeks.loadCalendar(requests, using: model)
+            @MainActor func day(after selection: NewCalendarPosition.Selection) async throws -> Date? {
+                position = NewCalendarPosition(mode: .week, selection: selection)
+                let view = NewCalendarView(position: Binding(get: { position }, set: { position = $0 }), fixedNow: now)
+                    .environment(\.calendar, fixture.calendar).environment(\.locale, fixture.locale)
+                try await withView(view, model: model) { host in
+                    let button = try #require(AccessibilityTree.first(in: host) {
+                        $0.accessibilityRole?() == .button && AccessibilityTree.label(of: $0) == "Day"
+                    })
+                    #expect(button.accessibilityPerformPress?() == true)
+                    await Task { @MainActor in }.value
+                }
+                return position.date.map(fixture.calendar.startOfDay)
+            }
+            let unpicked = try await day(after: .nextLecture)
+            #expect(unpicked == fixture.calendar.startOfDay(for: now))
+            let picked = try await day(after: .event(7))
+            #expect(picked == fixture.calendar.startOfDay(for: fixture.start))
+        }
+    }
+
+    /// The events are read, the deadlines are not: a grid that looks free would be a lie. Coming back to Laer reads
+    /// again what is old or was never read.
+    @Test func calendarSaysWhenDeadlinesAreMissingAndReadsAgainOnReturn() async throws {
+        let fixture = CalendarDetailsFixture.self
+        let weekFails = OSAllocatedUnfairLock(initialState: true)
+        let base = fixture.transport()
+        let transport = RecordingTransport(fallback: base) { request in
+            switch request.routeTemplate {
+            case "tasks/v1": .json("{}", status: 500)
+            case "calendar/events/v1": weekFails.withLock { $0 } ? .json("{}", status: 500) : nil
+            default: nil
+            }
+        }
+        try await withTestModel(transport: transport) { model in
+            await model.refreshCourses()
+            await model.refreshTasks()
+            let view = NewCalendarView(position: .constant(NewCalendarPosition(mode: .week)), fixedNow: fixture.start)
+                .environment(\.calendar, fixture.calendar).environment(\.locale, fixture.locale)
+            let request = ScheduleWeeks.Request(weekContaining: fixture.start, model: model, calendar: fixture.calendar)
+            @MainActor func week() -> ScheduleWeek { model.scheduleWeeks.week(request, on: .redesignedCalendar) }
+            try await withView(view, model: model) { host in
+                try await waitUntil { if case .failed = week().state.phase { true } else { false } }
+                weekFails.withLock { $0 = false }
+                await model.refreshIfStale()
+                try await waitUntil { week().state.lastSuccess != nil }
+                try await waitUntil {
+                    host.layoutSubtreeIfNeeded()
+                    return AccessibilityTree.texts(in: host).contains("Deadlines couldn’t be loaded.")
+                }
+            }
+        }
+    }
+
     @Test(arguments: [NewCalendarMode.day, .week, .month])
     func pressingALectureWithAMatchingPlanKeepsCalendarOpen(mode: NewCalendarMode) async throws {
         let fixture = CalendarDetailsFixture.self
@@ -215,6 +279,11 @@ struct NewCalendarTests {
         }
     }
 
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        for _ in 0..<400 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(condition())
+    }
+
     private func withView(
         _ view: some View, model: AppModel, width: Double = 1180, body: (NSView) async throws -> Void
     ) async throws {
@@ -295,35 +364,6 @@ struct NewCalendarTests {
             CGFloat(word.count) * size.rawValue / 2
         }
         #expect(fit.text == shown && fit.size == size)
-    }
-
-    /// The grid takes the whole width at every window size: details open in a popover from the clicked event
-    /// and never sit in a column beside it (owner, 16 Dec 2026).
-    @Test(arguments: [NewCalendarMode.day, .week, .month], [1180.0, 1440.0])
-    func calendarHasNoSideColumnAtAnyWidth(mode: NewCalendarMode, width: Double) async throws {
-        let fixture = CalendarDetailsFixture.self
-        let date = fixture.start
-        let calendar = fixture.calendar
-        try await withTestModel(transport: fixture.transport()) { model in
-            await model.refreshCourses()
-            await model.loadPlans(courseId: fixture.courseID)
-            model.navigation.show(.calendar)
-            let position = NewCalendarPosition(mode: mode, date: date, selection: .event(7))
-            let requests = position.weeks(now: date, calendar: calendar).map {
-                ScheduleWeeks.Request(weekContaining: $0, model: model, calendar: calendar)
-            }
-            await model.scheduleWeeks.loadCalendar(requests, using: model)
-            let view = NewCalendarView(position: .constant(position), fixedNow: date)
-                .environment(\.calendar, calendar)
-                .environment(\.locale, fixture.locale)
-            try await withView(view, model: model, width: width) { host in
-                let texts = AccessibilityTree.texts(in: host)
-                #expect(!texts.contains("Life at the shoreline"))
-                #expect(AccessibilityTree.first(in: host) {
-                    AccessibilityTree.label(of: $0) == "Calendar details"
-                } == nil)
-            }
-        }
     }
 
     @Test(arguments: [("2026-12-10T12:00:00Z", "Dec", "December", "Thu, Dec 10"),

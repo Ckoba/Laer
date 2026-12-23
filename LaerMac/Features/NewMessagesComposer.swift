@@ -14,6 +14,8 @@ struct NewMessagesComposer: View {
     var recipients: Int = 0
     var needsRecipient = false
     var draftSaveFailed = false
+    /// Files the draft had before Laer quit, which are not kept.
+    var missingFiles: [String] = []
     var focusesOnAppear = false
     let send: (Animation?) async -> Void
     /// The clicking send's animation, kept only for the run it started (its start and finish are async).
@@ -31,6 +33,9 @@ struct NewMessagesComposer: View {
             }
             if let error = compose.attachments.error { note(error, tokens) }
             if case .failed(let message) = compose.action.phase { note(message, tokens) }
+            if !missingFiles.isEmpty {
+                note(String(localized: "Attach again before sending: \(missingFiles.formatted(.list(type: .and)))"), tokens)
+            }
             if draftSaveFailed { note(String(localized: "The draft couldn’t be saved on this Mac."), tokens) }
             HStack(alignment: .bottom, spacing: Space.s8) {
                 NewHomeButton(radius: Size.controlGlass / 2, pressScale: 0.97, action: pickAttachment) {
@@ -67,7 +72,7 @@ struct NewMessagesComposer: View {
 
     private func sendButton(_ tokens: NewUITokens) -> some View {
         let enabled = canSend || compose.action.isRunning
-        return NewHomeButton(radius: Size.controlGlass / 2, pressScale: 0.94, action: startSend) {
+        return NewHomeButton(shaped: true, radius: Size.controlGlass / 2, pressScale: 0.94, action: startSend) {
             Group {
                 if compose.action.isRunning {
                     ProgressView().controlSize(.small).tint(tokens.sentInk)

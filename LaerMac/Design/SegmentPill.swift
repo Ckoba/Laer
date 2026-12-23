@@ -92,7 +92,8 @@ extension View {
 
 /// A segment of a glass filter bar: the notification filters and the course tabs (owner, 8 Dec 2026:
 /// the course tab switcher matches the notification filter bar). The selected segment draws no fill of its
-/// own: the bar's one `FilterSegmentPill` sits under it and slides. Others show a hover, press or keyboard fill.
+/// own: the bar's one `FilterSegmentPill` sits under it and slides. Others show a press or keyboard fill; the
+/// pointer only brightens their ink, as the bar already has a shape of its own.
 struct FilterSegmentStyle: ButtonStyle {
     let tokens: NewUITokens
     let selected: Bool
@@ -105,7 +106,7 @@ struct FilterSegmentStyle: ButtonStyle {
         let shape = Capsule()
         let atRest = !selected && !focused && !hovered
         let fill = selected ? .clear : tokens.notificationFilterFill(selected: false, focused: focused,
-                                                                     pressed: configuration.isPressed, hovered: hovered)
+                                                                     pressed: configuration.isPressed, hovered: false)
         configuration.label
             .foregroundStyle((atRest ? restingInk : nil)
                 ?? tokens.notificationFilterInk(selected: selected, focused: focused, hovered: hovered))
@@ -115,8 +116,8 @@ struct FilterSegmentStyle: ButtonStyle {
     }
 }
 
-/// The raised white (grey in Dark) pill under a glass filter bar's selected segment, drawn once through
-/// `segmentPill(selection:pill:)` so it slides between segments.
+/// The flat pill under a filter bar's selected segment, drawn once through `segmentPill(selection:pill:)`
+/// so it slides between segments: the course tabs' fill, with no shadow (audit, 22 Dec 2026).
 struct FilterSegmentPill: View {
     let tokens: NewUITokens
     /// The selected segment has keyboard focus: the pill deepens a little, never a second raised segment.
@@ -125,6 +126,42 @@ struct FilterSegmentPill: View {
     var body: some View {
         Capsule()
             .fill(tokens.notificationFilterFill(selected: true, focused: focused, pressed: false, hovered: false))
-            .shadow(color: .black.opacity(tokens.scheme == .dark ? 0.30 : 0.12), radius: 1, y: 1)
+    }
+}
+
+/// The flat segmented switch: one capsule on the tint, the chosen segment on a slightly stronger fill that
+/// slides to a clicked one, the others muted (Plans' Date/Topic).
+struct NewSegmentSwitch<Value: Hashable>: View {
+    let tokens: NewUITokens
+    @Binding var selection: Value
+    let items: [(value: Value, title: String)]
+    var identifier: (String) -> String = { _ in "" }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(spacing: Space.s2) {
+            ForEach(items, id: \.value) { item in
+                let selected = selection == item.value
+                // The selected fill is the switch's one pill, which slides to a clicked segment.
+                NewHomeButton(selected: selected, selectionIsPill: true, radius: Radius.popover, action: {
+                    SegmentSlide.change(reduceMotion: reduceMotion) { selection = item.value }
+                }) {
+                    Text(item.title)
+                        .font(NewUITokens.font(.caption, .medium))
+                        .foregroundStyle(selected ? tokens.text : tokens.muted)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, Space.s8)
+                        .frame(height: Size.controlSmall)
+                }
+                .segmentPillAnchor(selected)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityIdentifier(identifier(item.title))
+            }
+        }
+        .segmentPill(selection: selection) { Capsule().fill(tokens.selection) }
+        .padding(Space.s2)
+        .background(Capsule().fill(tokens.tint))
+        .accessibilityElement(children: .contain)
     }
 }

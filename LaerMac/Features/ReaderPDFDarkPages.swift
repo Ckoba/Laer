@@ -130,6 +130,21 @@ final class LaerPDFAnnotation: PDFAnnotation, @unchecked Sendable {
 /// Whether a document's pages draw dark. Read from PDFKit's tile threads.
 final class ReaderPDFPageStyle: Sendable {
     private let dark = OSAllocatedUnfairLock(initialState: false)
+    private let fullSize = OSAllocatedUnfairLock(initialState: CGFloat(1))
+    private let tileStore = OSAllocatedUnfairLock(initialState: ReaderPDFDarkRenderer.TileStore.reader)
+
+    /// Where the document's tiles are prepared: the reader's, unless a test keeps its own apart from other readers.
+    var tiles: ReaderPDFDarkRenderer.TileStore {
+        get { tileStore.withLock { $0 } }
+        set { tileStore.withLock { $0 = newValue } }
+    }
+
+    /// Pixels to a page's point at 100% on the screen that shows the document. Text smaller than that may be drawn
+    /// enlarged before it is recoloured; from 100% up it never is.
+    var pixelsPerPoint: CGFloat {
+        get { fullSize.withLock { $0 } }
+        set { fullSize.withLock { $0 = newValue } }
+    }
 
     var isDark: Bool {
         get { dark.withLock { $0 } }
@@ -172,6 +187,12 @@ final class LaerPDFPage: PDFPage, @unchecked Sendable {
 
     private static let stateLock = OSAllocatedUnfairLock()
     private nonisolated(unsafe) static var stateKey: UInt8 = 0
+    /// Every live page by its token. Used with `stateLock` held.
+    private nonisolated(unsafe) static let pages = NSMapTable<NSNumber, LaerPDFPage>.strongToWeakObjects()
+
+    static func page(withToken token: UInt64) -> LaerPDFPage? {
+        stateLock.withLock { pages.object(forKey: NSNumber(value: token)) }
+    }
 
     private var state: PageState {
         if let existing = objc_getAssociatedObject(self, &Self.stateKey) as? PageState {
@@ -183,6 +204,7 @@ final class LaerPDFPage: PDFPage, @unchecked Sendable {
             }
             let created = PageState()
             objc_setAssociatedObject(self, &Self.stateKey, created, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+            Self.pages.setObject(self, forKey: NSNumber(value: created.tileToken))
             return created
         }
     }
@@ -296,15 +318,30 @@ final class LaerPDFPage: PDFPage, @unchecked Sendable {
         return class_addMethod(LaerPDFPage.self, imageSelector, method_getImplementation(ours), method_getTypeEncoding(ours))
     }()
 
+    /// A page-sized fallback behind PDFKit's tiles. Leave annotations to their own layers.
+    func zoomPreview(for box: PDFDisplayBox, dark: Bool) -> CGImage? {
+        // `pageContext` backs each point with two pixels. Cap each image at 4 MiB.
+        let size = CGSize(width: 512, height: 512)
+        guard pageRef != nil,
+              let (context, _, extent) = pageContext(fitting: size, for: box) else { return nil }
+        if dark {
+            guard ReaderPDFDarkRenderer.shared?.draw(self, box: box, in: context, light: {
+                self.drawLightContent(with: box, to: $0)
+            }) == true else { return nil }
+        } else {
+            context.setFillColor(CGColor(gray: 1, alpha: 1))
+            context.fill(CGRect(origin: .zero, size: extent))
+            drawLightContent(with: box, to: context)
+        }
+        return context.makeImage()
+    }
+
     /// The page drawn dark at the size PDFKit gives its thumbnails: fitted inside `size` in points,
     /// at up to 2x (capped to the GPU renderer's tile limit), in a single GPU pass without
     /// double-drawing annotations.
     private func darkImage(fitting size: NSSize, for box: PDFDisplayBox, annotations: Bool) -> NSImage? {
         guard let renderer = ReaderPDFDarkRenderer.shared,
-              let (context, points, upright) = imageContext(fitting: size, for: box, withRotation: true) else { return nil }
-        context.scaleBy(x: CGFloat(context.width) / upright.width, y: CGFloat(context.height) / upright.height)
-        // The dark renderer draws only within a clip.
-        context.clip(to: CGRect(origin: .zero, size: upright))
+              let (context, points, _) = pageContext(fitting: size, for: box) else { return nil }
         let drawn = renderer.draw(self, box: box, in: context, light: { scratch in
             if annotations {
                 self.drawLight(with: box, to: scratch)
@@ -324,51 +361,58 @@ final class LaerPDFPage: PDFPage, @unchecked Sendable {
     /// Dark paper (#1E1E1E) in the shape of the page, at the same point size, with a small
     /// backing bitmap so rapid zoom-outs across many unanalyzed pages stay cheap.
     private func paperImage(fitting size: NSSize, for box: PDFDisplayBox, withRotation: Bool) -> NSImage? {
-        let bounds = bounds(for: box)
-        let extent = withRotation && rotation % 180 != 0
-            ? CGSize(width: bounds.height, height: bounds.width)
-            : bounds.size
-        let fit = min(size.width / max(extent.width, 1), size.height / max(extent.height, 1))
-        let points = CGSize(width: (extent.width * fit).rounded(.down), height: (extent.height * fit).rounded(.down))
-        guard points.width >= 1, points.height >= 1, let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-        let backingScale = min(1.0, 64.0 / max(points.width, points.height))
-        let width = max(1, Int((points.width * backingScale).rounded(.down)))
-        let height = max(1, Int((points.height * backingScale).rounded(.down)))
-        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-                                      space: space, bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
-                                          | CGBitmapInfo.byteOrder32Little.rawValue)
-        else { return nil }
+        guard let (points, _) = fitted(size, for: box, withRotation: withRotation),
+              let context = Self.bitmap(points, scale: min(1, 64 / max(points.width, points.height))) else { return nil }
         context.setFillColor(Self.darkPaper)
-        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.fill(CGRect(x: 0, y: 0, width: context.width, height: context.height))
         return context.makeImage().map { NSImage(cgImage: $0, size: points) }
     }
 
-    /// A bitmap (2x when it fits the GPU tile budget) for the page fitted inside `size` in points,
-    /// with its size in points and the page's extent.
-    private func imageContext(fitting size: NSSize, for box: PDFDisplayBox,
-                              withRotation: Bool) -> (CGContext, CGSize, CGSize)? {
+    /// A bitmap (2x when it fits the GPU tile budget) for the page as it stands turned, fitted inside `size` in
+    /// points: scaled and clipped to the page, with its size in points and the page's extent.
+    private func pageContext(fitting size: NSSize, for box: PDFDisplayBox) -> (CGContext, points: CGSize, extent: CGSize)? {
+        guard let (points, extent) = fitted(size, for: box, withRotation: true) else { return nil }
+        let maxScale = (Double(ReaderPDFDarkRenderer.maxPixels) * 0.9 / (points.width * points.height)).squareRoot()
+        guard let context = Self.bitmap(points, scale: min(2, maxScale)) else { return nil }
+        context.scaleBy(x: CGFloat(context.width) / extent.width, y: CGFloat(context.height) / extent.height)
+        // The dark renderer draws only within a clip.
+        context.clip(to: CGRect(origin: .zero, size: extent))
+        return (context, points, extent)
+    }
+
+    /// The page's own extent, and its size in whole points fitted inside `size`.
+    private func fitted(_ size: NSSize, for box: PDFDisplayBox, withRotation: Bool) -> (points: CGSize, extent: CGSize)? {
         let bounds = bounds(for: box)
         let extent = withRotation && rotation % 180 != 0
             ? CGSize(width: bounds.height, height: bounds.width)
             : bounds.size
         let fit = min(size.width / max(extent.width, 1), size.height / max(extent.height, 1))
         let points = CGSize(width: (extent.width * fit).rounded(.down), height: (extent.height * fit).rounded(.down))
-        guard points.width >= 1, points.height >= 1, let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-        let maxScale = (Double(ReaderPDFDarkRenderer.maxPixels) * 0.9 / (points.width * points.height)).squareRoot()
-        let pixelScale = min(2.0, maxScale)
-        let width = max(1, Int((points.width * pixelScale).rounded(.down)))
-        let height = max(1, Int((points.height * pixelScale).rounded(.down)))
-        guard let context = CGContext(data: nil, width: width, height: height,
-                                      bitsPerComponent: 8, bytesPerRow: 0, space: space,
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
-                                          | CGBitmapInfo.byteOrder32Little.rawValue)
-        else { return nil }
-        return (context, points, extent)
+        return points.width >= 1 && points.height >= 1 ? (points, extent) : nil
+    }
+
+    private static func bitmap(_ points: CGSize, scale: CGFloat) -> CGContext? {
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        return CGContext(data: nil, width: max(1, Int((points.width * scale).rounded(.down))),
+                         height: max(1, Int((points.height * scale).rounded(.down))),
+                         bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                         bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
     }
 
     /// The page as PDFKit draws it, whatever the style.
     func drawLight(with box: PDFDisplayBox, to context: CGContext) {
         super.draw(with: box, to: context)
+    }
+
+    /// The page as PDFKit draws it into a tile, whatever the style. PDFKit gives annotations their own layers and
+    /// draws only the content, but one tile at a time, behind a lock; Core Graphics draws the same content for several
+    /// tiles at once. A page with annotations other than links is left to PDFKit, in case it puts one in the tile.
+    func drawLightTile(with box: PDFDisplayBox, to context: CGContext) {
+        if annotations.allSatisfy({ $0.type == "Link" }) {
+            drawLightContent(with: box, to: context)
+        } else {
+            drawLight(with: box, to: context)
+        }
     }
 
     /// The page's own PDF content without annotations, whatever the style.
@@ -413,7 +457,7 @@ final class LaerPDFPage: PDFPage, @unchecked Sendable {
             s.analysisGeneration += 1
             s.analysisState.broadcast()
         }
-        ReaderPDFDarkRenderer.shared?.discardTiles(for: self)
+        ReaderPDFDarkRenderer.discardTiles(for: self)
     }
 
     /// Posted on the main thread when a page's map is ready, if the main thread drew without it.
@@ -542,15 +586,18 @@ final class ReaderPDFDarkRenderer: @unchecked Sendable {
     private let queue: MTLCommandQueue
     private let pipeline: MTLComputePipelineState
     private let mapPipeline: MTLComputePipelineState
+    private let shrinkPipeline: MTLComputePipelineState
 
     private init?() {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else { return nil }
         do {
             let library = try device.makeLibrary(source: ReaderPDFDarkKernel.source, options: nil)
             guard let function = library.makeFunction(name: "darkPage"),
-                  let mapFunction = library.makeFunction(name: "mapColours") else { return nil }
+                  let mapFunction = library.makeFunction(name: "mapColours"),
+                  let shrinkFunction = library.makeFunction(name: "shrinkPage") else { return nil }
             pipeline = try device.makeComputePipelineState(function: function)
             mapPipeline = try device.makeComputePipelineState(function: mapFunction)
+            shrinkPipeline = try device.makeComputePipelineState(function: shrinkFunction)
         } catch {
             Self.log.error("dark page kernel unavailable: \(String(describing: type(of: error)), privacy: .public)")
             return nil
@@ -671,19 +718,24 @@ final class ReaderPDFDarkRenderer: @unchecked Sendable {
               let map = page.pageMap(for: box, renderer: self, wait: true) else { return false }
         keepMap(of: page)
         let quality = context.interpolationQuality
-        let tile: Tile?
+        let store = Self.tiles(of: page)
         let gridKey = mask == nil ? TileKey(page: page, box: box, ctm: ctm, clip: clip) : nil
-        if let key = gridKey {
-            if let prepared = tiles.take(key) {
-                tile = prepared
-            } else {
-                // The first tile of a new zoom or scroll position: start its neighbours now.
-                prefetch(around: key, page: page, box: box, map: map, ctm: ctm, clip: clip, quality: quality)
-                tile = render(page, map: map, ctm: ctm, clip: clip, quality: quality, light: light)
+        if let gridKey, drawOutdated(gridKey, of: page, box: box, clip: clip, surface: map.surface, in: context) { return true }
+        var tile = gridKey.flatMap { store.take($0) }
+        if tile == nil {
+            var light = light
+            if let gridKey {
+                // The first tile of a new zoom or scroll position: start the others now.
+                if store.visibleRects.withLock({ $0[gridKey.pageToken] != nil }) {
+                    let shown = store.shownZoom.withLock { $0 }
+                    prepareTiles(on: shown.map { TileGrid(pixelsPerPoint: $0.pixels) } ?? TileGrid(ctm: ctm), box: box,
+                                 quality: quality, except: gridKey, in: store)
+                }
+                light = { page.drawLightTile(with: box, to: $0) }
             }
-        } else {
             tile = render(page, map: map, ctm: ctm, clip: clip, quality: quality, light: light)
         }
+        if let gridKey { store.waitForZoom(of: gridKey) }
         guard let tile else { return false }
         context.saveGState()
         defer { context.restoreGState() }
@@ -710,33 +762,53 @@ final class ReaderPDFDarkRenderer: @unchecked Sendable {
     struct Tile: @unchecked Sendable {
         let image: CGImage
         let pixels: CGRect
+        /// From the page to those pixels.
+        let ctm: CGAffineTransform
     }
 
     private func render(_ page: LaerPDFPage, map: PageMap, ctm: CGAffineTransform, clip: CGRect,
                         quality: CGInterpolationQuality, light: (CGContext) -> Void) -> Tile? {
         let pixels = clip.intersection(map.surface).applying(ctm).standardized.integral
             .insetBy(dx: -Self.margin, dy: -Self.margin)
-        let width = Int(pixels.width), height = Int(pixels.height)
+        var factor = Self.enlargement(of: map.surface.size, ctm: ctm,
+                                      fullSize: (page.document as? LaerPDFDocument)?.pageStyle.pixelsPerPoint ?? 1)
+        // A picture of a whole page can be far larger than the tiles that is worked out for.
+        while factor > 1, Int(pixels.width) * Int(pixels.height) * factor * factor > Self.maxPixels { factor -= 1 }
+        let width = Int(pixels.width) * factor, height = Int(pixels.height) * factor
         guard width > 0, height > 0, width * height <= Self.maxPixels,
               let scratch = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
                                       space: Self.colorSpace, bitmapInfo: Self.tileFormat),
               let input = scratch.data else { return nil }
         scratch.setFillColor(CGColor(gray: 1, alpha: 1))
         scratch.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        scratch.concatenate(ctm.concatenating(CGAffineTransform(translationX: -pixels.minX, y: -pixels.minY)))
+        let enlarge = CGAffineTransform(scaleX: CGFloat(factor), y: CGFloat(factor))
+        let drawn = pixels.applying(enlarge), drawnCTM = ctm.concatenating(enlarge)
+        scratch.concatenate(drawnCTM.concatenating(CGAffineTransform(translationX: -drawn.minX, y: -drawn.minY)))
         scratch.interpolationQuality = quality
         ReaderPDFPageStyle.originalColors { light(scratch) }
-        guard let output = autoreleasepool(invoking: { remap(input, width: width, height: height, pixels: pixels, ctm: ctm, map: map) }),
-              let image = output.makeImage() else { return nil }
-        return Tile(image: image, pixels: pixels)
+        guard let output = autoreleasepool(invoking: {
+            remap(input, width: width, height: height, pixels: drawn, ctm: drawnCTM, map: map, factor: factor)
+        }), let image = output.makeImage() else { return nil }
+        return Tile(image: image, pixels: pixels, ctm: ctm)
+    }
+
+    /// How many times its size a page is drawn before it is recoloured: 1 from 100% up. Below that thin ink is only a
+    /// grey shade, which the kernel would take for faint print or scan grain, a piece of a word here and there. It is
+    /// the same for every tile of a page at a zoom, so none looks different from its neighbour, and limited so that no
+    /// tile costs more than about four at full size.
+    static func enlargement(of page: CGSize, ctm: CGAffineTransform, fullSize: CGFloat) -> Int {
+        let scale = min(abs(ctm.a), abs(ctm.d))
+        guard scale > 0, scale < fullSize * 0.999 else { return 1 }
+        let tile = min(page.width * abs(ctm.a), 1032) * min(page.height * abs(ctm.d), 1032)
+        let affordable = (4_400_000 / max(tile, 1)).squareRoot()
+        return max(1, min(Int((1.6 / scale).rounded(.up)), Int(affordable), 6))
     }
 
     // MARK: Tiles ahead of PDFKit
 
-    /// PDFKit asks for a page's tiles one at a time. When it starts on a page at a new zoom or
-    /// position, the other tiles of its grid that are on screen are rendered at once, in
-    /// parallel, so they arrive together as they do in light mode rather than square by square.
-    /// Each prepared tile is used once: a later request for the same tile renders fresh.
+    /// PDFKit asks for tiles one at a time, page by page. After a zoom, or when it starts on a new scroll position, the
+    /// other tiles on screen are rendered at once, in parallel, so the whole view turns sharp together instead of
+    /// square by square. Each prepared tile is used once: a later request for the same tile renders fresh.
     struct TileKey: Hashable, Sendable {
         let pageToken: UInt64
         let box: Int
@@ -753,9 +825,60 @@ final class ReaderPDFDarkRenderer: @unchecked Sendable {
             tx = Int64((ctm.tx * 1000).rounded())
             ty = Int64((ctm.ty * 1000).rounded())
         }
+
+        func isAtZoom(of other: TileKey) -> Bool { a == other.a && d == other.d }
+        /// PDFKit works the zoom out in its own steps, so its figure can round the other way.
+        func isAtZoom(_ pixels: CGFloat) -> Bool {
+            let wanted = Int64((pixels * 10_000).rounded())
+            return abs(a - wanted) <= 1 && abs(d - wanted) <= 1
+        }
     }
 
-    private final class TileStore: @unchecked Sendable {
+    /// How PDFKit cuts every page into tiles at one zoom: 1024 pixels apart from the page's origin.
+    struct TileGrid: Sendable {
+        let scale: CGSize
+        /// Where the page's origin falls in its first tile, in pixels.
+        let origin: CGPoint
+
+        /// The grid a tile PDFKit asked for belongs to.
+        init(ctm: CGAffineTransform) {
+            scale = CGSize(width: ctm.a, height: ctm.d)
+            func first(_ offset: CGFloat) -> CGFloat { offset + 1024 * ((1 - offset) / 1024).rounded() }
+            origin = CGPoint(x: first(ctm.tx), y: first(ctm.ty))
+        }
+
+        /// The grid PDFKit will ask for at a zoom, `pixels` to a page's point.
+        init(pixelsPerPoint pixels: CGFloat) {
+            self.init(ctm: CGAffineTransform(a: pixels, b: 0, c: 0, d: pixels, tx: 1, ty: 1))
+        }
+
+        func tile(column: Int, row: Int) -> (ctm: CGAffineTransform, clip: CGRect) {
+            let tx = origin.x - 1024 * CGFloat(column), ty = origin.y - 1024 * CGFloat(row)
+            return (CGAffineTransform(a: scale.width, b: 0, c: 0, d: scale.height, tx: tx, ty: ty),
+                    CGRect(x: -tx / scale.width, y: -ty / scale.height, width: 1026 / scale.width, height: 1026 / scale.height))
+        }
+
+        func columns(from low: CGFloat, to high: CGFloat) -> ClosedRange<Int> { Self.range(low * scale.width, high * scale.width, origin.x) }
+        func rows(from low: CGFloat, to high: CGFloat) -> ClosedRange<Int> { Self.range(low * scale.height, high * scale.height, origin.y) }
+
+        private static func range(_ low: CGFloat, _ high: CGFloat, _ origin: CGFloat) -> ClosedRange<Int> {
+            let first = Int(((low + origin) / 1024).rounded(.down))
+            return first...max(first, Int(((high + origin) / 1024).rounded(.down)))
+        }
+    }
+
+    /// The tiles prepared for a reader, and what it shows.
+    final class TileStore: @unchecked Sendable {
+        static let reader = TileStore()
+
+        /// The part of each page on screen, in page space. Set by the reader as it scrolls and zooms.
+        let visibleRects = OSAllocatedUnfairLock(initialState: [UInt64: CGRect]())
+        /// The zoom the reader shows, in pixels to a page's point.
+        let shownZoom = OSAllocatedUnfairLock(initialState: (pixels: CGFloat, box: PDFDisplayBox)?.none)
+        /// Whether PDFKit has asked for a tile at exactly the zoom the reader said it shows. Until it has, no request
+        /// is taken for an outdated one.
+        let asksAtShownZoom = OSAllocatedUnfairLock(initialState: false)
+
         private let state = NSCondition()
         private var generation: UInt64 = 0
         private var ready: [TileKey: (tile: Tile?, time: CFTimeInterval)] = [:]
@@ -763,6 +886,10 @@ final class ReaderPDFDarkRenderer: @unchecked Sendable {
         private var pending: [TileKey: (running: Bool, generation: UInt64)] = [:]
         /// Tiles PDFKit already has, so they are not prepared again while they are on screen.
         private var delivered: [TileKey: CFTimeInterval] = [:]
+        /// A tile at the zoom last prepared for.
+        private var zoom: TileKey?
+        /// The tiles that were on screen when that zoom began and are not rendered yet.
+        private var arriving: Set<TileKey> = []
         /// Prepared tiles kept at most: about 4 MB each.
         private let limit = 24
 
@@ -775,6 +902,7 @@ final class ReaderPDFDarkRenderer: @unchecked Sendable {
                 if !entry.running { pending.removeValue(forKey: key); break }
                 state.wait()
             }
+            arriving.remove(key)
             let now = CACurrentMediaTime()
             delivered[key] = now
             if delivered.count > 512 { delivered = delivered.filter { now - $0.value < 10 } }
@@ -782,14 +910,55 @@ final class ReaderPDFDarkRenderer: @unchecked Sendable {
             return entry.tile
         }
 
-        /// Claims a tile to render and returns the store's current generation; nil if it is ready,
-        /// being rendered or recently delivered.
-        func claim(_ key: TileKey) -> UInt64? {
+        /// Holds the first tile of a new zoom until the others on screen are rendered too, so they are shown together.
+        /// Never for long: a slow page shows what it has.
+        func waitForZoom(of key: TileKey) {
+            state.lock()
+            defer { state.unlock() }
+            let deadline = Date(timeIntervalSinceNow: 0.15)
+            while let zoom, key.isAtZoom(of: zoom), !arriving.isEmpty {
+                guard state.wait(until: deadline) else { arriving = []; return }
+            }
+        }
+
+        /// The prepared tiles among these, still kept for PDFKit, once those being rendered are done; nil if one of
+        /// `needed` is not among them. Never waits for long.
+        func look(at tiles: Set<TileKey>, needed: Set<TileKey>) -> [Tile]? {
+            state.lock()
+            defer { state.unlock() }
+            let deadline = Date(timeIntervalSinceNow: 0.15)
+            while needed.contains(where: { pending[$0] != nil }) {
+                guard state.wait(until: deadline) else { return nil }
+            }
+            guard needed.allSatisfy({ ready[$0]?.tile != nil }) else { return nil }
+            return tiles.compactMap { ready[$0]?.tile }
+        }
+
+        /// Claims the tiles to render, those on screen first, and returns them with the store's current generation:
+        /// not those ready, being rendered or recently delivered. A new zoom lets go of the last one's.
+        func claim(_ tiles: [(key: TileKey, onScreen: Bool)], except asked: TileKey?) -> (Set<TileKey>, UInt64) {
             state.withLock {
-                guard ready[key] == nil, pending[key] == nil,
-                      delivered[key].map({ CACurrentMediaTime() - $0 > 30 }) ?? true else { return nil }
-                pending[key] = (running: false, generation: generation)
-                return generation
+                guard let first = tiles.first?.key else { return ([], generation) }
+                let isNewZoom = zoom.map { !first.isAtZoom(of: $0) } ?? true
+                if isNewZoom {
+                    zoom = first
+                    arriving = []
+                    delivered = [:]
+                    ready = [:]
+                    pending = pending.filter { $0.value.running }
+                }
+                // Tiles prepared for a page that has scrolled away would only take up memory.
+                let pages = Set(tiles.map(\.key.pageToken))
+                ready = ready.filter { pages.contains($0.key.pageToken) }
+                var claimed: Set<TileKey> = []
+                let now = CACurrentMediaTime()
+                for (key, onScreen) in tiles where key != asked {
+                    guard ready[key] == nil, pending[key] == nil, delivered[key].map({ now - $0 > 30 }) ?? true else { continue }
+                    pending[key] = (running: false, generation: generation)
+                    claimed.insert(key)
+                    if isNewZoom, onScreen { arriving.insert(key) }
+                }
+                return (claimed, generation)
             }
         }
 
@@ -803,22 +972,13 @@ final class ReaderPDFDarkRenderer: @unchecked Sendable {
             }
         }
 
-        /// Releases a queued claim that bailed out before rendering.
-        func cancel(_ key: TileKey, generation: UInt64) {
-            state.withLock {
-                if pending[key]?.generation == generation {
-                    pending.removeValue(forKey: key)
-                    state.broadcast()
-                }
-            }
-        }
-
         func finish(_ key: TileKey, generation: UInt64, _ tile: Tile?) {
             state.withLock {
                 if pending[key]?.generation == generation {
                     pending.removeValue(forKey: key)
                 }
-                if self.generation == generation {
+                arriving.remove(key)
+                if self.generation == generation, zoom.map(key.isAtZoom) ?? false {
                     ready[key] = (tile, CACurrentMediaTime())
                     // Forget the oldest tiles PDFKit never asked for.
                     while ready.count > limit, let oldest = ready.min(by: { $0.value.time < $1.value.time })?.key {
@@ -829,64 +989,169 @@ final class ReaderPDFDarkRenderer: @unchecked Sendable {
             }
         }
 
+        /// The tiles rendered and waiting for PDFKit to ask for them.
+        var prepared: Set<TileKey> { state.withLock { Set(ready.keys) } }
+
+        /// Lets go of tiles PDFKit has not asked for in five seconds, which it would no longer be given.
+        func dropUnused() {
+            state.withLock {
+                let now = CACurrentMediaTime()
+                ready = ready.filter { now - $0.value.time < 5 }
+            }
+        }
+
         func removeAll(where matches: (TileKey) -> Bool) {
             state.withLock {
                 generation += 1
                 ready = ready.filter { !matches($0.key) }
-                pending = pending.filter { !matches($0.key) }
+                // What is queued belongs to the generation before and will not be rendered.
+                pending = pending.filter { $0.value.running && !matches($0.key) }
                 delivered = delivered.filter { !matches($0.key) }
+                arriving = []
                 state.broadcast()
             }
         }
     }
 
-    private let tiles = TileStore()
     private static let tileQueue = DispatchQueue(label: "Laer.DarkTiles", qos: .userInitiated, attributes: .concurrent)
-    private let visibleRects = OSAllocatedUnfairLock(initialState: [UInt64: CGRect]())
-
-    /// The part of each page on screen, in page space. Set by the reader as it scrolls and zooms.
-    func setVisible(_ rects: [UInt64: CGRect]) {
-        visibleRects.withLock { $0 = rects }
+    /// Tiles rendered at once. Each takes about 16 MB meanwhile, or up to four times that drawn enlarged.
+    private static func tileWorkers(enlarged: Bool) -> Int {
+        max(2, min(enlarged ? 4 : 8, ProcessInfo.processInfo.activeProcessorCount - 2))
     }
 
-    func discardTiles(for page: LaerPDFPage) {
+    private static func tiles(of page: LaerPDFPage) -> TileStore {
+        (page.document as? LaerPDFDocument)?.pageStyle.tiles ?? .reader
+    }
+
+    // Neither this nor `discardTiles` needs the GPU, so clearing them from a light page never starts the renderer.
+    static func setVisible(_ rects: [UInt64: CGRect]) {
+        TileStore.reader.visibleRects.withLock { $0 = rects }
+    }
+
+    /// Whether the pages on screen, as `setVisible` was last told, are among these.
+    static func isShowing(_ pages: [PDFPage]) -> Bool {
+        let shown = TileStore.reader.visibleRects.withLock { $0 }
+        return pages.contains { ($0 as? LaerPDFPage).map { shown[$0.tileToken] != nil } ?? false }
+    }
+
+    /// Says how large the reader shows its pages now. PDFKit waits after a zoom before it asks for sharp tiles, and
+    /// asks for a new page's at another zoom first. Once the zoom has held still for a moment, they are started here.
+    static func setZoom(pixelsPerPoint pixels: CGFloat, box: PDFDisplayBox, in tiles: TileStore = .reader) {
+        let changed = tiles.shownZoom.withLock { zoom in
+            defer { zoom = (pixels, box) }
+            return zoom?.pixels != pixels || zoom?.box != box
+        }
+        guard changed else { return }
+        tileQueue.asyncAfter(deadline: .now() + 0.02) {
+            guard let zoom = tiles.shownZoom.withLock({ $0 }), zoom.pixels == pixels, zoom.box == box else { return }
+            shared?.prepareTiles(on: TileGrid(pixelsPerPoint: pixels), box: box, quality: .default, except: nil, in: tiles)
+        }
+    }
+
+    static func discardTiles(for page: LaerPDFPage) {
         let token = page.tileToken
-        tiles.removeAll { $0.pageToken == token }
+        tiles(of: page).removeAll { $0.pageToken == token }
     }
 
     /// Before PDFKit redraws every tile, as on a style change or document close: prepare them all afresh.
-    func discardTiles() {
-        tiles.removeAll { _ in true }
+    static func discardTiles() {
+        TileStore.reader.removeAll { _ in true }
     }
 
-    private func prefetch(around key: TileKey, page: LaerPDFPage, box: PDFDisplayBox, map: PageMap, ctm: CGAffineTransform,
-                          clip: CGRect, quality: CGInterpolationQuality) {
-        guard let visible = visibleRects.withLock({ $0[key.pageToken] }) else { return }
-        // A little beyond the visible area, so the next rows of a scroll are ready too.
-        let wanted = visible.insetBy(dx: -visible.width * 0.25, dy: -visible.height * 0.25).intersection(map.surface)
-        guard !wanted.isNull else { return }
-        let stepX = 1024 / abs(ctm.a), stepY = 1024 / abs(ctm.d)
-        let columns = Int(((wanted.minX - clip.minX) / stepX).rounded(.down))...Int(((wanted.maxX - clip.minX) / stepX).rounded(.down))
-        let rows = Int(((wanted.minY - clip.minY) / stepY).rounded(.down))...Int(((wanted.maxY - clip.minY) / stepY).rounded(.down))
-        guard columns.count * rows.count <= 64 else { return }
-        for row in rows {
-            for column in columns where row != 0 || column != 0 {
-                let dx = CGFloat(column) * stepX, dy = CGFloat(row) * stepY
-                let tileClip = clip.offsetBy(dx: dx, dy: dy)
-                let tileCTM = ctm.translatedBy(x: -dx, y: -dy)
-                guard tileClip.intersects(wanted), let tileKey = TileKey(page: page, box: box, ctm: tileCTM, clip: tileClip),
-                      let generation = tiles.claim(tileKey) else { continue }
-                Self.tileQueue.async { [self, weak page] in
-                    guard let page, page.drawsDark else {
-                        tiles.cancel(tileKey, generation: generation)
-                        return
-                    }
-                    guard tiles.start(tileKey, generation: generation) else { return }
-                    let tile = render(page, map: map, ctm: tileCTM, clip: tileClip, quality: quality) {
-                        page.drawLight(with: box, to: $0)
-                    }
-                    tiles.finish(tileKey, generation: generation, tile)
+    /// PDFKit works through the tiles it asked for while the fingers were still moving, all at a zoom that has passed,
+    /// before it gets to the right ones, and shows each as it comes. Such a tile is put together from the right ones,
+    /// which are prepared by then, instead of being rendered: the page is sharp at once, and PDFKit soon done.
+    private func drawOutdated(_ key: TileKey, of page: LaerPDFPage, box: PDFDisplayBox, clip: CGRect, surface: CGRect,
+                              in context: CGContext) -> Bool {
+        let store = Self.tiles(of: page)
+        guard let zoom = store.shownZoom.withLock({ $0 }), zoom.box == box else { return false }
+        if key.isAtZoom(zoom.pixels) {
+            store.asksAtShownZoom.withLock { $0 = true }
+            return false
+        }
+        guard store.asksAtShownZoom.withLock({ $0 }), let visible = store.visibleRects.withLock({ $0[key.pageToken] }) else { return false }
+        let grid = TileGrid(pixelsPerPoint: zoom.pixels), covered = clip.intersection(surface)
+        func keys(over area: CGRect) -> Set<TileKey> {
+            guard !area.isNull, !area.isEmpty else { return [] }
+            return Set(grid.rows(from: area.minY, to: area.maxY).flatMap { row in
+                grid.columns(from: area.minX, to: area.maxX).compactMap { column in
+                    let tile = grid.tile(column: column, row: row)
+                    return TileKey(page: page, box: box, ctm: tile.ctm, clip: tile.clip)
                 }
+            })
+        }
+        let needed = keys(over: covered.intersection(visible))
+        guard !needed.isEmpty, let tiles = store.look(at: keys(over: covered), needed: needed) else { return false }
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.setFillColor(LaerPDFPage.darkPaper)
+        context.fill(covered)
+        context.interpolationQuality = .low
+        for tile in tiles { context.draw(tile.image, in: tile.pixels.applying(tile.ctm.inverted())) }
+        return true
+    }
+
+    private struct TileJob: @unchecked Sendable {
+        let page: LaerPDFPage
+        let key: TileKey
+        let ctm: CGAffineTransform
+        let clip: CGRect
+        let onScreen: Bool
+        let distance: CGFloat
+    }
+
+    /// Renders the tiles of every page on screen, and a little beyond so the next rows of a scroll are ready too,
+    /// apart from the tile PDFKit has just asked for.
+    private func prepareTiles(on grid: TileGrid, box: PDFDisplayBox, quality: CGInterpolationQuality, except asked: TileKey?,
+                              in store: TileStore) {
+        guard grid.scale.width > 0, grid.scale.height > 0 else { return }
+        var jobs: [TileJob] = []
+        for (token, visible) in store.visibleRects.withLock({ $0 }) {
+            guard let page = LaerPDFPage.page(withToken: token), page.drawsDark else { continue }
+            let surface = Self.surface(of: page, box: box)
+            let wanted = visible.insetBy(dx: -visible.width * 0.25, dy: -visible.height * 0.25).intersection(surface)
+            guard !wanted.isNull, !wanted.isEmpty else { continue }
+            let columns = grid.columns(from: wanted.minX, to: wanted.maxX), rows = grid.rows(from: wanted.minY, to: wanted.maxY)
+            guard columns.count * rows.count <= 64 else { continue }
+            for row in rows {
+                for column in columns {
+                    let (ctm, clip) = grid.tile(column: column, row: row)
+                    guard clip.intersects(wanted), let key = TileKey(page: page, box: box, ctm: ctm, clip: clip) else { continue }
+                    let distance = hypot(clip.midX - visible.midX, clip.midY - visible.midY)
+                    jobs.append(TileJob(page: page, key: key, ctm: ctm, clip: clip,
+                                        onScreen: clip.intersects(visible.intersection(surface)), distance: distance))
+                }
+            }
+        }
+        jobs.sort { ($0.onScreen ? 0 : 1, $0.distance) < ($1.onScreen ? 0 : 1, $1.distance) }
+        let (claimed, generation) = store.claim(jobs.map { ($0.key, $0.onScreen) }, except: asked)
+        let work = jobs.filter { claimed.contains($0.key) }
+        guard let first = work.first else { return }
+        let fullSize = (first.page.document as? LaerPDFDocument)?.pageStyle.pixelsPerPoint ?? 1
+        let enlarged = Self.enlargement(of: Self.surface(of: first.page, box: box).size, ctm: first.ctm, fullSize: fullSize) > 1
+        let next = OSAllocatedUnfairLock(initialState: 0)
+        for _ in 0..<min(Self.tileWorkers(enlarged: enlarged), work.count) {
+            Self.tileQueue.async { [self] in
+                while true {
+                    let index = next.withLock { index in
+                        defer { index += 1 }
+                        return index
+                    }
+                    guard index < work.count else { break }
+                    let job = work[index]
+                    guard store.start(job.key, generation: generation) else { continue }
+                    let map = job.page.drawsDark ? job.page.pageMap(for: box, renderer: self, wait: true) : nil
+                    // Counted among the kept maps, though the page may scroll away before PDFKit draws it.
+                    if map != nil { keepMap(of: job.page, drawn: false) }
+                    let tile = map.flatMap { map in
+                        render(job.page, map: map, ctm: job.ctm, clip: job.clip, quality: quality) {
+                            job.page.drawLightTile(with: box, to: $0)
+                        }
+                    }
+                    store.finish(job.key, generation: generation, tile)
+                }
+                // Once this worker's last tile is too old to be given to PDFKit, however long the work took.
+                Self.tileQueue.asyncAfter(deadline: .now() + 5.1) { store.dropUnused() }
             }
         }
     }
@@ -907,15 +1172,18 @@ final class ReaderPDFDarkRenderer: @unchecked Sendable {
     }
 
     private func remap(_ input: UnsafeMutableRawPointer, width: Int, height: Int, pixels: CGRect, ctm: CGAffineTransform,
-                       map: PageMap) -> CGContext? {
+                       map: PageMap, factor: Int) -> CGContext? {
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height,
                                                                   mipmapped: false)
         let storageMode: MTLStorageMode = device.hasUnifiedMemory ? .shared : .managed
         descriptor.usage = .shaderRead
         descriptor.storageMode = storageMode
         guard let source = device.makeTexture(descriptor: descriptor) else { return nil }
+        descriptor.width = width / factor
+        descriptor.height = height / factor
         descriptor.usage = .shaderWrite
         guard let target = device.makeTexture(descriptor: descriptor),
+              let enlarged = factor == 1 ? target : enlargedTarget(width: width, height: height),
               let commands = queue.makeCommandBuffer(), let encoder = commands.makeComputeCommandEncoder() else { return nil }
         let region = MTLRegionMake2D(0, 0, width, height)
         source.replace(region: region, mipmapLevel: 0, withBytes: input, bytesPerRow: width * 4)
@@ -923,13 +1191,22 @@ final class ReaderPDFDarkRenderer: @unchecked Sendable {
         var parameters = parameters(pixels: pixels, ctm: ctm, map: map)
         encoder.setComputePipelineState(pipeline)
         encoder.setTexture(source, index: 0)
-        encoder.setTexture(target, index: 1)
+        encoder.setTexture(enlarged, index: 1)
         encoder.setTexture(map.texture, index: 2)
         encoder.setTexture(map.mapped, index: 3)
         encoder.setBytes(&parameters, length: MemoryLayout<ReaderPDFDarkKernel.Parameters>.stride, index: 0)
         let group = MTLSize(width: 16, height: 16, depth: 1)
         encoder.dispatchThreadgroups(MTLSize(width: (width + 15) / 16, height: (height + 15) / 16, depth: 1),
                                      threadsPerThreadgroup: group)
+        if factor > 1 {
+            var factor = UInt32(factor)
+            encoder.setComputePipelineState(shrinkPipeline)
+            encoder.setTexture(enlarged, index: 0)
+            encoder.setTexture(target, index: 1)
+            encoder.setBytes(&factor, length: MemoryLayout<UInt32>.stride, index: 0)
+            encoder.dispatchThreadgroups(MTLSize(width: (target.width + 15) / 16, height: (target.height + 15) / 16, depth: 1),
+                                         threadsPerThreadgroup: group)
+        }
         encoder.endEncoding()
         if !device.hasUnifiedMemory {
             guard let blit = commands.makeBlitCommandEncoder() else { return nil }
@@ -939,11 +1216,20 @@ final class ReaderPDFDarkRenderer: @unchecked Sendable {
         commands.commit()
         commands.waitUntilCompleted()
         guard commands.status == .completed,
-              let result = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
-                                     space: Self.colorSpace, bitmapInfo: Self.tileFormat),
+              let result = CGContext(data: nil, width: target.width, height: target.height, bitsPerComponent: 8,
+                                     bytesPerRow: target.width * 4, space: Self.colorSpace, bitmapInfo: Self.tileFormat),
               let bytes = result.data else { return nil }
-        target.getBytes(bytes, bytesPerRow: width * 4, from: region, mipmapLevel: 0)
+        target.getBytes(bytes, bytesPerRow: target.width * 4, from: MTLRegionMake2D(0, 0, target.width, target.height),
+                        mipmapLevel: 0)
         return result
+    }
+
+    private func enlargedTarget(width: Int, height: Int) -> MTLTexture? {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height,
+                                                                  mipmapped: false)
+        descriptor.usage = [.shaderRead, .shaderWrite]
+        descriptor.storageMode = .private
+        return device.makeTexture(descriptor: descriptor)
     }
 
     private func parameters(pixels: CGRect, ctm: CGAffineTransform, map: PageMap) -> ReaderPDFDarkKernel.Parameters {

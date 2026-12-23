@@ -1,3 +1,4 @@
+import Accelerate
 import CoreGraphics
 import Foundation
 import simd
@@ -147,6 +148,9 @@ private final class Work {
             linear[value] = c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
         }
         guard let source = pixels.baseAddress else { return }
+        // A grey scan's grain changes tone at almost every pixel, but only ever between 256 greys.
+        let greys = linear.map { OKLab.from(linear: SIMD3($0, $0, $0)) }
+        let greyL = greys.map(\.x), greyA = greys.map(\.y), greyB = greys.map(\.z)
         linear.withUnsafeBufferPointer { linear in
             let linear = linear.baseAddress!
             // Pages are mostly runs of one colour: convert each new colour once.
@@ -164,7 +168,12 @@ private final class Work {
                     rgb[i * 3 + 1] = g
                     rgb[i * 3 + 2] = bl
                     let key = Int(r) << 16 | Int(g) << 8 | Int(bl)
-                    if key != last {
+                    if key != last, r == g, g == bl {
+                        lastL = greyL[Int(r)]
+                        lastA = greyA[Int(r)]
+                        lastB = greyB[Int(r)]
+                        last = key
+                    } else if key != last {
                         let c = OKLab.from(linear: SIMD3(linear[Int(r)], linear[Int(g)], linear[Int(bl)]))
                         lastL = c.x
                         lastA = c.y
@@ -203,17 +212,18 @@ private final class Work {
         defer { spreadA.deallocate() }
         spreadA.update(from: spread, count: count)
         range3x3(b, into: spread, low: low, high: high)
+        var chroma: Float = 1.5
+        vDSP_vmax(spreadA, 1, spread, 1, spread, 1, vDSP_Length(count))
+        vDSP_vsmul(spread, 1, &chroma, spread, 1, vDSP_Length(count))
+        vDSP_vmax(range, 1, spread, 1, range, 1, vDSP_Length(count))
         // The page's grain: the typical variation of its light areas (scans are noisier than vectors).
         var histogram = [Int](repeating: 0, count: 100)
         var light = 0
         histogram.withUnsafeMutableBufferPointer { histogram in
             var i = 0
             while i < count {
-                let chroma = spreadA[i] > spread[i] ? spreadA[i] : spread[i]
-                let value = range[i] > chroma * 1.5 ? range[i] : chroma * 1.5
-                range[i] = value
                 if l[i] > 0.6 {
-                    let bin = Int(value * 1000)
+                    let bin = Int(range[i] * 1000)
                     histogram[bin < 99 ? bin : 99] += 1
                     light += 1
                 }
@@ -240,39 +250,20 @@ private final class Work {
 
     /// The range (max - min) of each pixel's 3x3 neighbourhood.
     private func range3x3(_ values: UnsafeMutablePointer<Float>, into result: UnsafeMutablePointer<Float>,
-                          low rowMin: UnsafeMutablePointer<Float>, high rowMax: UnsafeMutablePointer<Float>) {
-        var y = 0
-        while y < height {
-            let row = y * width
-            var x = 0
-            while x < width {
-                let own = values[row + x]
-                let left = values[row + (x > 0 ? x - 1 : 0)], right = values[row + (x < width - 1 ? x + 1 : width - 1)]
-                var low = left < right ? left : right
-                var high = left > right ? left : right
-                if own < low { low = own }
-                if own > high { high = own }
-                rowMin[row + x] = low
-                rowMax[row + x] = high
-                x += 1
-            }
-            y += 1
+                          low: UnsafeMutablePointer<Float>, high: UnsafeMutablePointer<Float>) {
+        extremes3x3(values, low: low, high: high)
+        vDSP_vsub(low, 1, high, 1, result, 1, vDSP_Length(count))
+    }
+
+    /// The least and greatest value of each pixel's 3x3 neighbourhood, within the page.
+    private func extremes3x3(_ values: UnsafeMutablePointer<Float>, low: UnsafeMutablePointer<Float>, high: UnsafeMutablePointer<Float>) {
+        func buffer(_ plane: UnsafeMutablePointer<Float>) -> vImage_Buffer {
+            vImage_Buffer(data: plane, height: vImagePixelCount(height), width: vImagePixelCount(width),
+                          rowBytes: width * MemoryLayout<Float>.stride)
         }
-        y = 0
-        while y < height {
-            let up = (y > 0 ? y - 1 : 0) * width, down = (y < height - 1 ? y + 1 : height - 1) * width, row = y * width
-            var x = 0
-            while x < width {
-                var low = rowMin[row + x], high = rowMax[row + x]
-                if rowMin[up + x] < low { low = rowMin[up + x] }
-                if rowMin[down + x] < low { low = rowMin[down + x] }
-                if rowMax[up + x] > high { high = rowMax[up + x] }
-                if rowMax[down + x] > high { high = rowMax[down + x] }
-                result[row + x] = high - low
-                x += 1
-            }
-            y += 1
-        }
+        var source = buffer(values), least = buffer(low), greatest = buffer(high)
+        vImageMin_PlanarF(&source, &least, nil, 0, 0, 3, 3, vImage_Flags(kvImageNoFlags))
+        vImageMax_PlanarF(&source, &greatest, nil, 0, 0, 3, 3, vImage_Flags(kvImageNoFlags))
     }
 
     /// Connected flat pixels form a region. Gradual changes (gradients, uneven scan lighting)
@@ -712,6 +703,53 @@ private final class Work {
         }
     }
 
+    /// The mean colour of each pixel's 3x3 neighbourhood, and whether all of it is on the page and in one region.
+    private func meansWithinRegions() -> (mean: UnsafeMutablePointer<UInt8>, inside: UnsafeMutablePointer<Bool>) {
+        let mean: UnsafeMutablePointer<UInt8> = Self.plane(count * 3)
+        let inside: UnsafeMutablePointer<Bool> = Self.plane(count)
+        guard width > 2, height > 2 else { return (mean, inside) }
+        let labels: UnsafeMutablePointer<Float> = Self.plane(count)
+        let low: UnsafeMutablePointer<Float> = Self.plane(count)
+        let high: UnsafeMutablePointer<Float> = Self.plane(count)
+        defer { [labels, low, high].forEach { $0.deallocate() } }
+        // Page labels stay far below the 2^24 whole numbers a Float holds.
+        vDSP_vflt32(label, 1, labels, 1, vDSP_Length(count))
+        extremes3x3(labels, low: low, high: high)
+        var y = 1
+        while y < height - 1 {
+            var i = y * width + 1
+            let end = i + width - 2
+            while i < end {
+                inside[i] = low[i] == high[i]
+                i += 1
+            }
+            y += 1
+        }
+        // Three rows summed, then three columns, then divided, a row at a time.
+        let row = width * 3
+        let rows: UnsafeMutablePointer<Float> = Self.plane(row)
+        let sum: UnsafeMutablePointer<Float> = Self.plane(row)
+        let part: UnsafeMutablePointer<Float> = Self.plane(row)
+        defer { [rows, sum, part].forEach { $0.deallocate() } }
+        var ninth: Float = 9
+        y = 1
+        while y < height - 1 {
+            let start = rgb + y * row
+            vDSP_vfltu8(start - row, 1, rows, 1, vDSP_Length(row))
+            vDSP_vfltu8(start, 1, part, 1, vDSP_Length(row))
+            vDSP_vadd(rows, 1, part, 1, rows, 1, vDSP_Length(row))
+            vDSP_vfltu8(start + row, 1, part, 1, vDSP_Length(row))
+            vDSP_vadd(rows, 1, part, 1, rows, 1, vDSP_Length(row))
+            let inner = vDSP_Length(row - 6)
+            vDSP_vadd(rows, 1, rows + 3, 1, sum, 1, inner)
+            vDSP_vadd(sum, 1, rows + 6, 1, sum, 1, inner)
+            vDSP_vsdiv(sum, 1, &ninth, sum, 1, inner)
+            vDSP_vfixru8(sum, 1, mean + y * row + 3, 1, inner)
+            y += 1
+        }
+        return (mean, inside)
+    }
+
     /// The map's background for every pixel: a candidate's own local colour, or the colour of the
     /// nearest candidate pixel (breadth first).
     func assignRoles() -> [UInt8] {
@@ -759,6 +797,10 @@ private final class Work {
         let source: UnsafeMutablePointer<Int32> = Self.plane(count, byte: -1)
         let held: UnsafeMutablePointer<Int> = Self.plane(count)
         defer { [UnsafeMutableRawPointer(map), UnsafeMutableRawPointer(source), UnsafeMutableRawPointer(held)].forEach { $0.deallocate() } }
+        let (mean, inside) = meansWithinRegions()
+        defer { mean.deallocate(); inside.deallocate() }
+        /// The greens among the backgrounds' colours.
+        var hasGreen = [Bool](repeating: false, count: 256)
         let queue = stack
         var tail = 0
         var heldTail = 0
@@ -769,26 +811,33 @@ private final class Work {
                 let own = label[i]
                 guard own >= 0, candidate[Int(own)] else { continue }
                 // Local colour: the mean of the same region's pixels around it.
-                let x = i % width, y = i / width
-                var sumR = 0, sumG = 0, sumB = 0, n = 0
-                var yy = y > 0 ? y - 1 : 0
-                while yy <= (y < height - 1 ? y + 1 : height - 1) {
-                    var xx = x > 0 ? x - 1 : 0
-                    while xx <= (x < width - 1 ? x + 1 : width - 1) {
-                        let j = yy * width + xx
-                        if label[j] == own {
-                            sumR += Int(rgb[j * 3])
-                            sumG += Int(rgb[j * 3 + 1])
-                            sumB += Int(rgb[j * 3 + 2])
-                            n += 1
+                if inside[i] {
+                    map[i * 4] = mean[i * 3]
+                    map[i * 4 + 1] = mean[i * 3 + 1]
+                    map[i * 4 + 2] = mean[i * 3 + 2]
+                } else {
+                    let x = i % width, y = i / width
+                    var sumR = 0, sumG = 0, sumB = 0, n = 0
+                    var yy = y > 0 ? y - 1 : 0
+                    while yy <= (y < height - 1 ? y + 1 : height - 1) {
+                        var xx = x > 0 ? x - 1 : 0
+                        while xx <= (x < width - 1 ? x + 1 : width - 1) {
+                            let j = yy * width + xx
+                            if label[j] == own {
+                                sumR += Int(rgb[j * 3])
+                                sumG += Int(rgb[j * 3 + 1])
+                                sumB += Int(rgb[j * 3 + 2])
+                                n += 1
+                            }
+                            xx += 1
                         }
-                        xx += 1
+                        yy += 1
                     }
-                    yy += 1
+                    map[i * 4] = UInt8((Float(sumR) / Float(n)).rounded())
+                    map[i * 4 + 1] = UInt8((Float(sumG) / Float(n)).rounded())
+                    map[i * 4 + 2] = UInt8((Float(sumB) / Float(n)).rounded())
                 }
-                map[i * 4] = UInt8((Float(sumR) / Float(n)).rounded())
-                map[i * 4 + 1] = UInt8((Float(sumG) / Float(n)).rounded())
-                map[i * 4 + 2] = UInt8((Float(sumB) / Float(n)).rounded())
+                hasGreen[Int(map[i * 4 + 1])] = true
                 map[i * 4 + 3] = roles[Int(own)]
                 source[i] = Int32(i)
                 queue[tail] = i
@@ -832,11 +881,14 @@ private final class Work {
         // highlight next to a glyph, where the paper is nearer by distance.
         let tolerance = (0.055 + 2 * noise) * 255
         let reach = 3
+        // Most ink is too far from every background in green alone to look around for one.
+        let greens = hasGreen.indices.filter { hasGreen[$0] }
+        let nearBackground = (0..<256).map { green in greens.contains { abs(Float($0 - green)) < tolerance } }
         var seeded: [(Int, Int)] = []
         var i = 0
         while i < count {
             defer { i += 1 }
-            guard source[i] < 0 else { continue }
+            guard source[i] < 0, nearBackground[Int(rgb[i * 3 + 1])] else { continue }
             let x = i % width, y = i / width
             let ownR = Int(rgb[i * 3]), ownG = Int(rgb[i * 3 + 1]), ownB = Int(rgb[i * 3 + 2])
             var best = -1

@@ -39,6 +39,19 @@ import Testing
         #expect(try await db.count() == 1)
     }
 
+    /// Laer shows file names without their extension, so a name typed as shown is the exact one.
+    @Test func aFilesNameTypedAsShownIsTheExactMatch() async throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try await SnapshotStore(rootDirectory: root, accountKey: "a").searchDatabase()
+        let titles = ["Reading guide.pdf", "Reading guide reading guide.pptx", "Reading guide"]
+        try await db.update(group: "folder", hits: titles.enumerated().map { index, title in
+            SearchHit(id: "material-\(index)", kind: .material, title: title, detail: index == 0 ? "A long note about many other things than this one" : nil, courseId: 12)
+        }, complete: true)
+        let hits = try await db.search("reading guide", scope: .everywhere, activeCourseIds: [])
+        #expect(Set(hits.prefix(2).map(\.title)) == ["Reading guide", "Reading guide.pdf"])
+    }
+
     @Test func anUpdatesAuthorIsSearchableAndKeptApartFromItsText() async throws {
         let root = temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }

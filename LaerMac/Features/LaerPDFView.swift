@@ -1,0 +1,977 @@
+import AppKit
+import PDFKit
+import SwiftUI
+
+/// A PDF view whose right-click menu also rotates the page under the pointer or the whole file.
+final class LaerPDFView: PDFView {
+    private var pageAppearance = ReaderPageAppearance.matchAppearance
+    /// The delegate whenever no other reader feature (citation links) has taken it.
+    let linkPolicy: ReaderPDFLinkPolicy
+
+    override init(frame: NSRect) {
+        linkPolicy = ReaderPDFLinkPolicy()
+        super.init(frame: frame)
+        delegate = linkPolicy
+    }
+
+    required init?(coder: NSCoder) {
+        linkPolicy = ReaderPDFLinkPolicy()
+        super.init(coder: coder)
+        delegate = linkPolicy
+    }
+
+    /// Whether the pages draw dark. PDFKit still renders and tiles them; each tile is remapped as it is drawn.
+    private(set) var usesDarkPages = false
+
+    /// Shows a document with the current page appearance. (`document` itself is not overridden:
+    /// PDFKit reads it from its page analysis threads.)
+    func show(_ document: PDFDocument) {
+        if self.document !== document {
+            ReaderPDFDarkRenderer.discardTiles()
+            ReaderPDFDarkRenderer.setVisible([:])
+        }
+        (document as? LaerPDFDocument)?.pageStyle.isDark = usesDarkPages
+        self.document = document
+        observePages()
+        zoomPreviews.watchPages()
+        prepareNearbyPages()
+        setPaperAtSource()
+        if usesDarkPages { watchPaper() }
+    }
+
+    func setPageAppearance(_ appearance: ReaderPageAppearance) {
+        pageAppearance = appearance
+        updatePageAppearance()
+    }
+
+    func updatePageAppearance() {
+        let scheme: ColorScheme = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .dark : .light
+        let dark = pageAppearance.usesDarkPages(in: scheme)
+        guard dark != usesDarkPages else { return }
+        usesDarkPages = dark
+        (document as? LaerPDFDocument)?.pageStyle.isDark = dark
+        ReaderPDFDarkRenderer.prepare()
+        prepareNearbyPages()
+        setPaperAtSource()
+        redrawPages()
+        if !dark { stopWatchingPaper() }
+        blendSelections(clearPaperContents: true)
+        if dark { watchPaper() }
+        layoutOverlays()
+        onPageAppearanceChange?()
+    }
+
+    override func layoutDocumentView() {
+        super.layoutDocumentView()
+        zoomPreviews.watchPages()
+        zoomPreviews.update()
+        if usesDarkPages { watchPaper() }
+    }
+
+    /// PDFKit multiplies its pale blue selection into the page, which barely shows on dark paper.
+    /// On dark pages the selection's layers take the difference instead: the dark paper under a
+    /// selection turns close to a light page's selection blue and light text turns dark on it, as
+    /// on a light page. PDFKit's selection layers are found by class name; if a macOS update
+    /// renames them, selections keep PDFKit's own look.
+    func blendSelections(clearPaperContents: Bool = false) {
+        let blends = ["multiplyBlendMode", "differenceBlendMode"]
+        let wanted = blends[usesDarkPages ? 1 : 0]
+        let paper = usesDarkPages ? LaerPDFPage.darkPaper : Self.lightPaper
+        var visited: Set<ObjectIdentifier> = []
+        func visit(_ layer: CALayer, inSelection: Bool) {
+            guard visited.insert(ObjectIdentifier(layer)).inserted else { return }
+            let kind = Self.kind(of: layer)
+            let selection = inSelection || kind == .selection
+            if selection, let filter = layer.compositingFilter as? String, blends.contains(filter), filter != wanted {
+                layer.compositingFilter = wanted
+            }
+            if kind == .page {
+                if usesDarkPages, usesPaperWatchers { observePageLayer(layer) }
+                var ignored: Set<ObjectIdentifier> = []
+                paintPaper(under: layer, as: paper, clearContents: clearPaperContents, livePapers: &ignored)
+            }
+            layer.sublayers?.forEach { visit($0, inSelection: selection) }
+        }
+        for page in documentView?.subviews ?? [] {
+            if let layer = page.layer { visit(layer, inSelection: false) }
+        }
+        if let root = documentView?.layer { visit(root, inSelection: false) }
+    }
+
+    /// KVO observations keeping PDFKit's white page-paper layers dark at the moment PDFKit adds a
+    /// page layer or resets its `backgroundColor` in `-[PDFPageView _updateBackgroundColor]`.
+    /// Repainting synchronously inside KVO (instead of waiting for a `beforeWaiting` run-loop
+    /// observer) ensures a white paper layer never survives into a DisplayLink / `CATransaction.flush()`
+    /// commit.
+    private var documentLayerObservation: NSKeyValueObservation?
+    private var observedDocumentLayer: ObjectIdentifier?
+    private var pageLayerObservations: [ObjectIdentifier: NSKeyValueObservation] = [:]
+    private var paperLayerObservations: [ObjectIdentifier: NSKeyValueObservation] = [:]
+
+    private func stopWatchingPaper() {
+        documentLayerObservation = nil
+        observedDocumentLayer = nil
+        pageLayerObservations.removeAll()
+        paperLayerObservations.removeAll()
+    }
+
+    /// PDFKit's own page colour: the private `pageColor` / `setPageColor:` pair on PDFView (seen on
+    /// macOS 27.3), which `-[PDFPageView _updateBackgroundColor]` gives the white paper layer under each
+    /// page's tiles. Setting it makes the paper dark at its source, so PDFKit never puts white back while
+    /// zooming. Used only when both methods take and return an object; otherwise, or if a macOS update
+    /// removes them, the KVO watchers below keep the paper dark instead.
+    static let setsPaperAtSource: Bool = {
+        let setter = NSSelectorFromString("setPageColor:"), getter = NSSelectorFromString("pageColor")
+        guard let set = class_getInstanceMethod(PDFView.self, setter),
+              let get = class_getInstanceMethod(PDFView.self, getter),
+              method_getNumberOfArguments(set) == 3, method_getNumberOfArguments(get) == 2 else { return false }
+        func type(_ copy: UnsafeMutablePointer<CChar>) -> String {
+            defer { free(copy) }
+            return String(cString: copy)
+        }
+        return type(method_copyReturnType(set)) == "v" && method_copyArgumentType(set, 2).map(type) == "@"
+            && type(method_copyReturnType(get)) == "@"
+    }()
+
+    /// Whether the KVO watchers keep the paper dark: when PDFKit lacks its page colour, and in the spec
+    /// that checks this fallback.
+    var usesPaperWatchers = !LaerPDFView.setsPaperAtSource
+
+    /// The colour PDFKit drew paper in before dark pages changed it, put back for light pages.
+    private var pdfKitPageColor: NSColor?
+
+    private func setPaperAtSource() {
+        guard !usesPaperWatchers else { return }
+        if pdfKitPageColor == nil {
+            pdfKitPageColor = perform(NSSelectorFromString("pageColor"))?.takeUnretainedValue() as? NSColor ?? .white
+        }
+        let color = usesDarkPages ? NSColor(cgColor: LaerPDFPage.darkPaper) : pdfKitPageColor
+        perform(NSSelectorFromString("setPageColor:"), with: color)
+    }
+
+    private func watchPaper() {
+        guard usesDarkPages, usesPaperWatchers else {
+            stopWatchingPaper()
+            return
+        }
+        if let root = documentView?.layer {
+            let rootID = ObjectIdentifier(root)
+            if observedDocumentLayer != rootID {
+                observedDocumentLayer = rootID
+                documentLayerObservation = root.observe(\.sublayers, options: [.new]) { [weak self] _, _ in
+                    if Thread.isMainThread {
+                        MainActor.assumeIsolated { self?.paintPapers() }
+                    } else {
+                        DispatchQueue.main.async { [weak self] in self?.paintPapers() }
+                    }
+                }
+            }
+        }
+        paintPapers()
+    }
+
+    /// Paints and observes the paper of every page layer, pruning observations for removed layers.
+    private func paintPapers() {
+        guard usesDarkPages else { return }
+        let paper = LaerPDFPage.darkPaper
+        var visited: Set<ObjectIdentifier> = []
+        var livePages: Set<ObjectIdentifier> = []
+        var livePapers: Set<ObjectIdentifier> = []
+        func visit(_ layer: CALayer) {
+            let id = ObjectIdentifier(layer)
+            guard visited.insert(id).inserted else { return }
+            if Self.isPageLayer(layer) {
+                livePages.insert(id)
+                observePageLayer(layer)
+                paintPaper(under: layer, as: paper, clearContents: false, livePapers: &livePapers)
+                return
+            }
+            layer.sublayers?.forEach(visit)
+        }
+        for page in documentView?.subviews ?? [] { page.layer.map(visit) }
+        if let root = documentView?.layer { visit(root) }
+        pageLayerObservations = pageLayerObservations.filter { livePages.contains($0.key) }
+        paperLayerObservations = paperLayerObservations.filter { livePapers.contains($0.key) }
+    }
+
+    private func observePageLayer(_ pageLayer: CALayer) {
+        let id = ObjectIdentifier(pageLayer)
+        guard pageLayerObservations[id] == nil else { return }
+        pageLayerObservations[id] = pageLayer.observe(\.sublayers, options: [.new]) { [weak self] layer, _ in
+            if Thread.isMainThread {
+                nonisolated(unsafe) let layer = layer
+                MainActor.assumeIsolated {
+                    guard let self, self.usesDarkPages else { return }
+                    var ignored: Set<ObjectIdentifier> = []
+                    self.paintPaper(under: layer, as: LaerPDFPage.darkPaper, clearContents: false, livePapers: &ignored)
+                }
+            } else {
+                DispatchQueue.main.async { [weak self] in self?.paintPapers() }
+            }
+        }
+    }
+
+    private func observePaperLayer(_ paperLayer: CALayer) {
+        let id = ObjectIdentifier(paperLayer)
+        guard paperLayerObservations[id] == nil else { return }
+        paperLayerObservations[id] = paperLayer.observe(\.backgroundColor, options: [.new]) { [weak self] layer, _ in
+            if Thread.isMainThread {
+                nonisolated(unsafe) let layer = layer
+                MainActor.assumeIsolated {
+                    guard let self, self.usesDarkPages else { return }
+                    self.enforceDarkPaper(on: layer)
+                }
+            } else {
+                DispatchQueue.main.async { [weak self] in self?.paintPapers() }
+            }
+        }
+    }
+
+    private static func isWhitePaperColor(_ color: CGColor) -> Bool {
+        color.alpha == 1 && (color.components?.dropLast().allSatisfy { $0 > 0.99 } ?? false)
+    }
+
+    private func enforceDarkPaper(on layer: CALayer) {
+        guard let color = layer.backgroundColor, Self.isWhitePaperColor(color) else { return }
+        // Core Animation fires KVO before `action(forKey:)`, so disabling the `backgroundColor`
+        // action on the layer itself prevents PDFKit's `setBackgroundColor:white` from attaching a
+        // 0.25 s fade animation after this callback repaints it dark.
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if !(layer.actions?["backgroundColor"] is NSNull) {
+            var actions = layer.actions ?? [:]
+            actions["backgroundColor"] = NSNull()
+            layer.actions = actions
+        }
+        layer.backgroundColor = LaerPDFPage.darkPaper
+        if layer.animation(forKey: "backgroundColor") != nil {
+            layer.removeAnimation(forKey: "backgroundColor")
+        }
+        CATransaction.commit()
+    }
+
+    /// Part of the class name of PDFKit's page layers (`PDFPageLayer` in macOS 26): the page's
+    /// tiles, selection and annotation layers sit in one.
+    static let pageLayerName = "PDFPageLayer"
+    private static let lightPaper = CGColor(gray: 1, alpha: 1)
+
+    static func isPageLayer(_ layer: CALayer) -> Bool { kind(of: layer) == .page }
+
+    private enum LayerKind { case page, selection, other }
+    private static var layerKinds: [ObjectIdentifier: LayerKind] = [:]
+
+    /// PDFKit's layers are looked over at every step of a scroll or zoom, and spelling out a class's name took most of
+    /// that time, so each class is named once.
+    private static func kind(of layer: CALayer) -> LayerKind {
+        let type = type(of: layer)
+        if let known = layerKinds[ObjectIdentifier(type)] { return known }
+        let name = String(describing: type)
+        let kind: LayerKind = name.contains(selectionLayerName) ? .selection
+            : name.hasPrefix(pageLayerName) && !name.contains("Tile") ? .page : .other
+        layerKinds[ObjectIdentifier(type)] = kind
+        return kind
+    }
+
+    /// PDFKit puts a plain white layer under a page's tiles, and a tile has no picture until it
+    /// has been drawn. When a zoom or scroll brings in tiles or whole pages, that white paper shows
+    /// through for a few frames before the dark tiles land (a white tear in dark mode). On dark
+    /// pages the paper layer is the dark paper, so a tile still to come is the colour its pixels
+    /// will be near. It is found by shape (an opaque white or dark paper layer the size of the page,
+    /// with nothing in it); if a macOS update changes the layers, the paper stays PDFKit's white.
+    private func paintPaper(under pageLayer: CALayer, as paper: CGColor, clearContents: Bool,
+                            livePapers: inout Set<ObjectIdentifier>) {
+        let dark = usesDarkPages
+        // Only the page-sized paper layer is watched; tiles and annotation layers keep their own colours.
+        for layer in pageLayer.sublayers ?? []
+        where layer.sublayers?.isEmpty ?? true && layer.bounds.size == pageLayer.bounds.size {
+            if dark {
+                livePapers.insert(ObjectIdentifier(layer))
+                if usesPaperWatchers { observePaperLayer(layer) }
+            }
+            guard let color = layer.backgroundColor, color.alpha == 1,
+                  Self.isWhitePaperColor(color) || color == LaerPDFPage.darkPaper else { continue }
+            let hasNullAction = layer.actions?["backgroundColor"] is NSNull
+            let needsActionChange = dark ? !hasNullAction : hasNullAction
+            let needsColor = color != paper
+            let needsStop = layer.animation(forKey: "backgroundColor") != nil
+            let needsClear = clearContents && layer.contents != nil
+            guard needsColor || needsStop || needsClear || needsActionChange else { continue }
+            // Non-view-backed sublayers implicitly animate `backgroundColor` over 0.25 s; disable
+            // actions so a newly created or reset paper layer never fades from white on screen.
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if needsActionChange {
+                if dark {
+                    var actions = layer.actions ?? [:]
+                    actions["backgroundColor"] = NSNull()
+                    layer.actions = actions
+                } else if var actions = layer.actions {
+                    actions.removeValue(forKey: "backgroundColor")
+                    layer.actions = actions.isEmpty ? nil : actions
+                }
+            }
+            if needsColor { layer.backgroundColor = paper }
+            if needsStop { layer.removeAnimation(forKey: "backgroundColor") }
+            if needsClear { layer.contents = nil }
+            CATransaction.commit()
+        }
+    }
+
+    /// Part of the class name of PDFKit's selection layers (`PDFPageLayerSelectionEffect` in macOS 26).
+    static let selectionLayerName = "SelectionEffect"
+
+    var onPageAppearanceChange: (() -> Void)?
+
+    private var pageObservers: [NSObjectProtocol] = []
+
+    private func observePages() {
+        guard pageObservers.isEmpty else { return }
+        let center = NotificationCenter.default
+        pageObservers = [
+            center.addObserver(forName: LaerPDFPage.mapReady, object: nil, queue: .main) { [weak self] note in
+                let page = note.object as? LaerPDFPage
+                MainActor.assumeIsolated {
+                    guard let self, let page, let current = self.document, page.document === current else { return }
+                    self.redrawAnnotations(afterMapOf: page)
+                    self.titleFade?.refresh()
+                }
+            },
+            center.addObserver(forName: .PDFViewPageChanged, object: self, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.prepareNearbyPages() }
+            },
+            center.addObserver(forName: .PDFViewSelectionChanged, object: self, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.usesDarkPages else { return }
+                    self.blendSelections()
+                }
+            },
+            center.addObserver(forName: .PDFViewScaleChanged, object: self, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.pagesMoved() }
+            },
+        ]
+        if let scroll = documentScrollView {
+            pageObservers.append(center.addObserver(forName: NSScrollView.willStartLiveMagnifyNotification, object: scroll,
+                                                        queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.isPinching = true
+                    self?.scrollBar?.pinchBegan()
+                }
+            })
+            pageObservers.append(center.addObserver(forName: NSScrollView.didEndLiveMagnifyNotification, object: scroll,
+                                                        queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.pagesMoved()
+                    self?.isPinching = false
+                    self?.scrollBar?.pinchEnded()
+                }
+            })
+        }
+        if let clip = documentScrollView?.contentView {
+            clip.postsBoundsChangedNotifications = true
+            pageObservers.append(center.addObserver(forName: NSView.boundsDidChangeNotification, object: clip,
+                                                        queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.pagesMoved() }
+            })
+        }
+    }
+
+    /// Every scroll and zoom step comes through here, so it does each thing once, with the pages where they end up.
+    private func pagesMoved() {
+        // Moves within `followZoom` are steps on the way.
+        guard !isPlacingPages else { return }
+        followZoom()
+        publishVisibleRects()
+        layoutTitleFade()
+        if tracksOverlayScroll { layoutOverlays() }
+    }
+
+    private lazy var zoomPreviews = ReaderZoomPreviews(view: self)
+
+    /// Tells the dark renderer what is on screen, so it can render a zoom's or scroll's tiles
+    /// together rather than one at a time.
+    private func publishVisibleRects() {
+        // After the pages, so the zoom it gives is taken for theirs.
+        defer { zoomPreviews.update() }
+        guard usesDarkPages else {
+            ReaderPDFDarkRenderer.setVisible([:])
+            return
+        }
+        // Page views that scroll in have PDFKit's own selection blend.
+        blendSelections()
+        var rects: [UInt64: CGRect] = [:]
+        for page in visiblePages {
+            guard let darkPage = page as? LaerPDFPage else { continue }
+            rects[darkPage.tileToken] = convert(bounds, to: page).applying(page.transform(for: displayBox))
+        }
+        ReaderPDFDarkRenderer.setVisible(rects)
+    }
+
+    /// Builds dark page maps for the pages around the current one before they scroll into view.
+    private func prepareNearbyPages() {
+        publishVisibleRects()
+        guard usesDarkPages, let document, let current = currentPage else { return }
+        if let darkDocument = document as? LaerPDFDocument {
+            let style = darkDocument.pageStyle
+            darkDocument.scanDecision.prepare { [weak style] in style?.isDark == true }
+        }
+        let index = document.index(for: current)
+        for offset in [0, 1, -1, 2, 3] {
+            let target = index + offset
+            guard target >= 0, target < document.pageCount else { continue }
+            (document.page(at: target) as? LaerPDFPage)?.prepareMap(for: displayBox)
+        }
+    }
+
+    /// Annotation layers that drew nothing while `page`'s map was building. PDFKit's annotation
+    /// layers are found by class name; if a macOS update renames them, annotations draw
+    /// undarkened from then on, and the page's are drawn again through PDFKit's public API.
+    func redrawAnnotations(afterMapOf page: LaerPDFPage) {
+        let found = redrawAnnotationLayers()
+        guard page.takeSkippedAnnotation(), !found else { return }
+        // Only treat a missing annotation layer as a broken PDFKit hook while the page is visible;
+        // an off-screen/recycled page has no layer to find.
+        guard visiblePages.contains(where: { $0 === page }) else { return }
+        LaerPDFAnnotation.waitsForPageMap = false
+        annotationsChanged(on: page)
+    }
+
+    /// Part of the class name of PDFKit's annotation layers (`PDFPageLayerAnnotationEffect` in
+    /// macOS 26).
+    static var annotationLayerName = "Annotation"
+
+    @discardableResult
+    private func redrawAnnotationLayers() -> Bool {
+        var found = false
+        func redraw(_ layer: CALayer) {
+            if String(describing: type(of: layer)).contains(Self.annotationLayerName) {
+                layer.setNeedsDisplay()
+                found = true
+            }
+            layer.sublayers?.forEach(redraw)
+        }
+        for page in documentView?.subviews ?? [] {
+            if let layer = page.layer { redraw(layer) }
+        }
+        return found
+    }
+
+    /// PDFKit keeps rendered tiles only for pages with a view. Each page view renders its tiles
+    /// again through PDFKit's own tiling, which keeps the old tiles up until the new ones land (no
+    /// blank frame) and keeps their 1-pixel overlaps. Asking the layers to display again instead
+    /// leaves a light seam at every tile edge, so that is only the fallback if PDFKit changes.
+    private func redrawPages() {
+        ReaderPDFDarkRenderer.discardTiles()
+        let retile = NSSelectorFromString("forceTileUpdate")
+        for page in documentView?.subviews ?? [] {
+            if page.responds(to: retile) {
+                page.perform(retile)
+            } else if let layer = page.layer {
+                func redraw(_ layer: CALayer) {
+                    layer.setNeedsDisplay()
+                    layer.sublayers?.forEach(redraw)
+                }
+                redraw(layer)
+            }
+        }
+        redrawAnnotationLayers()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updatePageAppearance()
+    }
+
+    /// Printing draws the file as its author made it, whatever the reader shows.
+    override func printView(_ sender: Any?) {
+        print(with: .shared, autoRotate: true, pageScaling: .pageScaleToFit)
+    }
+
+    override func print(with printInfo: NSPrintInfo, autoRotate doRotate: Bool) {
+        print(with: printInfo, autoRotate: doRotate, pageScaling: .pageScaleToFit)
+    }
+
+    override func print(with printInfo: NSPrintInfo, autoRotate doRotate: Bool, pageScaling scale: PDFPrintScalingMode) {
+        guard usesDarkPages else {
+            return super.print(with: printInfo, autoRotate: doRotate, pageScaling: scale)
+        }
+        if let data = document?.dataRepresentation(), let copy = PDFDocument(data: data),
+           let operation = copy.printOperation(for: printInfo, scalingMode: scale, autoRotate: doRotate) {
+            if let window {
+                operation.runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil)
+            } else {
+                operation.run()
+            }
+            return
+        }
+        // Fallback when `dataRepresentation()` is nil: temporarily switch the document to light
+        // for the print operation so dark pages are never printed.
+        let darkDocument = document as? LaerPDFDocument
+        darkDocument?.pageStyle.isDark = false
+        guard let operation = document?.printOperation(for: printInfo, scalingMode: scale, autoRotate: doRotate) else {
+            darkDocument?.pageStyle.isDark = usesDarkPages
+            return
+        }
+        if let window {
+            let restore = PrintRestoreDelegate { [weak self, weak darkDocument] in
+                darkDocument?.pageStyle.isDark = self?.usesDarkPages ?? false
+            }
+            operation.runModal(for: window, delegate: restore,
+                               didRun: #selector(PrintRestoreDelegate.printOperationDidRun(_:success:contextInfo:)),
+                               contextInfo: Unmanaged.passRetained(restore).toOpaque())
+        } else {
+            defer { darkDocument?.pageStyle.isDark = usesDarkPages }
+            operation.run()
+        }
+    }
+
+    @MainActor
+    private final class PrintRestoreDelegate: NSObject {
+        private let onDone: @MainActor () -> Void
+        init(_ onDone: @escaping @MainActor () -> Void) { self.onDone = onDone }
+
+        @objc func printOperationDidRun(_ operation: NSPrintOperation, success: Bool, contextInfo: UnsafeMutableRawPointer?) {
+            onDone()
+            if let contextInfo {
+                Unmanaged<PrintRestoreDelegate>.fromOpaque(contextInfo).release()
+            }
+        }
+    }
+
+    weak var readerMarkup: ReaderPDFMarkup?
+    weak var readerCitationLinks: ReaderCitationLinks?
+    var onRotate: ((PDFPage?, Bool, Bool) -> Void)?
+    var onReset: (() -> Void)?
+    var onAttach: (() -> Void)?
+    var onWidthChange: ((CGFloat) -> Void)?
+
+    static func holdingKeys(in window: NSWindow?) -> LaerPDFView? {
+        guard let focused = window?.firstResponder as? NSView else { return nil }
+        return sequence(first: focused, next: \.superview).lazy.compactMap { $0 as? LaerPDFView }.first
+    }
+
+    var holdsKeys: Bool { window != nil && Self.holdingKeys(in: window) === self }
+
+    override func setFrameSize(_ size: NSSize) {
+        let width = frame.width
+        super.setFrameSize(size)
+        if size.width != width { onWidthChange?(size.width) }
+    }
+    var allowsRotation = true
+    var usesRedesignedRotationMenu = false
+    var hasCustomRotation: (() -> Bool)?
+    private var currentFindMatch: PDFSelection?
+    private var findMatchesByPage: [PDFPage: [PDFSelection]] = [:]
+    private var visibleFindRects: [PDFPage: [(match: PDFSelection, rect: CGRect)]] = [:]
+    let findMarks = PDFFindMarkOverlay(color: NSColor(NewUITokens(scheme: .light).findMatch))
+    let currentFindMark = PDFFindMarkOverlay(color: NSColor(NewUITokens(scheme: .light).findCurrentMatch))
+    /// Whether the find, markup and citation overlays have anything to lay out again while the pages scroll.
+    private var tracksOverlayScroll = false
+
+    /// Room kept clear above the first page at rest while pages scroll under floating controls.
+    var topContentInset: CGFloat = 0 {
+        didSet { if topContentInset != oldValue { applyContentInsets() } }
+    }
+
+    /// The top inset for a zoom, when it depends on the zoom (focus mode); nil keeps `topContentInset` as it is.
+    var topInsetAtScale: (@MainActor (CGFloat) -> CGFloat)?
+
+    var scrollBar: ReaderScrollBar? {
+        if madeScrollBar == nil { madeScrollBar = documentScrollView.map { ReaderScrollBar($0) } }
+        return madeScrollBar
+    }
+    private var madeScrollBar: ReaderScrollBar?
+    private var scrollMonitor: Any?
+
+    private func watchFingers() {
+        if window != nil, let documentScrollView { ReaderPinch.prepare(documentScrollView) }
+        if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor) }
+        scrollMonitor = nil
+        guard window != nil else { return }
+        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self, let window = self.window, event.window === window else { return }
+                // A scroll ends wherever the pointer is by then.
+                if event.phase != .mayBegin || self.bounds.contains(self.convert(event.locationInWindow, from: nil)) {
+                    self.scrollBar?.hear(event.phase)
+                }
+            }
+            return event
+        }
+    }
+
+    /// From the start of a trackpad pinch until its bounce has settled. PDFKit reports the new scale just before that.
+    private(set) var isPinching = false
+
+    /// The scale the pages were last placed at.
+    private var placedScale: CGFloat = 0
+    private var isPlacingPages = false
+
+    /// While a pinch takes a step: where the pages were before it, and the spot in them under the pointer.
+    private var pinchStart: (bounds: CGRect, spot: CGPoint)?
+
+    /// Runs one step of a pinch, which `followZoom` places. The pointer rather than the event says where: a pinch's
+    /// events keep the place it began at.
+    func pinchStep(_ zoom: () -> Void) {
+        if let window, let clip = documentScrollView?.contentView {
+            pinchStart = (clip.bounds, clip.convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil))
+        }
+        zoom()
+        pinchStart = nil
+    }
+
+    /// `bounds` moved so the spot under the pointer stays there through the step.
+    private func aboutPointer(_ bounds: CGRect) -> CGRect {
+        guard let pinchStart, pinchStart.bounds.width > 0 else { return bounds }
+        let (start, spot) = pinchStart, scale = bounds.width / start.width
+        return CGRect(x: spot.x + (start.minX - spot.x) * scale, y: spot.y + (start.minY - spot.y) * scale, width: bounds.width, height: bounds.height)
+    }
+
+    /// The room above the first page follows the zoom through every step of it, however it is zoomed. Set only once a
+    /// pinch had settled, it moved the text in one step, and a first page bounced to its old rest before going to the new
+    /// one; a double tap's zoom posts no scale change at all, and kept the old zoom's room.
+    ///
+    /// AppKit lets a pinch carry the pages past where they can rest, and slides them back once the fingers lift: up to
+    /// 118 pt sideways (measured 22 Dec 2026). Each step stops at the pages' own limits instead, so nothing is left to
+    /// put right when the pinch ends. Within the limits the text stays under the pointer.
+    private func followZoom() {
+        guard let scroll = documentScrollView, scaleFactor > 0 else { return }
+        if scaleFactor != placedScale {
+            placedScale = scaleFactor
+            scrollBar?.zoomed()
+        }
+        let inset = topInsetAtScale?(scaleFactor) ?? topContentInset
+        guard isPinching || inset != topContentInset else { return }
+        isPlacingPages = true
+        defer { isPlacingPages = false }
+        let clip = scroll.contentView
+        // AppKit moves the pages by an inset's change; in a zoom they stay with the pointer.
+        let zoomed = clip.bounds
+        topContentInset = inset
+        var held = isPinching ? clip.constrainBoundsRect(aboutPointer(zoomed)).origin : zoomed.origin
+        if held != clip.bounds.origin { clip.scroll(to: held) }
+        // AppKit does not hold a double tap's animated steps to the inset.
+        if topInsetAtScale != nil, let documentView, documentView.frame.height > clip.bounds.height,
+           let distance = firstPageDistanceFromTop, distance > restDistance(inset: inset) + 0.01 {
+            let excess = abs(clip.convert(CGSize(width: 0, height: 1), from: self).height) * (distance - restDistance(inset: inset))
+            held.y += documentView.isFlipped ? excess : -excess
+            clip.scroll(to: held)
+        }
+        if clip.bounds.origin != zoomed.origin { scroll.reflectScrolledClipView(clip) }
+    }
+
+    var bottomContentInset: CGFloat = 0 {
+        didSet { if bottomContentInset != oldValue { applyContentInsets() } }
+    }
+
+    /// The strip along the top where focus mode's title fades the pages (`PDFTitleFadeView`); 0 shows none.
+    var titleFadeHeight: CGFloat = 0 {
+        didSet { if titleFadeHeight != oldValue { updateTitleFade() } }
+    }
+    private(set) var titleFade: PDFTitleFadeView?
+    private var titleFadeObservers: [NSObjectProtocol] = []
+
+    private func updateTitleFade() {
+        titleFadeObservers.forEach(NotificationCenter.default.removeObserver)
+        titleFadeObservers = []
+        guard titleFadeHeight > 0, documentScrollView != nil else {
+            titleFade?.removeFromSuperview()
+            titleFade = nil
+            return
+        }
+        let fade = titleFade ?? PDFTitleFadeView(pdfView: self)
+        if fade.superview !== self { addSubview(fade, positioned: .above, relativeTo: nil) }
+        titleFade = fade
+        // `pagesMoved` places it as the pages scroll and zoom.
+        observePages()
+        for name in [Notification.Name.PDFViewDocumentChanged, .PDFViewDisplayBoxChanged] {
+            titleFadeObservers.append(NotificationCenter.default.addObserver(forName: name, object: self, queue: nil) { @Sendable [weak self] _ in
+                guard Thread.isMainThread else { return }
+                MainActor.assumeIsolated { self?.layoutTitleFade() }
+            })
+        }
+        layoutTitleFade()
+    }
+
+    /// How far the fade has come in: none with the document at its top, all of it once the pages have scrolled the
+    /// title bar's height past their rest, so the fade shows only while a page is under the title.
+    private var titleFadeStrength: CGFloat {
+        guard let distance = firstPageDistanceFromTop else { return 0 }
+        // A point of slack for a first page PDFKit rests a fraction short of the inset.
+        let scrolled = restDistance(inset: topContentInset) - distance - 1
+        return min(max(scrolled / ReaderFocusChrome.titleBarHeight, 0), 1)
+    }
+
+    private func layoutTitleFade() {
+        guard let fade = titleFade else { return }
+        let height = min(titleFadeHeight, bounds.height)
+        fade.frame = NSRect(x: 0, y: isFlipped ? 0 : bounds.height - height, width: bounds.width, height: height)
+        fade.strength = titleFadeStrength
+        // With nothing to fade PDFKit draws the strip itself.
+        fade.isHidden = fade.strength == 0
+        fade.refresh()
+    }
+
+    /// The fade stays above the find, markup and citation overlays added after it, so their colours fade
+    /// with the page.
+    override func didAddSubview(_ subview: NSView) {
+        super.didAddSubview(subview)
+        if let titleFade, subview !== titleFade, titleFade.superview === self, subviews.last !== titleFade {
+            addSubview(titleFade, positioned: .above, relativeTo: nil)
+        }
+    }
+
+    /// PDFView's own scroll view; the pages and the scroller live in it.
+    var documentScrollView: NSScrollView? { subviews.lazy.compactMap { $0 as? NSScrollView }.first }
+
+    func applyContentInsets() {
+        guard let scroll = documentScrollView else { return }
+        scroll.automaticallyAdjustsContentInsets = false
+        let insets = NSEdgeInsets(top: topContentInset, left: 0, bottom: bottomContentInset, right: 0)
+        let current = scroll.contentInsets
+        if current.top != insets.top || current.left != 0 || current.bottom != insets.bottom || current.right != 0 {
+            // A first page resting under the old inset follows the new one, instead of staying where it was.
+            let wasResting = !isPlacingPages && abs((firstPageDistanceFromTop ?? .infinity) - restDistance(inset: current.top)) <= 12
+            if let scrollBar { scrollBar.quietly { scroll.contentInsets = insets } } else { scroll.contentInsets = insets }
+            if wasResting, let distance = firstPageDistanceFromTop, topContentInset > 0 {
+                scrollPages(down: restDistance(inset: topContentInset) - distance)
+            }
+        }
+    }
+
+    /// PDFKit puts a page at its inset measured in unscaled points, so at another zoom the first page rests short of
+    /// it. A first page near its rest goes the rest of the way.
+    func restFirstPage() {
+        guard topContentInset > 0, let distance = firstPageDistanceFromTop else { return }
+        let rest = restDistance(inset: topContentInset)
+        if abs(distance - rest) <= 12 { scrollPages(down: rest - distance) }
+    }
+
+    /// How far the first page's top edge is below the view's top, in the view's points.
+    private var firstPageDistanceFromTop: CGFloat? {
+        guard let page = document?.page(at: 0) else { return nil }
+        let rect = convert(page.bounds(for: .cropBox), from: page)
+        return isFlipped ? rect.minY : bounds.height - rect.maxY
+    }
+
+    private func restDistance(inset: CGFloat) -> CGFloat { inset + pageBreakMargins.top * scaleFactor }
+
+    /// Moves the pages down the view by `distance` points (up when negative).
+    private func scrollPages(down distance: CGFloat) {
+        guard abs(distance) > 0.5, let clip = documentScrollView?.contentView, let documentView else { return }
+        // The clip view's bounds are scaled by the zoom, so measure the distance in them.
+        let delta = abs(clip.convert(CGSize(width: 0, height: 1), from: self).height) * distance
+        var origin = clip.bounds.origin
+        origin.y += documentView.isFlipped ? -delta : delta
+        clip.scroll(to: origin)
+        documentScrollView?.reflectScrolledClipView(clip)
+    }
+
+    /// PDFKit measures the top inset in unscaled points when it scrolls a page to the top, so a zoomed page
+    /// can land short of it, under the floating controls. Scroll the rest of the way.
+    override func go(to page: PDFPage) {
+        super.go(to: page)
+        guard topContentInset > 0 else { return }
+        let rect = convert(page.bounds(for: .cropBox), from: page)
+        let shortfall = topContentInset - (isFlipped ? rect.minY : bounds.height - rect.maxY)
+        if shortfall > 0.5 { scrollPages(down: shortfall) }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        // AppKit sends a whole pinch to the view it began on, and drops the rest of it if that view goes. The page under
+        // the pointer can leave the screen on the way; the scroll view, which does the zooming, stays.
+        if NSApp.currentEvent?.type == .magnify, let hit, let scroll = documentScrollView, hit.isDescendant(of: scroll) { return scroll }
+        if readerMarkup?.interceptsPageClicks == true, let hit,
+           let clip = documentScrollView?.contentView, hit.isDescendant(of: clip),
+           page(for: convert(point, from: superview), nearest: false) != nil { return self }
+        guard topContentInset > 0, let hit, let scroll = documentScrollView,
+              hit.isDescendant(of: scroll), !hit.isDescendant(of: scroll.contentView) else { return hit }
+
+        let local = convert(point, from: superview)
+        let distanceFromTop = isFlipped ? local.y - bounds.minY : bounds.maxY - local.y
+        guard bounds.contains(local), distanceFromTop < topContentInset,
+              let documentView, let container = documentView.superview else { return hit }
+
+        // AppKit draws the page through the inset, but its hit test stops at the clip view's edge.
+        return documentView.hitTest(container.convert(local, from: self)) ?? hit
+    }
+
+    func showFindMatches(_ matches: [PDFSelection]) {
+        findMatchesByPage = [:]
+        visibleFindRects = [:]
+        for match in matches {
+            for page in match.pages { findMatchesByPage[page, default: []].append(match) }
+        }
+        updatePageOverlays()
+    }
+
+    func showCurrentFindMatch(_ match: PDFSelection?) {
+        guard currentFindMatch !== match else { return }
+        currentFindMatch = match
+        if let match { go(to: match) }
+        layoutFindMarks()
+    }
+
+    override func layout() {
+        super.layout()
+        zoomPreviews.watchPages()
+        layoutTitleFade()
+        readerMarkup?.layoutMarks()
+        readerCitationLinks?.layoutUnderlines()
+        if !findMatchesByPage.isEmpty { layoutFindMarks() }
+    }
+
+    func updatePageOverlays() {
+        tracksOverlayScroll = !findMatchesByPage.isEmpty || readerMarkup?.hasMarks == true || readerCitationLinks?.hasLinks == true
+        if tracksOverlayScroll { observePages() }
+        layoutOverlays()
+    }
+
+    private func layoutOverlays() {
+        layoutFindMarks()
+        readerMarkup?.layoutMarks()
+        readerCitationLinks?.layoutUnderlines()
+    }
+
+    private func layoutFindMarks() {
+        // The title fade draws the marks under it again.
+        defer { titleFade?.refresh() }
+        guard !findMatchesByPage.isEmpty else {
+            findMarks.removeFromSuperview()
+            currentFindMark.removeFromSuperview()
+            return
+        }
+        if findMarks.superview == nil {
+            addSubview(findMarks, positioned: .above, relativeTo: nil)
+            addSubview(currentFindMark, positioned: .above, relativeTo: findMarks)
+        }
+        findMarks.frame = bounds
+        currentFindMark.frame = bounds
+
+        let pages = visiblePages
+        visibleFindRects = visibleFindRects.filter { pages.contains($0.key) }
+        var passive: [CGRect] = []
+        var current: [CGRect] = []
+        for page in pages {
+            let rects = visibleFindRects[page] ?? findRects(on: page)
+            visibleFindRects[page] = rects
+            let place = transform(from: page)
+            for (match, rect) in rects {
+                let viewport = rect.applying(place)
+                if match === currentFindMatch { current.append(currentFindMark.convert(viewport, from: self)) }
+                else { passive.append(findMarks.convert(viewport, from: self)) }
+            }
+        }
+        let blend: PDFFindMarkOverlay.Blend = usesDarkPages ? .markOnDarkPage : .multiply
+        findMarks.show(passive, blend: blend)
+        currentFindMark.show(current, blend: blend)
+    }
+
+    /// From the page's points to this view's. PDFKit works this out again for every rectangle it converts, which adds up
+    /// over a page of marks at every step of a scroll.
+    func transform(from page: PDFPage) -> CGAffineTransform {
+        let origin = convert(CGPoint.zero, from: page)
+        let x = convert(CGPoint(x: 1000, y: 0), from: page), y = convert(CGPoint(x: 0, y: 1000), from: page)
+        return CGAffineTransform(a: (x.x - origin.x) / 1000, b: (x.y - origin.y) / 1000,
+                                 c: (y.x - origin.x) / 1000, d: (y.y - origin.y) / 1000, tx: origin.x, ty: origin.y)
+    }
+
+    private func findRects(on page: PDFPage) -> [(PDFSelection, CGRect)] {
+        // PDFKit can find hundreds of pages. Only lay out the selection geometry of visible pages.
+        (findMatchesByPage[page] ?? []).flatMap { match in
+            match.selectionsByLine().compactMap { line in
+                guard line.pages.contains(page) else { return nil }
+                return (match, line.bounds(for: page))
+            }
+        }
+    }
+
+    isolated deinit {
+        stopWatchingPaper()
+        if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor) }
+        pageObservers.forEach(NotificationCenter.default.removeObserver)
+        ReaderPDFDarkRenderer.discardTiles()
+        ReaderPDFDarkRenderer.setVisible([:])
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        watchFingers()
+        if window != nil {
+            watchPaper()
+            onAttach?()
+        } else {
+            stopWatchingPaper()
+        }
+    }
+
+    /// PDFKit shows the pointing hand over any picture, and a scanned page is one picture. Only a link or a
+    /// control can be clicked, so a picture counts as the page or text it holds.
+    override func setCursorFor(_ area: PDFAreaOfInterest) {
+        super.setCursorFor(area.subtracting(.imageArea))
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if readerMarkup?.handleClick(at: convert(event.locationInWindow, from: nil)) == true { return }
+        super.mouseDown(with: event)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = super.menu(for: event) ?? NSMenu()
+        if let note = readerMarkup?.noteAction(at: convert(event.locationInWindow, from: nil)) {
+            menu.addItem(.separator())
+            menu.addItem(MenuAction(note).menuItem(String(localized: "Add or Edit Note")))
+        }
+        guard allowsRotation else { return menu }
+        let page = self.page(for: convert(event.locationInWindow, from: nil), nearest: true)
+        menu.addItem(.separator())
+        let rotations = usesRedesignedRotationMenu
+            ? [(String(localized: "Rotate"), false, true), (String(localized: "Rotate All"), true, true)]
+            : [("Rotate Page Left", false, false), ("Rotate Page Right", false, true),
+               ("Rotate All Pages Left", true, false), ("Rotate All Pages Right", true, true)]
+        for (title, all, clockwise) in rotations {
+            let item = MenuAction { [weak self] in self?.onRotate?(all ? nil : page, all, clockwise) }
+            menu.addItem(item.menuItem(title))
+        }
+        let reset = MenuAction(isEnabled: { [weak self] in
+            guard let self else { return false }
+            return !usesRedesignedRotationMenu || hasCustomRotation?() == true
+        }) { [weak self] in self?.onReset?() }
+        menu.addItem(reset.menuItem(String(localized: "Reset Rotation")))
+        return menu
+    }
+
+    private final class MenuAction: NSObject, NSMenuItemValidation {
+        let isEnabled: () -> Bool
+        let run: () -> Void
+
+        init(isEnabled: @escaping () -> Bool = { true }, _ run: @escaping () -> Void) {
+            self.isEnabled = isEnabled
+            self.run = run
+        }
+
+        func menuItem(_ title: String) -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: #selector(invoke(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = self
+            return item
+        }
+
+        @objc private func invoke(_ sender: NSMenuItem) { run() }
+
+        func validateMenuItem(_ menuItem: NSMenuItem) -> Bool { isEnabled() }
+    }
+}
+
+final class OfficePreviewDocument: LaerPDFDocument {
+    // An imported page loses its backing Core Graphics document when the source is released.
+    // PDFKit's accessibility queries need that backing document for as long as the preview lives.
+    private var pageSources: [CGPDFDocument] = []
+
+    func page(from bytes: Data) -> PDFPage? {
+        guard let source = LaerPDFDocument(data: bytes), let backing = source.documentRef,
+              let page = source.page(at: 0) else { return nil }
+        pageSources.append(backing)
+        return page
+    }
+}

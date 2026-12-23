@@ -300,16 +300,29 @@ struct MessageComposerBar: View {
 final class RecipientSearch {
     private(set) var results: [Recipient] = []
     private(set) var state = CollectionState()
+    private var answered = ""
 
     func clear() {
         results = []
+        answered = ""
+    }
+
+    func hasAnswered(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines) == answered }
+
+    /// Who `text` finds. While its own search is on the way, the earlier answer narrowed to the names with words that
+    /// start with it, so Return never adds someone the field does not say.
+    func matches(_ text: String) -> [Recipient] {
+        if hasAnswered(text) { return results }
+        let words = NewCourseText.words(text)
+        guard !words.isEmpty else { return [] }
+        return results.filter { NewCourseText.matches($0.label ?? "", words: words) }
     }
 
     @discardableResult
     func run(for text: String, using model: AppModel) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2 else {
-            results = []
+            clear()
             state = CollectionState()
             return false
         }
@@ -320,6 +333,7 @@ final class RecipientSearch {
             let found = try await model.fetch(key: "recipients-\(trimmed)") { try await $0.searchRecipients(trimmed) }
             guard !Task.isCancelled else { return false }
             results = found.filter { $0.isPerson && $0.canReceive != false }
+            answered = trimmed
             state = CollectionState(phase: .idle, lastSuccess: Date())
             return true
         } catch is CancellationError {

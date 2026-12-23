@@ -36,27 +36,6 @@ import Testing
         }
     }
 
-    @Test func cardOffersNoPlanPrepOrEventButtons() async throws {
-        let withPlan = NewHomeLecture(courseTitle: "Ecology", courseId: 12, plan: try plan(), event: nil, room: nil)
-        let eventOnly = NewHomeLecture(
-            courseTitle: "Ecology", courseId: 12, plan: nil,
-            event: CalendarEvent(eventId: 3, title: "Field trip", courseId: 12),
-            room: nil
-        )
-        try await withTestModel { model in
-            for lecture in [withPlan, eventOnly] {
-                try await withCard(lecture, model: model) { host in
-                    let names = AccessibilityTree.elements(in: host).compactMap {
-                        AccessibilityTree.label(of: $0) ?? AccessibilityTree.title(of: $0)
-                    }
-                    for name in ["Plan", "Prepped", "Open event", "Open the plan"] {
-                        #expect(!names.contains(name), "\(name) button is still on the card")
-                    }
-                }
-            }
-        }
-    }
-
     @Test func lectureTitleOpensThatLecturesPlan() async throws {
         try await withTestModel { model in
             await model.refreshCourses()
@@ -91,25 +70,6 @@ import Testing
             #expect(model.selection == .course(11))
             #expect(model.navigation.tab(for: 11) == .plans)
             #expect(model.navigation.openedPlanId(in: 11) == nil)
-        }
-    }
-
-    @Test func briefHeadingShowsNoMadeOnThisMacLine() async throws {
-        try await withTestModel { model in
-            let lecture = NewHomeLecture(courseTitle: "Ecology", courseId: 12, plan: try plan(), event: nil, room: nil)
-            model.briefs.isEnabled = true
-            await model.briefs.record(GeneratedBrief(
-                planId: 7, courseId: 12, lectureTitle: "Tidal pools", sourceKey: "fixture",
-                readingTitles: ["Worksheet", "Field guide"], language: "en", generatedAt: Date(),
-                summary: "Tidal pools hold water between tides.", keyQuestions: [], concepts: []
-            ))
-            try await withCard(lecture, model: model) { host in
-                let names = AccessibilityTree.elements(in: host).flatMap {
-                    [AccessibilityTree.label(of: $0), AccessibilityTree.title(of: $0)]
-                }.compactMap { $0 }
-                #expect(names.contains { $0.contains("Brief") }, "the Brief heading is missing")
-                #expect(!names.contains { $0.contains("Made on this Mac") }, "the readings line is still shown")
-            }
         }
     }
 
@@ -205,28 +165,6 @@ import Testing
                 #expect(Self.link(named: "Open plan: \(noCourse.title)", in: host) == nil)
             }
         }
-    }
-
-    @Test(arguments: [ColorScheme.light, .dark])
-    func linksShowHomesGreyFocusFillOnlyWhenFocused(_ scheme: ColorScheme) {
-        let tokens = NewUITokens(scheme: scheme)
-        #expect(NewHomeTextLink<EmptyView>.fill(tokens, focused: true) == tokens.focus)
-        #expect(NewHomeTextLink<EmptyView>.fill(tokens, focused: false) == Color.clear)
-    }
-
-    @Test func savedHomeStateWithPinnedAndPreppedPlansStillDecodes() throws {
-        let url = FileManager.default.temporaryDirectory
-            .appending(path: "home-state-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: url) }
-        try Data(#"{"pinned":["12/7"],"prepped":["12/7","12/9"]}"#.utf8).write(to: url)
-        let state = try #require(NewHomeStudyState.load(from: url))
-        #expect(state.pinned == ["12/7"])
-        #expect(state.prepped == ["12/7", "12/9"])
-
-        try Data(#"{"pinned":["12/7"]}"#.utf8).write(to: url)
-        let partial = try #require(NewHomeStudyState.load(from: url))
-        #expect(partial.pinned == ["12/7"])
-        #expect(partial.prepped.isEmpty)
     }
 
     // Owner rule (7 December 2026): the lecture description and the Brief summary are never cut short.

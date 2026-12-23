@@ -88,7 +88,7 @@ struct NewCourseFileMenuTests {
             NewCourseRenders.reset()
             let navigation = model.navigation
             @MainActor func view(_ query: String) -> some View {
-                NewCourseResourcesView(course: course, query: query, width: 700, sort: .savedFirst)
+                NewCourseResourcesView(course: course, account: model.accountKey, query: query, width: 700, sort: .savedFirst)
                     .environment(model).environment(navigation).frame(width: 700, height: 500)
             }
             let host = NSHostingView(rootView: view(""))

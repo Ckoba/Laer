@@ -324,11 +324,11 @@ private func expandedCourseUpdate(scheme: ColorScheme) throws -> some View {
     let decoder = JSONDecoder()
     decoder.dateDecodingStrategy = .iso8601
     let bulletin = try decoder.decode(Bulletin.self, from: Data("""
-        {"LightBulletinId":1,"PublishedDate":"2026-12-03T08:30:00Z","Text":"<p>Bring your field notes to the workshop.</p>",
+        {"LightBulletinId":1,"ResourcesCount":2,"PublishedDate":"2026-12-03T08:30:00Z","Text":"<p>Bring your field notes to the workshop.</p>",
          "PublishedBy":{"PersonId":2,"FullName":"Alex Example"}}
         """.utf8))
     return VStack(spacing: 0) {
-        NewCourseBulletinRow(bulletin: bulletin, courseID: 1, isLast: true, showsComments: .constant(false),
+        NewCourseBulletinRow(bulletin: bulletin, courseID: 1, isLast: true, files: UpdatesFeedLoader(), showsComments: .constant(false),
                              isExpanded: true)
         Spacer(minLength: 0)
     }
@@ -418,9 +418,10 @@ final class ScreenSnapshotTests: XCTestCase {
             try await captureTeachingDay(preferences: preferences)
             try await captureNotifications(preferences: preferences)
             try await captureUpdates(preferences: preferences)
-            try await captureExpandedCourseUpdate(model: model)
+            try await captureExpandedCourseUpdate()
             try await captureCourse(preferences: preferences)
             try await captureNarrowPlanTitles(preferences: preferences)
+            try await captureLongSidebarName(preferences: preferences)
             try await captureEmptyCourse(.empty, preferences: preferences)
             try await captureEmptyCourse(.offline, preferences: preferences)
             try await captureCourseFailures(preferences: preferences)
@@ -526,6 +527,28 @@ final class ScreenSnapshotTests: XCTestCase {
                 for course in model.activeCourses { await model.loadPlans(courseId: course.courseId) }
                 let updater = Updater()
                 let navigation = model.navigation
+                // In the exams Home resumes the lecture read last, with that file's first page.
+                if phase == .exams {
+                    let read = [31, 33, 32, 31, 32, 33].enumerated().compactMap { index, courseId -> RecentFile? in
+                        let plans = (model.plans[courseId] ?? [])
+                            .filter { $0.start != nil && ($0.elements?.count ?? 0) > (index == 0 ? 1 : 0) }
+                        guard plans.count > index, let element = plans[plans.count - 1 - index].elements?.first else { return nil }
+                        return RecentFile(resource: Resource(planElement: element, courseId: courseId),
+                                          openedAt: Date(timeIntervalSinceNow: -Double(index * index * 86_400 + 86_400)))
+                    }
+                    model.recentFiles = read
+                    if let last = read.first {
+                        await model.download(last.resource)
+                        let file = try XCTUnwrap(model.localFileURL(for: last.id))
+                        let page = await NewHomeResumeCover.page(2, of: file, fitting: CGSize(width: 240, height: 320), scale: 2)
+                        XCTAssertNotNil(page)
+                        model.studyLog.positions[last.id] = .init(page: 2, pageCount: 4, at: last.openedAt)
+                    }
+                    let day = Calendar.current
+                    for (course, ahead) in [31: 9, 33: 21, 32: 15] {
+                        model.studyLog.examDays[course] = .init(day.date(byAdding: .day, value: ahead, to: Date())!, calendar: day)
+                    }
+                }
                 for (theme, scheme, appearance) in [
                     ("light", ColorScheme.light, NSAppearance.Name.aqua), ("dark", .dark, .darkAqua),
                 ] {
@@ -563,8 +586,16 @@ final class ScreenSnapshotTests: XCTestCase {
         }
     }
 
-    private func captureExpandedCourseUpdate(model: AppModel) async throws {
-        let size = CGSize(width: 420, height: 160)
+    private func captureExpandedCourseUpdate() async throws {
+        let size = CGSize(width: 420, height: 220)
+        let files = RecordingTransport(fallback: NewCourseSnapshotFixtures.transport()) { request in
+            guard request.routeTemplate == "courses/bulletins/{id}/elements/v1" else { return nil }
+            return .json(FixtureResponses.page("""
+                {"ElementId": 77, "ElementType": "LearningToolElement", "Title": "Field notebook template.docx"},
+                {"ElementId": 78, "ElementType": "LearningToolElement", "Title": "Workshop programme.pdf"}
+                """, count: 2))
+        }
+        let model = await AppModel.forTesting(transport: files)
         for (theme, scheme, appearance) in [
             ("light", ColorScheme.light, NSAppearance.Name.aqua), ("dark", .dark, .darkAqua)
         ] {
@@ -760,7 +791,7 @@ final class ScreenSnapshotTests: XCTestCase {
     /// A folder opened offline, whose listing was never read: the failure in place, with Retry.
     private func captureCourseFailures(preferences: UserDefaults) async throws {
         guard filters.isEmpty || filters.contains(where: {
-            "course-new-folder-offline".contains($0) || "course-new-updates-failed".contains($0)
+            "course-new-folder-offline".contains($0) || "course-new-search-unread".contains($0) || "course-new-updates-failed".contains($0)
         }) else { return }
         preferences.set(true, forKey: HomeInterface.preferenceKey)
         defer { preferences.removeObject(forKey: HomeInterface.preferenceKey) }
@@ -783,9 +814,12 @@ final class ScreenSnapshotTests: XCTestCase {
                         .background(NewUITokens(scheme: scheme).canvas)
                     try await attach(hosted, named: "\(name)-\(theme)", appearance: appearance, size: size)
                 }
-                try await render(NewCourseResourcesView(course: course, query: "", width: size.width,
+                try await render(NewCourseResourcesView(course: course, account: model.accountKey, query: "", width: size.width,
                                                         openFolders: ["Folder-102"]),
                                  "course-new-folder-offline")
+                // A search that found one file, and says it could not look inside the folders.
+                try await render(NewCourseResourcesView(course: course, account: model.accountKey, query: "syllabus", width: size.width),
+                                 "course-new-search-unread")
             }
         }
         // Updates that failed their first read above tasks that loaded: the failure and its Retry stay in view.
@@ -865,22 +899,25 @@ final class ScreenSnapshotTests: XCTestCase {
                 func capture(
                     _ name: String, tab: CourseTab, size: CGSize, query: String = "", overview: Bool = false,
                     open: Set<String> = [], order: NewCourseOverviewOrder = .topic, showTasks: Bool = false,
-                    folded: Set<String> = [], railHover: Int? = nil, pinned: Set<Int> = [],
+                    folded: Set<String> = [], railHover: Int? = nil, pinned: Set<Int> = [], done: Set<Int> = [], descriptions: Bool = false,
                     ready: (() -> Bool)? = nil, prepare: ((NSView) -> Bool)? = nil
                 ) async throws {
-                    let pinsKey = NewCoursePins.key(courseId: id)
+                    let pinsKey = CoursePreference.pinnedPlans.key(courseId: id, account: model.accountKey)
                     preferences.set(NewCoursePins.encode(pinned), forKey: pinsKey)
                     defer { preferences.removeObject(forKey: pinsKey) }
+                    let doneKey = CoursePreference.donePlans.key(courseId: id, account: model.accountKey)
+                    preferences.set(NewCoursePins.encode(done), forKey: doneKey)
+                    defer { preferences.removeObject(forKey: doneKey) }
                     NewCourseRail.forcedHover = railHover
                     defer { NewCourseRail.forcedHover = nil }
-                    let foldedKey = NewCourseCollapsedTopics.key(courseId: id)
+                    let foldedKey = CoursePreference.foldedTopics.key(courseId: id, account: model.accountKey)
                     preferences.set(NewCourseCollapsedTopics.encode(folded), forKey: foldedKey)
                     defer { preferences.removeObject(forKey: foldedKey) }
                     model.navigation.selectCourseTab(tab, courseId: id)
                     preferences.set(order.rawValue, forKey: "coursePlansOverviewOrder")
                     let view = NewCourseView(
                         course: course, initialQuery: query, initialOverviewOpen: overview, initialOpenFolders: open,
-                        initialUpdatesShowTasks: showTasks
+                        initialUpdatesShowTasks: showTasks, initialDescriptionsExpanded: descriptions
                     )
                         .environment(model)
                         .environment(model.navigation)
@@ -896,40 +933,54 @@ final class ScreenSnapshotTests: XCTestCase {
                 try await capture("updates-wide", tab: .updates, size: CGSize(width: 1440, height: 900))
                 try await capture("tasks-half", tab: .updates, size: half, showTasks: true)
                 try await capture("plans", tab: .plans, size: full)
-                var scrolledMidTopic = false
-                try await capture("plans-scrolled", tab: .plans, size: full, prepare: { host in
-                    guard let positions = NewCourseRenders.positions,
-                          let scrollView = positions.scrollView,
-                          scrollView.isDescendant(of: host),
-                          !positions.tops.isEmpty,
-                          !positions.awaitsLanding,
-                          positions.pendingJump == nil
-                    else { return false }
-                    if !scrolledMidTopic {
-                        scrolledMidTopic = true
-                        positions.personScrolled()
-                        let clip = scrollView.contentView
-                        let targetY = max(clip.bounds.minY - 140, 0)
-                        clip.scroll(to: CGPoint(x: clip.bounds.minX, y: targetY))
-                        scrollView.reflectScrolledClipView(clip)
-                        return false
+                /// Scrolls the landed list by `distance` once, or with `topic` so the last topic header near the top is
+                /// 150 pt above it, then waits for the list to settle there.
+                func scrolled(by distance: CGFloat = 0, topic: Bool = false) -> (NSView) -> Bool {
+                    var scrolled = false
+                    return { host in
+                        guard let positions = NewCourseRenders.positions,
+                              let scrollView = positions.scrollView,
+                              scrollView.isDescendant(of: host),
+                              !positions.tops.isEmpty,
+                              !positions.awaitsLanding,
+                              positions.pendingJump == nil
+                        else { return false }
+                        if !scrolled {
+                            scrolled = true
+                            positions.personScrolled()
+                            let clip = scrollView.contentView
+                            let header = positions.headerTops.values.filter { $0 <= 300 }.max() ?? 0
+                            let by = topic ? header + 150 + distance : distance
+                            clip.scroll(to: CGPoint(x: clip.bounds.minX, y: max(clip.bounds.minY + by, 0)))
+                            scrollView.reflectScrolledClipView(clip)
+                            return false
+                        }
+                        return true
                     }
-                    return positions.cover == nil
-                })
+                }
+                try await capture("plans-scrolled", tab: .plans, size: full, prepare: scrolled(by: -140))
+                // Further up, in the middle of a topic: its heading is pinned in the head's row.
+                try await capture("plans-topic-head", tab: .plans, size: full, prepare: scrolled(topic: true))
                 try await capture("calendar", tab: .calendar, size: full)
                 try await capture("plans-half", tab: .plans, size: half)
+                // At half width the plans' lines run past a pinned heading's words; none may show beside them.
+                try await capture("plans-half-topic-head", tab: .plans, size: half, prepare: scrolled(by: 451, topic: true))
+                try await capture("plans-descriptions", tab: .plans, size: full, descriptions: true)
+                try await capture("plans-half-descriptions", tab: .plans, size: half, descriptions: true)
                 // The last topic folded shut: its header and date span stay.
                 try await capture("plans-folded", tab: .plans, size: CGSize(width: 1180, height: 1500), folded: ["t4"])
                 try await capture("plans-narrow", tab: .plans, size: CGSize(width: 500, height: 760), overview: true)
-                // A pinned plan: its pin stays beside the title.
-                try await capture("plans-pinned", tab: .plans, size: full, pinned: [23])
+                // A pinned plan and a done one: the pin and the tick stay beside the title, each in its own place.
+                try await capture("plans-pinned", tab: .plans, size: full, pinned: [23], done: [22, 23])
                 try await capture("plans-rail-hover", tab: .plans, size: full, railHover: 23)
                 try await capture("plans-rail-hover-files", tab: .plans, size: full, railHover: 31)
                 try await capture("plans-half-rail-hover", tab: .plans, size: half, railHover: 30)
                 try await capture("plans-overview-topic", tab: .plans, size: full, overview: true)
                 try await capture("plans-overview-date", tab: .plans, size: full, overview: true, order: .date)
                 try await capture("plans-half-overview", tab: .plans, size: half, overview: true)
+                NewHoverFlag.made = { $0.isOn = true }
                 try await capture("plans-search", tab: .plans, size: full, query: "evans")
+                NewHoverFlag.made = nil
                 try await capture("plans-search-none", tab: .plans, size: full, query: "photosynthesis")
                 // The narrowest head searching: the field sits beside the course name.
                 try await capture("plans-search-compact", tab: .plans, size: CGSize(width: 340, height: 760), query: "evans")
@@ -938,6 +989,9 @@ final class ScreenSnapshotTests: XCTestCase {
                 try await capture("resources-wide", tab: .materials, size: CGSize(width: 1440, height: 900),
                                   open: NewCourseSnapshotFixtures.openFolders, ready: resourcesReady)
                 try await capture("resources-half", tab: .materials, size: half, open: NewCourseSnapshotFixtures.openFolders, ready: resourcesReady)
+                // Narrow enough that the longer names wrap.
+                try await capture("resources-wrapped", tab: .materials, size: CGSize(width: 340, height: 760),
+                                  open: NewCourseSnapshotFixtures.openFolders, ready: resourcesReady)
                 try await capture("resources-search", tab: .materials, size: full, query: "krug", ready: resourcesReady)
                 try await capture("resources-search-none", tab: .materials, size: full, query: "photosynthesis", ready: resourcesReady)
 
@@ -960,6 +1014,29 @@ final class ScreenSnapshotTests: XCTestCase {
         } catch {
             await model.cleanupForTesting()
             throw error
+        }
+        await model.cleanupForTesting()
+    }
+
+    /// An open course whose name is cut: the words end before the disclosure chevron.
+    private func captureLongSidebarName(preferences: UserDefaults) async throws {
+        guard filters.isEmpty || filters.contains(where: { "sidebar-long-name".contains($0) || $0.contains("sidebar-long") }) else { return }
+        let model = await AppModel.forTesting(transport: specTransport { request in
+            guard request.routeTemplate == "courses/v4" else { return nil }
+            return .json(FixtureResponses.page(
+                #"{"CourseId": 51, "Title": "Comparative coastal ecology and marine management", "Url": "/main.aspx?CourseID=51"}"#,
+                count: 1))
+        })
+        await model.refreshCourses()
+        preferences.set(true, forKey: HomeInterface.preferenceKey)
+        defer { preferences.removeObject(forKey: HomeInterface.preferenceKey) }
+        model.navigation.expandedCourses.insert(51)
+        model.navigation.show(.course(51), tab: .plans)
+        for (theme, scheme, appearance) in [("light", ColorScheme.light, NSAppearance.Name.aqua), ("dark", .dark, .darkAqua)] {
+            preferences.set(theme, forKey: Appearance.key)
+            try await attach(MainView().environment(model).environment(Updater()).environment(\.colorScheme, scheme)
+                .environment(\.locale, Locale(identifier: "en_US")).defaultAppStorage(preferences),
+                             named: "sidebar-long-name-\(theme)", appearance: appearance, size: CGSize(width: 900, height: 560))
         }
         await model.cleanupForTesting()
     }
@@ -1155,10 +1232,15 @@ final class ScreenSnapshotTests: XCTestCase {
                                title: "Lind, 2021 — Salt Marsh Tides.pdf", courseId: 4)
         let citedDeck = ViewerItem(id: "fixture-cited-slides", title: "Lecture slides.pdf", fileURL: citedDeckURL,
                                    courseId: 4, planReadings: [reading])
+        let damagedURL = directory.appending(component: "Tide tables.pdf")
+        try Data("%PDF-1.7 cut short".utf8).write(to: damagedURL)
+        let damagedFile = Resource(elementId: 932, elementType: "LearningToolElement", title: "Tide tables.pdf", courseId: 21)
+        let damaged = ViewerItem(id: damagedFile.id, title: damagedFile.title, fileURL: damagedURL)
         let states: [(String, ViewerItem, ReaderDrawerSection?)] = [
             ("pages", pdf, .pages), ("pages-left", pdf, .pages), ("outline", pdf, .outline), ("markup", marked, nil), ("quote", pdf, nil), ("loading", download, nil),
             ("website", web, nil), ("slides", slideDeck, nil), ("quicklook", original, nil), ("newtab", .newTab(), nil),
-            ("cited-slides", citedDeck, nil), ("paired-half", citedDeck, nil), ("paired-wide", citedDeck, nil)
+            ("cited-slides", citedDeck, nil), ("paired-half", citedDeck, nil), ("paired-wide", citedDeck, nil),
+            ("damaged", damaged, nil)
         ]
         for (state, item, drawer) in states {
             preferences.set((state == "pages-left" ? ReaderPagesSide.leading : .trailing).rawValue,
@@ -1169,6 +1251,7 @@ final class ScreenSnapshotTests: XCTestCase {
                 model.showCitedReading(ViewerItem(id: reading.id, title: reading.title, fileURL: groupedPDF,
                                                   startPage: 1, courseId: reading.courseId))
             }
+            if state == "damaged" { model.recentFiles = [RecentFile(resource: damagedFile, openedAt: .now)] }
             if state == "newtab" {
                 model.recentFiles = [
                     RecentFile(resource: Resource(elementId: 930, elementType: "LearningToolElement",
@@ -1574,6 +1657,8 @@ final class ScreenSnapshotTests: XCTestCase {
             ("full", threads, 1 as Int?, 1440.0), ("list-only", threads, nil, 1440.0),
             ("half-list", threads, nil, 760.0), ("half-conversation", threads, 1, 760.0),
             ("draft", threads, 1, 1440.0), ("half-draft", threads, 1, 760.0),
+            // An unsent new message waiting in the list while a conversation is read.
+            ("waiting", threads, 1, 1440.0),
             ("empty", [], nil, 1440.0),
             // Increase Contrast and Reduce Transparency over Messages' glass list controls and composer.
             ("contrast", threads, 1, 1440.0), ("solid", threads, 1, 1440.0),
@@ -1585,6 +1670,10 @@ final class ScreenSnapshotTests: XCTestCase {
                 defer {
                     NewUIAccessibility.shared.increaseContrast = false
                     NewUIAccessibility.shared.reduceTransparency = false
+                }
+                if state == "waiting" {
+                    model.navigation.newMessage.add(Recipient(recipientId: 2, label: "Maja Holm"))
+                    model.navigation.newMessage.text = "Could we meet before the seminar?"
                 }
                 if state.hasSuffix("draft") {
                     model.navigation.setRedesignedReplyDraft("I’ll bring the printed figures.", threadId: 1)
@@ -1615,7 +1704,7 @@ final class ScreenSnapshotTests: XCTestCase {
                 last: MessageFixture.message(113, by: me, name: myName, text: longText, at: ago(0, 7, 3)))
             let size = CGSize(width: 720, height: 620)
             for (theme, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
-                let conversation = NewConversationView(thread: thread, me: me, back: nil, onChange: {})
+                let conversation = NewConversationView(thread: thread, me: me, back: nil, onChange: { _ in })
                     .environment(model)
                     .environment(model.navigation)
                     .background(ScheduleSnapshotCanvas())
@@ -1632,7 +1721,7 @@ final class ScreenSnapshotTests: XCTestCase {
                 last: MessageFixture.message(114, by: 2, name: "Maja Holm", text: "Please read", at: ago(0, 8, 0)))
             let size = CGSize(width: 900, height: 720)
             for (theme, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
-                let conversation = NewConversationView(thread: thread, me: me, back: nil, onChange: {})
+                let conversation = NewConversationView(thread: thread, me: me, back: nil, onChange: { _ in })
                     .environment(model)
                     .environment(model.navigation)
                     .background(ScheduleSnapshotCanvas())
@@ -2003,7 +2092,6 @@ final class ScreenSnapshotTests: XCTestCase {
             try await capture("sidebar-course-open", MainView(), at: CGSize(width: 1440, height: 900))
             navigation.expandedCourses.remove(openCourse.courseId)
             navigation.show(.home)
-            try await capture("signin-v2-home", RootView())
             try await capture("home-redesigned-default", LaerWindowContent(model: model, updater: updater))
             try await capture("home-redesigned-half", LaerWindowContent(model: model, updater: updater),
                               at: CGSize(width: 760, height: 900))

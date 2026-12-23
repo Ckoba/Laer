@@ -143,6 +143,32 @@ struct HomeContentSpecTests {
         }
     }
 
+    /// The profile's zone in the fixtures is never the Mac's, so the school's midnight is another hour here.
+    @Test func aWholeDayAtTheSchoolIsNextFromMidnightOnTheMac() async throws {
+        let zone = FixtureResponses.profileTimeZone
+        var school = Calendar(identifier: .gregorian)
+        school.timeZone = zone
+        let there = try #require(school.date(from: DateComponents(year: 2026, month: 11, day: 10)))
+        let here = try #require(Calendar.current.date(from: DateComponents(year: 2026, month: 11, day: 10)))
+        try #require(there != here)
+        let lastHour = here.addingTimeInterval(-3600)
+        let body = FixtureResponses.plansPage([
+            FixturePlans.plan(id: 1, title: "Reading day", start: there, stop: there.addingTimeInterval(24 * 3600 - 60), in: zone),
+            FixturePlans.plan(id: 2, title: "Evening lecture", start: lastHour, stop: here, in: zone),
+        ])
+        let transport = RecordingTransport(fallback: FixtureTransport()) { request in
+            request.routeTemplate == "course/{id}/plans/all/v1" && request.path.contains("/11/") ? .json(body) : nil
+        }
+        try await withTestModel(transport: transport) { model in
+            await model.refreshCourses()
+            model.starredIds = [11]
+            await model.loadPlans(courseId: 11)
+            let next = model.upcomingLectures(now: here.addingTimeInterval(-2 * 3600))
+            #expect(next.map(\.id) == [2, 1])
+            #expect(next.last?.start == here)
+        }
+    }
+
     @Test func profileMidnightPlanShowsDayNotRelativeTimeOnMacInAnotherZone() async throws {
         let zone = FixtureResponses.profileTimeZone
         var profileCalendar = Calendar(identifier: .gregorian)

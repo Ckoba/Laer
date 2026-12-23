@@ -1,6 +1,7 @@
 import Foundation
 import LaerCore
 import LaerFixtures
+import os
 import Testing
 @testable import Laer
 
@@ -62,12 +63,133 @@ struct NewMessagesLoaderTests {
         }
     }
 
+    /// Only the newest page is read again after a delete.
+    @Test func aDeletedMessageOnAnEarlierPageIsGoneAtOnceAndStaysGone() async throws {
+        try await withTestModel(transport: messagesTransport()) { model in
+            let loader = NewMessagesTranscriptLoader()
+            loader.show(MessageFixture.thread(7, with: ["Maja Holm"]), me: MessageFixture.me)
+            await loader.loadLatest(using: model, threadId: 7)
+            await loader.loadOlder(using: model, threadId: 7)
+            var gone = try #require(loader.placements.first?.message)
+            gone.isDeleted = true
+            loader.changed(gone)
+            await loader.loadLatest(using: model, threadId: 7)
+            #expect(loader.placements.filter { $0.message.isDeleted == true }.map(\.id) == [1])
+        }
+    }
+
+    /// A page asked for before the star and answered after it still carries the message without one.
+    @Test func anAnswerFromBeforeAStarDoesNotUndoIt() async throws {
+        let transport = GatedTransport(route: "instantmessages/messagethreads/{id}/messages/v3", fallback: messagesTransport())
+        try await withTestModel(transport: transport) { model in
+            let loader = NewMessagesTranscriptLoader()
+            let embedded = MessageFixture.message(5, by: 2, name: "Maja Holm", text: "Message 5")
+            let thread = MessageFixture.thread(7, with: ["Maja Holm"], last: embedded)
+            loader.show(thread, me: MessageFixture.me)
+            transport.arm()
+            let read = Task { await loader.loadLatest(using: model, threadId: 7) }
+            await transport.gate.waitUntilStarted()
+            var starred = embedded
+            starred.isStarred = true
+            loader.changed(starred)
+            transport.gate.resume()
+            await read.value
+            @MainActor func isStarred() -> Bool? { loader.placements.first { $0.id == 5 }?.message.isStarred }
+            #expect(loader.placements.map(\.id) == [3, 4, 5])
+            #expect(isStarred() == true)
+            // The list's own copy of the message may be from before it too.
+            loader.show(thread, me: MessageFixture.me)
+            #expect(isStarred() == true)
+            // A page asked for afterwards says how it is now, on every device.
+            await loader.loadLatest(using: model, threadId: 7)
+            #expect(isStarred() != true)
+        }
+    }
+
+    /// The first of two reads may be the last to end, with the page as it was before.
+    @Test func aSlowEarlierReadDoesNotReplaceALaterOne() async throws {
+        let isDeleted = OSAllocatedUnfairLock(initialState: true)
+        let answers = specTransport { request in
+            guard request.routeTemplate == "instantmessages/messagethreads/{id}/messages/v3" else { return nil }
+            let message = #"{"MessageId": 5, "Text": "Message 5", "CreatedBy": 2, "IsDeleted": \#(isDeleted.withLock { $0 })}"#
+            return .json(#"{"HasMore": false, "Messages": \#(FixtureResponses.page(message, count: 1))}"#)
+        }
+        let transport = GatedTransport(route: "instantmessages/messagethreads/{id}/messages/v3", fallback: answers)
+        try await withTestModel(transport: transport) { model in
+            let loader = NewMessagesTranscriptLoader()
+            loader.show(MessageFixture.thread(7, with: ["Maja Holm"]), me: MessageFixture.me)
+            transport.arm()
+            let slow = Task { await loader.loadLatest(using: model, threadId: 7) }
+            await transport.gate.waitUntilStarted()
+            // Were the second read to join the first, waiting for it would never end.
+            var hasEnded = false
+            let later = Task { await loader.loadLatest(using: model, threadId: 7); hasEnded = true }
+            for _ in 0..<100 where !hasEnded { try await Task.sleep(for: .milliseconds(5)) }
+            if !hasEnded { transport.gate.resume() }
+            await later.value
+            try #require(hasEnded && loader.placements.map(\.message.isDeleted) == [true])
+            isDeleted.withLock { $0 = false }
+            transport.gate.resume()
+            await slow.value
+            #expect(loader.placements.map(\.message.isDeleted) == [true])
+        }
+    }
+
+    /// A list already being read when a message goes may not have its conversation yet.
+    @Test func theListIsReadAgainAfterASendNotJoined() async throws {
+        let sent = OSAllocatedUnfairLock(initialState: false)
+        let answers = specTransport { request in
+            guard request.routeTemplate == "instantmessages/messagethreads/v4" else { return nil }
+            let ids = sent.withLock { $0 } ? [9, 3] : [3]
+            let items = ids.map { #"{"InstantMessageThreadId": \#($0), "SortIndex": \#($0 * 10), "LastMessage": {"MessageId": \#($0), "Text": "Hi"}}"# }
+            return .json(#"{"Threads": {"EntityArray": [\#(items.joined(separator: ","))]}, "HasMore": false}"#)
+        }
+        let transport = GatedTransport(route: "instantmessages/messagethreads/v4", fallback: answers)
+        try await withTestModel(transport: transport) { model in
+            let list = ConversationLoader()
+            transport.arm()
+            let earlier = Task { await list.refresh(using: model) }
+            await transport.gate.waitUntilStarted()
+            sent.withLock { $0 = true }
+            let after = Task { await list.refresh(using: model, afterSend: true) }
+            for _ in 0..<200 where list.records.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+            #expect(list.records.map(\.threadId) == [9, 3], "it waited for the earlier read")
+            transport.gate.resume()
+            _ = await (earlier.value, after.value)
+            #expect(list.records.map(\.threadId) == [9, 3])
+        }
+    }
+
+    @Test func aConversationFromAnEarlierPageIsReadOnceOpened() async throws {
+        let transport = specTransport { request in
+            guard request.routeTemplate == "instantmessages/messagethreads/v4" else { return nil }
+            let id = request.query.contains { $0.name == "fromSortIndex" } ? 2 : 3
+            return .json(#"""
+            {"Threads": {"EntityArray": [{"InstantMessageThreadId": \#(id), "SortIndex": \#(id * 10), "LastReadInstantMessageId": 1,
+             "LastMessage": {"MessageId": 5, "Text": "See you"}}]}, "HasMore": \#(id == 3)}
+            """#)
+        }
+        try await withTestModel(transport: transport) { model in
+            let list = ConversationLoader()
+            await list.load(using: model)
+            await list.loadMore(using: model)
+            try #require(list.records.map(\.hasUnread) == [true, true])
+            // One that came after the last read of the conversation has not been seen.
+            list.markRead(2, through: 4)
+            #expect(list.records.first { $0.threadId == 2 }?.hasUnread == true)
+            list.markRead(2, through: 5)
+            await list.refresh(using: model)
+            #expect(list.records.first { $0.threadId == 2 }?.hasUnread == false)
+        }
+    }
+
     @Test func aFailedFirstLoadKeepsTheEmbeddedMessages() async throws {
         try await withTestModel(transport: messagesTransport(failAll: true)) { model in
             let loader = NewMessagesTranscriptLoader()
             let embedded = MessageFixture.message(5, by: 2, name: "Maja Holm", text: "Message 5")
             loader.show(MessageFixture.thread(7, with: ["Maja Holm"], last: embedded), me: MessageFixture.me)
             await loader.loadLatest(using: model, threadId: 7)
+            #expect(loader.newestRead == nil)
             #expect(loader.placements.map(\.id) == [5])
             if case .failed = loader.state.phase {} else { Issue.record("Expected a failed state") }
         }

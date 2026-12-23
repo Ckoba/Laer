@@ -102,7 +102,7 @@ struct NewMessagesLayoutTests {
             model.navigation.setRedesignedReplyDraft("I’ll bring the printed figures.", threadId: 1)
             model.navigation.setRedesignedReplyDraft("Another conversation’s draft.", threadId: 2)
             let thread = MessageFixture.thread(1, name: "Seminar group 3", with: ["Maja Holm"])
-            let page = NewConversationView(thread: thread, me: 1, back: nil, onChange: {})
+            let page = NewConversationView(thread: thread, me: 1, back: nil, onChange: { _ in })
                 .environment(model).environment(model.navigation)
             let (_, host) = try await texts(of: page, width: 900) { $0.contains("Discard draft") }
             let discard = try #require(AccessibilityTree.elements(in: host).first { AccessibilityTree.label(of: $0) == "Discard draft" })

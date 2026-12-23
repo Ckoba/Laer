@@ -1,4 +1,5 @@
 import Foundation
+import LaerCore
 
 /// The Plans overview: a thin rail of ticks that opens into one line per plan.
 enum NewCourseOverviewOrder: String, CaseIterable, Identifiable {
@@ -8,6 +9,19 @@ enum NewCourseOverviewOrder: String, CaseIterable, Identifiable {
     case topic
 
     var id: String { rawValue }
+
+    /// The order in use: the one the person picked (`stored`), else the one that fits the course.
+    static func effective(stored: String, plans: [PlanPreview]) -> Self {
+        Self(rawValue: stored) ?? fitting(plans)
+    }
+
+    /// Date when nearly every dated lecture is its own topic (four in five, of at least four), as grouping
+    /// by topic would then head almost every line; else Topic.
+    static func fitting(_ plans: [PlanPreview]) -> Self {
+        let dated = plans.filter { $0.start != nil || $0.stop != nil }
+        let topics = Set(dated.compactMap(PlanTopics.name(of:)))
+        return dated.count >= 4 && topics.count * 5 >= dated.count * 4 ? .date : .topic
+    }
 }
 
 struct NewCourseOverviewRow: Identifiable, Equatable {
@@ -48,15 +62,23 @@ extension NewCoursePlansLayout {
                 rows += undated.map(planRow)
                 if !showsTopics { rows.append(.init(id: "separator", title: "", kind: .separator, planID: nil)) }
             }
-            for section in sections {
-                if now == .beforeSection(section.id) { rows.append(nowRow) }
-                if showsTopics, let name = section.name {
-                    rows.append(.init(id: "heading-\(section.id)", title: name, kind: .heading(isPast: section.isPast), planID: nil))
+            // The list goes by date, so a topic that comes back has a section each time. Here each topic is one group,
+            // and with groups that overlap in time no one place in them is now.
+            let topics = Dictionary(grouping: sections, by: \.topicKey)
+            let overlaps = topics.count < sections.count
+            var listed = Set<String>()
+            for first in sections where listed.insert(first.topicKey).inserted {
+                let runs = topics[first.topicKey] ?? [first]
+                if !overlaps, now == .beforeSection(first.id) { rows.append(nowRow) }
+                if showsTopics, let name = first.name {
+                    rows.append(.init(id: "heading-\(first.id)", title: name, kind: .heading(isPast: runs.allSatisfy(\.isPast)), planID: nil))
+                } else if overlaps, showsTopics, !rows.isEmpty {
+                    rows.append(.init(id: "separator-\(first.id)", title: "", kind: .separator, planID: nil))
                 }
-                for (position, entry) in section.entries.enumerated() {
-                    if now == .beforeEntry(sectionID: section.id, index: position) { rows.append(nowRow) }
+                for (position, entry) in runs.flatMap(\.entries).enumerated() {
+                    if !overlaps, now == .beforeEntry(sectionID: first.id, index: position) { rows.append(nowRow) }
                     var row = planRow(entry)
-                    if compact, showsTopics { row.topic = section.name }
+                    if compact, showsTopics { row.topic = first.name }
                     rows.append(row)
                 }
             }

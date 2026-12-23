@@ -151,7 +151,7 @@ struct ResourceRow: View {
             }
             .onHover {
                 isHovered = $0
-                model.pointer(resource, isOver: $0)
+                model.links.pointer(resource, isOver: $0)
             }
             .contextMenu {
                 MaterialActions(

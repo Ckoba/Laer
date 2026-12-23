@@ -55,6 +55,30 @@ struct ReaderFindTests {
         #expect(find.countText == "2 of 3")
     }
 
+    /// The fixture has "tide" on each of its pages.
+    @Test func findStartsFromThePageOnScreen() async throws {
+        let document = try #require(PDFDocument(data: readerFindFixture(pages: 6)))
+        func page(_ find: ReaderFind) throws -> Int {
+            document.index(for: try #require(find.currentMatch?.pages.first))
+        }
+        let find = ReaderFind()
+        find.open(in: document, from: 3)
+        find.search("ti", in: document, from: 3)
+        try await finish(find)
+        #expect(try page(find) == 3)
+        find.step(.previous)
+        #expect(try page(find) == 2)
+        // More typing goes on from the match shown.
+        find.search("tide", in: document, from: 2)
+        try await finish(find)
+        #expect(try page(find) == 2)
+
+        // Nothing further on: the search goes round to the top.
+        find.search("Page 1:", in: document, from: 5)
+        try await finish(find)
+        #expect(try page(find) == 0)
+    }
+
     @Test func manyPDFMatchesReachTheHighlightsInFewBatches() async throws {
         let document = try #require(PDFDocument(data: readerFindFixture(pages: 40)))
         let all = document.findString("e", withOptions: .caseInsensitive)

@@ -56,9 +56,11 @@ enum NewCourseListStep: Equatable {
     }
 
     /// What floats over the list's top edge: a row reached by keyboard comes to rest below it.
-    let topInset: CGFloat
+    var topInset: CGFloat
     private var marks: [String: Mark] = [:]
     private(set) var current: String?
+    /// The row last opened, by click or key.
+    var opened: String?
     /// The row to bring into view once it is drawn. Only a key press asks for it.
     private var revealing: String?
     /// The keyboard opened a file from this list, so closing the reader gives the list the keyboard back.

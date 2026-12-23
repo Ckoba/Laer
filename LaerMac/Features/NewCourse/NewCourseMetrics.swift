@@ -62,7 +62,7 @@ extension View {
 /// How often parts of the Plans list redraw or are measured again, counted in Debug builds only, so a
 /// spec can check that scrolling moves the overview's mark and redraws or re-measures no plan or file.
 @MainActor enum NewCourseRenders {
-    enum Part: Hashable { case plan, file, currentMark, planPosition, openLabel
+    enum Part: Hashable { case plan, planMeasure, file, currentMark, planPosition, openLabel
         /// One pass of the Plans position logic over everything reported since the last.
         case settle
         /// A plan's pin button drawn.

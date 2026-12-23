@@ -13,7 +13,6 @@ import Testing
         stored = NewCourseCollapsedTopics.toggling("t3", in: stored)
         #expect(NewCourseCollapsedTopics.decode(stored) == ["nthe markets"])
         #expect(NewCourseCollapsedTopics.decode(NewCourseCollapsedTopics.expanding("nthe markets", in: stored)).isEmpty)
-        #expect(!NewCourseCollapsedTopics.key(courseId: 5).contains("."))
     }
 
     @Test func aLayoutFindsTheSectionOfAPlanAndTheTopicsThatCanFold() {

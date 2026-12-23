@@ -9,6 +9,10 @@ import Metal
 /// the strongest nearby pixel (its "core", the full-coverage ink), and is recomposed from their
 /// dark colours with the same coverage. That keeps antialiased glyph edges exactly as wide as in
 /// light mode and gives each run of text one colour, whatever its weight or size.
+///
+/// That needs strokes with a full-coverage core. Zoomed far out a stroke is thinner than a pixel and
+/// its core is grey, so a page smaller than one pixel per point is drawn and remapped at a multiple of
+/// its size and then averaged down (`shrinkPage`).
 enum ReaderPDFDarkKernel {
     struct Parameters {
         /// Tile pixel centre to analysis texel, as an affine matrix.
@@ -383,6 +387,19 @@ enum ReaderPDFDarkKernel {
         }
         else mappedK = ink(k, b, mappedB, p, grain);
         target.write(float4(mix(mappedB, mappedK, coverage), 1.0), gid);
+    }
+
+    /// A tile drawn dark at a multiple of its size, averaged down to its own pixels.
+    kernel void shrinkPage(texture2d<float, access::read> source [[texture(0)]],
+                           texture2d<float, access::write> target [[texture(1)]],
+                           constant uint& factor [[buffer(0)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+        if (gid.x >= target.get_width() || gid.y >= target.get_height()) return;
+        float3 sum = float3(0.0);
+        for (uint y = 0; y < factor; y++) {
+            for (uint x = 0; x < factor; x++) sum += source.read(gid * factor + uint2(x, y)).rgb;
+        }
+        target.write(float4(sum / float(factor * factor), 1.0), gid);
     }
     """#
 }

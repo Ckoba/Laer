@@ -1,5 +1,6 @@
 import SwiftUI
 
+/// Left out of Home until links come with the school (docs/backlog.md).
 struct NewSchoolLinksButton: View {
     @Environment(AppModel.self) private var model
     @State private var isOpen = false

@@ -44,7 +44,7 @@ struct NewUIEmptyAction: View {
 
     var body: some View {
         let tokens = NewUITokens(scheme: scheme)
-        NewHomeButton(radius: Size.control / 2, pressScale: 0.97, action: action) {
+        NewHomeButton(shaped: true, radius: Size.control / 2, pressScale: 0.97, action: action) {
             HStack(spacing: Space.s6) {
                 if let symbol { Image(systemName: symbol).font(.system(size: GlyphSize.control, weight: .medium)) }
                 Text(title).font(NewUITokens.font(small ? .secondary : .menu, .medium))

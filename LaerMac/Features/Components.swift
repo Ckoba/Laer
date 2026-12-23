@@ -1,6 +1,11 @@
 import LaerCore
 import SwiftUI
 
+/// "1 file", "12 files".
+func fileCountLabel(_ count: Int) -> String {
+    count == 1 ? String(localized: "1 file") : String(localized: "\(count.formatted()) files")
+}
+
 /// Freshness for one collection, shown only when something is not normal:
 /// refreshing, failed, partial, or older than the freshness threshold.
 struct FreshnessLine: View {
@@ -312,19 +317,6 @@ enum StudyDates {
         return date.formatted(date: .abbreviated, time: .shortened)
     }
 
-    /// A compact deadline for a row: the time today, the weekday this week, else the date.
-    static func shortDeadline(_ date: Date?, now: Date = Date()) -> String {
-        guard let date = usable(date) else { return "No deadline" }
-        let calendar = Calendar.current
-        if calendar.isDate(date, inSameDayAs: now) {
-            return time(date)
-        }
-        if abs(date.timeIntervalSince(now)) < 6 * 24 * 3600 {
-            return date.formatted(.dateTime.weekday(.abbreviated).hour().minute())
-        }
-        return date.formatted(.dateTime.day().month(.abbreviated).hour().minute())
-    }
-
     /// Today/Yesterday/Tomorrow in the user's language (date only, no time).
     private static let relativeDayWord: DateFormatter = {
         let f = DateFormatter()
@@ -354,7 +346,9 @@ enum StudyDates {
         }
     }
 
-    static func lecture(_ plan: PlanPreview, now: Date = .now, timeZone: TimeZone?) -> String? {
+    /// `timeZone` is the school's for a plan as the site gives it; one from `upcomingLectures` is already on the
+    /// Mac's clock.
+    static func lecture(_ plan: PlanPreview, now: Date = .now, timeZone: TimeZone? = nil) -> String? {
         switch PlanOrder.lectureTiming(plan, now: now) {
         case .none:
             return nil

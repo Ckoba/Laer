@@ -160,7 +160,7 @@ final class NewMenuBar: NSObject, NSMenuDelegate {
     private func timeLabel(for lecture: UpcomingLecture, event: CalendarEvent?, now: Date) -> String? {
         guard let start = realDate(event?.fromDate) ?? lecture.start else { return nil }
         if event == nil, case .range = PlanOrder.lectureTiming(lecture.plan, now: now) {
-            return StudyDates.lecture(lecture.plan, now: now, timeZone: model.profileTimeZone)
+            return StudyDates.lecture(lecture.plan, now: now)
         }
         if let end = realDate(event?.toDate) ?? lecture.plan.stop, start <= now, now < end {
             return String(localized: "Now")

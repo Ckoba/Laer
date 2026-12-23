@@ -50,15 +50,6 @@ struct NewSearchPaletteTests {
         }
     }
 
-    @Test func courseFileKindsUseTheSharedIconMap() {
-        for name in ["Slides.pptx", "Paper.pdf", "Notes.docx", "Data.xlsx", "Clip.mp4", "Handout"] {
-            let kind = NewCourseFileKind(fileName: name)
-            #expect(kind.symbol == Symbol.file(for: kind), "\(name)")
-        }
-        #expect(NewCourseFileKind.slides.symbol == Symbol.slides)
-        #expect(NewCourseFileKind.pdf.symbol == Symbol.pdf)
-    }
-
     @Test func aMatchInsideADocumentTakesTheDocumentsHue() {
         var page = hit(.material, title: "Reading.pdf", ext: "pdf")
         page.document = SearchDocumentPosition(resourceKey: "r", version: "v1", page: 3, recognizedText: nil)

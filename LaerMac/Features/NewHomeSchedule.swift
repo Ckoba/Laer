@@ -177,7 +177,19 @@ enum NewHomeScheduleLayout {
         return Double(min(1, max(0, (height - clippedTop - half) / half)))
     }
 
-    enum Direction { case left, right, up, down }
+    enum Direction {
+        case left, right, up, down
+
+        init(_ command: MoveCommandDirection) {
+            self = switch command {
+            case .left: .left
+            case .right: .right
+            case .up: .up
+            case .down: .down
+            @unknown default: .right
+            }
+        }
+    }
 
     /// Timed blocks fall back to initials when they are narrow or one line tall. An all-day chip spans its
     /// column and is one line by design, so it keeps the start of its title (truncated) rather than
@@ -315,7 +327,7 @@ struct NewHomeSchedule: View {
     private var homeControlsNeedOwnRow: Bool {
         guard calendarPage == nil, weekControls != nil, !days.isEmpty else { return false }
         let axis = Metrics.axisCellWidth(monthWidth: monthAxisWidth, hourWidth: axisWidth)
-        let minimums = columnMinimums(days.map(dayTracks), controls: Metrics.minimumTarget * 3 + 4)
+        let minimums = columnMinimums(days.map(dayTracks), controls: NewSchedulePeriodButtons.width)
         return minimumInnerWidth(minimums, axis: axis, controls: 0) + scheduleInset * 2 > width
     }
     private var scheduleInset: CGFloat { calendarPage == nil ? Metrics.inset : 10 }
@@ -365,7 +377,7 @@ struct NewHomeSchedule: View {
             contentWidth: innerWidth + scheduleInset * 2
         )
     }
-    private var weekControlsWidth: CGFloat { weekControls == nil || separateControls ? 0 : Metrics.minimumTarget * 3 + 4 }
+    private var weekControlsWidth: CGFloat { weekControls == nil || separateControls ? 0 : NewSchedulePeriodButtons.width }
     private var timeStyle: Date.FormatStyle {
         Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
     }
@@ -1313,13 +1325,6 @@ struct NewHomeSchedule: View {
     }
 
     private func moveFocus(_ direction: MoveCommandDirection, columns: [[Placement]], widths: [CGFloat]) {
-        let direction: Metrics.Direction = switch direction {
-        case .left: .left
-        case .right: .right
-        case .up: .up
-        case .down: .down
-        @unknown default: .right
-        }
         var frames: [String: CGRect] = [:]
         var x: CGFloat = 0
         for (events, width) in zip(columns, widths) {
@@ -1327,7 +1332,7 @@ struct NewHomeSchedule: View {
             x += width + 4
         }
         guard let focusedEvent, let from = frames[focusedEvent],
-              let id = Metrics.neighbor(from: from, toward: direction, in: frames),
+              let id = Metrics.neighbor(from: from, toward: .init(direction), in: frames),
               let event = columns.joined().first(where: { $0.id == id }) else { return }
         NewHomeInput.animate(nil) {
             self.focusedEvent = id
@@ -1389,15 +1394,15 @@ struct NewSchedulePeriodButtons: View {
         case .month: "Next month"
         default: dayLabels ? "Next day" : "Next week"
         }
+        // Today leads the arrows, so they stay together and its room, when empty, is on the outside.
         return HStack(spacing: 0) {
+            todayButton
             if mode != nil {
                 button("chevron.backward", label: previousLabel, action: actions.previous)
                     .shortcut(.previousPeriod)
             } else {
                 button("chevron.backward", label: previousLabel, action: actions.previous)
             }
-            button("circle.fill", label: "Today (T)", font: .system(size: 6),
-                   enabled: !isToday, ink: NewUITokens(scheme: scheme).today, action: actions.today)
             if mode != nil {
                 button("chevron.forward", label: nextLabel, action: actions.next)
                     .shortcut(.nextPeriod)
@@ -1408,30 +1413,37 @@ struct NewSchedulePeriodButtons: View {
         .background { NewHomeTodayShortcut(action: actions.today) }
     }
 
-    private func button(
-        _ symbol: String, label: LocalizedStringKey,
-        font: Font = NewUITokens.font(.secondary, .medium), enabled: Bool = true, ink: Color? = nil,
-        action: @escaping () -> Void
-    ) -> some View {
-        NewHomeButton(action: action) {
-            Image(systemName: symbol)
-                .font(font)
-                .modifier(OptionalInk(ink: ink))
-                .opacity(enabled ? 1 : 0.4)
-                .frame(width: NewHomeScheduleLayout.minimumTarget, height: NewHomeScheduleLayout.minimumTarget)
+    /// The word Today, only away from today. Its room is kept, so the arrows never move.
+    private var todayButton: some View {
+        NewHomeButton(action: actions.today) {
+            Text("Today")
+                .font(NewUITokens.font(.secondary, .medium))
+                .lineLimit(1)
+                .frame(width: Self.todayWidth, height: NewHomeScheduleLayout.minimumTarget)
         }
-        .disabled(!enabled)
-        .accessibilityLabel(Text(label))
-        .help(Text(label))
+        .opacity(isToday ? 0 : 1)
+        .disabled(isToday)
+        .accessibilityHidden(isToday)
+        .accessibilityLabel(Text("Today (T)"))
+        .help(Text("Today (T)"))
     }
 
-    /// Sets a colour only when one is given, so other buttons keep the style's own ink.
-    private struct OptionalInk: ViewModifier {
-        let ink: Color?
+    static let todayWidth: CGFloat = {
+        let font = NSFont.systemFont(ofSize: TypeScale.caption, weight: .medium)
+        let word = (String(localized: "Today") as NSString).size(withAttributes: [.font: font]).width
+        return max(NewHomeScheduleLayout.minimumTarget, ceil(word) + Space.s8)
+    }()
+    /// Today and the two arrows.
+    static var width: CGFloat { NewHomeScheduleLayout.minimumTarget * 2 + todayWidth + 4 }
 
-        func body(content: Content) -> some View {
-            if let ink { content.foregroundStyle(ink) } else { content }
+    private func button(_ symbol: String, label: LocalizedStringKey, action: @escaping () -> Void) -> some View {
+        NewHomeButton(action: action) {
+            Image(systemName: symbol)
+                .font(NewUITokens.font(.secondary, .medium))
+                .frame(width: NewHomeScheduleLayout.minimumTarget, height: NewHomeScheduleLayout.minimumTarget)
         }
+        .accessibilityLabel(Text(label))
+        .help(Text(label))
     }
 }
 

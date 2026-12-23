@@ -5,25 +5,27 @@ import SwiftUI
 /// search, which returns at most 100, so it runs as the person types.
 struct NewMessagesNewConversation: View {
     @Environment(AppModel.self) private var model
+    @Environment(Navigation.self) private var navigation
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
     @State private var query = ""
+    @State private var confirmsDiscard = false
     @State private var recipientSearch = RecipientSearch()
     @State private var highlighted = 0
     @FocusState private var toFocused: Bool
     let draft: NewMessageDraft
     let back: (() -> Void)?
+    /// Leaves the message unsent; it waits in the list.
     let onClose: () -> Void
-    let onSent: (Int) async -> Void
+    /// Reads the list again while the message still shows as being sent, so its conversation can take its place.
+    var settling: () async -> Void = {}
+    let onSent: (Int) -> Void
 
     private var compose: NewMessagesCompose { draft.compose }
-    private var recipients: [Recipient] {
-        get { draft.recipients }
-        nonmutating set { draft.recipients = newValue }
-    }
+    private var recipients: [Recipient] { draft.recipients }
 
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
-    private var choices: [Recipient] { recipientSearch.results.filter { r in !recipients.contains { $0.id == r.id } } }
+    private var choices: [Recipient] { recipientSearch.matches(query).filter { r in !recipients.contains { $0.id == r.id } } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -33,6 +35,11 @@ struct NewMessagesNewConversation: View {
                 }
                 Text("New message").font(NewUITokens.font(.subheading, .semibold)).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 0)
+                if draft.hasContent {
+                    NewMessagesDiscardButton { confirmsDiscard = true }
+                        .disabled(compose.action.isRunning || compose.attachments.isLoading)
+                        .help("Clear this message, its people and files")
+                }
                 NewHomeButton(radius: Radius.m, action: onClose) {
                     Image(systemName: Symbol.close).font(.system(size: GlyphSize.control, weight: .medium)).foregroundStyle(tokens.muted)
                         .frame(width: Size.control, height: Size.control)
@@ -54,14 +61,28 @@ struct NewMessagesNewConversation: View {
             NewMessagesComposer(
                 compose: compose, text: Bindable(draft).text, placeholder: String(localized: "Message"),
                 sendLabel: recipients.compactMap(\.label).formatted(.list(type: .and)),
-                recipients: recipients.count, needsRecipient: true
+                recipients: recipients.count, needsRecipient: true, draftSaveFailed: navigation.newMessageSaveFailed,
+                missingFiles: draft.missingFiles
             ) { _ in await send() }
         }
         .task(id: query) {
             if await recipientSearch.run(for: query, using: model) { highlighted = 0 }
         }
+        .onChange(of: query) { highlighted = 0 }
+        .onChange(of: compose.attachments.files.map(\.name)) { draft.attachedFilesChanged(from: $0, to: $1) }
         .onAppear { toFocused = true }
-        .unsentDraft(draft.hasContent)
+        // Kept like a reply: after a pause in typing and on leaving.
+        .onChange(of: draft.saved) { navigation.flushReplyDraftsSoon() }
+        .onDisappear { navigation.flushReplyDrafts() }
+        .confirmationDialog("Discard this new message?", isPresented: $confirmsDiscard) {
+            Button("Discard", role: .destructive) {
+                draft.reset()
+                onClose()
+            }
+            Button("Keep Editing", role: .cancel) {}
+        } message: {
+            Text("Its text, people and files will be lost.")
+        }
     }
 
     private var toField: some View {
@@ -71,11 +92,12 @@ struct NewMessagesNewConversation: View {
                 HStack(spacing: Space.s2) {
                     Text(person.label ?? String(localized: "Unknown name")).font(NewUITokens.font(.control, .medium)).lineLimit(1)
                     NewHomeButton(radius: Radius.m, action: {
-                        NewHomeInput.animate(chipAnimation) { recipients.removeAll { $0.id == person.id } }
+                        NewHomeInput.animate(chipAnimation) { draft.remove(person) }
                     }) {
                         Image(systemName: Symbol.close).font(.system(size: GlyphSize.micro, weight: .medium)).foregroundStyle(tokens.muted)
                             .frame(width: Size.controlSmall, height: Size.controlSmall)
                     }
+                    .disabled(compose.action.isRunning)
                     .accessibilityLabel("Remove \(person.label ?? String(localized: "recipient"))")
                 }
                 .padding(.leading, Space.s8).padding(.trailing, Space.s2)
@@ -99,7 +121,8 @@ struct NewMessagesNewConversation: View {
                     if direction == .down { highlighted = min(highlighted + 1, choices.count - 1) }
                     if direction == .up { highlighted = max(highlighted - 1, 0) }
                 }
-                .onSubmit { if choices.indices.contains(highlighted) { add(choices[highlighted]) } }
+                // Only once this very text is answered: until then a better match may be on its way.
+                .onSubmit { if recipientSearch.hasAnswered(query), choices.indices.contains(highlighted) { add(choices[highlighted]) } }
             if recipientSearch.state.phase == .loading { ProgressView().controlSize(.mini) }
         }
         .padding(.horizontal, Space.s12).padding(.vertical, Space.s6)
@@ -114,8 +137,10 @@ struct NewMessagesNewConversation: View {
     @ViewBuilder private var suggestions: some View {
         let shown = choices
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !shown.isEmpty {
-            ScrollView {
+        if compose.action.isRunning {
+            EmptyView()
+        } else if !shown.isEmpty {
+            ScrollViewReader { scroller in ScrollView {
                 VStack(spacing: 1) {
                     ForEach(Array(shown.enumerated()), id: \.element.id) { index, person in
                         NewHomeButton(selected: index == highlighted, radius: 8, action: { add(person) }) {
@@ -138,6 +163,9 @@ struct NewMessagesNewConversation: View {
                 }
                 .padding(6)
             }
+            .onChange(of: highlighted) { _, index in
+                if shown.indices.contains(index) { scroller.scrollTo(shown[index].id) }
+            } }
             .frame(width: 380, height: min(300, CGFloat(shown.count) * 42 + 12))
             .newMessagesGlass(RoundedRectangle(cornerRadius: 14, style: .continuous))
             .shadow(color: .black.opacity(0.14), radius: 14, y: 8)
@@ -145,7 +173,7 @@ struct NewMessagesNewConversation: View {
         } else if case .failed(let message) = recipientSearch.state.phase {
             Text(message).font(NewUITokens.font(.secondary)).foregroundStyle(tokens.muted)
                 .padding(10).newMessagesGlass(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        } else if trimmed.count >= 2, recipientSearch.state.phase == .idle, recipientSearch.state.lastSuccess != nil {
+        } else if trimmed.count >= 2, recipientSearch.state.phase == .idle, recipientSearch.hasAnswered(query) {
             Text("No one matches").font(NewUITokens.font(.menu)).foregroundStyle(tokens.muted)
                 .padding(.horizontal, 12).padding(.vertical, 9)
                 .newMessagesGlass(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -160,7 +188,7 @@ struct NewMessagesNewConversation: View {
 
     private func add(_ person: Recipient) {
         NewHomeInput.animate(chipAnimation) {
-            recipients.append(person)
+            draft.add(person)
             query = ""
             recipientSearch.clear()
             highlighted = 0
@@ -169,11 +197,7 @@ struct NewMessagesNewConversation: View {
     }
 
     private func send() async {
-        let ids = recipients.map(\.recipientId)
-        guard let threadId = await compose.sendNew(text: draft.text, to: ids, using: model) else { return }
-        draft.text = ""
-        draft.recipients = []
-        await onSent(threadId)
+        if let threadId = await draft.send(using: model, settling: settling) { onSent(threadId) }
     }
 }
 

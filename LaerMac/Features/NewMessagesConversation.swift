@@ -23,7 +23,8 @@ struct NewConversationView: View {
     /// Opened by keyboard in the list's place: the reply field takes the keyboard.
     var focusesReply = false
     let back: (() -> Void)?
-    let onChange: () async -> Void
+    /// Something was read or sent; the newest message read so far.
+    let onChange: (Int64?) async -> Void
 
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
     private var compose: NewMessagesCompose { navigation.replyCompose(for: thread.threadId) }
@@ -63,12 +64,6 @@ struct NewConversationView: View {
         .onChange(of: me) { transcript.show(thread, me: me) }
         .onDisappear { navigation.flushReplyDrafts() }
         .onChange(of: thread.threadId) { navigation.flushReplyDrafts() }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in
-            navigation.flushReplyDrafts()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
-            navigation.flushReplyDrafts()
-        }
         .unsentDraft((navigation.replyDraftSaveFailed && !draft.wrappedValue.isBlank) || !compose.attachments.files.isEmpty)
     }
 
@@ -79,7 +74,7 @@ struct NewConversationView: View {
         await transcript.loadLatest(using: model, threadId: id)
         guard !Task.isCancelled, id == thread.threadId else { return }
         firstUnread = NewMessagesTranscript.firstUnread(in: transcript.placements, after: lastRead)
-        if thread.hasUnread { await onChange() }
+        if thread.hasUnread, transcript.state.lastSuccess != nil { await onChange(transcript.newestRead) }
     }
 
     private func send(_ animation: Animation?) async {
@@ -87,10 +82,10 @@ struct NewConversationView: View {
         let text = draft.wrappedValue
         guard await compose.sendReply(text: text, threadId: id, using: model) else { return }
         firstUnread = nil
-        await transcript.loadLatest(using: model, threadId: id, afterSend: animation) {
+        await transcript.loadLatest(using: model, threadId: id, animation: animation) {
             sentScroll = animation
         }
-        await onChange()
+        await onChange(transcript.newestRead)
     }
 
     // MARK: Header
@@ -113,16 +108,7 @@ struct NewConversationView: View {
             }
             Spacer(minLength: Space.s8)
             if !draft.wrappedValue.isEmpty || !compose.attachments.files.isEmpty {
-                // Named in words: a lone trash glyph, the same as a message's Delete, read as deleting the conversation.
-                NewHomeButton(radius: Radius.m, action: discardDraft) {
-                    Text("Discard draft")
-                        .font(NewUITokens.font(.secondary, .medium))
-                        .foregroundStyle(tokens.muted)
-                        .lineLimit(1)
-                        .fixedSize()
-                        .padding(.horizontal, Space.s8)
-                        .frame(height: Size.control)
-                }
+                NewMessagesDiscardButton(action: discardDraft)
                 .disabled(compose.action.isRunning || compose.attachments.isLoading)
                 .help("Clear this reply and its files")
             }
@@ -266,9 +252,10 @@ struct NewConversationView: View {
         case .message(let entry):
             NewMessageBubble(
                 entry: entry, threadId: thread.threadId, imageURL: thread.senderImageURLString(for: entry.placement.message),
+                changed: transcript.changed,
                 onChange: {
                     await transcript.loadLatest(using: model, threadId: thread.threadId)
-                    await onChange()
+                    await onChange(transcript.newestRead)
                 }
             )
             .transition(entry.placement.isMine && entry.id == transcript.placements.last?.id

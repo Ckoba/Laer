@@ -68,6 +68,25 @@ struct NewMessagesBackButton: View {
     }
 }
 
+/// Clears an unsent reply or new message. Named in words: a lone trash glyph, the same as a message's Delete, read as
+/// deleting the conversation.
+struct NewMessagesDiscardButton: View {
+    @Environment(\.colorScheme) private var scheme
+    let action: () -> Void
+
+    var body: some View {
+        NewHomeButton(radius: Radius.m, action: action) {
+            Text("Discard draft")
+                .font(NewUITokens.font(.secondary, .medium))
+                .foregroundStyle(NewUITokens(scheme: scheme).muted)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, Space.s8)
+                .frame(height: Size.control)
+        }
+    }
+}
+
 /// The circle beside a conversation: the person, the group's initials or a people glyph.
 struct NewMessagesBadge: View {
     @Environment(\.colorScheme) private var scheme

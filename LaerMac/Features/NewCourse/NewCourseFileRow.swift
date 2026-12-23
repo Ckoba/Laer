@@ -30,6 +30,12 @@ struct NewCourseHideAction {
     /// The person hid it and it is shown only because hidden items are shown again.
     var isHidden: Bool
     var toggle: () -> Void
+
+    var menuItem: some View {
+        Button(action: toggle) {
+            Label(isHidden ? "Show Again" : "Hide", systemImage: isHidden ? Symbol.unhide : Symbol.hide)
+        }
+    }
 }
 
 /// Files, links and plain readings share the same layout. Only actionable rows wrap it in a button.
@@ -57,10 +63,10 @@ struct NewCourseMaterialLabel: View {
                 ProgressView().controlSize(.mini).accessibilityLabel("Downloading")
             }
         }
-        .frame(maxWidth: .infinity, minHeight: Size.listRowCompact - Space.s4, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: Size.listRowCompact - Space.s8, alignment: .leading)
         .padding(.leading, leading)
         .padding(.trailing, Space.rowInset)
-        .padding(.vertical, Space.s2)
+        .padding(.vertical, Space.s4)
     }
 
     private var name: some View {
@@ -70,7 +76,8 @@ struct NewCourseMaterialLabel: View {
         let glyphInk = isPast ? tokens.coursePastMuted : tokens.muted
         return markers.reduce(Text(title)) { text, marker in
             let glyph = Text(Image(systemName: marker.symbol)).font(.system(size: GlyphSize.micro)).foregroundColor(glyphInk)
-            return Text("\(text)  \(glyph)")
+            // No break before the mark: it wraps with the last word, never alone.
+            return Text("\(text)\u{00A0}\u{00A0}\(glyph)")
         }
         .font(NewUITokens.font(.body))
         .foregroundStyle(ink)
@@ -121,24 +128,65 @@ struct NewCourseFileRow: View {
         file.web == nil ? model.localFileURL(for: resource.id) : nil
     }
 
-    private func isLink(local: URL?) -> Bool {
-        // As in Home: anything that is neither a folder nor a file of a known type is a link.
-        file.web != nil || (!resource.isFolder && !classification.showsFileActions && local == nil)
-    }
-
     /// The name without its extension, when the extension says what kind of file it is.
-    private func title(local: URL?) -> String {
+    private static func title(of file: NewCourseFile, _ resource: Resource, isSaved: Bool) -> String {
         if file.web != nil { return resource.title }
         let base = (resource.title as NSString).deletingPathExtension
-        let hasKnownExtension = classification.showsFileActions || local != nil
+        let hasKnownExtension = FileOpen.Classification(resource).showsFileActions || isSaved
         return hasKnownExtension ? (base.nonEmpty ?? resource.title) : resource.title
     }
 
-    private func markers(local: URL?) -> [(symbol: String, label: String)] {
-        var found: [(String, String)] = []
-        if file.isHomework { found.append((Symbol.homework, String(localized: "Homework"))) }
-        if local != nil { found.append((Symbol.saved, String(localized: "Saved"))) }
-        return found
+    /// The row's icon, name and markers: the same for a row that is only measured, so both come out the same height.
+    private static func label(
+        for file: NewCourseFile, _ resource: Resource, isSaved: Bool, isPast: Bool, titleLines: Int?, leading: CGFloat = Space.rowInset,
+        model: AppModel, scheme: ColorScheme
+    ) -> NewCourseMaterialLabel {
+        // As in Home: anything that is neither a folder nor a file of a known type is a link.
+        let isLink = file.web != nil || (!resource.isFolder && !FileOpen.Classification(resource).showsFileActions && !isSaved)
+        var markers: [(symbol: String, label: String)] = []
+        if file.isHomework { markers.append((Symbol.homework, String(localized: "Homework"))) }
+        if isSaved { markers.append((Symbol.saved, String(localized: "Saved"))) }
+        return NewCourseMaterialLabel(
+            title: title(of: file, resource, isSaved: isSaved),
+            symbol: Symbol.file(fileName: resource.title, isFolder: resource.isFolder, isLink: isLink),
+            tint: NewUITokens(scheme: scheme).fileKindColor(fileName: resource.title, isFolder: resource.isFolder, isLink: isLink, past: isPast),
+            titleLines: titleLines, leading: leading, markers: markers,
+            downloading: model.downloadStates[resource.id] == .downloading && model.fileSaves[resource.id] == nil,
+            isPast: isPast
+        )
+    }
+
+    /// Non-interactive copy with the exact same wrapping and height, used when measuring offscreen plans
+    /// so SwiftUI never builds buttons, focus responders, menus or accessibility nodes for distant rows.
+    struct Measure: View {
+        @Environment(AppModel.self) private var model
+        @Environment(\.colorScheme) private var scheme
+
+        let file: NewCourseFile
+        let courseId: Int
+        var isPast = false
+        var titleLines: Int? = 2
+
+        private var resource: Resource {
+            var resource = file.resource
+            resource.courseId = courseId
+            return resource
+        }
+
+        var body: some View {
+            let resource = resource
+            let saved = file.web == nil && model.localFileURL(for: resource.id) != nil
+            let showsSaveSlot = file.web == nil && file.element?.isResource != false
+                && NewFileSaveActions.isOffered(for: resource, isSaved: saved, model: model)
+            HStack(spacing: 0) {
+                NewCourseFileRow.label(
+                    for: file, resource, isSaved: saved, isPast: isPast, titleLines: titleLines, model: model, scheme: scheme
+                )
+                if showsSaveSlot {
+                    Color.clear.frame(width: NewFileSaveActions.width, height: 1)
+                }
+            }
+        }
     }
 
     var body: some View {
@@ -155,23 +203,21 @@ struct NewCourseFileRow: View {
         .onHover { over in
             hover.flag.isOn = over
             // Rows sliding under a still pointer while the person scrolls do not start looking up their links.
-            if file.web == nil, !(over && NewCourseScrolling.isLive) { model.pointer(resource, isOver: over) }
+            if file.web == nil, !(over && NewCourseScrolling.isLive) { model.links.pointer(resource, isOver: over) }
         }
     }
 
     private func openButton(local: URL?) -> some View {
         NewCourseFileOpenButton(resourceID: file.web == nil ? resource.id : nil, keys: keys, action: { openURL in
-            if let keys { keys.cursor.move(to: keys.id, reveals: false) }
+            if let keys {
+                keys.cursor.move(to: keys.id, reveals: false)
+                keys.cursor.opened = keys.id
+            }
             file.open(courseId: courseId, plan: plan, navigation: navigation, openURL: openURL)
         }) {
-            let linked = isLink(local: local)
-            NewCourseMaterialLabel(
-                title: title(local: local),
-                symbol: Symbol.file(fileName: resource.title, isFolder: resource.isFolder, isLink: linked),
-                tint: tokens.fileKindColor(fileName: resource.title, isFolder: resource.isFolder, isLink: linked, past: isPast),
-                titleLines: titleLines, leading: leading, markers: markers(local: local),
-                downloading: model.downloadStates[resource.id] == .downloading && model.fileSaves[resource.id] == nil,
-                isPast: isPast
+            Self.label(
+                for: file, resource, isSaved: local != nil, isPast: isPast, titleLines: titleLines, leading: leading,
+                model: model, scheme: scheme
             )
         }
         .help(resource.title)
@@ -188,7 +234,7 @@ struct NewCourseFileRow: View {
         }
         .disabled(local == nil && !canFetchFile && file.web == nil && model.absoluteURL(resource.url) == nil)
         Divider()
-        Button { copy(title(local: local)) } label: { Label("Copy Title", systemImage: Symbol.copy) }
+        Button { copy(Self.title(of: file, resource, isSaved: local != nil)) } label: { Label("Copy Title", systemImage: Symbol.copy) }
         if let local {
             Divider()
             Button { NSWorkspace.shared.activateFileViewerSelecting([local]) } label: {
@@ -200,9 +246,7 @@ struct NewCourseFileRow: View {
         }
         if let hide {
             Divider()
-            Button(action: hide.toggle) {
-                Label(hide.isHidden ? "Show Again" : "Hide", systemImage: hide.isHidden ? Symbol.unhide : Symbol.hide)
-            }
+            hide.menuItem
         }
     }
 

@@ -132,7 +132,8 @@ struct NewCalendarView: View {
             // narrowest window they take a row of their own above it.
             let shares = geometry.size.width >= 560
             let controls = AnyView(accessory(
-                now: now, selectedDay: selectedEvent?.start ?? selectedTask?.deadline,
+                // The next lecture is marked by itself; only what the person picked says which day they mean.
+                now: now, selectedDay: position.selection == .nextLecture ? nil : selectedEvent?.start ?? selectedTask?.deadline,
                 showsTitles: geometry.size.width >= 760
             ))
             let height = geometry.size.height - margin * 2 - (shares ? 0 : 44)
@@ -162,6 +163,10 @@ struct NewCalendarView: View {
         .task(id: session) {
             await model.loadTasks()
             await model.loadActivePlans()
+        }
+        .onChange(of: model.staleChecks) {
+            guard weeks.contains(where: { SnapshotFreshness.isDue(lastSuccess: $0.state.lastSuccess) }) else { return }
+            Task { await model.scheduleWeeks.loadCalendar(requests, using: model) }
         }
         .task(id: arrival) {
             guard let arrival, let event = arrivedEvent, let date = event.fromDate,
@@ -269,7 +274,7 @@ struct NewCalendarView: View {
                 RoundedRectangle(cornerRadius: 12, style: .continuous).fill(tokens.selection)
             }
             .padding(3)
-        return buttons.newUIGlass(in: Capsule())
+        return buttons.background(Capsule().fill(tokens.tint))
             .fixedSize()
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Calendar view")
@@ -308,12 +313,19 @@ struct NewCalendarView: View {
             return reason
         }.first
         let incomplete = weeks.contains { $0.state.isIncomplete }
-        if error != nil || incomplete {
+        // Deadlines come from their own read: without them the grid looks free where it may not be.
+        let deadlines = Self.deadlinesProblem(model.tasksState)
+        if error != nil || incomplete || deadlines != nil {
             HStack(spacing: Space.s8) {
-                Text(error ?? String(localized: "Some calendar events couldn’t be loaded."))
+                Text([error ?? (incomplete ? String(localized: "Some calendar events couldn’t be loaded.") : nil), deadlines]
+                    .compactMap(\.self).joined(separator: " "))
                     .font(NewUITokens.font(.secondary))
                 NewHomeButton(action: {
-                    Task { await model.scheduleWeeks.loadCalendar(requests, using: model) }
+                    Task {
+                        async let weeks: Void = model.scheduleWeeks.loadCalendar(requests, using: model)
+                        async let tasks: Void = model.refreshTasks()
+                        _ = await (weeks, tasks)
+                    }
                 }) {
                     Text("Retry").font(NewUITokens.font(.secondary, .semibold)).padding(.horizontal, 8)
                         .frame(minHeight: 24)
@@ -328,6 +340,11 @@ struct NewCalendarView: View {
                 .padding(8)
                 .newUIGlass(in: Capsule(), liquid: false)
         }
+    }
+
+    static func deadlinesProblem(_ state: CollectionState) -> String? {
+        if case .failed = state.phase { return String(localized: "Deadlines couldn’t be loaded.") }
+        return state.isIncomplete ? String(localized: "Some deadlines couldn’t be loaded.") : nil
     }
 
     private func inspector(

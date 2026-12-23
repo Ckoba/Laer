@@ -1,84 +1,87 @@
+<h1 align="center">
+  <img src="docs/assets/icon.png" width="84" height="84" align="absmiddle" alt="">
+  Laer
+</h1>
+
 <p align="center">
-  <img src="docs/assets/icon.png" width="96" height="96" alt="Laer app icon">
+  A Mac app for students who use <strong>itslearning</strong>.<br>
+  Your lectures, readings, messages and deadlines in one window.
 </p>
 
-<h1 align="center">Laer</h1>
-
 <p align="center">
-  A native macOS app for <strong>itslearning</strong>.<br>
-  Courses, updates, files, tasks, plans, calendar, messages and notifications in one window.
+  <a href="https://github.com/Ckoba/Laer/releases/latest/download/Laer.dmg"><img src="docs/assets/download-button.png" width="384" height="48" alt="Download for macOS"></a>
 </p>
 
 <p align="center">
-  <a href="../../releases/latest">Download</a> ·
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme-home-dark.webp">
+    <img src="docs/assets/readme-home-light.webp" width="900" alt="Laer's Home screen with the next lecture and its files, the week's schedule, and new messages and posts">
+  </picture>
+</p>
+
+Home starts with your next lecture: when it is, which room, what the teacher wrote and the files you need. Your week is below it, and new messages, posts and deadlines are on the right.
+
+<sub>This page shows Laer's new look. Pick <strong>New</strong> the first time you sign in, or turn on <strong>Use new UI</strong> in Settings later.</sub>
+
+## Read next to your plans
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme-reader-dark.webp">
+    <img src="docs/assets/readme-reader-light.webp" width="900" alt="A course's plans on the left and the lecture slides open in Laer's reader on the right">
+  </picture>
+</p>
+
+A course's plans are one list, sorted by date or by topic, and a red line shows where you are today. Click a file and it opens beside the plan. PDFs, PowerPoints and Word files all open in the same reader.
+
+- **Focus mode** hides everything except the page you are reading.
+- **Dark pages** turn white PDFs dark, for reading late in the evening.
+- **Highlights and notes** go straight on the page.
+- **Tabs** keep several files open, and Laer remembers the page you stopped on.
+
+## Find anything
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme-search-dark.webp">
+    <img src="docs/assets/readme-search-light.webp" width="900" alt="A search for the word forgetting, with results from files, plans, posts and messages">
+  </picture>
+</p>
+
+Press <kbd>⌘</kbd> <kbd>K</kbd> and type a word. Laer searches all your courses at once: plans, posts, messages, deadlines and files. It also looks inside the PDFs you have saved and tells you which page the word is on.
+
+## Fast, and it works offline
+
+Laer keeps a copy of your courses on your Mac. They are there as soon as you open the app, and anything new comes in while you read. Files you have opened stay on your Mac too, so you can read them on the train.
+
+You can also write messages and hand in assignments in Laer.
+
+## How to install
+
+1. Click the blue **Download for macOS** button at the top of this page. A file called **Laer.dmg** lands in your Downloads folder.
+2. Open the file and drag Laer onto the Applications folder next to it.
+3. Open Laer from your Applications folder. If your Mac asks whether you are sure, click **Open**. Then search for your school and sign in as you normally do.
+
+When there is a new version, Laer shows **Update available** in the sidebar. Click it to update.
+
+## Is it safe?
+
+You sign in on your school's own login page, so Laer never sees your password. Your courses, messages and files stay on your Mac. Laer has no tracking and no server of its own, and we can't see anything you do in it.
+
+Apple scans every version for harmful software before we release it. The code is public, so anyone can check how Laer works. If you want the details, read about [privacy](PRIVACY.md) and [security](SECURITY.md).
+
+## Questions and ideas
+
+If something is broken or missing, [write to us here](https://github.com/Ckoba/Laer/issues). For this you need a free GitHub account.
+
+Laer is an independent app and is not made by itslearning.
+
+---
+
+<p align="center">
   <a href="PRIVACY.md">Privacy</a> ·
   <a href="SECURITY.md">Security</a> ·
-  <a href="CHANGELOG.md">Changelog</a>
+  <a href="CHANGELOG.md">What's new</a> ·
+  <a href="CONTRIBUTING.md">Help build Laer</a> ·
+  <a href="LICENSE">MIT License</a>
 </p>
-
-<p align="center">
-  <img src="docs/assets/screenshot-light.png" alt="Laer showing Home, courses, upcoming tasks and schedule" width="960">
-</p>
-
-> Laer is an unofficial client. It is not affiliated with or endorsed by itslearning.
-
-## Highlights
-
-- **One window for your courses.** Home, courses, plans by topic, announcements, tasks, calendar, messages and notifications.
-- **A built-in reader.** PDFs, slides and Office documents open next to your courses, with tabs, page rotation and offline access.
-- **Local search with `⌘K`.** Searches cached courses, plans, tasks, messages and saved files on your Mac. Text recognition for scanned documents is optional and runs on-device.
-- **Works from the keyboard.** Move between courses, tabs, history, search and files without reaching for the mouse.
-- **Nothing in between.** Laer has no account, server, telemetry or analytics. Your course data and files stay on your Mac.
-
-## Install
-
-Download the latest `Laer-<version>.dmg` from [Releases](../../releases/latest), open it, and drag Laer into Applications.
-
-## How sign-in works
-
-1. Search for your institution. Laer looks it up in itslearning's public site directory at `www.itslearning.com`.
-2. Laer opens your institution's usual login page in a system browser sheet (`ASWebAuthenticationSession`). Your password, passkeys and MFA go to your institution, not to Laer, and your browser's saved passwords and passkeys work as normal.
-3. Sign-in uses the OAuth 2.0 authorization code flow with PKCE (`S256`) and a fresh `state` for each attempt. Laer exchanges the code for tokens, stores them in the macOS Keychain, and sends them only in the `Authorization` header.
-
-**Shared OAuth client.** Laer uses the public client ID that itslearning's mobile app and other open-source clients use (`10ae9d30-1853-48ff-81cb-47b58a325685`), with the literal scope value `"SCOPE"` that this client expects. The client is not registered to Laer. itslearning can revoke or restrict it at any time, and using it may conflict with itslearning's terms.
-
-## Privacy and security
-
-Laer has no telemetry, analytics, crash reporting, account or server. Course data, files and tokens stay on your Mac. Laer connects only to:
-
-- `www.itslearning.com`, to look up your institution;
-- your institution's `*.itslearning.com` site and its login provider;
-- `resource.itslearning.com` and the download hosts it redirects to, for files;
-- external HTTPS hosts that serve profile pictures, without cookies or tokens;
-- an exam-plan address, only if you enter one;
-- this repository's GitHub releases (and GitHub's release-asset hosts), to check for updates, with no system profile sent.
-
-[PRIVACY.md](PRIVACY.md) lists everything Laer stores on your Mac and what *Sign Out and Remove All Local Data* deletes. [SECURITY.md](SECURITY.md) covers the security design and how to report a vulnerability.
-
-## Verify a release
-
-Each release built by CI includes `Laer-<version>.dmg`, `appcast.xml`, `SHA256SUMS` and a [build provenance attestation](https://docs.github.com/actions/security-for-github-actions/using-artifact-attestations).
-
-```bash
-# Checksums
-shasum -a 256 -c SHA256SUMS
-
-# Build provenance (requires the GitHub CLI)
-gh attestation verify Laer-<version>.dmg --repo Ckoba/Laer
-
-# Code signature and Gatekeeper, on the mounted image
-hdiutil attach Laer-<version>.dmg -nobrowse -readonly -mountpoint /tmp/laer-verify
-codesign --verify --deep --strict --verbose=2 /tmp/laer-verify/Laer.app
-spctl --assess --verbose=4 --type exec /tmp/laer-verify/Laer.app
-hdiutil detach /tmp/laer-verify
-```
-
-`spctl` should report `accepted` and `source=Notarized Developer ID`.
-
-## Contributing and license
-
-Bug reports and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build, test and submit changes.
-
-Laer is released under the [MIT License](LICENSE). Copyright (c) 2026 Ckoba.
-
-The [third-party notices](LaerMac/ThirdPartyNotices.txt) ship with the macOS app. [SnapshotTesting's notice](LaerMacTests/ThirdPartyNotices.txt) applies to the test suite.

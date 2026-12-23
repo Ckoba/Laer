@@ -242,12 +242,12 @@ public struct SiteDirectory: Sendable {
     /// Sites whose name or short name contains every word of the query, ignoring case and accents.
     /// Name and short name prefixes rank first, then alphabetical by name.
     public static func search(_ query: String, in sites: [Site], limit: Int = 8) -> [Site] {
-        let words = fold(query).split(whereSeparator: \.isWhitespace).map(String.init)
+        let words = TextFold.fold(query).split(whereSeparator: \.isWhitespace).map(String.init)
         guard !words.isEmpty else { return [] }
         let first = words[0]
         let ranked: [(rank: Int, site: Site)] = sites.compactMap { site in
-            let title = fold(site.title)
-            let short = fold(site.shortName)
+            let title = TextFold.fold(site.title)
+            let short = TextFold.fold(site.shortName)
             let haystack = title + " " + short
             guard words.allSatisfy(haystack.contains) else { return nil }
             let titleWords = title.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
@@ -262,16 +262,6 @@ public struct SiteDirectory: Sendable {
             .sorted { $0.rank != $1.rank ? $0.rank < $1.rank : $0.site.title.localizedStandardCompare($1.site.title) == .orderedAscending }
             .prefix(limit)
             .map(\.site)
-    }
-
-    /// Letters that diacritic folding keeps whole, so "o" finds "ø" and "ae" finds "æ".
-    private static let letterFolds: [Character: String] = ["ø": "o", "æ": "ae", "œ": "oe", "ß": "ss", "ł": "l", "đ": "d", "þ": "th"]
-
-    private static func fold(_ text: String) -> String {
-        let folded = text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
-        return folded.reduce(into: "") { result, character in
-            result += letterFolds[character] ?? String(character)
-        }
     }
 
     static func isItslearningHost(_ site: Site) -> Bool {

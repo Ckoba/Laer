@@ -13,8 +13,19 @@ import Foundation
 
 extension ItslearningClient {
     /// The full plan history for a course. `planner/v1` refuses website sessions.
-    /// The route writes its times in the profile's zone (`profileWallClock`).
     public func plans(courseId: Int) async throws -> PagedResult<PlanPreview> {
+        var result = try await planList(courseId: courseId)
+        let columns = try await planColumns(courseId: courseId, planIds: result.items.map(\.planId))
+        for index in result.items.indices {
+            result.items[index].columns = columns[result.items[index].planId] ?? []
+        }
+        return result
+    }
+
+    /// The plans without their own text columns: one read, where the columns take one for each plan. Enough to show
+    /// a course for the first time, never saved.
+    /// The route writes its times in the profile's zone (`profileWallClock`).
+    public func planList(courseId: Int) async throws -> PagedResult<PlanPreview> {
         struct CamelPage: Decodable, Sendable {
             let entityArray: [PlanPreview]
             let total: Int?
@@ -23,21 +34,20 @@ extension ItslearningClient {
         }
         // One zone for every page, even if the Mac's zone changes mid-read.
         let dates = profileWallClock
-        var result = try await collect { index in
+        return try await collect { index in
             let page: CamelPage = try await get(ReadRequest(
                 path: "/restapi/personal/course/\(courseId)/plans/all/v1",
                 query: pageQuery(index: index, size: Self.maxPageSize),
                 routeTemplate: "course/{id}/plans/all/v1"
             ), dates: dates)
             return Page(
-                items: page.entityArray.map { $0.read(inCourse: courseId) },
+                items: page.entityArray.map {
+                    var plan = $0.read(inCourse: courseId)
+                    plan.columns = nil
+                    return plan
+                },
                 total: page.total, pageIndex: page.currentPageIndex, pageSize: page.pageSize)
         }
-        let columns = try await planColumns(courseId: courseId, planIds: result.items.map(\.planId))
-        for index in result.items.indices {
-            result.items[index].columns = columns[result.items[index].planId] ?? []
-        }
-        return result
     }
 
     /// Each plan's own text columns, read a few plans at a time. A plan the route no longer finds or

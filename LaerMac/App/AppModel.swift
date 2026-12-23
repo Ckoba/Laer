@@ -118,6 +118,18 @@ final class AppModel {
     }
 
     private(set) var authState: AuthState = .choosingSite
+    /// What the signed-in account's own data is kept under; nil when no one is signed in.
+    var accountKey: String? {
+        guard let site, case .ready(let person) = authState else { return nil }
+        return Self.accountKey(site, person)
+    }
+
+    /// A file kept for the signed-in account.
+    func accountFile(_ name: String) -> URL? {
+        accountKey.map { AccountDirectory.url(root: localDataRoot, accountKey: $0).appending(path: name) }
+    }
+
+    private static func accountKey(_ site: Site, _ person: Person) -> String { "\(site.customerId)-\(person.personId)" }
     private(set) var site: Site?
     private(set) var webSession: WebSession?
     /// The sessions hosted-file fetches use; tests answer them with synthetic data.
@@ -168,6 +180,43 @@ final class AppModel {
         }
     }
     private(set) var viewerTabs: [ViewerItem] = []
+    /// Newest last: each close, and closing the reader puts all its tabs in one.
+    private var closedTabs: [ClosedTabs] = []
+
+    private struct ClosedTabs {
+        var items: [ViewerItem]
+        var index: Int
+        var selectedID: String?
+    }
+
+    private func noteClosed(_ tabs: [ViewerItem], at index: Int) {
+        let items = tabs.filter { $0.fileURL != nil }
+        guard !items.isEmpty else { return }
+        closedTabs.append(ClosedTabs(items: items, index: index, selectedID: viewerItem?.id))
+        if closedTabs.count > 20 { closedTabs.removeFirst() }
+    }
+
+    func forgetClosedTabs() { closedTabs = [] }
+
+    var canReopenClosedTab: Bool { !closedTabs.isEmpty }
+
+    /// Brings back what was closed last, in its place and at the page reading stopped on. A file since removed from
+    /// the Mac, or open again already, is passed over for the close before it.
+    func reopenClosedTab() {
+        while let closed = closedTabs.popLast() {
+            let reopened = closed.items.compactMap { item -> ViewerItem? in
+                // A newer copy may have replaced the one the tab showed.
+                guard !viewerTabs.contains(where: { $0.id == item.id }), let url = localFileURL(for: item.id) ?? item.fileURL,
+                      FileManager.default.fileExists(atPath: url.path) else { return nil }
+                return ViewerItem(id: item.id, title: item.title, fileURL: url, startPage: pageStopped(in: item.id),
+                                  courseId: item.courseId, planReadings: item.planReadings)
+            }
+            guard !reopened.isEmpty else { continue }
+            viewerTabs.insert(contentsOf: reopened, at: min(closed.index, viewerTabs.count))
+            viewerItem = reopened.first { $0.id == closed.selectedID } ?? reopened.last
+            return
+        }
+    }
     private(set) var pairedReadingID: String?
     private(set) var readerFocusRequest: UUID?
     @ObservationIgnored private var readerFocusSession: UUID?
@@ -303,12 +352,14 @@ final class AppModel {
     /// narrows to its slim width instead of taking its share of the window. Set by Home, read by the split.
     var homeColumnIsEmpty = false
     @ObservationIgnored var readingPrefetch: Task<Void, Never>?
-    /// The file row under the pointer and the one link lookup in flight. See `pointer(_:isOver:)`.
-    @ObservationIgnored private var pointedResource: Resource?
-    @ObservationIgnored private var pointerDwell: Task<Void, Never>?
-    @ObservationIgnored private var linkLookup: (resource: Resource, byPointer: Bool, task: Task<Bool, Never>)?
-    /// Unsaved files on screen in an open folder or lesson, looked up after the pointer's row.
-    @ObservationIgnored private var visibleLookups: (place: String, queue: [Resource]) = ("", [])
+    /// Finds the links of files on screen and under the pointer before a click, while fetching ahead is on.
+    @ObservationIgnored private(set) lazy var links = LinkLookahead(
+        isNeeded: { [weak self] in self?.needsLinkLookup($0) ?? false },
+        resolver: { [weak self] resource in
+            guard let session = self?.webSession, let client = self?.makeClient() else { return nil }
+            return { await FileAcquirer(session: session, client: client).resolveAhead(resource) }
+        }
+    )
 
     static let fetchesAheadKey = "LaerFetchFilesAhead"
     static let optionalFeaturesAskedKey = "LaerOptionalFeaturesAsked"
@@ -349,15 +400,6 @@ final class AppModel {
         onboarding.finish()
     }
     #endif
-
-    func setFetchesAhead(_ enabled: Bool) {
-        UserDefaults.standard.set(enabled, forKey: Self.fetchesAheadKey)
-        if !enabled {
-            stopFetchingAhead()
-        } else if case .ready = authState {
-            Task { await saveUpcomingReadings() }
-        }
-    }
 
     /// Marks the welcome seen and applies the answers. A nil answer leaves that setting as it is, so
     /// nothing the person did not touch is changed (turning briefs off would delete the briefs).
@@ -407,6 +449,7 @@ final class AppModel {
     var searchIndexFailed = false
     var searchCoverageIncomplete = true
     var searchRevision = 0
+    @ObservationIgnored var onlineSearchAnswers = OnlineSearchAnswers()
     @ObservationIgnored var searchDocumentWorker: Task<Void, Never>?
     @ObservationIgnored var searchDocumentQueue: [String: SearchDocumentWork] = [:]
     @ObservationIgnored var searchOCRBatch: Task<DocumentOCRBatch, Error>?
@@ -423,6 +466,9 @@ final class AppModel {
     private(set) var updates: [Int: [CourseUpdate]] = [:]
     private(set) var updatesState: [Int: CollectionState] = [:]
     private(set) var plans: [Int: [PlanPreview]] = [:]
+    /// Counts the moments saved data is checked for age: coming back to Laer, waking the Mac, and every few minutes in
+    /// front. A screen that reads its own data watches this and reads again when that is old.
+    private(set) var staleChecks = 0
     private(set) var plansState: [Int: CollectionState] = [:]
     static let activePlanLoadLimit = 16
     @ObservationIgnored private var activePlansLoad: (courseIds: Set<Int>, task: Task<Void, Never>)?
@@ -430,6 +476,7 @@ final class AppModel {
     @ObservationIgnored private var plansReadsInFlight: Set<Int> = []
     /// Callers waiting for a course's plans read that another caller started.
     @ObservationIgnored private var plansReadWaiters: [Int: [CheckedContinuation<Void, Never>]] = [:]
+    @ObservationIgnored private var folderReadWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
     /// A course's topics in the order itslearning lists them. Plans group under these on the Plans tab.
     private(set) var topics: [Int: [Topic]] = [:]
     private var topicsRefreshedAt: [Int: Date] = [:]
@@ -443,6 +490,13 @@ final class AppModel {
     var openedHomeMaterial: Set<String> = []
     /// The same ids, oldest first, so the saved list can keep only the newest.
     @ObservationIgnored var openedHomeMaterialOrder: [String] = []
+    /// Not observed: every page turned in the reader changes it, and Home beside the reader has no use for that.
+    @ObservationIgnored var studyLog = StudyLog()
+    /// The save still waiting, and the account's file it goes to.
+    @ObservationIgnored var studyLogSave: (url: URL, task: Task<Void, Never>)?
+    var studyLogSaveFailed = false
+    /// The course the student chose on Home in the exams, and when; Laer chooses until then.
+    var studyCoursePick: (courseId: Int, at: Date)?
     @ObservationIgnored private var homeTaskFirstSeenNeedsSave = false
     private(set) var tasksState = CollectionState()
     let scheduleWeeks = ScheduleWeeks()
@@ -453,7 +507,7 @@ final class AppModel {
     private(set) var submittingAssignments: Set<Int> = []
     private(set) var savedAssets = FileValues<LocalAsset>()
     private(set) var fileSaves = FileValues<Task<Void, Never>>()
-    private(set) var savedStorageRevision = 0
+    var savedStorageRevision = 0
     let offlineFileSaves = OfflineFileSaves()
     private struct PendingDownload {
         let task: Task<Void, Never>
@@ -508,7 +562,11 @@ final class AppModel {
         restoreInjectedSession = nil
         Perf.begin()
         let defaults = UserDefaults.standard
-        _ = Self.sweepTemporarySessionFolders()
+        _ = Self.sweepTemporarySessionFolders(abandonedDownloads: true)
+        let converted = OfficeConversions.defaultCacheRoot
+        Task.detached(priority: .background) {
+            if OfficeConversions.isOnlyCopyOpen { OfficeConversions.removeSuperseded(in: converted) }
+        }
         // Tests start as a first run without touching the real saved institution.
         if defaults.bool(forKey: "LaerUITestReset") { return }
         // Before anything this launch writes, so an earlier install is told apart from a fresh one.
@@ -521,7 +579,7 @@ final class AppModel {
             authState = .launching
             // The main actor may be busy opening the window. Warm the local reads now.
             let startup = Self.cachedPerson(defaults).map { person in
-                let storage = AccountStorage(root: Self.storageRoot(), accountKey: "\(saved.customerId)-\(person.personId)")
+                let storage = AccountStorage(root: Self.storageRoot(), accountKey: Self.accountKey(saved, person))
                 let cache = Task.detached(priority: .userInitiated) { await storage.loadCache() }
                 return StartupAccount(person: person, storage: storage, cache: cache)
             }
@@ -782,10 +840,12 @@ final class AppModel {
                     FileAcquirer.prepareResolver(for: webSession)
                 }
             }
-            await refreshAll()
-            guard isCurrentAuth(attempt) else { return }
+            // Not awaited: reads asked for while the sign-in was checked wait for this check, not for the refresh.
+            Task { await refreshAll() }
             #if DEBUG
             if UserDefaults.standard.bool(forKey: "LaerRunProbe"), let webSession {
+                await refreshAll()
+                guard isCurrentAuth(attempt) else { return }
                 UserDefaults.standard.removeObject(forKey: "LaerVaultRestored")
                 await RouteProbe(session: webSession).runShapes(transport: bearer)
             }
@@ -850,7 +910,10 @@ final class AppModel {
                 UserDefaults.standard.set(data, forKey: Self.personKey)
             }
         }
-        let accountKey = "\(site.customerId)-\(person.personId)"
+        let accountKey = Self.accountKey(site, person)
+        if !usesIsolatedStorage, AccountDirectory.isOnly(accountKey, root: root) {
+            CoursePreference.adopt(for: accountKey, in: .standard)
+        }
         let storage = startup?.storage ?? AccountStorage(root: root, accountKey: accountKey)
         snapshots = storage.snapshots
         let store = storage.downloads
@@ -873,6 +936,7 @@ final class AppModel {
             .flatMap { try? Data(contentsOf: $0) }
             .flatMap { try? JSONDecoder().decode([String].self, from: $0) } ?? []).suffix(Self.openedHomeMaterialLimit))
         openedHomeMaterial = Set(openedHomeMaterialOrder)
+        loadStudyLog()
         let firstSeenData = homeTaskFirstSeenURL.flatMap { try? Data(contentsOf: $0) }
         homeTaskFirstSeen = firstSeenData.flatMap { try? JSONDecoder().decode([Int: Date].self, from: $0) } ?? [:]
         homeTaskFirstSeenNeedsSave = false
@@ -892,6 +956,7 @@ final class AppModel {
     }
 
     func closeViewer() {
+        noteClosed(viewerTabs, at: 0)
         viewerItem = nil
         viewerTabs = []
         viewerIsFull = false
@@ -899,6 +964,7 @@ final class AppModel {
 
     func closeTab(_ item: ViewerItem) {
         guard let index = viewerTabs.firstIndex(where: { $0.id == item.id }) else { return }
+        noteClosed([viewerTabs[index]], at: index)
         viewerTabs.remove(at: index)
         if pairedReadingID == item.id { pairedReadingID = nil }
         if viewerItem?.id == item.id {
@@ -1057,8 +1123,8 @@ final class AppModel {
     /// Keys whose names start with these hold account content: recent files, and per course the collapsed
     /// topics (named after topics), pinned plans and hidden resources.
     static let accountPreferencePrefixes = [
-        "recentFiles-", "courseCollapsedTopics", "coursePinnedPlans", "courseHiddenResources",
-    ]
+        "recentFiles-", "viewerPageRotations",
+    ] + CoursePreference.allCases.map(\.rawValue)
 
     static func removeAccountPreferences(from defaults: UserDefaults) {
         for key in defaults.dictionaryRepresentation().keys where accountPreferencePrefixes.contains(where: key.hasPrefix) {
@@ -1096,17 +1162,30 @@ final class AppModel {
         }
     }
 
-    /// `LaerEphemeral-` folders come from earlier versions' website-login sessions; nothing makes them now.
-    /// They are still swept, as before, so no old downloaded course files stay behind in the temporary directory.
+    /// Removes what an app that quit or crashed mid-work left in its temporary folder, which macOS never empties for
+    /// a sandboxed app: Office conversions, playback and the website-login folders (`LaerEphemeral-`) of earlier
+    /// versions. `abandonedDownloads`, at launch, adds downloads: URLSession's own files and the ones Laer moves aside
+    /// under a bare UUID. Only files a day old, since another copy of Laer may be fetching into the same folder.
     @discardableResult
-    static func sweepTemporarySessionFolders(in directory: URL = FileManager.default.temporaryDirectory) -> Bool {
+    static func sweepTemporarySessionFolders(
+        in directory: URL = FileManager.default.temporaryDirectory, abandonedDownloads: Bool = false
+    ) -> Bool {
         guard let entries = try? FileManager.default.contentsOfDirectory(
-            at: directory, includingPropertiesForKeys: nil, options: [.skipsSubdirectoryDescendants]
+            at: directory, includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
+            options: [.skipsSubdirectoryDescendants]
         ) else { return true }
+        func isAbandonedDownload(_ entry: URL) -> Bool {
+            let name = entry.lastPathComponent
+            guard abandonedDownloads, name.hasPrefix("CFNetworkDownload_") || UUID(uuidString: name) != nil,
+                  let values = try? entry.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]),
+                  values.isRegularFile == true, let modified = values.contentModificationDate else { return false }
+            return modified < Date().addingTimeInterval(-24 * 3600)
+        }
         var removedAll = true
         for entry in entries {
             let name = entry.lastPathComponent
-            if name.hasPrefix("LaerEphemeral-") || name.hasPrefix("LaerOffice-") || name == FileAcquirer.playbackStagingDirectoryName {
+            if name.hasPrefix("LaerEphemeral-") || name.hasPrefix("LaerOffice-") || name == FileAcquirer.playbackStagingDirectoryName
+                || isAbandonedDownload(entry) {
                 do { try FileManager.default.removeItem(at: entry) } catch { removedAll = false }
             }
         }
@@ -1130,7 +1209,6 @@ final class AppModel {
         refreshAllTask = nil
         stopFetchingAhead()
         cancelExamPlan()
-        pointedResource = nil
         office.cancelAll()
         backgroundRefreshTask?.cancel()
         backgroundRefreshTask = nil
@@ -1159,6 +1237,13 @@ final class AppModel {
         homeTaskFirstSeen = [:]
         openedHomeMaterial = []
         openedHomeMaterialOrder = []
+        flushStudyLog()
+        // One account's unsaved log must never reach the next one's file, nor the next one's log this file.
+        studyLogSave = nil
+        studyLogSaveFailed = false
+        examDays = [:]
+        studyLog = StudyLog()
+        studyCoursePick = nil
         homeTaskFirstSeenNeedsSave = false
         tasksState = CollectionState()
         scheduleWeeks.reset()
@@ -1177,6 +1262,7 @@ final class AppModel {
         submittingAssignments = []
         savedAssets = FileValues()
         closeViewer()
+        forgetClosedTabs()
         office.reset()
         recentFiles = []
         recentFilesPersonId = nil
@@ -1186,6 +1272,7 @@ final class AppModel {
         searchIndexFailed = false
         searchCoverageIncomplete = true
         searchRevision = 0
+        onlineSearchAnswers = OnlineSearchAnswers()
         isIndexing = false
         searchDocumentWorker = nil
         searchDocumentQueue = [:]
@@ -1335,6 +1422,7 @@ final class AppModel {
 
     func refreshIfStale() async {
         guard case .ready = authState, !isVerifyingStartup else { return }
+        staleChecks += 1
         // Independent reads, so they go together; each keeps its saved copy when it fails.
         let staleCourses = isStale(coursesState), staleTasks = isStale(tasksState)
         var staleUpdates: Int?
@@ -1668,7 +1756,11 @@ final class AppModel {
         Perf.mark("plans requested")
         defer { Perf.mark("plans ready") }
 
-        let missing = courseIds.filter { plans[$0] == nil && plansState[$0]?.phase != .loading }
+        // Plans shown without their reading lists (`showPlanLists`) give way to a saved copy, which has them.
+        func isUnread(_ id: Int) -> Bool {
+            (plans[id] == nil || plansState[id]?.lastSuccess == nil) && plansState[id]?.phase != .loading
+        }
+        let missing = courseIds.filter(isUnread)
         if let store = session.store, !missing.isEmpty {
             let cached = await withTaskGroup(of: (Int, CollectionSnapshot<PlanPreview>?).self) { group in
                 for id in missing {
@@ -1679,9 +1771,9 @@ final class AppModel {
                 return saved
             }
             guard session.isCurrent(self) else { return }
-            let newSnapshots = cached.filter { plans[$0.key] == nil && plansState[$0.key]?.phase != .loading }
+            let newSnapshots = cached.filter { isUnread($0.key) }
             if !newSnapshots.isEmpty {
-                plans.merge(newSnapshots.mapValues(\.records)) { current, _ in current }
+                plans.merge(newSnapshots.mapValues(\.records)) { _, saved in saved }
                 // Plans saved in an older format still show, but count as never refreshed until a read replaces them.
                 plansState.merge(newSnapshots.mapValues(CollectionState.init)) { _, saved in saved }
             }
@@ -1696,6 +1788,7 @@ final class AppModel {
         for id in pending { loading[id, default: CollectionState()].phase = .loading }
         plansState = loading
         plansReadsInFlight.formUnion(pending)
+        await showPlanLists(of: pending.filter { plans[$0] == nil }, session: session)
         let reads = await withTaskGroup(of: (Int, CollectionRead<PlanPreview>).self) { group in
             for id in pending {
                 group.addTask { (id, await self.read(.plans(courseId: id), session: session)) }
@@ -1728,6 +1821,26 @@ final class AppModel {
         }
     }
 
+    /// A course with nothing saved shows its plans after one read; the reading lists, a read for each plan, follow.
+    /// A failure is left to the full read, which reports it.
+    private func showPlanLists(of courseIds: Set<Int>, session: CollectionSession) async {
+        guard !courseIds.isEmpty else { return }
+        let lists = await withTaskGroup(of: (Int, [PlanPreview]?).self) { group in
+            for id in courseIds {
+                group.addTask {
+                    (id, try? await self.fetch(key: "plan-list-\(id)", usesProfileTimeZone: true) {
+                        try await $0.planList(courseId: id).items
+                    })
+                }
+            }
+            var lists: [Int: [PlanPreview]] = [:]
+            for await (id, list) in group where list?.isEmpty == false { lists[id] = list }
+            return lists
+        }
+        guard session.isCurrent(self), !lists.isEmpty else { return }
+        plans.merge(lists) { current, _ in current }
+    }
+
     /// A course's topic list. A failure leaves the plans' own topic names and order to group by, so
     /// it is silent; the Plans tab reports its own state.
     func loadTopics(courseId: Int, force: Bool = false) async {
@@ -1754,6 +1867,16 @@ final class AppModel {
     // MARK: - Materials
 
     static func folderKeyPrefix(courseId: Int) -> String { SnapshotCollection.folderKeyPrefix(courseId: courseId) }
+
+    /// When the oldest of the course's folder listings that show an earlier copy, because reading them again failed,
+    /// was read.
+    func oldestStaleListing(courseId: Int) -> Date? {
+        let prefix = Self.folderKeyPrefix(courseId: courseId)
+        return resourcesState.compactMap { key, state -> Date? in
+            guard key.hasPrefix(prefix), case .failed = state.phase, resources[key]?.isEmpty == false else { return nil }
+            return state.lastSuccess
+        }.min()
+    }
 
     static func folderKey(courseId: Int, folderId: Int?) -> String {
         SnapshotCollection.folder(courseId: courseId, folderId: folderId).key
@@ -1785,10 +1908,19 @@ final class AppModel {
         let folder = SnapshotCollection.folder(courseId: courseId, folderId: folderId)
         let key = folder.key
         await restoreFolder(folder, session: session)
-        guard session.isCurrent(self), case .ready = authState, resourcesState[key]?.phase != .loading else { return }
+        // Someone else's read of this folder will do, unless it is cancelled along with whoever asked for it.
+        let before = resourcesState[key]?.lastSuccess
+        while session.isCurrent(self), let state = resourcesState[key], state.phase == .loading {
+            await withCheckedContinuation { folderReadWaiters[key, default: []].append($0) }
+            guard let settled = resourcesState[key] else { return }
+            if case .failed = settled.phase { return }
+            if settled.lastSuccess != before { return }
+        }
+        guard session.isCurrent(self), case .ready = authState else { return }
         resourcesState[key, default: CollectionState()].phase = .loading
         defer {
             if session.matches(self), resourcesState[key]?.phase == .loading { resourcesState[key]?.phase = .idle }
+            folderReadWaiters.removeValue(forKey: key)?.forEach { $0.resume() }
         }
         switch await read(folder, session: session) {
         case .loaded(let saved):
@@ -2115,90 +2247,6 @@ final class AppModel {
         return nil
     }
 
-    /// The pointer rests on a file row that isn't saved. After a short pause its download link is
-    /// found, so a click only has to fetch the bytes. One lookup runs at a time; when it ends, the
-    /// row under the pointer by then gets the next one.
-    func pointer(_ resource: Resource, isOver: Bool) {
-        guard isOver, fetchesAhead else {
-            if pointedResource?.id == resource.id {
-                pointedResource = nil
-                pointerDwell?.cancel()
-            }
-            return
-        }
-        pointedResource = resource
-        pointerDwell?.cancel()
-        guard needsLinkLookup(resource) else { return }
-        pointerDwell = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(50))
-            guard let self, !Task.isCancelled, needsLinkLookup(resource) else { return }
-            // The row under the pointer goes before the rest of the screen.
-            if let current = linkLookup, !current.byPointer, current.resource.id != resource.id {
-                current.task.cancel()
-                linkLookup = nil
-                visibleLookups.queue.insert(current.resource, at: 0)
-            }
-            lookUpLinkAhead(resource, byPointer: true)
-        }
-    }
-
-    /// A folder or lesson opened: its first unsaved files are looked up one at a time, so a click
-    /// without a pause on the row is quick too. Leaving the place drops the rest.
-    func lookUpLinksAhead(for resources: [Resource], place: String) {
-        guard fetchesAhead else { return }
-        visibleLookups = (place, Array(resources.filter(needsLinkLookup).prefix(8)))
-        continueLookups()
-    }
-
-    func stopLinksAhead(place: String) {
-        guard visibleLookups.place == place else { return }
-        visibleLookups = ("", [])
-    }
-
-    /// Settings turned this off: nothing more is looked up or saved ahead.
-    func stopFetchingAhead() {
-        cancelLinkLookups()
-        readingPrefetch?.cancel()
-        readingPrefetch = nil
-    }
-
-    private func cancelLinkLookups() {
-        visibleLookups = ("", [])
-        pointerDwell?.cancel()
-        linkLookup?.task.cancel()
-        linkLookup = nil
-    }
-
-    private func needsLinkLookup(_ resource: Resource) -> Bool {
-        guard fetchesAhead, case .ready = authState, savedAssets[resource.id] == nil,
-              downloadStates[resource.id] == nil, let session = webSession else { return false }
-        return FileAcquirer.canResolveAhead(resource, in: session)
-    }
-
-    private func lookUpLinkAhead(_ resource: Resource, byPointer: Bool) {
-        guard linkLookup == nil, needsLinkLookup(resource), let session = webSession,
-              let client = makeClient() else { return }
-        let task = Task { [weak self] in
-            let finished = await FileAcquirer(session: session, client: client).resolveAhead(resource)
-            guard let self, linkLookup?.resource.id == resource.id else { return finished }
-            linkLookup = nil
-            continueLookups()
-            return finished
-        }
-        linkLookup = (resource, byPointer, task)
-    }
-
-    private func continueLookups() {
-        guard linkLookup == nil else { return }
-        if let pointed = pointedResource, needsLinkLookup(pointed) {
-            lookUpLinkAhead(pointed, byPointer: true)
-            return
-        }
-        while linkLookup == nil, !visibleLookups.queue.isEmpty {
-            lookUpLinkAhead(visibleLookups.queue.removeFirst(), byPointer: false)
-        }
-    }
-
     func estimateDownloadSize(_ resource: Resource) async -> Int64? {
         guard courseFileFetch == nil, let session = webSession, let client = makeClient() else { return nil }
         return await FileAcquirer(session: session, client: client).estimatedSize(resource)
@@ -2331,30 +2379,9 @@ final class AppModel {
     private func fileFetcher(for session: WebSession?) -> FileOpen.Fetch? {
         guard let session, let client = makeClient() else { return nil }
         return { resource, onPDFPage in
-            let lookup = self.linkLookup.flatMap { $0.resource.id == resource.id ? $0.task : nil }
+            let lookup = self.links.lookup(for: resource)
             return try await FileAcquirer(session: session, client: client, onPDFPage: onPDFPage)
                 .acquire(resource, after: lookup)
-        }
-    }
-
-    func enforcePrefetchQuota(store: DownloadStore, maxBytes: UInt64 = 300 * 1024 * 1024) async {
-        guard store === downloads else { return }
-        do {
-            let evicted = try await store.evictAutoPrefetchedIfNeeded(maxBytes: maxBytes)
-            guard store === downloads else { return }
-            if !evicted.isEmpty { savedStorageRevision += 1 }
-            for key in evicted {
-                guard let asset = savedAssets[key], asset.isAutoPrefetched, store.fileURLIfPresent(for: asset) == nil else { continue }
-                savedAssets[key] = nil
-                searchDocumentQueue[key] = nil
-                office.invalidate(key)
-                let index = searchIndex
-                try? await index?.removeDocument(resourceKey: key)
-                guard store === downloads else { return }
-                if index === searchIndex { searchRevision += 1 }
-            }
-        } catch {
-            Logger(subsystem: "app.laer.Laer", category: "downloads").error("prefetch quota cleanup failed")
         }
     }
 
@@ -2381,20 +2408,25 @@ final class AppModel {
             guard store === downloads else { return false }
             let key = asset.id
             if let current = savedAssets[key], current.relativePath != asset.relativePath { continue }
-            savedAssets[key] = nil
             savedStorageRevision += 1
-            searchDocumentQueue[key] = nil
-            office.invalidate(key)
             if let tab = viewerTabs.first(where: { $0.id == key }) { closeTab(tab) }
-            let index = searchIndex
-            do {
-                try await index?.removeDocument(resourceKey: key)
-                if index === searchIndex { searchRevision += 1 }
-            } catch {
-                if index === searchIndex { searchIndexFailed = true }
-            }
+            await forgetSavedCopy(key)
         }
         return complete
+    }
+
+    /// A saved copy is no longer on disk: nothing in memory or in the search index speaks of it.
+    func forgetSavedCopy(_ key: String) async {
+        savedAssets[key] = nil
+        searchDocumentQueue[key] = nil
+        office.invalidate(key)
+        let index = searchIndex
+        do {
+            try await index?.removeDocument(resourceKey: key)
+            if index === searchIndex { searchRevision += 1 }
+        } catch {
+            if index === searchIndex { searchIndexFailed = true }
+        }
     }
 
     // MARK: - Isolated sessions and hosted test support

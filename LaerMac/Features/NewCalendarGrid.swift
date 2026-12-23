@@ -147,6 +147,13 @@ struct NewCalendarChip: View {
     enum Item {
         case event(ScheduleBlock)
         case task(StudyTask)
+
+        var focusID: String {
+            switch self {
+            case .event(let block): "event/\(block.id)"
+            case .task(let task): "task/\(task.id)"
+            }
+        }
     }
 
     let item: Item
@@ -158,6 +165,8 @@ struct NewCalendarChip: View {
     /// Month's one form for every timed lecture chip; nil lets each chip use its name where it fits.
     var lectureForm: NewCalendarChipForm?
     var now: Date = .now
+    /// Set where the arrow keys move between chips.
+    var focus: FocusState<String?>.Binding?
 
     private var tokens: NewUITokens { model.newUITokens(scheme: scheme) }
 
@@ -169,7 +178,8 @@ struct NewCalendarChip: View {
     }
 
     private var showDetails: Binding<Bool> {
-        actions.details.isPresented(key)
+        // Closing it returns the keyboard to the chip it came from.
+        actions.details.isPresented(key, onClose: { focus?.wrappedValue = item.focusID })
     }
 
     var body: some View {
@@ -189,7 +199,7 @@ struct NewCalendarChip: View {
                     Button("Open task") { actions.openTask(task) }
                 }
                 .popover(isPresented: showDetails, arrowEdge: .trailing) {
-                    actions.taskDetails(task).onExitCommand { actions.details.wrappedValue = nil }
+                    actions.taskDetails(task).onExitCommand(perform: closeDetails)
                 }
         case .event(let block):
             let event = NewCalendarEventPresentation(block, model: model)
@@ -197,13 +207,18 @@ struct NewCalendarChip: View {
             chip(event.heading, symbol: event.symbol, time: time, courseID: event.course.courseId)
                 .modifier(NewCalendarDetailsModifier(showDetails: activate))
                 .popover(isPresented: showDetails, arrowEdge: .trailing) {
-                    actions.eventDetails(block).onExitCommand { actions.details.wrappedValue = nil }
+                    actions.eventDetails(block).onExitCommand(perform: closeDetails)
                 }
         }
     }
 
     private var format: Date.FormatStyle {
         Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
+    }
+
+    private func closeDetails() {
+        actions.details.wrappedValue = nil
+        focus?.wrappedValue = item.focusID
     }
 
     private func activate() {
@@ -225,7 +240,8 @@ struct NewCalendarChip: View {
         let colors = courseID.map { tokens.courseColors(for: $0) }
         let color = completed ? Color.success : overdue ? tokens.courseOverdue : (colors?.hue ?? tokens.cardMuted)
         let initials = symbol == nil && !showsFill && colors != nil ? NewHomeNames.initials(title, locale: locale) : nil
-        return NewHomeButton(selected: isSelected, radius: 5, action: activate) {
+        return NewHomeButton(selected: isSelected, keyboardFocused: focus?.wrappedValue == item.focusID, shaped: showsFill, radius: 5,
+                             itemFocus: focus.map { ($0, item.focusID) }, takesKeyboard: focus != nil, action: activate) {
             ViewThatFits(in: .horizontal) {
                 // Overdue is said in words where the chip is wide enough (Day), then only by the red time.
                 if overdue, showsTime, let time {

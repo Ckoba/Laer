@@ -1,7 +1,7 @@
 import SwiftUI
 
 @MainActor @Observable final class NewCoursePlanSlot {
-    var nearby = true
+    var nearby = false
     var showsDescription = false
 }
 
@@ -33,10 +33,17 @@ struct NewCourseMeasuredPlan: View {
         let key = Layout(entry: block.entry, width: width, showsSpine: block.showsSpine,
                          typeSize: typeSize, expanded: slot.showsDescription && !block.entry.descriptionText.isEmpty)
         // Let nearby rows wrap as the edge moves. Distant rows keep their last height
-        // through the drag and measure once at the final width.
-        if !slot.nearby, !focused, !voiceOver, let measurement,
-           measurement.layout == key || block.positions?.isResizing == true {
-            Color.clear.frame(height: measurement.height).accessibilityHidden(true)
+        // through the drag and measure once at the final width without mounting interactive
+        // controls, focus responders or accessibility nodes.
+        if !slot.nearby, !focused, !voiceOver {
+            if let measurement, measurement.layout == key || block.positions?.isResizing == true {
+                Color.clear.frame(height: measurement.height).accessibilityHidden(true)
+            } else {
+                block.measuringOnly
+                    .onGeometryChange(for: Measurement.self) { proxy in
+                        Measurement(layout: key, height: proxy.size.height)
+                    } action: { measurement = $0 }
+            }
         } else {
             block
                 .focused($focused)

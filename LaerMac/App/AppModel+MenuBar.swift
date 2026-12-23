@@ -7,10 +7,18 @@ extension UpcomingLecture {
 
 extension AppModel {
     /// The next lectures across active courses, soonest first, from what is already in memory.
-    /// Nothing here waits on the network, so the menu draws complete on its first frame.
+    /// Nothing here waits on the network, so the menu draws complete on its first frame. A whole day at the school
+    /// is that whole day on the Mac, as in Plans.
     func upcomingLectures(limit: Int = 2, now: Date = Date()) -> [UpcomingLecture] {
-        PlanOrder.upcomingLectures(courses: activeCourses, plansByCourse: plans, now: now, limit: limit)
+        let courses = activeCourses
+        let told = Dictionary(courses.map { ($0.courseId, localPlans(courseId: $0.courseId)) }) { first, _ in first }
+        return PlanOrder.upcomingLectures(courses: courses, plansByCourse: told, now: now, limit: limit)
     }
+
+    var planZones: NewCoursePlanZones { .init(school: profileTimeZone) }
+
+    /// A course's plans as far as they are in memory, on the Mac's clock.
+    func localPlans(courseId: Int) -> [PlanPreview] { (plans[courseId] ?? []).map(planZones.plan) }
 
     /// What is known about the plans `upcomingLectures` reads, for telling "none coming" from "not
     /// read yet": a date once every active course's plans have been read, else loading, the first
@@ -52,10 +60,33 @@ extension AppModel {
     /// say "Lecture", so Home keeps the entry in the schedule but never announces it as the next lecture.
     /// Plans that are unread or only partly read prove nothing.
     func isPlainBooking(_ event: CalendarEvent, courseId: Int?) -> Bool {
+        plansWithout(event, courseId: courseId).map { PlanOrder.isAfterTeaching(event, plans: $0) } ?? false
+    }
+
+    /// The course's plans when all are read and none is for `event`.
+    private func plansWithout(_ event: CalendarEvent, courseId: Int?) -> [PlanPreview]? {
         guard let courseId, let coursePlans = plans[courseId], let state = plansState[courseId],
               state.lastSuccess != nil, !state.isIncomplete,
-              case .none = planMatch(for: event, courseId: courseId) else { return false }
-        return PlanOrder.isAfterTeaching(event, plans: coursePlans)
+              case .none = planMatch(for: event, courseId: courseId) else { return nil }
+        return coursePlans
+    }
+
+    /// The week without its entries when every one of them is left over: over, with no plan and after the last plan.
+    /// One still ahead stays, however late it is: it may be a room still booked, or the exam. So does any week with a
+    /// real entry in it.
+    func withoutLeftovers(_ week: ScheduleWeek, now: Date) -> ScheduleWeek {
+        let blocks = week.days.flatMap(\.blocks)
+        let leftovers = blocks.allSatisfy { block in
+            let courseId = ScheduledEventText(event: block.event, courses: courses).courseId
+            return plansWithout(block.event, courseId: courseId)
+                .map { PlanOrder.isOverAfterLastPlan(block.event, plans: $0, now: now) } ?? false
+        }
+        guard !blocks.isEmpty, leftovers else { return week }
+        return ScheduleWeek(start: week.start, days: week.days.map { day in
+            var empty = day
+            empty.blocks = []
+            return empty
+        }, state: week.state, hasResult: week.hasResult)
     }
 
     /// Match in the same zone the plans route writes its local dates in.
@@ -68,57 +99,11 @@ extension AppModel {
 
     /// The menu opened: plans refresh if stale, and the shown readings are saved ahead so they open at once.
     func menuBarOpened() {
-        guard case .ready = authState, readingPrefetch == nil else { return }
+        guard case .ready = authState else { return }
         let session = CollectionSession(self)
-        readingPrefetch = Task(priority: .userInitiated) { [weak self] in
-            guard let self else { return }
-            await self.loadActivePlans()
-            guard session.isCurrent(self) else { return }
-            if self.fetchesAhead { await self.prefetchReadings(self.upcomingLectures()) }
-            if session.isCurrent(self) { self.readingPrefetch = nil }
+        Task(priority: .userInitiated) {
+            await loadActivePlans()
+            if session.isCurrent(self) { await saveUpcomingReadings() }
         }
-    }
-
-    /// After a refresh, the next lessons' readings are saved and their Office files converted,
-    /// so they open at once. See decision 0020.
-    func saveUpcomingReadings() async {
-        guard fetchesAhead, case .ready = authState, readingPrefetch == nil else { return }
-        let task = Task(priority: .utility) { [weak self] in
-            guard let self else { return }
-            await self.prefetchReadings(self.upcomingLectures(limit: 6))
-        }
-        readingPrefetch = task
-        await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
-        if readingPrefetch == task { readingPrefetch = nil }
-    }
-
-    /// Saves files for the given lectures one at a time, skipping ones that failed before.
-    /// Saved Office files are converted too, so they show as pages without waiting.
-    private func prefetchReadings(_ lectures: [UpcomingLecture]) async {
-        guard let downloads else { return }
-        await enforcePrefetchQuota(store: downloads)
-        for lecture in lectures {
-            for element in lecture.readings.prefix(8) where element.isResource != false {
-                guard !Task.isCancelled, downloads === self.downloads, fetchesAhead else { return }
-                let resource = Resource(planElement: element, courseId: lecture.course.courseId)
-                guard FileAcquirer.canAttempt(resource) else { continue }
-                if savedAssets[resource.id] == nil {
-                    guard downloadStates[resource.id] == nil else { continue }
-                    await download(resource, isAutoPrefetched: true)
-                    await enforcePrefetchQuota(store: downloads)
-                }
-                await convertAhead(resource)
-            }
-            // Readings saved earlier get a brief too; ones saved just now are already queued.
-            guard !Task.isCancelled, downloads === self.downloads else { return }
-            scheduleBrief(for: lecture.plan, courseId: lecture.course.courseId)
-        }
-    }
-
-    private func convertAhead(_ resource: Resource) async {
-        guard savedAssets[resource.id] != nil, !office.failed.contains(resource.id),
-              let source = await savedFileURL(for: resource),
-              OfficeConversions.converts(source), office.pdf(for: resource.id, source: source) == nil else { return }
-        _ = try? await office.convert(source, id: resource.id)
     }
 }

@@ -24,8 +24,11 @@ struct NewCoursePlanEntry: Identifiable, Equatable {
     var id: Int { plan.planId }
     var displayTitle: String { title.isEmpty ? String(localized: "Untitled plan") : title }
     var oneLineTitle: String { title.isEmpty ? displayTitle : title.replacingOccurrences(of: "\n", with: " ") }
-    /// "No materials posted." shows for a plan with nothing in it, unless it was cancelled.
-    var showsEmptyLine: Bool { elements.isEmpty && readings.isEmpty && noteLink == nil && !isCancelled }
+    /// "No materials posted." shows for a coming plan with nothing in it, unless it was cancelled: on a past one
+    /// there is nothing to wait for, and until the plan's own columns are read nobody knows.
+    var showsEmptyLine: Bool {
+        elements.isEmpty && readings.isEmpty && noteLink == nil && !isCancelled && phase != .past && plan.columns != nil
+    }
 }
 
 /// The Plans tab as data: the pinned group, undated plans, then dated plans in date order under their
@@ -62,7 +65,8 @@ struct NewCoursePlansLayout: Equatable {
     var now: NowMark?
     var nextPlanID: Int?
     /// The plan whose start sits whole under the head when the list opens: the one before the next
-    /// plan, so the next plan is the first card below it.
+    /// plan, so the next plan is the first card below it. With no plan ahead, the one holding the file
+    /// last opened here, else the first.
     var landingPlanID: Int?
     var isSearching: Bool
 
@@ -73,26 +77,46 @@ struct NewCoursePlansLayout: Equatable {
 
     /// The plan the index and the rail mark: the one holding the open file, else the one in view. A file that
     /// several plans hold marks the one in view when that is among them, else the first.
-    func markedPlanID(openFile: String?, courseId: Int, inView: Int?) -> Int? {
+    func markedPlanID(openFile: String?, inView: Int?) -> Int? {
         guard let openFile else { return inView }
-        let holders = entriesInOrder.filter { entry in
-            entry.elements.contains { Resource(planElement: $0, courseId: courseId).id == openFile }
-        }.map(\.id)
+        let holders = entriesInOrder.filter { $0.holds(file: openFile) }.map(\.id)
         return inView.flatMap { holders.contains($0) ? $0 : nil } ?? holders.first ?? inView
     }
 
     static func make(
         plans: [PlanPreview], topics: [LaerCore.Topic] = [], now: Date, pinned pinnedIDs: Set<Int> = [],
-        query: String = "", timeZone: TimeZone = .current, locale: Locale = .current, site: URL? = nil
+        query: String = "", zones: NewCoursePlanZones = .init(), locale: Locale = .current, site: URL? = nil,
+        lastOpened: [String] = []
     ) -> NewCoursePlansLayout {
         let words = NewCourseText.words(query)
         let searching = !words.isEmpty
+        // Asked at the school: a day-long assignment there may fill a day here without being one.
+        let wholeDays = Set(plans.filter { NewCoursePlanZones.isWholeDay($0, in: zones.school ?? zones.mac) }.map(\.planId))
+        let plans = plans.map(zones.plan)
+        var calendar = Calendar.current
+        calendar.timeZone = zones.mac
+        calendar.locale = locale
         // A plan that spans days and has begun (a term-long note, a project block) neither is "next" nor
         // holds the now line: the plans under it carry on being taught.
         let standing = Set(plans.filter { Self.isStanding($0, now: now) }.map(\.planId))
         let nextID = PlanOrder.sections(plans.filter { !standing.contains($0.planId) }, now: now).next?.planId
 
         func anchor(_ plan: PlanPreview) -> Date? { plan.start ?? plan.stop }
+        /// "oct" finds the month and "14 oct" that day; words beside them match the plan as ever. A number with no
+        /// month is no date: "lecture 7" is not the 7th.
+        func isDated(_ plan: PlanPreview, text: String) -> Bool {
+            guard let date = anchor(plan) else { return false }
+            let style = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
+            let month = NewCourseText.fold(date.formatted(style.month(.wide)))
+            var rest = words.filter { $0.count < 3 || !month.hasPrefix($0) }
+            guard rest.count < words.count else { return false }
+            let days = rest.compactMap { Int($0.trimmingCharacters(in: .punctuationCharacters)) }.filter { (1...31).contains($0) }
+            if let day = days.first {
+                guard days.count == 1, day == calendar.component(.day, from: date) else { return false }
+                rest.removeAll { Int($0.trimmingCharacters(in: .punctuationCharacters)) == day }
+            }
+            return NewCourseText.matches(text, words: rest)
+        }
         func entry(_ plan: PlanPreview) -> NewCoursePlanEntry? {
             let title = NewCourseText.cleanTitle(plan.name)
             let raw = plan.planDescription.map(PlainText.tidied) ?? ""
@@ -104,7 +128,7 @@ struct NewCoursePlansLayout: Equatable {
             var fileOnly = false
             if searching {
                 let own = [title, plan.columnsPlainText, raw, PlanTopics.name(of: plan) ?? ""].joined(separator: " ")
-                if !NewCourseText.matches(own, words: words) {
+                if !NewCourseText.matches(own, words: words), !isDated(plan, text: own) {
                     kept = all.filter { NewCourseText.matches($0.title ?? "", words: words) }
                     if kept.isEmpty { return nil }
                     fileOnly = true
@@ -122,7 +146,9 @@ struct NewCoursePlansLayout: Equatable {
                 readings: fileOnly ? [] : (plan.columns ?? []).flatMap { NewCourseReading.rows(in: $0, site: site) },
                 descriptionText: description,
                 revealsDescription: words.contains { NewCourseText.matches(description, words: [$0]) },
-                when: NewCoursePlanTime(plan, now: now, timeZone: timeZone, locale: locale),
+                when: NewCoursePlanTime(
+                    plan, isWholeDay: wholeDays.contains(plan.planId), now: now, calendar: calendar, locale: locale
+                ),
                 noteLink: fileOnly ? nil : link, elements: kept
             )
         }
@@ -135,7 +161,9 @@ struct NewCoursePlansLayout: Equatable {
             }
             .map(\.element)
 
-        let undated = undatedPlans.compactMap(entry)
+        // A teacher who dates nothing still sorts the course into topics, and those are its order.
+        let undatedGroups = datedPlans.isEmpty ? PlanTopics.groups(undatedPlans, topics: topics, now: now) : nil
+        let undated = undatedGroups == nil ? undatedPlans.compactMap(entry) : []
         let pinned = (undatedPlans + datedPlans).filter { pinnedIDs.contains($0.planId) }.compactMap(entry)
 
         // Sections follow one another by date, whatever order the course lists its topics in. Topics can
@@ -154,7 +182,7 @@ struct NewCoursePlansLayout: Equatable {
             runsOfTopic[group.id] = index + 1
             sections.append(Section(
                 id: index == 0 ? group.id : "\(group.id)~\(index)", topicKey: group.id, name: group.name,
-                range: Self.range(entries.compactMap { anchor($0.plan) }, now: now, timeZone: timeZone, locale: locale),
+                range: Self.range(entries.map(\.plan), now: now, calendar: calendar, locale: locale),
                 entries: entries, isPast: entries.allSatisfy { $0.phase == .past }
             ))
             run = nil
@@ -166,6 +194,11 @@ struct NewCoursePlansLayout: Equatable {
             run?.entries.append(made)
         }
         closeRun()
+        for group in undatedGroups ?? [] {
+            let entries = group.plans.compactMap(entry)
+            guard !entries.isEmpty else { continue }
+            sections.append(Section(id: group.id, topicKey: group.id, name: group.name, range: nil, entries: entries, isPast: false))
+        }
 
         var layout = NewCoursePlansLayout(
             pinned: pinned, undated: undated, sections: sections,
@@ -173,7 +206,10 @@ struct NewCoursePlansLayout: Equatable {
         )
         guard !searching else { return layout }
         layout.now = Self.nowMark(sections, standing: standing)
-        layout.landingPlanID = Self.landing(sections, nextID: nextID)
+        // With no sections there is nothing to land on; with no plan ahead, the course is read again from its last file.
+        layout.landingPlanID = sections.isEmpty || PlanOrder.hasPlanAhead(plans, now: now)
+            ? Self.landing(sections, nextID: nextID)
+            : Self.finishedLanding(layout.entriesInOrder, lastOpened: lastOpened)
         return layout
     }
 
@@ -205,51 +241,103 @@ struct NewCoursePlansLayout: Equatable {
         return index > 0 ? dated[index - 1].id : nextID
     }
 
+    /// Where a finished course opens. `lastOpened` lists file ids, newest first; a file no plan holds is passed over.
+    private static func finishedLanding(_ entries: [NewCoursePlanEntry], lastOpened: [String]) -> Int? {
+        for file in lastOpened {
+            if let holder = entries.first(where: { $0.holds(file: file) }) { return holder.id }
+        }
+        return entries.first?.id
+    }
+
     /// The span of a topic's plans in the plans' own date style ("Oct 27–Nov 3"), with the year
     /// only on a date outside the current one ("Dec 29–Jan 5, 2027"), once when both share it
     /// ("Jan 12–Jan 26, 2027").
-    private static func range(_ dates: [Date], now: Date, timeZone: TimeZone, locale: Locale) -> String? {
+    private static func range(_ plans: [PlanPreview], now: Date, calendar: Calendar, locale: Locale) -> String? {
+        let dates = plans.compactMap { $0.start ?? $0.stop }
         guard let first = dates.min(), let last = dates.max() else { return nil }
-        var calendar = Calendar.current
-        calendar.timeZone = timeZone
-        calendar.locale = locale
-        let style = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: timeZone).day().month(.abbreviated)
-        let thisYear = calendar.component(.year, from: now)
-        func day(_ date: Date) -> String {
-            date.formatted(calendar.component(.year, from: date) == thisYear ? style : style.year())
+        let style = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone).day().month(.abbreviated)
+        func namesYear(_ date: Date) -> Bool { NewCoursePlanTime.namesYear(date, now: now, calendar: calendar) }
+        func text(_ date: Date, year: Bool) -> String { date.formatted(year ? style.year() : style) }
+        let end = text(last, year: namesYear(last))
+        guard !calendar.isDate(first, inSameDayAs: last) else { return end }
+        let sameYear = calendar.isDate(first, equalTo: last, toGranularity: .year)
+        return "\(text(first, year: !sameYear && namesYear(first)))–\(end)"
+    }
+}
+
+/// Plans are told by the Mac's clock, as on Home and in Calendar (decision 0031). A whole day at the school is the
+/// same date wherever the student is, so it becomes that date's whole day here: order, "past" and every label then
+/// read one clock.
+struct NewCoursePlanZones: Equatable {
+    var mac = TimeZone.current
+    /// The zone of the person's itslearning profile, once it is known.
+    var school: TimeZone?
+
+    func plan(_ plan: PlanPreview) -> PlanPreview {
+        guard let school, let start = plan.start,
+              // At either end: the two zones may part or meet during the day, as the clocks change.
+              [start, plan.stop ?? start].contains(where: { school.secondsFromGMT(for: $0) != mac.secondsFromGMT(for: $0) }),
+              Self.isWholeDay(plan, in: school) else { return plan }
+        var there = Calendar(identifier: .gregorian), here = there
+        there.timeZone = school
+        here.timeZone = mac
+        func moved(_ date: Date) -> Date {
+            here.date(from: there.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)) ?? date
         }
-        if calendar.isDate(first, inSameDayAs: last) { return day(first) }
-        let sharesYear = calendar.component(.year, from: first) == calendar.component(.year, from: last)
-        return "\(sharesYear ? first.formatted(style) : day(first))–\(day(last))"
+        var plan = plan
+        plan.start = plan.start.map(moved)
+        plan.stop = plan.stop.map(moved)
+        return plan
+    }
+
+    /// From midnight, or a few minutes after, to the end of a day.
+    static func isWholeDay(_ plan: PlanPreview, in zone: TimeZone) -> Bool {
+        guard let start = plan.start else { return false }
+        var calendar = Calendar.current
+        calendar.timeZone = zone
+        guard let day = calendar.dateInterval(of: .day, for: start), start.timeIntervalSince(day.start) <= 5 * 60 else { return false }
+        guard let stop = plan.stop else { return true }
+        return stop <= start || stop >= day.end.addingTimeInterval(-6 * 60)
     }
 }
 
 /// When a plan takes place, as the Plans list writes it: the time before the date, no weekday and no
-/// clock icon ("10:15 AM–12:00 PM · Oct 27"), in the user's locale and the profile's time zone. A plan
+/// clock icon ("10:15 AM–12:00 PM · Oct 27"), in the user's locale and on the Mac's clock. A plan
 /// that fills its whole day shows its date only, and a plan with no dates shows nothing.
 struct NewCoursePlanTime: Equatable {
     var time: String?
     var date: String?
 
-    init(_ plan: PlanPreview, now: Date, timeZone: TimeZone, locale: Locale) {
+    /// `plan` is already on the Mac's clock (`NewCoursePlanZones.plan`), which is `calendar`'s.
+    init(_ plan: PlanPreview, isWholeDay: Bool = false, now: Date, calendar: Calendar, locale: Locale) {
         guard let start = plan.start ?? plan.stop else { return }
-        var calendar = Calendar.current
-        calendar.timeZone = timeZone
-        calendar.locale = locale
-        let sameYear = calendar.component(.year, from: start) == calendar.component(.year, from: now)
-        var dateStyle = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: timeZone).day().month(.abbreviated)
-        if !sameYear { dateStyle = dateStyle.year() }
-        date = start.formatted(dateStyle)
+        date = Self.day(start, month: .abbreviated, now: now, calendar: calendar, locale: locale)
 
-        guard let stop = plan.stop, plan.start != nil else { return }
-        let clock = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: timeZone).hour().minute()
-        let dayStart = calendar.startOfDay(for: start)
-        let wholeDay = start.timeIntervalSince(dayStart) <= 5 * 60
-            && stop.timeIntervalSince(dayStart) >= 24 * 3600 - 5 * 60 - 60
-        if wholeDay { return }
+        guard let stop = plan.stop, plan.start != nil, !isWholeDay else { return }
+        let clock = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone).hour().minute()
         time = stop > start ? "\(start.formatted(clock))–\(stop.formatted(clock))" : start.formatted(clock)
+    }
+
+    /// The day a plan was or will be held, in Plans and on Home.
+    static func day(
+        _ date: Date, month: Date.FormatStyle.Symbol.Month, now: Date, calendar: Calendar, locale: Locale
+    ) -> String {
+        let style = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone).day().month(month)
+        return date.formatted(namesYear(date, now: now, calendar: calendar) ? style.year() : style)
+    }
+
+    /// Outside this year, and far enough off that the day could be taken for this year's. In January an autumn course
+    /// would otherwise name last year on every line.
+    static func namesYear(_ date: Date, now: Date, calendar: Calendar) -> Bool {
+        calendar.component(.year, from: date) != calendar.component(.year, from: now)
+            && abs(date.timeIntervalSince(now)) > 183 * 24 * 3600
     }
 
     /// "10:15 AM–12:00 PM · Oct 27", or whichever part exists.
     var line: String { [time, date].compactMap { $0 }.joined(separator: " · ") }
+}
+
+extension NewCoursePlanEntry {
+    /// Whether the plan lists the file with this id, which is the same in every course.
+    func holds(file: String) -> Bool { elements.contains { Resource(planElement: $0, courseId: nil).id == file } }
 }

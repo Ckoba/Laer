@@ -169,11 +169,11 @@ import Testing
         #expect(G.previewTop(tickCenter: 100, previewHeight: 80, available: 600, railTop: 150) == 150 + G.headerHeight + 100 - 40)
     }
 
-    /// The button and the ticks together sit at the middle of the room, and at its top when they fill it.
+    /// The ticks sit at the middle of the room, and under the overview button's room when they fill it.
     @Test func theRailSitsAtTheMiddleOfItsRoom() {
         let ticks: CGFloat = 200
         let top = G.railTop(ticksHeight: ticks, room: 600)
-        let drawnTop = top + G.buttonTop
+        let drawnTop = top + G.headerHeight
         let drawnBottom = top + G.headerHeight + ticks
         #expect(abs((drawnTop + drawnBottom) / 2 - 300) <= 0.5)
         #expect(G.railTop(ticksHeight: 600, room: 600) == 0)
@@ -187,7 +187,7 @@ import Testing
     }
 
     private func preview(_ plan: PlanPreview) throws -> NewCourseRailPreview {
-        NewCourseRailPreview(entry: try entry(plan), now: F.now, timeZone: .gmt, locale: Locale(identifier: "en_US"))
+        NewCourseRailPreview(entry: try entry(plan))
     }
 
     @Test func aDatedPlanShowsItsTitleTimeAndFirstNoteLines() throws {

@@ -56,9 +56,11 @@ extension AppModel {
 
     func noteRecent(_ resource: Resource) {
         recordOpenedHomeMaterial(resource)
+        studyLog.opened(resource, at: Date())
+        saveStudyLog()
         recentFiles.removeAll { $0.id == resource.id }
         recentFiles.insert(RecentFile(resource: resource, openedAt: Date()), at: 0)
-        if recentFiles.count > Self.recentFileLimit { recentFiles.removeLast(recentFiles.count - Self.recentFileLimit) }
+        recentFiles = Array(recentFiles.prefix(Self.recentFileLimit))
         saveRecentFiles()
     }
 

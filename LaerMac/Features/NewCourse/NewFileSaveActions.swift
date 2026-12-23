@@ -8,6 +8,13 @@ struct NewFileSaveActions: View {
     @FocusState private var focused: Bool
     @State private var confirmsRemoval = false
 
+    static let width: CGFloat = 50
+
+    /// Whether a row has the control, and so its width. A row that is only measured asks too.
+    static func isOffered(for resource: Resource, isSaved: Bool, model: AppModel) -> Bool {
+        model.fileSaves[resource.id] != nil || isSaved || model.canSaveOffline(resource)
+    }
+
     let resource: Resource
     let showsHoverActions: Bool
     /// Set by a row that already looked for the file on disk, so the check is not made again.
@@ -21,7 +28,7 @@ struct NewFileSaveActions: View {
         let saving = model.fileSaves[resource.id] != nil
         let saved = isSaved ?? (model.localFileURL(for: resource.id) != nil)
         let failure = if case .failed(let reason) = model.downloadStates[resource.id] { reason } else { nil as String? }
-        if saving || saved || model.canSaveOffline(resource) {
+        if Self.isOffered(for: resource, isSaved: saved, model: model) {
             HStack(spacing: 0) {
                 if saving {
                     ProgressView().controlSize(.mini)
@@ -53,7 +60,7 @@ struct NewFileSaveActions: View {
                     }
                 }
             }
-            .frame(width: 50)
+            .frame(width: Self.width)
         }
     }
 

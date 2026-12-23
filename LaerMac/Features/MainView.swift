@@ -1072,8 +1072,8 @@ private struct SidebarRowLabel<Icon: View, Label: View>: View {
                         .accessibilityHidden(!showsLabel)
                 }
                 .clipped()
-                // At rest the chevron overlays the row. While moving, clip the title before it.
-                .padding(.trailing, clearsChevron && isInTransition ? Space.s16 : 0)
+                // The chevron overlays the row: a cut title ends before it, with room between them.
+                .padding(.trailing, clearsChevron ? Space.s16 : 0)
         }
     }
 }
@@ -1179,8 +1179,28 @@ private struct RefreshButton: View {
     @FocusedValue(\.refreshCurrent) private var refreshCurrent
     @State private var spins = 0
 
+    /// What to say when the plans or resources on screen are a saved copy because reading them again failed: the list
+    /// looks the same either way.
+    private var staleNote: String? {
+        guard case .course(let id) = model.navigation.selection else { return nil }
+        switch model.navigation.tab(for: id) {
+        case .plans:
+            guard model.plans[id]?.isEmpty == false, let state = model.plansState[id], case .failed = state.phase else { return nil }
+            guard let read = state.lastSuccess else { return String(localized: "Plans couldn’t be refreshed. These are an earlier copy.") }
+            return String(localized: "Plans couldn’t be refreshed. These are from \(read.formatted(.relative(presentation: .named))).")
+        case .materials:
+            guard let read = model.oldestStaleListing(courseId: id) else { return nil }
+            return String(localized: "Resources couldn’t be refreshed. These are from \(read.formatted(.relative(presentation: .named))).")
+        default: return nil
+        }
+    }
+
     var body: some View {
-        IconButton(Symbol.refresh, label: "Refresh", help: "Refresh", rotateValue: spins) {
+        let stale = staleNote
+        IconButton(
+            stale == nil ? Symbol.refresh : Symbol.refreshFailed, label: "Refresh",
+            help: stale ?? String(localized: "Refresh"), rotateValue: spins
+        ) {
             if NewHomeInput.isPointer { spins += 1 }
             let current = refreshCurrent
             Task {

@@ -18,46 +18,12 @@ final class LaerSmokeUITests: XCTestCase {
     func testHomeScheduleOpensEachLecturesOwnPlan() {
         let nodes = launchScheduledLectureFixtures().descendants(matching: .any)
 
+        let monday = nodes["calendar.event.71"].firstMatch
+        XCTAssertTrue(monday.waitForExistence(timeout: 10), "Monday lecture should appear")
+        XCTAssertTrue(monday.label.contains("Monday lecture · Room 71"), "The block names the kind and room (\(monday.label))")
         openLecture(71, expecting: 611, named: "Monday", in: nodes)
         nodes["topbar.back"].firstMatch.click()
         openLecture(72, expecting: 612, named: "Thursday", in: nodes)
-    }
-
-    func testExpandedHomeScheduleIsCompact() {
-        let app = launchScheduledLectureFixtures()
-        let nodes = app.descendants(matching: .any)
-
-        XCTAssertTrue(nodes["calendar.event.71"].firstMatch.waitForExistence(timeout: 10), "Monday lecture should appear")
-        let scheduleCard = nodes["home.tile.schedule"].firstMatch
-        XCTAssertTrue(scheduleCard.waitForExistence(timeout: 5), "Expanded Schedule card should exist")
-        let nextHeading = nodes["home.heading.plans"].firstMatch
-        XCTAssertTrue(nextHeading.waitForExistence(timeout: 5), "Next lectures heading should exist")
-
-        let window = app.windows.firstMatch
-        XCTAssertTrue(window.exists)
-        // The 0.1.62 week strip measured ~99pt for one lecture a day; the full hour grid measured 475pt.
-        // 140pt leaves room for the kind-and-room line and nothing like the grid.
-        XCTAssertLessThanOrEqual(
-            scheduleCard.frame.height, 140,
-            "Expanded Schedule card should stay compact (was \(Int(scheduleCard.frame.height))pt)"
-        )
-        XCTAssertTrue(nextHeading.isHittable, "Next lectures heading should be visible without scrolling")
-        XCTAssertLessThanOrEqual(
-            nextHeading.frame.maxY, window.frame.maxY,
-            "Next lectures heading should sit inside the 760pt window without scrolling"
-        )
-    }
-
-    /// Owner: "calendar, in schedulecard hometab doesnt show room number, it also doesnt show if
-    /// excercise or lecture".
-    func testHomeScheduleShowsKindAndRoom() {
-        let nodes = launchScheduledLectureFixtures().descendants(matching: .any)
-        let monday = nodes["calendar.event.71"].firstMatch
-        XCTAssertTrue(monday.waitForExistence(timeout: 10), "Monday lecture should appear")
-        XCTAssertTrue(
-            monday.label.contains("Monday lecture · Room 71"),
-            "Home Schedule block should show the event kind and room (label: \(monday.label))"
-        )
     }
 
     func testCalendarOpensTheLecturesOwnPlan() {

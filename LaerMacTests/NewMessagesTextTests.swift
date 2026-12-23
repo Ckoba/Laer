@@ -182,6 +182,15 @@ struct NewMessagesTextTests {
         #expect(NewMessagesText.visible(threads, query: "zebra", unreadOnly: false, keeping: nil, me: me, locale: locale).isEmpty)
     }
 
+    @Test(arguments: ["andre", "soren", "Søren", "aero"]) func searchFindsAnAccentedNameTypedPlain(query: String) async {
+        let thread = Fixture.thread(1, with: ["André Lind", "Søren Kær", "Aase Lie"], last: Fixture.message(10, by: 2, text: "See the résumé for Ærø."))
+        await Fixture.warm([thread])
+        #expect(NewMessagesText.visible([thread], query: query, unreadOnly: false, keeping: nil, me: me, locale: locale).count == 1)
+        for word in ["resume", "aero"] {
+            #expect(NewMessagesText.preview(thread, me: me, matching: word)?.contains("résumé for Ærø") == true)
+        }
+    }
+
     @Test func theUnreadFilterKeepsTheConversationYouAreReading() {
         let unread = Fixture.thread(1, with: ["Lars Vinter"], last: Fixture.message(30, by: 2, text: "New"), lastRead: 5)
         let read = Fixture.thread(2, with: ["Ida Berg"], last: Fixture.message(31, by: 2, text: "Old"), lastRead: 31)

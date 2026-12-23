@@ -74,4 +74,11 @@ public enum AccountDirectory {
         root.appendingPathComponent("Accounts", isDirectory: true)
             .appendingPathComponent(StableHash.hex("account:" + accountKey, length: 32), isDirectory: true)
     }
+
+    /// Whether this account has kept something here and no other has. False when that cannot be read.
+    public static func isOnly(_ accountKey: String, root: URL) -> Bool {
+        let own = url(root: root, accountKey: accountKey)
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: own.deletingLastPathComponent().path)) ?? []
+        return names.filter { $0.count == 32 && $0.allSatisfy(\.isHexDigit) } == [own.lastPathComponent]
+    }
 }

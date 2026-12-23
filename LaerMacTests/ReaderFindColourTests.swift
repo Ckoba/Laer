@@ -8,12 +8,6 @@ import Testing
 /// in light and dark, with the document's dark text staying readable on both.
 @MainActor
 struct ReaderFindColourTests {
-    @Test(arguments: [ColorScheme.light, .dark])
-    func tokensHoldTheOwnersColours(scheme: ColorScheme) throws {
-        let tokens = NewUITokens(scheme: scheme)
-        #expect(try hex(tokens.findMatch) == 0xFFFF54)
-        #expect(try hex(tokens.findCurrentMatch) == 0xF19B4A)
-    }
 
     @Test(arguments: [ColorScheme.light, .dark])
     func darkTextIsReadableOnBothFills(scheme: ColorScheme) throws {

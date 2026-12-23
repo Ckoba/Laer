@@ -14,10 +14,6 @@ struct NewMessagesView: View {
     @State private var unreadOnly = false
     /// The conversation being read stays in the unread filter until the person leaves it.
     @State private var keptID: Int?
-    @State private var composingNew = false
-    @State private var newDraft = NewMessageDraft()
-    /// What the person tried to do while an unsent new message was open; asked about before it goes.
-    @State private var pendingLeave: (() -> Void)?
     @State private var searchThread: MessageThread?
     @State private var searchSession: CollectionSession?
     @FocusState private var listFocused: Bool
@@ -48,12 +44,15 @@ struct NewMessagesView: View {
             ?? (searchSession == session ? searchThread.flatMap { $0.threadId == selectedID ? $0 : nil } : nil)
     }
 
-    private var showsConversation: Bool { composingNew || selectedID != nil }
+    private var writingNew: Bool { navigation.isWritingNewMessage }
+    private var showsConversation: Bool { writingNew || selectedID != nil }
 
     /// A loaded inbox with no conversations: there is nothing to search or filter, so the page is one pane
     /// instead of a list column holding only its search bar. A conversation opened from search still shows
     /// the usual two columns.
-    private var isEmptyInbox: Bool { records.isEmpty && state.lastSuccess != nil && selectedID == nil }
+    private var isEmptyInbox: Bool {
+        records.isEmpty && state.lastSuccess != nil && selectedID == nil && (writingNew || !navigation.newMessage.hasContent)
+    }
 
     var body: some View {
         GeometryReader { proxy in
@@ -61,7 +60,7 @@ struct NewMessagesView: View {
             Group {
                 if isEmptyInbox {
                     conversation(single: single)
-                        .overlay(alignment: .top) { if !composingNew { status } }
+                        .overlay(alignment: .top) { if !writingNew { status } }
                 } else if single {
                     ZStack {
                         if showsConversation {
@@ -98,16 +97,8 @@ struct NewMessagesView: View {
             }
         }
         .refreshAction { await refresh() }
-        .confirmationDialog("Discard this new message?", isPresented: pendingLeaveShown) {
-            Button("Discard", role: .destructive) {
-                let leave = pendingLeave
-                pendingLeave = nil
-                newDraft.reset()
-                leave?()
-            }
-            Button("Keep Editing", role: .cancel) { pendingLeave = nil }
-        } message: {
-            Text("Its text, people and files will be lost.")
+        .onChange(of: model.staleChecks) {
+            if SnapshotFreshness.isDue(lastSuccess: state.lastSuccess) { Task { await refresh() } }
         }
         .background {
             Button("New message") { startNew() }
@@ -118,45 +109,23 @@ struct NewMessagesView: View {
         }
     }
 
-    private var pendingLeaveShown: Binding<Bool> {
-        Binding(get: { pendingLeave != nil }, set: { if !$0 { pendingLeave = nil } })
-    }
-
     private struct SearchRequest: Equatable {
         var target: String?
         var session: CollectionSession
     }
 
-    private func refresh() async {
-        await loader.refresh(using: model)
+    private func refresh(afterSend: Bool = false) async {
+        await loader.refresh(using: model, afterSend: afterSend)
         await model.refreshUnreadThreadCount()
     }
 
     private func startNew() {
         guard ParityGate.writes else { return }
-        navigateConversation {
-            composingNew = true
-            navigation.selectThread(nil)
-        }
-    }
-
-    /// Runs `leave`, after asking when it would drop an unsent new message.
-    private func leavingNew(_ leave: @escaping () -> Void) {
-        if composingNew, newDraft.hasContent, !newDraft.compose.action.isRunning {
-            pendingLeave = leave
-        } else {
-            if composingNew { newDraft.reset() }
-            leave()
-        }
+        navigateConversation { navigation.writeNewMessage() }
     }
 
     private func select(_ id: Int) {
-        leavingNew {
-            navigateConversation {
-                composingNew = false
-                navigation.selectThread(id)
-            }
-        }
+        navigateConversation { navigation.selectThread(id) }
     }
 
     private func navigateConversation(_ change: () -> Void) {
@@ -171,7 +140,6 @@ struct NewMessagesView: View {
         let session = session
         let thread = await model.savedSearchThread(id: id, session: session)
         guard session.isCurrent(model), case .thread(id) = navigation.searchTarget?.destination else { return }
-        composingNew = false
         searchSession = session
         searchThread = thread
     }
@@ -179,24 +147,22 @@ struct NewMessagesView: View {
     // MARK: Conversation side
 
     @ViewBuilder private func conversation(single: Bool) -> some View {
-        let back: (() -> Void)? = single ? {
-            leavingNew {
-                navigateConversation {
-                    composingNew = false
-                    navigation.selectThread(nil)
-                }
-            }
-        } : nil
+        let back: (() -> Void)? = single ? { navigateConversation { navigation.selectThread(nil) } } : nil
+        let draft = navigation.newMessage
         Group {
-            if composingNew {
-                NewMessagesNewConversation(draft: newDraft, back: back, onClose: { leavingNew { composingNew = false } }) { id in
-                    composingNew = false
-                    newDraft.reset()
-                    await refresh()
+            if writingNew {
+                NewMessagesNewConversation(
+                    draft: draft, back: back, onClose: { navigateConversation { navigation.closeNewMessage() } }, settling: { await refresh(afterSend: true) }
+                ) { id in
+                    // The person may have gone on to something else while it was being sent.
+                    guard navigation.newMessage === draft, navigation.isWritingNewMessage else { return }
                     navigation.selectThread(id)
                 }
             } else if let thread = selectedThread {
-                NewConversationView(thread: thread, me: me, focusesReply: openedByKeyboard, back: back) { await refresh() }
+                NewConversationView(thread: thread, me: me, focusesReply: openedByKeyboard, back: back) { newest in
+                    loader.markRead(thread.threadId, through: newest)
+                    await refresh(afterSend: true)
+                }
                     .id(thread.threadId)
             } else {
                 NewUIEmptyState(icon: Symbol.message, title: placeholderTitle) {
@@ -224,11 +190,14 @@ struct NewMessagesView: View {
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 status
+                if query.isBlank, !unreadOnly {
+                    NewMessageDraftRow(draft: navigation.newMessage, me: me, selected: writingNew, listFocused: listFocused, action: startNew)
+                }
                 ForEach(rows) { thread in
                     NewMessageRow(
                         thread: thread, me: me, query: query,
-                        selected: single ? listFocused && thread.threadId == listedID : thread.threadId == selectedID && !composingNew,
-                        listFocused: listFocused, draft: navigation.redesignedReplyDrafts[thread.threadId], isLast: thread.id == rows.last?.id
+                        selected: single ? listFocused && thread.threadId == listedID : thread.threadId == selectedID,
+                        listFocused: listFocused, draft: replyDraft(thread), isLast: thread.id == rows.last?.id
                     ) { select(thread.threadId) }
                     .transition(.opacity)
                 }
@@ -255,6 +224,10 @@ struct NewMessagesView: View {
             NewMessagesListBar(query: $query, unreadOnly: unreadSelection, compose: composeAction)
                 .frame(height: NewMessagesBackButton.barHeight)
         }
+    }
+
+    private func replyDraft(_ thread: MessageThread) -> String? {
+        navigation.redesignedReplyDrafts[thread.threadId]?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
     }
 
     private var unreadSelection: Binding<Bool> {
@@ -309,18 +282,21 @@ struct NewMessagesView: View {
             } else if searching {
                 NewUIEmptyState(icon: Symbol.search, title: "No results for “\(trimmed)”") {}
                     .padding(.top, 40)
+                pagination(searching: true)
             } else {
-                NewUIEmptyState(icon: Symbol.tray, title: "No unread conversations") {
+                NewUIEmptyState(icon: Symbol.tray, title: loader.cursor == nil ? "No unread conversations" : "No unread in the newest conversations") {
                     NewUIEmptyAction(title: "Show all") { unreadSelection.wrappedValue = false }
                 }
                 .padding(.top, 40)
+                pagination(searching: false)
             }
-        } else if !searching, !unreadOnly {
-            pagination
+        } else {
+            pagination(searching: searching)
         }
     }
 
-    @ViewBuilder private var pagination: some View {
+    /// Search and the unread filter look through the conversations read so far, so the older ones stay in reach.
+    @ViewBuilder private func pagination(searching: Bool) -> some View {
         if loader.session == session, loader.isLoadingMore || loader.pageError != nil || loader.cursor != nil {
             VStack(spacing: 8) {
                 if let error = loader.pageError {
@@ -329,8 +305,9 @@ struct NewMessagesView: View {
                 if loader.isLoadingMore {
                     ProgressView().controlSize(.small)
                 } else if loader.cursor != nil {
-                    NewUIEmptyAction(title: loader.pageError == nil ? "Load more conversations" : "Retry loading conversations",
-                                    small: true) {
+                    NewUIEmptyAction(title: loader.pageError != nil ? "Retry loading conversations"
+                                        : searching ? "Search older conversations" : "Load more conversations",
+                                     small: true) {
                         Task { await loader.loadMore(using: model) }
                     }
                     .disabled(state.phase == .loading)
@@ -410,25 +387,58 @@ private struct NewMessagesListBar: View {
     }
 }
 
+/// The unsent new message, first in the list, as Apple's Messages keeps one. A view of its own, so typing redraws this
+/// row and not the list.
+private struct NewMessageDraftRow: View {
+    let draft: NewMessageDraft
+    let me: Int?
+    let selected: Bool
+    let listFocused: Bool
+    let action: () -> Void
+
+    var body: some View {
+        if draft.hasContent {
+            let text = draft.text.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+                ?? draft.compose.attachments.files.map(\.name).formatted(.list(type: .and))
+            NewMessageRow(
+                thread: MessageThread(threadId: 0, participants: draft.recipients.map { ParityPerson(personId: $0.recipientId, fullName: $0.label) }
+                    + (draft.recipients.isEmpty ? [] : [ParityPerson(personId: me)])),
+                untitled: draft.recipients.isEmpty ? String(localized: "New message") : nil,
+                me: me, query: "", selected: selected, listFocused: listFocused,
+                draft: text, draftState: state, isLast: false, action: action
+            )
+        }
+    }
+
+    private var state: String {
+        switch draft.compose.action.phase {
+        case .idle: String(localized: "Draft")
+        case .running: String(localized: "Sending…")
+        case .failed: String(localized: "Not sent")
+        }
+    }
+}
+
 private struct NewMessageRow: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.locale) private var locale
     @Environment(\.calendar) private var calendar
     @FocusState private var focused: Bool
     let thread: MessageThread
+    var untitled: String?
     let me: Int?
     let query: String
     let selected: Bool
     let listFocused: Bool
     let draft: String?
+    var draftState = String(localized: "Draft")
     let isLast: Bool
     let action: () -> Void
 
     var body: some View {
         let tokens = NewUITokens(scheme: scheme)
-        let title = NewMessagesText.title(thread, me: me, locale: locale)
-        let draftText = draft?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
-        let preview = draftText == nil ? NewMessagesText.preview(thread, me: me, matching: query) : nil
+        let title = untitled ?? NewMessagesText.title(thread, me: me, locale: locale)
+        let preview = draft == nil ? NewMessagesText.preview(thread, me: me, matching: query) : nil
         NewHomeButton(selected: selected, keyboardFocused: focused || (selected && listFocused), radius: Radius.m, action: action) {
             HStack(alignment: .center, spacing: Space.s8) {
                 NewMessagesBadge(badge: NewMessagesText.badge(thread, me: me, locale: locale), colorSeed: thread.threadId, size: 32)
@@ -447,8 +457,8 @@ private struct NewMessageRow: View {
                                 .fixedSize()
                         }
                     }
-                    if let draftText {
-                        (Text("Draft").fontWeight(.semibold).foregroundStyle(tokens.text) + Text(" \(draftText)"))
+                    if let draft {
+                        (Text(draftState).fontWeight(.semibold).foregroundStyle(tokens.text) + Text(verbatim: " \(draft)"))
                             .font(NewUITokens.font(.caption))
                             .foregroundStyle(tokens.muted)
                             .lineLimit(2)
@@ -482,7 +492,7 @@ private struct NewMessageRow: View {
         // Replacing the button's children with one label drops its press action, so VoiceOver
         // and other assistive tools could not open a conversation; give both back.
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(label(title: title, preview: draftText.map { String(localized: "Draft: \($0)") } ?? preview))
+        .accessibilityLabel(label(title: title, preview: draft.map { "\(draftState): \($0)" } ?? preview))
         .accessibilityAddTraits(.isButton)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityAction { action() }

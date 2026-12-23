@@ -97,7 +97,7 @@ struct NewMessagesSendTests {
 
             await model.startIsolatedSession(person: person)
             #expect(model.navigation.redesignedReplyDrafts[300] == "Old draft")
-            let activity = try #require(model.homeStudyStateURL).deletingPathExtension().appendingPathExtension("activity.json")
+            let activity = try #require(model.accountFile("home.activity.json"))
             #expect(try JSONDecoder().decode([String].self, from: Data(contentsOf: activity)) == ["update/1/1"])
             #expect(!FileManager.default.fileExists(atPath: oldDrafts.path))
 
@@ -238,6 +238,138 @@ struct NewMessagesSendTests {
         }
     }
 
+    @Test(arguments: [500, 200])
+    func aNewMessageLeftWhileItSendsIsKeptUntilItHasGone(status: Int) async throws {
+        let transport = HeldWriteTransport(holding: "instantmessages/v2", status: status)
+        try await withTestModel(transport: transport) { model in
+            let navigation = model.navigation
+            navigation.show(.messages)
+            navigation.writeNewMessage()
+            let draft = navigation.newMessage
+            draft.add(Recipient(recipientId: 3, label: "Ida Berg"))
+            draft.text = "Is the lab open?"
+            let send = Task { await draft.send(using: model) }
+            await transport.gate.waitUntilStarted()
+            navigation.closeNewMessage()
+            draft.reset()
+            draft.add(Recipient(recipientId: 4, label: "Anna Holm"))
+            #expect(draft.recipients.map(\.recipientId) == [3], "who gets it is fixed once it is on its way")
+            #expect(navigation.newMessage.text == "Is the lab open?", "closing the pane must not empty a message still being sent")
+            transport.gate.resume()
+            #expect(await send.value == (status == 200 ? 300 : nil))
+            #expect(navigation.newMessage.hasContent == (status != 200))
+            #expect(transport.writes.count == 1)
+        }
+    }
+
+    /// The message is with the site while the list is still being read. Quitting then must not bring it back as unsent.
+    @Test func aMessageTheSiteHasIsNoLongerKeptAsADraft() async throws {
+        let transport = RecordingTransport(writes: ["instantmessages/v2": .json("{\"InstantMessageThreadId\": 412}")], reads: FixtureWorld())
+        try await withTestModel(transport: transport) { model in
+            guard case .ready(let person) = model.authState else {
+                Issue.record("Expected a signed-in fixture")
+                return
+            }
+            await model.startIsolatedSession(person: person)
+            let navigation = model.navigation
+            let draft = navigation.newMessage
+            draft.add(Recipient(recipientId: 3, label: "Ida Berg"))
+            draft.text = "Is the lab open?"
+            navigation.flushReplyDrafts()
+            @MainActor func kept() -> Bool {
+                let root = FileManager.default.enumerator(at: model.localDataRoot, includingPropertiesForKeys: nil)
+                return root?.contains { ($0 as? URL)?.lastPathComponent == "new-message.json" } == true
+            }
+            try #require(kept())
+            let sent = await draft.send(using: model) {
+                navigation.flushReplyDrafts()
+                #expect(!kept(), "it would return as unsent after quitting here")
+                #expect(draft.hasContent, "it stays on screen until its conversation takes its place")
+            }
+            #expect(sent == 412 && !draft.hasContent && !kept())
+        }
+    }
+
+    /// Its account may have signed out, and in again, before the site answered. What was written since stays.
+    @Test(arguments: [false, true])
+    func aLateAnswerRemovesOnlyTheMessageThatWent(writesAnother: Bool) async throws {
+        let transport = HeldWriteTransport(holding: "instantmessages/v2")
+        try await withTestModel(transport: transport) { model in
+            guard case .ready(let person) = model.authState else {
+                Issue.record("Expected a signed-in fixture")
+                return
+            }
+            await model.startIsolatedSession(person: person)
+            let navigation = model.navigation
+            let draft = navigation.newMessage
+            draft.add(Recipient(recipientId: 3, label: "Ida Berg"))
+            draft.text = "Is the lab open?"
+            let send = Task { await draft.send(using: model) }
+            await transport.gate.waitUntilStarted()
+            await model.startIsolatedSession(person: Person(personId: person.personId + 1))
+            await model.startIsolatedSession(person: person)
+            try #require(navigation.newMessage !== draft && navigation.newMessage.text == "Is the lab open?")
+            if writesAnother {
+                navigation.newMessage.text = "Another one"
+                navigation.flushReplyDrafts()
+            }
+            transport.gate.resume()
+            _ = await send.value
+            await model.startIsolatedSession(person: Person(personId: person.personId + 1))
+            await model.startIsolatedSession(person: person)
+            #expect(navigation.newMessage.text == (writesAnother ? "Another one" : ""))
+        }
+    }
+
+    @Test func aNewMessageWaitsWhereverThePersonGoesAndAfterARelaunch() async throws {
+        try await withTestModel(transport: RecordingTransport(writes: [:], reads: FixtureWorld())) { model in
+            guard case .ready(let person) = model.authState else {
+                Issue.record("Expected a signed-in fixture")
+                return
+            }
+            let navigation = model.navigation
+            navigation.show(.messages)
+            navigation.writeNewMessage()
+            navigation.newMessage.add(Recipient(recipientId: 3, label: "Ida Berg", userName: "ida"))
+            navigation.newMessage.text = "Is the lab open?"
+            navigation.newMessage.compose.attachments = AttachmentDraft(files: [file()])
+            navigation.show(.home)
+            #expect(!navigation.isWritingNewMessage)
+            navigation.goBack()
+            #expect(navigation.isWritingNewMessage && navigation.pendingMove == nil, "Back returns to it, with nothing to ask")
+            navigation.selectThread(300)
+            #expect(!navigation.isWritingNewMessage && navigation.newMessage.hasContent)
+
+            await model.startIsolatedSession(person: Person(personId: person.personId + 1))
+            #expect(!navigation.newMessage.hasContent)
+            await model.startIsolatedSession(person: person)
+            #expect(navigation.newMessage.recipients.map(\.label) == ["Ida Berg"])
+            #expect(navigation.newMessage.text == "Is the lab open?")
+            #expect(navigation.newMessage.missingFiles == [file().name], "its files are not kept, and it says so")
+            let twins = NewMessageDraft(.init(recipients: [], text: "", files: ["notes.pdf", "notes.pdf"]))
+            twins.attachedFilesChanged(from: [], to: ["notes.pdf"])
+            twins.attachedFilesChanged(from: ["notes.pdf"], to: ["notes.pdf", "photo.png"])
+            #expect(twins.missingFiles == ["notes.pdf"], "two files can share a name")
+            navigation.newMessage.reset()
+            await model.startIsolatedSession(person: person)
+            #expect(!navigation.newMessage.hasContent)
+        }
+    }
+
+    /// Return adds the first match, so matches from before the last keystrokes may only be people the text still names.
+    @Test func aNameTypedOnIsNeverAnsweredWithSomeoneElse() async throws {
+        let people = #"[{"Id": 3, "Label": "Jan Lind", "UserName": "jan"}, {"Id": 4, "Label": "Anna Holm", "UserName": "anna"}]"#
+        let transport = specTransport { $0.routeTemplate == "instantmessages/recipients/search/v1" ? .json(people) : nil }
+        try await withTestModel(transport: transport) { model in
+            let search = RecipientSearch()
+            #expect(await search.run(for: "an", using: model))
+            #expect(search.matches("an").map(\.recipientId) == [3, 4])
+            #expect(search.matches("anna").map(\.recipientId) == [4])
+            #expect(search.matches("ind").isEmpty, "a name is matched from the start of its words")
+            #expect(search.matches("annika").isEmpty && !search.hasAnswered("annika"))
+        }
+    }
+
     @Test func aNewMessageDraftCountsTextRecipientsOrFiles() {
         let draft = NewMessageDraft()
         #expect(!draft.hasContent)
@@ -246,9 +378,10 @@ struct NewMessagesSendTests {
         draft.text = "Hello"
         #expect(draft.hasContent)
         draft.text = ""
-        draft.recipients = [Recipient(recipientId: 3, label: "Ida")]
+        let ida = Recipient(recipientId: 3, label: "Ida")
+        draft.add(ida)
         #expect(draft.hasContent)
-        draft.recipients = []
+        draft.remove(ida)
         draft.compose.attachments = AttachmentDraft(files: [file()])
         #expect(draft.hasContent)
         draft.reset()

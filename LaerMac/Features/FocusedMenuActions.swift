@@ -80,6 +80,11 @@ typealias ReaderFindActions = FocusedMenuActions<Bool, (
     step: @MainActor (ReaderFind.Direction) -> Void
 )>
 
+typealias ReaderPageActions = FocusedMenuActions<NoMenuActionAvailability, (
+    zoom: @MainActor (ReaderZoom) -> Void,
+    goToPage: @MainActor () -> Void
+)>
+
 extension FocusedValues {
     @Entry fileprivate(set) var refreshCurrent: RefreshAction?
     @Entry fileprivate(set) var openPalette: PaletteAction?
@@ -89,6 +94,7 @@ extension FocusedValues {
     @Entry fileprivate(set) var fileTabs: FileTabActions?
     @Entry fileprivate(set) var readerFind: ReaderFindActions?
     @Entry fileprivate(set) var pageFind: ReaderFindActions?
+    @Entry fileprivate(set) var readerPage: ReaderPageActions?
 }
 
 extension View {
@@ -126,6 +132,12 @@ extension View {
         step: @escaping @MainActor (ReaderFind.Direction) -> Void
     ) -> some View {
         modifier(FocusedMenuPublisher(\.readerFind, isActive: available, availability: canStep, actions: (open, step)))
+    }
+
+    func readerPageActions(
+        available: Bool, zoom: @escaping @MainActor (ReaderZoom) -> Void, goToPage: @escaping @MainActor () -> Void
+    ) -> some View {
+        modifier(FocusedMenuPublisher(\.readerPage, isActive: available, availability: .init(), actions: (zoom, goToPage)))
     }
 
     func pageFindActions(

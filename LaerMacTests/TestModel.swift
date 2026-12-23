@@ -5,7 +5,7 @@ import LaerFixtures
 @MainActor
 func withTestModel(
     signedOut: Bool = false, transport: (any ReadTransport)? = nil, fileFetcher: FileOpen.Fetch? = nil,
-    _ body: (AppModel) async throws -> Void
+    _ body: @MainActor (AppModel) async throws -> Void
 ) async throws {
     let model = await AppModel.forTesting(signedOut: signedOut, transport: transport, fileFetcher: fileFetcher)
     do {

@@ -67,6 +67,43 @@ struct LaunchNetworkLoadTests {
         }
     }
 
+    /// A plan's own reading list takes a read each, so a course opened for the first time does not wait for them.
+    @Test func aCourseNeverReadBeforeShowsItsPlansBeforeTheirReadingLists() async throws {
+        let network = Self.site(delay: .zero) { $0.routeTemplate == "course/{id}/plans/{planId}/v2" }
+        try await withTestModel(transport: network) { model in
+            await model.refreshCourses()
+            let load = Task { await model.loadPlans(courseId: 103) }
+            await network.waitUntilHeld(1)
+            #expect(model.plans[103]?.count == 16)
+            #expect(model.plansState[103]?.phase == .loading)
+            #expect(model.plansState[103]?.lastSuccess == nil, "an unfinished read counts as none")
+            network.releaseHeld()
+            await load.value
+            #expect(model.plansState[103]?.lastSuccess != nil)
+        }
+    }
+
+    /// Left before its reading lists came, a course must not hide a saved copy that has them.
+    @Test func aCourseLeftHalfReadGivesWayToItsSavedCopy() async throws {
+        let network = Self.site(delay: .zero) { $0.routeTemplate == "course/{id}/plans/{planId}/v2" }
+        try await withTestModel(transport: network) { model in
+            await model.refreshCourses()
+            let load = Task { await model.loadPlans(courseId: 103) }
+            await network.waitUntilHeld(1)
+            load.cancel()
+            network.releaseHeld()
+            await load.value
+            var plans = try #require(model.plans[103])
+            try #require(plans.allSatisfy { $0.columns == nil })
+            for index in plans.indices { plans[index].columns = [] }
+            _ = await model.snapshots?.commit(PagedResult(items: plans, isComplete: true), to: .plans(courseId: 103), at: Date())
+            let reads = network.routes.count
+            await model.loadPlans(courseId: 103)
+            #expect(model.plans[103]?.allSatisfy { $0.columns != nil } == true)
+            #expect(network.routes.count == reads, "the fresh saved copy needs no read")
+        }
+    }
+
     /// Fetching ahead reads several starred courses at once, as background work that waits behind
     /// anything the person opens.
     @Test func prefetchReadsSeveralCoursesAtOnceInTheBackground() async throws {

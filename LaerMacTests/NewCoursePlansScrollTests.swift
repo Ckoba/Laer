@@ -45,7 +45,11 @@ struct SerializedCourseRendersTrait: SuiteTrait, TestTrait, TestScoping {
             try await function()
             return
         }
-        try await sharedCourseRenderLock.withLock(function)
+        try await sharedCourseRenderLock.withLock {
+            // What the last test left open or shown is remembered, so each starts from the defaults.
+            for key in ["coursePlansOverviewOpen", "coursePlansShowDescriptions"] { UserDefaults.standard.removeObject(forKey: key) }
+            try await function()
+        }
     }
 }
 
@@ -59,26 +63,28 @@ extension Trait where Self == SerializedCourseRendersTrait {
 /// list, not for a while, so a busy Mac takes as long as it needs. `holdsPlans` false for a list that shows none
 /// (a search that matches nothing). Nil if that never happens.
 @MainActor func landedPlans(in host: NSView, holdsPlans: Bool = true) async throws -> NewCoursePlanPositions? {
-    for _ in 0..<500 {
+    for _ in 0..<2_000 {
         host.layoutSubtreeIfNeeded()
         if let positions = NewCourseRenders.positions, positions.scrollView?.isDescendant(of: host) == true,
-           !holdsPlans || !positions.tops.isEmpty, !positions.awaitsLanding, positions.pendingJump == nil {
+           !holdsPlans || (!positions.tops.isEmpty && positions.tops.keys.contains(where: positions.isDrawn)),
+           !positions.awaitsLanding, positions.pendingJump == nil {
+            host.layoutSubtreeIfNeeded()
             return positions
         }
-        try await Task.sleep(for: .milliseconds(20))
+        try await Task.sleep(for: .milliseconds(5))
     }
     return nil
 }
 
 /// Waits until three layout passes in a row draw and report nothing, so counts taken after it start from a list
 /// that has finished landing rather than from a guess at how long landing takes.
-@MainActor func quietRenders(in host: NSView) async throws {
+@MainActor func quietRenders(in host: NSView, ignoring: Set<NewCourseRenders.Part> = []) async throws {
     var last = -1
     var still = 0
     for _ in 0..<300 {
         host.layoutSubtreeIfNeeded()
         await Task.yield()
-        let total = NewCourseRenders.counts.values.reduce(0, +)
+        let total = NewCourseRenders.counts.reduce(0) { ignoring.contains($1.key) ? $0 : $0 + $1.value }
         still = total == last ? still + 1 : 0
         if still == 3 { return }
         last = total
@@ -109,7 +115,7 @@ struct NewCoursePlansScrollTests {
     /// item of the row's menu names only when the menu opens.
     @Test func unrelatedListRedrawsLeaveFileRowsAlone() async throws {
         let model = await AppModel.forTesting(transport: LongCourse.transport())
-        let key = NewCoursePins.key(courseId: LongCourse.courseId)
+        let key = CoursePreference.pinnedPlans.key(courseId: LongCourse.courseId, account: model.accountKey)
         do {
             let (host, window) = try await hostLandedPlans(model: model)
             defer { window.contentView = nil }
@@ -127,16 +133,15 @@ struct NewCoursePlansScrollTests {
             Self.expectNoFileRowRedrawn(heldBefore: before)
             #expect(NewCourseRenders.counts[.openLabel, default: 0] == 0, "\(NewCourseRenders.counts)")
 
-            // Pinning redraws the pinned plan, to show its pin, and no other plan the list held, nor a file row in
-            // them. The pinned group pushes the list down, so plans above come into view and are built, their file
-            // rows drawn for the first time.
+            // Pinning redraws the pin alone: no plan the list held, nor a file row in them. The pinned group pushes
+            // the list down, so plans above come into view and are built, their file rows drawn for the first time.
             before = Self.plansBuilt()
             try #require(before.contains(1_040), "plan 1040 is not built: \(before.sorted())")
             NewCourseRenders.reset()
             UserDefaults.standard.set("1040", forKey: key)
             try await settle()
             let redrawn = Set((NewCourseRenders.itemCounts[.plan] ?? [:]).keys.compactMap(Int.init)).intersection(before.intersection(Self.plansBuilt()))
-            #expect(redrawn == [1_040], "redrew \(redrawn.sorted()) of the plans held throughout")
+            #expect(redrawn.isEmpty, "redrew \(redrawn.sorted()) of the plans held throughout")
             Self.expectNoFileRowRedrawn(heldBefore: before)
             #expect(NewCourseRenders.counts[.openLabel, default: 0] == 0, "\(NewCourseRenders.counts)")
         } catch {
@@ -220,7 +225,7 @@ struct NewCoursePlansScrollTests {
     /// Landing on a plan that sits in a folded topic opens that topic and leaves the others folded.
     @Test func landingInAFoldedTopicOpensIt() async throws {
         let model = await AppModel.forTesting(transport: LongCourse.transport())
-        let key = NewCourseCollapsedTopics.key(courseId: LongCourse.courseId)
+        let key = CoursePreference.foldedTopics.key(courseId: LongCourse.courseId, account: model.accountKey)
         defer { UserDefaults.standard.removeObject(forKey: key) }
         do {
             await model.refreshCourses()
@@ -228,7 +233,7 @@ struct NewCoursePlansScrollTests {
             await model.loadTopics(courseId: LongCourse.courseId)
             let layout = NewCoursePlansLayout.make(
                 plans: model.plans[LongCourse.courseId] ?? [], topics: model.topics[LongCourse.courseId] ?? [], now: Date(),
-                timeZone: model.profileTimeZone ?? .current
+                zones: .init(school: model.profileTimeZone)
             )
             let landing = try #require(layout.landingPlanID)
             let landingTopic = try #require(layout.section(containing: landing)?.foldKey)
@@ -348,7 +353,10 @@ enum LongCourse {
             .joined(separator: ",")
     }
 
-    static func transport(allPast: Bool = false, allFuture: Bool = false, longNotes: Bool = false) -> RecordingTransport {
+    /// `readings`: every plan's own reading list, one citation a line.
+    static func transport(
+        allPast: Bool = false, allFuture: Bool = false, longNotes: Bool = false, readings: String? = nil
+    ) -> RecordingTransport {
         let plans = plans(allPast: allPast, allFuture: allFuture, longNotes: longNotes)
         return specTransport { request in
             switch request.routeTemplate {
@@ -357,6 +365,8 @@ enum LongCourse {
                     #"{"CourseId": 41, "Title": "Example course", "Url": "/main.aspx?CourseID=41"}"#, count: 1))
             case "course/{id}/plans/all/v1":
                 return .json(FixtureResponses.plansPage(plans))
+            case "course/{id}/plans/{planId}/v2":
+                return readings.map { .json(#"{"fields":[{"headingText":"Readings","text":"\#($0)","isPlainText":true,"type":0}]}"#) }
             case "courses/{id}/topics/v1":
                 return .json(FixtureResponses.page(topics(), count: topicCount))
             default:

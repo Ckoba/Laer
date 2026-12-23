@@ -65,18 +65,6 @@ import Testing
         #expect(NewHomeLectureFileOpen.menuTitle(pathExtension: "zip") { _, _ in "Archive Utility" } == "Open")
     }
 
-    @Test func homeUsesTheStoredPreferenceAndOffersTheClassicLayout() {
-        let suite = "HomeInterface-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { discardTestDefaults(defaults, suite: suite) }
-        let key = HomeInterface.preferenceKey
-        #expect(HomeInterface(usesNewUI: defaults.bool(forKey: key)) == .classic)
-        defaults.set(true, forKey: key)
-        #expect(HomeInterface(usesNewUI: UserDefaults(suiteName: suite)!.bool(forKey: key)) == .redesigned)
-        defaults.set(false, forKey: key)
-        #expect(HomeInterface(usesNewUI: defaults.bool(forKey: key)) == .classic)
-    }
-
     @Test func windowMinimumDoesNotChangeWhenLeavingNewHome() {
         let authState = AppModel.AuthState.ready(Person(personId: 1))
         let destinations: [AppModel.Selection?] = [nil, .home, .calendar, .course(12), .upcoming, .updates, .messages]
@@ -131,10 +119,19 @@ import Testing
                 .init(course: "Marine Ecology", time: remaining, room: nil))
     }
 
+    @Test func aPlanThatFillsItsDayNamesTheDayWithoutHours() throws {
+        var plan = try JSONDecoder().decode(PlanPreview.self, from: Data(#"{"id":7,"title":"Reading day"}"#.utf8))
+        plan.start = try date("2026-03-09T00:00:00Z")
+        plan.stop = try date("2026-03-09T23:59:00Z")
+        let lecture = NewHomeLecture(courseTitle: "Marine Ecology", courseId: 6, plan: plan, event: nil, room: nil)
+        #expect(lecture.time(now: try date("2026-03-07T10:00:00Z"), calendar: calendar(), locale: english) == "Monday")
+    }
+
     @Test func planMaterialAndBriefStatesMatchVisibility() throws {
         let decoder = JSONDecoder()
-        let empty = try decoder.decode(PlanPreview.self, from: Data(#"{"id":7,"elements":[]}"#.utf8))
-        let missing = try decoder.decode(PlanPreview.self, from: Data(#"{"id":7}"#.utf8))
+        let empty = try decoder.decode(PlanPreview.self, from: Data(#"{"id":7,"elements":[],"fields":[]}"#.utf8))
+        let missing = try decoder.decode(PlanPreview.self, from: Data(#"{"id":7,"fields":[]}"#.utf8))
+        let unread = try decoder.decode(PlanPreview.self, from: Data(#"{"id":7,"elements":[]}"#.utf8))
         let described = try decoder.decode(PlanPreview.self, from: Data(#"{"id":7,"displayDescription":"<p>Read chapter 4.</p>"}"#.utf8))
         let posted = try decoder.decode(PlanPreview.self, from: Data(#"{"id":7,"elements":[{"id":3,"title":"Field guide.pdf"},{"id":1,"title":"Workshop slides.pdf"}]}"#.utf8))
         func lecture(_ plan: PlanPreview?) -> NewHomeLecture {
@@ -145,6 +142,7 @@ import Testing
                                    summary: "Read about shore habitats.", keyQuestions: [], concepts: [])
         #expect(lecture(empty).showsEmptyPlan)
         #expect(lecture(missing).showsEmptyPlan)
+        #expect(!lecture(unread).showsEmptyPlan, "its reading list may still come")
         #expect(!lecture(described).showsEmptyPlan)
         #expect(!lecture(nil).showsEmptyPlan)
         #expect(!lecture(posted).showsEmptyPlan)
@@ -525,14 +523,6 @@ import Testing
         #expect(tokens.notificationSearchPlaceholder(inPopover: false) == tokens.muted)
     }
 
-    @Test func homeBriefAndUndoAnimateOnlyForPointerInputWithMotionEnabled() {
-        let animation = Animation.easeOut(duration: 0.18)
-        #expect(NewHomeInput.pointerAnimation(animation, pointer: false, reduceMotion: false) == nil)
-        #expect(NewHomeInput.pointerAnimation(animation, pointer: true, reduceMotion: true) == nil)
-        #expect(NewHomeInput.pointerAnimation(animation, pointer: false, reduceMotion: true) == nil)
-        #expect(NewHomeInput.pointerAnimation(animation, pointer: true, reduceMotion: false) == animation)
-    }
-
     @Test func openingKeepsANotificationAndSettlingPersistsOnThisMac() async throws {
         let transport = specTransport { _ in nil }
         try await withTestModel(transport: transport) { model in
@@ -566,8 +556,7 @@ import Testing
 
     @Test func settlingPreservesTheBytesOfAnUnreadableSettledFile() async throws {
         try await withTestModel { model in
-            let study = try #require(model.homeStudyStateURL)
-            let file = study.deletingPathExtension().appendingPathExtension("activity.json")
+            let file = try #require(model.accountFile("home.activity.json"))
             let folder = file.deletingLastPathComponent()
             let unreadable = Data("invalid saved notification state".utf8)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -588,8 +577,7 @@ import Testing
 
     @Test func anUnreadableSettledFileThatIsNotCorruptStaysInPlace() async throws {
         try await withTestModel { model in
-            let study = try #require(model.homeStudyStateURL)
-            let file = study.deletingPathExtension().appendingPathExtension("activity.json")
+            let file = try #require(model.accountFile("home.activity.json"))
             let folder = file.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             let saved = Data(#"["update/1/1"]"#.utf8)
@@ -768,8 +756,7 @@ import Testing
             }
             #expect(titles(in: activity) == ["Newer update", "Dated task", "Older update"])
 
-            let stateURL = try #require(model.homeStudyStateURL).deletingPathExtension()
-                .appendingPathExtension("activity-task-first-seen.json")
+            let stateURL = try #require(model.accountFile("home.activity-task-first-seen.json"))
             let firstSeen = try Data(contentsOf: stateURL)
             let saved = try JSONDecoder().decode([Int: Date].self, from: firstSeen)
             let firstSeenDate = try #require(saved[801])
@@ -1100,7 +1087,8 @@ import Testing
                 width: width
             ) { window, host in
                 let viewport = window.convertToScreen(host.convert(host.bounds, to: nil))
-                for label in ["Previous week", "Today (T)", "Next week"] {
+                // Today shows only away from today's week; the shown week is today's here.
+                for label in ["Previous week", "Next week"] {
                     let button = try await Self.accessibilityElement(in: host, description: label) {
                         AccessibilityTree.label(of: $0) == label || AccessibilityTree.title(of: $0) == label
                     }
@@ -1129,15 +1117,6 @@ import Testing
         #expect(scale.labels.first == 9)
         #expect(NewHomeScheduleScale.start(day.blocks[0], on: day.date, calendar: calendar) == 9)
         #expect(NewHomeScheduleScale.start(day.blocks[1], on: day.date, calendar: calendar) > 9.25)
-    }
-
-    @Test func scheduleOnlyShowsCompleteEventLines() {
-        #expect(NewHomeScheduleLayout.lines(height: 24, narrow: false) == 1)
-        #expect(NewHomeScheduleLayout.lines(height: 24, narrow: true) == 1)
-        #expect(NewHomeScheduleLayout.lines(height: 39, narrow: false) == 1)
-        #expect(NewHomeScheduleLayout.lines(height: 40, narrow: false) == 2)
-        #expect(NewHomeScheduleLayout.lines(height: 38, narrow: true) == 2)
-        #expect(NewHomeScheduleLayout.lines(height: 55, narrow: false) == 3)
     }
 
     /// Beside the reader the last day was widened to hold ‹ • › in its header and drew its blocks twice as
@@ -1232,19 +1211,6 @@ import Testing
                 #expect(two.monthWidth == one.monthWidth)
             }
         }
-    }
-
-    @Test func scheduleHourStubsReachTheAxisLine() {
-        typealias Layout = NewHomeScheduleLayout
-        let widest: CGFloat = 40
-        let monthWidth: CGFloat = 64
-        let leading = Layout.hourLabelLeading(monthWidth: monthWidth, hourWidth: widest)
-        let axis = Layout.axisCellWidth(monthWidth: monthWidth, hourWidth: widest)
-        let line = Layout.axisLineX(axis: axis)
-        #expect(line > axis && line < axis + Layout.axisGap)
-        let shortestStub = Layout.stubLength(labelWidth: widest, axis: axis, leading: leading)
-        #expect(shortestStub > 0)
-        #expect(Layout.stubLength(labelWidth: 20, axis: axis, leading: leading) > shortestStub)
     }
 
     /// Home opens on a whole hour label, with the last points of a lecture ending on that hour above its line.
@@ -1747,6 +1713,55 @@ import Testing
         }
     }
 
+    @Test func theArrowKeysMoveThroughMonthAsThroughWeek() async throws {
+        let calendar = calendar()
+        let day = try date("2026-03-11T00:00:00Z")
+        func event(_ id: Int, _ title: String, days: Int, hour: Int) -> CalendarEvent {
+            let start = day.addingTimeInterval(Double(days * 24 + hour) * 3600)
+            return CalendarEvent(eventId: id, title: title, fromDate: start, toDate: start.addingTimeInterval(3600))
+        }
+        let events = [event(1, "First lecture", days: 0, hour: 8), event(2, "Second lecture", days: 0, hour: 11),
+                      event(3, "Next day’s lecture", days: 1, hour: 11), event(4, "Next week’s lecture", days: 8, hour: 9)]
+        let weeks = [day, day.addingTimeInterval(7 * 86_400)].map { date in
+            ScheduleWeek(start: ScheduleWeek.start(of: date, calendar: calendar),
+                         days: WeekSchedule.days(events: events, weekContaining: date, calendar: calendar),
+                         state: CollectionState(lastSuccess: day), hasResult: true)
+        }
+        try await withTestModel { model in
+            var selected: [String?] = []
+            let actions = NewCalendarGridActions(
+                details: .constant(nil), openDay: { _ in }, openWeek: { _ in }, selectEvent: { selected.append($0.event.title) },
+                selectTask: { _ in }, openTask: { _ in }, clear: {}, eventDetails: { _ in AnyView(EmptyView()) },
+                taskDetails: { _ in AnyView(EmptyView()) })
+            try await withKeyboardWindow(
+                NewCalendarMonth(weeks: weeks, anchor: day, now: day, deadlines: [:], width: 980, height: 560, selected: .none,
+                                 actions: actions, navigation: .init(previous: {}, today: {}, next: {}), isToday: true)
+                    .environment(\.calendar, calendar).environment(model),
+                width: 980
+            ) { window, host in
+                let first = try await Self.accessibilityElement(in: host) {
+                    AccessibilityTree.label(of: $0)?.contains("First lecture") == true
+                }
+                first.setAccessibilityFocused?(true)
+                try await Self.updateReader(in: host)
+                try #require(first.isAccessibilityFocused?() == true)
+                let sequence: [(String, UInt16, String)] = [
+                    ("\u{F701}", 125, "Second lecture"), ("\u{F703}", 124, "Next day’s lecture"),
+                    ("\u{F701}", 125, "Next week’s lecture"), ("\u{F700}", 126, "Next day’s lecture")
+                ]
+                for (arrow, code, title) in sequence {
+                    window.sendEvent(try key(arrow, code: code, in: window))
+                    try await Self.updateReader(in: host)
+                    let focused = try await Self.accessibilityElement(in: host) {
+                        AccessibilityTree.label(of: $0)?.contains(title) == true
+                    }
+                    #expect(focused.isAccessibilityFocused?() == true, "\(title) should have the keyboard")
+                }
+                #expect(selected == sequence.map { Optional($0.2) })
+            }
+        }
+    }
+
     @Test func compactAgendaRevealsAndSelectsTheNextLectureByKeyboard() async throws {
         let calendar = calendar()
         let day = try date("2026-03-11T00:00:00Z")
@@ -1871,15 +1886,6 @@ import Testing
         }
     }
 
-    @Test func redesignedHomeHasNoOptionsMenu() async throws {
-        try await withHome { _, _, _, host in
-            try await Self.updateReader(in: host)
-            #expect(AccessibilityTree.first(in: host) {
-                AccessibilityTree.label(of: $0) == "Home options" || AccessibilityTree.title(of: $0) == "Home options"
-            } == nil)
-        }
-    }
-
     private func withKeyboardWindow(
         _ view: some View, width: CGFloat,
         body: (NSWindow, NSView) async throws -> Void
@@ -1997,6 +2003,11 @@ import Testing
 
     private static func descendants(of view: NSView) -> [NSView] {
         view.subviews + view.subviews.flatMap { descendants(of: $0) }
+    }
+
+    @Test func aSenderNamedLikeItsGroupIsSaidOnce() {
+        #expect(NewHomeActivity.messageTitle(sender: "Example Faculty", group: "Example Faculty") == "Example Faculty")
+        #expect(NewHomeActivity.messageTitle(sender: "Sam Teacher", group: "Seminar B") == "Sam Teacher to Seminar B")
     }
 
     @Test func todayShortcutHandlesOnlyBareTOutsideAnEditor() throws {

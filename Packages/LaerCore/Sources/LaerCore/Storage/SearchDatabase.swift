@@ -374,10 +374,14 @@ public actor SearchDatabase {
         }
 
         if let match {
+            // Files show without their extension, so "Reading guide" is also the whole name of "Reading guide.pdf".
             try appendRows("""
                 SELECT r.payload, r.body, 0 FROM search_records r
-                WHERE \(filters) AND r.title = ? ORDER BY r.hit_id, r.collection
-                """, bindings + [exact])
+                WHERE \(filters) AND r.title IN (
+                    SELECT ? UNION ALL SELECT ? || ' ' || format FROM (SELECT DISTINCT format FROM search_records WHERE format IS NOT NULL)
+                )
+                ORDER BY length(r.title), r.hit_id, r.collection
+                """, bindings + [exact, exact])
             if results.count < limit {
                 // Ordering by the FTS rank alone allows SQLite to rank before joining payloads.
                 try appendRows("""

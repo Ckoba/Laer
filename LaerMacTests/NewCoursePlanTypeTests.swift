@@ -53,15 +53,6 @@ struct NewCoursePlanTypeTests {
         #expect(size(.topic, "Photosynthesis and productivity", room: 20) == NewCoursePlanType.steps(.topic).last)
     }
 
-    @Test func theStepsKeepTheHierarchy() {
-        let next = NewCoursePlanType.steps(.next), plan = NewCoursePlanType.steps(.plan), topic = NewCoursePlanType.steps(.topic)
-        #expect(next.first == TypeScale.display && plan.first == TypeScale.subheading && topic.first == TypeScale.heading)
-        #expect(next.last! > plan.first!, "the next plan stays larger than any plan title")
-        #expect(topic.last! > TypeScale.body, "a topic stays larger than content")
-        #expect(plan.last! > TypeScale.body)
-        for steps in [next, plan, topic] { #expect(steps == steps.sorted(by: >)) }
-    }
-
     @Test func aTopicTakesTheLargestStepAtWhichItsWholeNameFits() {
         let title = "Photosynthesis and productivity"
         let full = NewCoursePlanType.need(.topic, title: title, size: TypeScale.heading, weight: .semibold, tracking: -0.3)

@@ -190,6 +190,28 @@ struct SearchSessionSpecTests {
 
     // MARK: Second lines
 
+    /// The site's path starts with the course's full title, whose term is written after a comma: that is one
+    /// course, not two folders.
+    @Test func aPathNamesItsCourseOnceWithoutItsTerm() {
+        let course = Course(courseId: 11, title: "Coastal ecology, autumn 26. Northport.")
+        let hit = hit("m1", .material, detail: "Coastal ecology, autumn 26. Northport. / Week 1 / Notes", courseId: 11)
+        #expect(session([]).subtitle(for: hit, courses: [course]) == "Coastal ecology › Week 1 › Notes")
+        let scoped = session([], scope: .course(11))
+        #expect(scoped.subtitle(for: hit, courses: [course]) == "Week 1 › Notes")
+    }
+
+    /// The shape seen on a real account: the path opens with a separator, and the term's spacing is uneven.
+    @Test func aPathOpeningWithASeparatorStillNamesItsCourseOnceWithNoEmptyStep() {
+        let course = Course(courseId: 11, title: "Coastal ecology, autumn 26.  Northport.")
+        func line(_ path: String) -> String? {
+            session([]).subtitle(for: hit("m1", .material, detail: path, courseId: 11), courses: [course])
+        }
+        #expect(line(" / Coastal ecology, autumn 26.  Northport. / Week 1 / Notes") == "Coastal ecology › Week 1 › Notes")
+        #expect(line("/ Coastal ecology, autumn 26. Northport. / Week 1") == "Coastal ecology › Week 1")
+        #expect(line(" / Coastal ecology, autumn 26.  Northport.") == "Coastal ecology")
+        #expect(line(" / Coastal ecology, autumn 26.  Northport. / ") == "Coastal ecology")
+    }
+
     @Test func eachKindHasItsOwnSecondLine() {
         let date = Date().addingTimeInterval(2 * 86_400)
         let when = StudyDates.relative(date)
@@ -235,7 +257,7 @@ struct SearchSessionSpecTests {
                   "PublishedBy": {"PersonId": 5, "FullName": "Robin Teacher"}},
                  {"LightBulletinId": 2, "Text": "Field trip packing list", "PublishedDate": "\(published.ISO8601Format())"}]
                 """.utf8))
-            await model.indexBulletins(bulletins, courseId: 11, store: model.snapshots)
+            await model.indexBulletins(bulletins, courseId: 11, complete: true, store: model.snapshots)
             let course = try #require(model.courses.first { $0.courseId == 11 }).shortTitle
 
             let search = SearchSession(pauses: Self.noPauses)

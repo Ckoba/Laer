@@ -37,7 +37,7 @@ CI treats Swift warnings in Laer's code as errors. To use the same setting for t
 - `LaerMacTests`, `LaerMacUITests`: app specs that run against fixtures, and UI smoke checks.
 - `LaerMac/Probes`: Debug-only live diagnostics. They compile out of Release builds and never run in tests.
 
-Sparkle is the only third-party runtime dependency. If you want to add another, open an issue to discuss it first.
+Sparkle is the only third-party runtime dependency. If you want to add another, open an issue to discuss it first. The [third-party notices](LaerMac/ThirdPartyNotices.txt) ship with the app. [SnapshotTesting's notice](LaerMacTests/ThirdPartyNotices.txt) applies to the test suite only.
 
 ## Privacy rules
 

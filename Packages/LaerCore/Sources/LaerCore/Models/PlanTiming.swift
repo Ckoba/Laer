@@ -38,6 +38,11 @@ private extension PlanPreview {
 }
 
 public enum PlanOrder {
+    /// False once every dated plan has ended, as at the end of a semester.
+    public static func hasPlanAhead(_ plans: [PlanPreview], now: Date) -> Bool {
+        plans.contains { ($0.timingEnd ?? .distantPast) >= now }
+    }
+
     public static func sections(_ plans: [PlanPreview], now: Date) -> PlanSections {
         var result = PlanSections()
         var current: [(plan: PlanPreview, start: Date)] = []
@@ -99,6 +104,13 @@ public enum PlanOrder {
         guard let start = realDate(event.fromDate),
               let last = plans.compactMap({ realDate($0.stop) ?? realDate($0.start) }).max() else { return false }
         return start.timeIntervalSince(last) > longestTeachingGap
+    }
+
+    /// Whether `event` is over and started after the course's last dated plan ended.
+    public static func isOverAfterLastPlan(_ event: CalendarEvent, plans: [PlanPreview], now: Date) -> Bool {
+        guard let start = realDate(event.fromDate),
+              let last = plans.compactMap({ realDate($0.stop) ?? realDate($0.start) }).max() else { return false }
+        return start > last && max(realDate(event.toDate) ?? start, start) < now
     }
 
     public enum Match {

@@ -144,13 +144,11 @@ struct NewUITokens {
     }
 
     func notificationFilterFill(selected: Bool, focused: Bool, pressed: Bool, hovered: Bool) -> Color {
-        if selected {
-            // Dark: as light as the label's 4.5:1 allows, and a step deeper with focus.
-            return dark ? color(focused ? 0x5E5E62 : 0x6A6A6E) : Color(white: focused ? 0.91 : 1)
-        }
+        // The course tabs' selected fill, a step deeper with focus.
+        if selected { return focused ? focusedSelection : selection }
         if pressed && !dark { return press }
         // Focus is the filter's own hover, never a raised pill (docs/ui-redesign.md).
-        if focused || hovered { return dark ? ink.opacity(0.12) : press }
+        if focused || hovered { return hover }
         return pressed ? press : .clear
     }
 
@@ -309,7 +307,6 @@ struct NewUITokens {
     }
 
     var eventFocus: Color { text.opacity(0.08) }
-    var eventHover: Color { text.opacity(0.06) }
 
     func eventPress(_ state: EventState) -> Color {
         state == .selected ? .black.opacity(0.08) : press
@@ -370,10 +367,16 @@ struct NewHomeButton<Label: View>: View {
     /// button adds only the focused or pressed deepening on top of it.
     var selectionIsPill = false
     var keyboardFocused = false
+    /// The control has a shape of its own at rest (a filled button, a calendar chip), so the pointer adds no
+    /// fill: only the press and the keyboard focus do. A segment under a sliding pill and a calendar event
+    /// (`eventState`) count as shaped without saying so.
+    var shaped = false
     var eventState: NewUITokens.EventState?
     var radius = NewUITokens.controlRadius
     var focusAppearance: NewUITokens.FocusAppearance?
     var itemFocus: (binding: FocusState<String?>.Binding, id: String)?
+    /// Takes the keyboard whatever the Mac's Keyboard navigation setting, as a schedule's events do.
+    var takesKeyboard = false
     var clearsHoverOnAction = false
     var pressScale: CGFloat = 1
     var hoverFill: Color?
@@ -385,7 +388,7 @@ struct NewHomeButton<Label: View>: View {
 
     var body: some View {
         Group {
-            if let itemFocus, eventState != nil {
+            if let itemFocus, eventState != nil || takesKeyboard {
                 button
                     .focusable()
                     .focusEffectDisabled()
@@ -425,7 +428,8 @@ struct NewHomeButton<Label: View>: View {
                 tokens: NewUITokens(scheme: scheme), selected: selected, focused: (focused || keyboardFocused) && !fillSuppressed,
                 hovered: hovered, radius: radius, eventState: eventState, focusAppearance: focusAppearance,
                 pulsing: pressPulse != nil, pressScale: pressScale, hoverFill: hoverFill, pressFill: pressFill,
-                chromeInset: chromeInset, selectionIsPill: selectionIsPill
+                chromeInset: chromeInset, selectionIsPill: selectionIsPill,
+                hasRestShape: shaped || selectionIsPill || eventState != nil
             ))
             .focusEffectDisabled()
     }
@@ -449,6 +453,7 @@ struct NewHomeButton<Label: View>: View {
         let pressFill: Color?
         let chromeInset: CGFloat
         let selectionIsPill: Bool
+        let hasRestShape: Bool
 
         @ViewBuilder func makeBody(configuration: Configuration) -> some View {
             let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
@@ -475,7 +480,7 @@ struct NewHomeButton<Label: View>: View {
             if focused, let focusAppearance { return pressed ? focusAppearance.pressedFill : focusAppearance.fill }
             if pressed { return pressFill ?? eventState.map(tokens.eventPress) ?? tokens.press }
             if focused { return eventState == nil ? tokens.focus : tokens.eventFocus }
-            return isEnabled && hovered ? (hoverFill ?? (eventState == nil ? tokens.hover : tokens.eventHover)) : .clear
+            return isEnabled && hovered && !hasRestShape ? (hoverFill ?? tokens.hover) : .clear
         }
     }
 }

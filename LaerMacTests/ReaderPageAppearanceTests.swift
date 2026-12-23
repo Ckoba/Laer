@@ -780,6 +780,53 @@ final class ReaderPageAppearanceTests {
         }
     }
 
+    /// Inspect the image under the tiles directly, even when PDFKit finishes every tile
+    /// before the next frame. The black line starts at the top left, outside the zoomed view.
+    @Test(.timeLimit(.minutes(1))) func zoomOutKeepsPageContentBehindTiles() async throws {
+        let data = NSMutableData()
+        var box = CGRect(x: 0, y: 0, width: 600, height: 400)
+        let consumer = try #require(CGDataConsumer(data: data))
+        let pdf = try #require(CGContext(consumer: consumer, mediaBox: &box, nil))
+        pdf.beginPDFPage(nil)
+        pdf.fill(CGRect(x: 30, y: 359, width: 60, height: 2))
+        pdf.endPDFPage()
+        pdf.closePDF()
+        let document = try #require(LaerPDFDocument(data: data as Data))
+        let page = try #require(document.page(at: 0))
+        let view = LaerPDFView(frame: box)
+        let window = NSWindow(contentRect: box, styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = view
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
+        view.displayMode = .singlePageContinuous
+        view.show(document)
+        for dark in [false, true] {
+            view.setPageAppearance(dark ? .dark : .light)
+            page.rotation = dark ? 90 : 0
+            view.layoutDocumentView()
+            view.scaleFactor = 4
+            window.layoutIfNeeded()
+            func underlay() -> CGImage? {
+                for layer in view.documentView?.subviews.first?.layer?.sublayers ?? [] {
+                    guard layer.sublayers?.isEmpty == false, let image = layer.contents,
+                          CFGetTypeID(image as AnyObject) == CGImage.typeID else { continue }
+                    return (image as! CGImage)
+                }
+                return nil
+            }
+            let deadline = ContinuousClock.now + .seconds(5)
+            while underlay() == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            try #require(underlay() != nil, "Missing page image before zooming out, dark pages \(dark)")
+            view.scaleFactor = 1
+            let image = try #require(underlay())
+            let pixels = NSBitmapImageRep(cgImage: image)
+            let ink = try #require(pixels.colorAt(x: dark ? image.width * 9 / 10 : image.width / 10, y: image.height / 10))
+            let paper = try #require(pixels.colorAt(x: image.width / 2, y: image.height / 2))
+            #expect(contrast(ink, paper) > 4)
+            #expect((luminance(ink) > luminance(paper)) == dark)
+        }
+    }
+
     /// PDFKit puts a white layer under every page's tiles, and a tile has no picture until it is
     /// drawn, so zooming out (new tiles and whole pages coming in) flashed white in dark mode. Checked
     /// with PDFKit's own page colour where it has one, and with the watchers that stand in without it.

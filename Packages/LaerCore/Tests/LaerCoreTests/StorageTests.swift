@@ -34,6 +34,23 @@ struct SampleRecord: Codable, Sendable, Equatable {
     private enum CodingKeys: String, CodingKey { case id, title }
 }
 
+@Suite struct AccountDirectoryTests {
+    @Test func anAccountIsTheOnlyOneWhenItsFolderIs() throws {
+        let root = try makeTemporaryRoot()
+        #expect(!AccountDirectory.isOnly("1-2", root: root), "nothing to read says nothing")
+        let accounts = root.appending(path: "Accounts")
+        // Earlier versions kept drafts and Home in folders named for what they held.
+        for folder in [AccountDirectory.url(root: root, accountKey: "1-2"), accounts.appending(path: "Message Drafts")] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        #expect(AccountDirectory.isOnly("1-2", root: root))
+        #expect(!AccountDirectory.isOnly("1-3", root: root))
+        try FileManager.default.createDirectory(
+            at: AccountDirectory.url(root: root, accountKey: "1-3"), withIntermediateDirectories: true)
+        #expect(!AccountDirectory.isOnly("1-2", root: root))
+    }
+}
+
 @Suite struct StableHashTests {
     @Test func matchesKnownVectors() {
         #expect(StableHash.hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")

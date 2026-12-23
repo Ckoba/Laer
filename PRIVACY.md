@@ -38,18 +38,20 @@ Everything below lives in Laer's sandbox container (`~/Library/Containers/app.la
 | Search index | `search.sqlite` (SQLite FTS5), per account | Titles and text of cached items and of saved PDF and text files. Text recognized from scanned PDFs and images with Apple Vision is added only if you turn on text recognition in Settings. |
 | Saved files | `Downloads` under Application Support, per account | Removed only when you ask. |
 | Files fetched before you open them | `Downloads` under Application Support, per account | Off by default. Only used if you turn on *Get files early*. Laer evicts these files once they pass 300 MiB. Opening or saving a file keeps it for offline use. |
+| Reading history and exam dates | `study.json` under Application Support, per account | What you opened, the page you stopped on and the exam dates you set. Home uses it to suggest what to read next. |
+| Unsent messages | `message-drafts.json` and `new-message.json` under Application Support, per account | Replies and a new message you have not sent: text, recipients and the names of attached files. |
 | Lecture briefs | Under Application Support, per account | Only if you agree when asked. Made on your Mac with Apple Intelligence from readings you saved. |
 | Exam-plan PDF | Under Application Support | Only if you add an exam-plan address. |
 | Derived viewer caches | Caches (`Caches/`) and `URLCache` | Office files converted to PDF, named temporary copies used to open or export files (`NamedFiles`), inline images from verified accounts (`CourseImages`), and cached HTTP responses for the exam-plan URL. |
 | Material viewer rules | WebKit content-rule cache | The institution host and rules for which resources the signed-in material viewer can load. |
 | Course audio and video played in Laer | Container `tmp/LaerPlayback` | Temporary downloads cleared when playback closes, at the next launch, and when you remove all local data. |
-| Preferences and UI metadata | `UserDefaults` | Chosen institution, the signed-in `Person`'s cached display name and profile image URL, recent file titles (`recentFiles-<id>`), study links, exam-plan address, appearance, layout and feature switches. |
+| Preferences and UI metadata | `UserDefaults` | Chosen institution, the signed-in `Person`'s cached display name and profile image URL, recent file titles (`recentFiles-<id>`), study links, exam-plan address, pinned and done lectures, folded topics, hidden resources, pages you rotated, appearance, layout and feature switches. |
 | Exported files | Wherever you choose | Outside Laer's control once written. |
 
 ## Removing data
 
 - **Sign Out (Keep Offline Files)** deletes saved credentials, the website session and derived viewer caches. Your offline files stay.
-- **Sign Out and Remove All Local Data** (in Settings and the app menu) also deletes snapshots, `search.sqlite`, saved and prefetched files, lecture briefs, the exam-plan PDF, the recent-file titles and exam-plan URL in `UserDefaults`, `URLCache`, and temporary `LaerOffice-*` and `LaerPlayback` folders (plus any `LaerEphemeral-*` folder an earlier version left behind), for every account on this Mac.
+- **Sign Out and Remove All Local Data** (in Settings and the app menu) also deletes snapshots, `search.sqlite`, saved and prefetched files, reading history and exam dates, unsent messages, lecture briefs, the exam-plan PDF, the recent-file titles, pinned and done lectures, folded topics, hidden resources, rotated pages and exam-plan URL in `UserDefaults`, `URLCache`, and temporary `LaerOffice-*` and `LaerPlayback` folders (plus any `LaerEphemeral-*` folder an earlier version left behind), for every account on this Mac.
 - **Browser sign-in session.** Browser sign-in (`ASWebAuthenticationSession`) uses your default browser's cookie session so saved passwords and passkeys work. Signing out of Laer does not sign you out of your institution's identity provider in that browser. On a shared Mac, sign out in your browser as well.
 - Deleting `~/Library/Containers/app.laer.Laer` after quitting Laer removes everything except the Keychain items. You can remove those in Keychain Access by searching for `app.laer.Laer`.
 

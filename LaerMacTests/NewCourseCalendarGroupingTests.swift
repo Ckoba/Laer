@@ -61,4 +61,18 @@ struct NewCourseCalendarGroupingTests {
         let plan = try plan(#"{"id": 6, "title": "Lecture 4", "displayDescription": "Bring a laptop."}"#)
         #expect(NewCourseCalendarView.materialCount(plan, site: nil) == 0)
     }
+
+    /// Imported timetables title every event "Lecture - <room>" and give the course as its location.
+    @Test func aRowIsNamedAfterItsPlanWithTheRoomFromTheTitle() throws {
+        var event = CalendarEvent(eventId: 1, title: "Lecture - Northport A1A",
+                                  fromDate: date("2026-12-08T08:00:00Z"), courseId: 11)
+        event.locationTitle = "Marine Ecology"
+        let names = ["Marine Ecology"]
+        let named = NewCourseCalendarView.naming(event, plan: try plan(#"{"id": 7, "title": "Tidal zones"}"#), courseNames: names)
+        #expect(named.title == "Tidal zones")
+        #expect(named.room == "Northport A1A")
+        let unmatched = NewCourseCalendarView.naming(event, plan: nil, courseNames: names)
+        #expect(unmatched.title == "Lecture - Northport A1A")
+        #expect(unmatched.room == nil)
+    }
 }

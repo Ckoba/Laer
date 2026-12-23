@@ -3,14 +3,13 @@ import SwiftUI
 /// The collapsed Plans overview: a thin rail of ticks, one per plan, at the far left of the course content
 /// (owner, 7 Dec 2026). The tick under the pointer grows like a Dock icon, its neighbours a little less, and a
 /// small preview of the plan floats beside it, over the content. A click on a
-/// tick jumps to that plan; the button above the ticks opens the overview panel.
+/// tick jumps to that plan; the button at the top of the content opens the overview panel (`NewCourseOverview`).
 ///
 /// The rail keeps its own state, so the pointer moving along it redraws the rail and nothing else: the
 /// list of plans does not read it.
 struct NewCourseRail: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.locale) private var locale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let courseId: Int
@@ -19,7 +18,6 @@ struct NewCourseRail: View {
     let positions: NewCoursePlanPositions
     let hue: NewUITokens.CourseColors
     let availableHeight: CGFloat
-    let open: () -> Void
     let select: (Int) -> Void
 
     /// The plan whose tick the pointer is on.
@@ -27,14 +25,13 @@ struct NewCourseRail: View {
 
     init(
         courseId: Int, layout: NewCoursePlansLayout, positions: NewCoursePlanPositions, hue: NewUITokens.CourseColors,
-        availableHeight: CGFloat, open: @escaping () -> Void, select: @escaping (Int) -> Void
+        availableHeight: CGFloat, select: @escaping (Int) -> Void
     ) {
         self.courseId = courseId
         self.layout = layout
         self.positions = positions
         self.hue = hue
         self.availableHeight = availableHeight
-        self.open = open
         self.select = select
         #if DEBUG
         _hovered = State(initialValue: Self.forcedHover)
@@ -49,35 +46,21 @@ struct NewCourseRail: View {
     private typealias Geometry = NewCourseRailGeometry
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
     private var current: Int? {
-        layout.markedPlanID(openFile: model.viewerItem?.id, courseId: courseId, inView: positions.current)
+        layout.markedPlanID(openFile: model.viewerItem?.id, inView: positions.current)
     }
 
     var body: some View {
         let marks = layout.railMarks
-        // Centred in its room, the overview button with the ticks.
+        // The ticks are centred in their room, clear of the overview button at its top.
         let top = Geometry.railTop(ticksHeight: Geometry.contentHeight(of: marks, spacing: spacing(for: marks)), room: availableHeight)
         VStack(alignment: .leading, spacing: 0) {
-            header
+            Color.clear.frame(height: Geometry.headerHeight)
             ticks(marks)
         }
         .padding(.top, top)
         .frame(width: NewCourseMetrics.railWidth)
         .overlay(alignment: .topLeading) { preview(marks, railTop: top) }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered == nil)
-    }
-
-    private var header: some View {
-        NewHomeButton(radius: Radius.small, action: open) {
-            Image(systemName: Symbol.overview)
-                .font(.system(size: GlyphSize.control))
-                .foregroundStyle(tokens.muted)
-                .frame(width: NewCourseMetrics.railWidth, height: Size.controlSmall)
-        }
-        .padding(.top, Space.s2)
-        .frame(height: Geometry.headerHeight, alignment: .top)
-        .accessibilityLabel("Plan overview")
-        .help("Plan overview")
-        .accessibilityIdentifier("course.overview.rail")
     }
 
     // MARK: Ticks
@@ -146,7 +129,7 @@ struct NewCourseRail: View {
            let centre = Geometry.center(of: hovered, marks: marks, spacing: spacing(for: marks)) {
             NewCourseRailPreviewPlacement(tickCenter: centre, railTop: railTop, available: availableHeight) {
                 NewCourseRailPreviewCard(
-                    content: NewCourseRailPreview(entry: entry, now: .now, timeZone: model.profileTimeZone ?? .current, locale: locale),
+                    content: NewCourseRailPreview(entry: entry),
                     isCancelled: entry.isCancelled
                 )
             }

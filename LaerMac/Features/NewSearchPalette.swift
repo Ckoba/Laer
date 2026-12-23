@@ -426,7 +426,7 @@ struct NewPaletteRow: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                         if markers.saved {
-                            fileMarker(Symbol.saved, label: "Saved on this Mac", ink: NewSearchPalette.glyphColor(.sheet))
+                            fileMarker(Symbol.saved, label: "Saved on this Mac", ink: tokens.muted)
                         }
                         if markers.recognizedText {
                             fileMarker(Symbol.recognizedText, label: "Recognised text", ink: tokens.muted)
@@ -568,7 +568,7 @@ struct NewPaletteEmpty: View {
                 HStack(spacing: Space.s8) {
                     if let action { primary(action.title, action.run) }
                     if let tryOnline {
-                        NewHomeButton(radius: 15, action: tryOnline) {
+                        NewHomeButton(shaped: true, radius: 15, action: tryOnline) {
                             Label("Try online", systemImage: "globe")
                                 .font(.system(size: TypeScale.control, weight: .semibold))
                                 .foregroundStyle(tokens.text)
@@ -590,7 +590,7 @@ struct NewPaletteEmpty: View {
 
     private func primary(_ title: String, _ run: @escaping () -> Void) -> some View {
         let tokens = NewUITokens(scheme: scheme)
-        return NewHomeButton(radius: 15, focusAppearance: .init(onSolid: tokens.primaryInk), action: run) {
+        return NewHomeButton(shaped: true, radius: 15, focusAppearance: .init(onSolid: tokens.primaryInk), action: run) {
             Text(title)
                 .font(.system(size: TypeScale.control, weight: .semibold))
                 .padding(.horizontal, Space.s16)

@@ -64,16 +64,20 @@ struct ReaderActionButton: View {
     let selected: Bool
     let tint: Color?
     let animatesSymbolReplace: Bool
+    /// The side of the square that takes the click.
+    let target: CGFloat
     let action: () -> Void
 
     init(_ symbol: String, label: LocalizedStringKey, help: LocalizedStringKey, selected: Bool = false,
-         tint: Color? = nil, animatesSymbolReplace: Bool = false, action: @escaping () -> Void) {
+         tint: Color? = nil, animatesSymbolReplace: Bool = false,
+         target: CGFloat = ReaderChrome.actionTarget, action: @escaping () -> Void) {
         self.symbol = symbol
         self.label = label
         self.help = help
         self.selected = selected
         self.tint = tint
         self.animatesSymbolReplace = animatesSymbolReplace
+        self.target = target
         self.action = action
     }
 
@@ -84,7 +88,7 @@ struct ReaderActionButton: View {
                 .symbolRenderingMode(.hierarchical)
                 .contentTransition(animateReplace ? .symbolEffect(.replace) : .identity)
                 .font(Type.t13)
-                .frame(width: ReaderChrome.actionTarget, height: ReaderChrome.actionTarget)
+                .frame(width: target, height: target)
                 .contentShape(Rectangle())
         }
         .buttonStyle(ReaderActionStyle(selected: selected, tint: tint))

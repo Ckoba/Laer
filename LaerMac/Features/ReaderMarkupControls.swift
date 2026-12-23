@@ -243,14 +243,15 @@ final class ReaderPDFMarkup {
         // PDFKit's visiblePages can omit a page under the floating controls' content insets.
         // Check the view's viewport against the marked pages themselves.
         for (index, marks) in marksByPage {
-            guard let page = document.page(at: index),
-                  view.bounds.intersects(view.convert(page.bounds(for: view.displayBox), from: page)) else { continue }
+            guard let page = document.page(at: index) else { continue }
+            let place = view.transform(from: page)
+            guard view.bounds.intersects(page.bounds(for: view.displayBox).applying(place)) else { continue }
             for mark in marks {
                 switch mark.content {
                 case let .highlight(lines, ink):
-                    highlights[ink, default: []].append(contentsOf: lines.map { view.convert($0, from: page) })
+                    highlights[ink, default: []].append(contentsOf: lines.map { $0.applying(place) })
                 case let .note(point, _):
-                    let rect = view.convert(ReaderMark.noteBounds(at: point), from: page)
+                    let rect = ReaderMark.noteBounds(at: point).applying(place)
                     guard view.bounds.intersects(rect) else { continue }
                     visiblePins.append(.init(id: mark.id, rect: rect) { [weak self] in
                         guard let self else { return }

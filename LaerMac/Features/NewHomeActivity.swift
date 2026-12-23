@@ -22,7 +22,7 @@ struct NewHomeNotification: Identifiable {
             switch self {
             case .announcement: String(localized: "No updates")
             case .file: String(localized: "No files")
-            case .task: String(localized: "No tasks")
+            case .task: String(localized: "Nothing due")
             case .message: String(localized: "No messages")
             }
         }
@@ -85,19 +85,7 @@ struct NewHomeNotification: Identifiable {
 
     func arrival(now: Date, calendar: Calendar, locale: Locale) -> String? {
         guard let date else { return nil }
-        let style = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
-        if calendar.isDate(date, inSameDayAs: now) { return date.formatted(style.hour().minute()) }
-        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
-           calendar.isDate(date, inSameDayAs: yesterday) {
-            let formatter = RelativeDateTimeFormatter()
-            formatter.locale = locale
-            formatter.dateTimeStyle = .named
-            formatter.formattingContext = .beginningOfSentence
-            return formatter.localizedString(from: DateComponents(day: -1))
-        }
-        let display = calendar.isDate(date, equalTo: now, toGranularity: .weekOfYear)
-            ? style.weekday(.abbreviated) : style.day().month(.abbreviated)
-        return date.formatted(display)
+        return NewHomeDateStamp.label(date, now: now, calendar: calendar, locale: locale)
     }
 
     func due(now: Date, calendar: Calendar, locale: Locale) -> String? {
@@ -308,6 +296,12 @@ final class NewHomeActivity {
         return path == "/resources" || path.hasPrefix("/resources/")
     }
 
+    /// "Sender to Group", or the name once when a unit posts to the group of its own name.
+    static func messageTitle(sender: String, group: String) -> String {
+        guard sender.compare(group, options: [.caseInsensitive, .diacriticInsensitive]) != .orderedSame else { return sender }
+        return String(localized: "\(sender) to \(group)")
+    }
+
     func items(in model: AppModel) -> [NewHomeNotification] {
         guard session?.matches(model) == true else { return [] }
         let siteRecords = siteNotifications.records
@@ -361,7 +355,7 @@ final class NewHomeActivity {
             let id = "message/\(thread.id)/\(message.messageId)"
             let sender = message.createdByName?.nonEmpty ?? ThreadText.title(thread, me: personID)
             let isGroup = thread.name?.nonEmpty != nil || (thread.participants?.count ?? 0) > 2
-            let title = isGroup ? String(localized: "\(sender) to \(ThreadText.title(thread, me: personID))") : sender
+            let title = isGroup ? Self.messageTitle(sender: sender, group: ThreadText.title(thread, me: personID)) : sender
             return NewHomeNotification(
                 id: id, kind: .message, title: title, body: RichTextCache.preview(message.text ?? ""),
                 date: message.created, person: sender, isUnread: thread.hasUnread && !seen.contains(id),
@@ -539,15 +533,7 @@ final class NewHomeActivity {
 }
 
 extension AppModel {
-    fileprivate var homeActivityURL: URL? {
-        homeStudyStateURL?.deletingPathExtension().appendingPathExtension("activity.json")
-    }
-
-    var homeTaskFirstSeenURL: URL? {
-        homeStudyStateURL?.deletingPathExtension().appendingPathExtension("activity-task-first-seen.json")
-    }
-
-    fileprivate var homeSeenActivityURL: URL? {
-        homeStudyStateURL?.deletingPathExtension().appendingPathExtension("activity-seen.json")
-    }
+    fileprivate var homeActivityURL: URL? { accountFile("home.activity.json") }
+    var homeTaskFirstSeenURL: URL? { accountFile("home.activity-task-first-seen.json") }
+    fileprivate var homeSeenActivityURL: URL? { accountFile("home.activity-seen.json") }
 }

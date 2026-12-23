@@ -75,10 +75,12 @@ public enum SnapshotFreshness {
     public static let staleAfter: TimeInterval = 5 * 60
 
     /// Whether a collection last read at `lastSuccess` should be read again. Never read is due.
-    public static func isDue(lastSuccess: Date?, now: Date = Date(), includingBoundary: Bool = false) -> Bool {
+    public static func isDue(
+        lastSuccess: Date?, now: Date = Date(), after age: TimeInterval = staleAfter, includingBoundary: Bool = false
+    ) -> Bool {
         guard let lastSuccess else { return true }
-        let age = now.timeIntervalSince(lastSuccess)
-        return includingBoundary ? age >= staleAfter : age > staleAfter
+        let elapsed = now.timeIntervalSince(lastSuccess)
+        return includingBoundary ? elapsed >= age : elapsed > age
     }
 }
 

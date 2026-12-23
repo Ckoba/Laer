@@ -156,6 +156,7 @@ private struct ReaderOutlineList: View {
 }
 
 private struct ReaderOutlineRow: View {
+    @Environment(AppModel.self) private var model
     @ObservedObject var controller: PDFController
     let entry: ReaderOutlineEntry
     /// The outline row that stands for its page: the first one on it.
@@ -163,7 +164,10 @@ private struct ReaderOutlineRow: View {
 
     var body: some View {
         NewHomeButton(selected: entry.id == firstOnPage && entry.page == controller.pageIndex,
-                      action: { controller.view.go(to: entry.destination) }) {
+                      action: {
+                          model.navigation.leavesPage(in: controller, for: entry.page)
+                          controller.view.go(to: entry.destination)
+                      }) {
             Text(entry.title)
                 .font(Type.t12)
                 .lineLimit(2)

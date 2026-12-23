@@ -31,13 +31,13 @@ enum ShortcutContext: Hashable, Sendable {
 /// Every Laer command a person can give a shortcut. The raw value is the stored id, so it never changes once shipped.
 enum ShortcutCommand: String, CaseIterable, Codable, Hashable, Sendable {
     // File
-    case newTab, closeTab
+    case newTab, reopenClosedTab, closeTab
     // Edit ▸ Find
     case find, findNext, findPrevious
     // View
-    case refresh, toggleSidebar, expandReader, showReaderControls, focusMode
+    case refresh, toggleSidebar, expandReader, showReaderControls, focusMode, zoomIn, zoomOut, zoomToFit
     // Go
-    case back, forward, search, home, assignments, calendar, messages, nextCourse, previousCourse
+    case back, forward, search, goToPage, home, assignments, calendar, messages, nextCourse, previousCourse
     case courseTab1, courseTab2, courseTab3, courseTab4
     // Window
     case previousTab, nextTab, previousTabAlternate, nextTabAlternate
@@ -49,10 +49,10 @@ enum ShortcutCommand: String, CaseIterable, Codable, Hashable, Sendable {
 
     var group: ShortcutGroup {
         switch self {
-        case .newTab, .closeTab: .file
+        case .newTab, .reopenClosedTab, .closeTab: .file
         case .find, .findNext, .findPrevious: .edit
-        case .refresh, .toggleSidebar, .expandReader, .showReaderControls, .focusMode: .view
-        case .back, .forward, .search, .home, .assignments, .calendar, .messages, .nextCourse, .previousCourse,
+        case .refresh, .toggleSidebar, .expandReader, .showReaderControls, .focusMode, .zoomIn, .zoomOut, .zoomToFit: .view
+        case .back, .forward, .search, .goToPage, .home, .assignments, .calendar, .messages, .nextCourse, .previousCourse,
              .courseTab1, .courseTab2, .courseTab3, .courseTab4: .go
         case .previousTab, .nextTab, .previousTabAlternate, .nextTabAlternate, .fileTab1, .fileTab2, .fileTab3, .fileTab4, .fileTab5, .fileTab6, .fileTab7,
              .fileTab8, .lastFileTab: .window
@@ -66,6 +66,7 @@ enum ShortcutCommand: String, CaseIterable, Codable, Hashable, Sendable {
     func title(redesigned: Bool = true) -> String {
         switch self {
         case .newTab: String(localized: "New Tab")
+        case .reopenClosedTab: String(localized: "Reopen Closed Tab")
         case .closeTab: String(localized: "Close Tab")
         case .find: String(localized: "Find…")
         case .findNext: String(localized: "Find Next")
@@ -75,9 +76,13 @@ enum ShortcutCommand: String, CaseIterable, Codable, Hashable, Sendable {
         case .expandReader: String(localized: "Expand Reader")
         case .showReaderControls: String(localized: "Show Reader Controls")
         case .focusMode: String(localized: "Enter Focus Mode")
+        case .zoomIn: String(localized: "Zoom In")
+        case .zoomOut: String(localized: "Zoom Out")
+        case .zoomToFit: String(localized: "Zoom to Fit")
         case .back: String(localized: "Back")
         case .forward: String(localized: "Forward")
         case .search: String(localized: "Search…")
+        case .goToPage: String(localized: "Go to Page…")
         case .home: String(localized: "Home")
         case .assignments: String(localized: "Assignments")
         case .calendar: String(localized: "Calendar")
@@ -128,6 +133,7 @@ enum ShortcutCommand: String, CaseIterable, Codable, Hashable, Sendable {
         typealias B = ShortcutBinding
         switch self {
         case .newTab: return B("t", [.command])
+        case .reopenClosedTab: return B("t", [.command, .shift])
         case .closeTab: return B("w", [.command])
         case .find: return B("f", [.command])
         case .findNext: return B("g", [.command])
@@ -137,6 +143,12 @@ enum ShortcutCommand: String, CaseIterable, Codable, Hashable, Sendable {
         case .expandReader: return B("f", [.shift, .command])
         case .showReaderControls: return B("r", [.control, .command])
         case .focusMode: return B("t", [.option, .command])
+        case .zoomIn: return B("+", [.command])
+        case .zoomOut: return B("-", [.command])
+        // ⌘0 and ⌘9, the usual keys, are Home and the last tab.
+        case .zoomToFit: return nil
+        // As in Preview.
+        case .goToPage: return B("g", [.command, .option])
         case .back: return B("[", [.command])
         case .forward: return B("]", [.command])
         case .search: return B("k", [.command])

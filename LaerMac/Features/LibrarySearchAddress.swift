@@ -1,5 +1,6 @@
 import Foundation
 
+/// The school library's own search, for "Search Library" (docs/backlog.md). Nothing offers it yet.
 struct LibrarySearchAddress {
     static let preferenceKey = "LaerLibrarySearchAddress"
     static let placeholder = "{query}"

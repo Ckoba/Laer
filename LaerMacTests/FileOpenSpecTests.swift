@@ -329,6 +329,51 @@ struct FileOpenSpecTests {
         }
     }
 
+    @Test func aFileOpensWhereReadingStoppedAndAnOpenTabStaysPut() async throws {
+        try await withFileOpen(fetch: { resource, _, staging in
+            try stage(readerFindFixture(pages: 5), named: resource.title, type: "application/pdf", in: staging)
+        }) { model, _ in
+            let reading = file("Reading.pdf"), other = file("Other.pdf", id: 902)
+            await model.open(reading)
+            #expect(model.viewerItem?.startPage == nil)
+            model.noteReaderPage(reading.id, page: 3, of: 5)
+            let shown = model.viewerItem
+            await model.open(other)
+            await model.open(reading)
+            #expect(model.viewerItem?.startPage == shown?.startPage, "The open tab is shown again, not moved")
+
+            model.closeViewer()
+            await model.open(reading)
+            #expect(model.viewerItem?.startPage == 3)
+        }
+    }
+
+    @Test func closedTabsComeBackInTheirPlaceAndTogether() async throws {
+        try await withFileOpen(fetch: { resource, _, staging in
+            try stage(Data(resource.title.utf8), named: resource.title, type: "text/plain", in: staging)
+        }) { model, _ in
+            let files = [file("One.txt", id: 901), file("Two.txt", id: 902), file("Three.txt", id: 903)]
+            for item in files { await model.open(item) }
+            #expect(!model.canReopenClosedTab)
+
+            model.closeTab(model.viewerTabs[1])
+            model.reopenClosedTab()
+            #expect(model.viewerTabs.map(\.id) == files.map(\.id))
+            #expect(model.viewerItem?.id == files[1].id)
+
+            model.closeViewer()
+            model.reopenClosedTab()
+            #expect(model.viewerTabs.map(\.id) == files.map(\.id))
+            #expect(model.viewerItem?.id == files[1].id)
+            #expect(!model.canReopenClosedTab)
+
+            // Removing the saved copy closes the tab for good.
+            await model.removeSavedFile(files[0])
+            model.reopenClosedTab()
+            #expect(model.viewerTabs.map(\.id) == [files[1].id, files[2].id])
+        }
+    }
+
     enum MissingFileAction: CaseIterable {
         case lookup, open, save, replace
     }
@@ -663,8 +708,8 @@ struct FileOpenSpecTests {
         }
     }
 
-    private func file(_ title: String) -> Resource {
-        Resource(elementId: 900, elementType: "LearningToolElement", title: title, learningObjectId: 19)
+    private func file(_ title: String, id: Int = 900) -> Resource {
+        Resource(elementId: id, elementType: "LearningToolElement", title: title, learningObjectId: id - 881)
     }
 
     private func stage(_ bytes: Data, named name: String, type: String, in directory: URL) throws -> FileAcquirer.Staged {

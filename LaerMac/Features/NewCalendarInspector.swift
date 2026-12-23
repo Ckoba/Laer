@@ -366,7 +366,7 @@ struct NewCalendarInspector: View {
         let focus = NewUITokens.FocusAppearance(
             ink: tokens.canvas, fill: tokens.canvas.opacity(0.18), pressedFill: tokens.canvas.opacity(0.26)
         )
-        return NewHomeButton(radius: 8, focusAppearance: focus, action: perform) {
+        return NewHomeButton(shaped: true, radius: 8, focusAppearance: focus, action: perform) {
             Text(title)
                 .font(NewUITokens.font(.menu, .semibold))
                 .padding(.horizontal, 12)

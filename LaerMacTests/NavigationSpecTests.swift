@@ -53,6 +53,22 @@ struct NavigationSpecTests {
             #expect(navigation.menuCourseTabs(redesigned: redesigned).map(\.title) == titles)
         }
     }
+    @Test func openingTheFolderAlreadyOpenAddsNoStepBack() async throws {
+        try await withTestModel { model in
+            await model.refreshCourses()
+            let course = try #require(model.courses.first?.courseId)
+            let navigation = model.navigation
+            navigation.show(.home)
+            let folder = Resource(elementId: 113, elementType: "Folder", title: "Readings", courseId: course)
+            navigation.openStudyFile(folder, courseId: course)
+            let opening = navigation.folder(for: course).opening
+            navigation.openStudyFile(folder, courseId: course)
+            #expect(navigation.folder(for: course).opening != opening, "Resources brings it into view again")
+            navigation.goBack()
+            #expect(model.selection == .home)
+        }
+    }
+
     @Test func movesAfterAnAccountChangeStick() async throws {
         try await withTestNavigation { model, navigation in
             navigation.show(.messages)

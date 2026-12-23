@@ -24,6 +24,11 @@ struct SearchReturnState {
 struct FolderPlace: Equatable {
     var path: [Resource] = []
     var reading: Resource?
+    /// New each time a folder is opened from elsewhere, so Resources brings it into view once for that.
+    var opening: UUID?
+
+    /// The folder itself, whichever time it was opened.
+    var folder: Self { Self(path: path, reading: reading) }
 }
 
 /// What Back and Forward compare and put back. Changing any of it, other than a file's bytes
@@ -47,7 +52,8 @@ private struct Place: Equatable {
     }
 
     static func == (a: Place, b: Place) -> Bool {
-        a.selection == b.selection && a.courseTabs == b.courseTabs && a.folders == b.folders
+        a.selection == b.selection && a.courseTabs == b.courseTabs
+            && a.folders.mapValues(\.folder) == b.folders.mapValues(\.folder)
             && a.openTask == b.openTask && a.thread == b.thread
             && a.searchTarget?.id == b.searchTarget?.id && a.plan == b.plan
             // A file is the same place while its bytes arrive; only another file or page is a move.
@@ -123,6 +129,25 @@ final class Navigation {
         return compose
     }
 
+    /// The new message being written, kept wherever the person goes meanwhile, as a reply is. Only sending it or
+    /// discarding it empties it. Its people and text are saved with the reply drafts; its files last the session.
+    private(set) var newMessage = NewMessageDraft()
+    @ObservationIgnored private var savedNewMessage: NewMessageDraft.Saved?
+    private var newMessageURL: URL? {
+        replyDraftsURL?.deletingLastPathComponent().appending(path: "new-message.json")
+    }
+    /// Messages shows the new message in the conversation's place.
+    private(set) var isWritingNewMessage = false
+    private(set) var newMessageSaveFailed = false
+
+    func writeNewMessage() {
+        selectThread(nil)
+        isWritingNewMessage = true
+    }
+
+    /// Leaves the new message as it is: with something in it, it waits in the list.
+    func closeNewMessage() { isWritingNewMessage = false }
+
     /// How a draft file is written; a spec swaps it to count writes.
     @ObservationIgnored var replyDraftWriter: (Data, URL) throws -> Void = { data, url in
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -135,7 +160,13 @@ final class Navigation {
     func restoreRedesignedReplyDrafts(from url: URL?) {
         replyDraftSaveTask?.cancel()
         replyDraftsDirty = false
-        replyDraftsURL = url
+        if url != replyDraftsURL {
+            replyDraftsURL = url
+            savedNewMessage = newMessageURL.flatMap { try? Data(contentsOf: $0) }
+                .flatMap { try? JSONDecoder().decode(NewMessageDraft.Saved.self, from: $0) }
+            newMessage = NewMessageDraft(savedNewMessage, file: newMessageURL)
+            newMessageSaveFailed = false
+        }
         let data = url.flatMap { try? Data(contentsOf: $0) }
         redesignedReplyDrafts = data.flatMap { try? JSONDecoder().decode([Int: String].self, from: $0) } ?? [:]
         for (id, compose) in replyComposes { compose.replyText = redesignedReplyDrafts[id] ?? "" }
@@ -157,6 +188,11 @@ final class Navigation {
             return
         }
         if !hadDraft { redesignedReplyDrafts[threadId] = text }
+        flushReplyDraftsSoon()
+    }
+
+    /// Writes the live drafts after a pause in typing.
+    func flushReplyDraftsSoon() {
         replyDraftSaveTask?.cancel()
         let delay = replyDraftSaveDelay
         replyDraftSaveTask = Task { [weak self] in
@@ -170,6 +206,7 @@ final class Navigation {
     func flushReplyDrafts() {
         replyDraftSaveTask?.cancel()
         replyDraftSaveTask = nil
+        saveNewMessage()
         guard replyDraftsDirty || replyDraftSaveFailed else { return }
         replyDraftsDirty = false
         var current: [Int: String] = [:]
@@ -184,6 +221,34 @@ final class Navigation {
             replyDraftSaveFailed = false
         } catch {
             replyDraftSaveFailed = true
+        }
+    }
+
+    /// The site has the message, so no copy of it is kept as unsent: not the one still showing, not one its account
+    /// left when it signed out meanwhile, and not that copy restored since. A newer message is not touched.
+    func forgetSentMessage(_ sent: NewMessageDraft.Saved, keptAt file: URL?) {
+        if file == newMessageURL {
+            if newMessage.saved == sent { newMessage.reset() }
+            flushReplyDrafts()
+        } else if let file, let data = try? Data(contentsOf: file),
+                  (try? JSONDecoder().decode(NewMessageDraft.Saved.self, from: data)) == sent {
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+
+    private func saveNewMessage() {
+        let current = newMessage.saved
+        guard current != savedNewMessage, let url = newMessageURL else { return }
+        do {
+            if let current {
+                try replyDraftWriter(JSONEncoder().encode(current), url)
+            } else if FileManager.default.fileExists(atPath: url.path) {
+                try FileManager.default.removeItem(at: url)
+            }
+            savedNewMessage = current
+            newMessageSaveFailed = false
+        } catch {
+            newMessageSaveFailed = true
         }
     }
 
@@ -377,6 +442,7 @@ final class Navigation {
 
     func selectThread(_ threadId: Int?) {
         selectedThread = threadId
+        isWritingNewMessage = false
         record()
     }
 
@@ -421,6 +487,7 @@ final class Navigation {
         folders = [:]
         openTask = nil
         selectedThread = nil
+        isWritingNewMessage = false
         replyDrafts = [:]
         searchTarget = nil
         openedPlan = nil
@@ -434,6 +501,17 @@ final class Navigation {
     }
 
     func viewerDidChange() { record() }
+
+    /// A jump inside the open file (a contents row, Go to Page, Find) is a move too: Back returns to the page it left.
+    /// Page history holds the open tab's pages, not those of a reading beside it.
+    func leavesPage(in controller: PDFController, for next: Int) {
+        guard let model, var leaving = current, let file = model.viewerItem, let page = model.viewerPage(for: file),
+              model.shownURL(for: file).flatMap(PDFControllers.controller(for:)) === controller, page != next else { return }
+        leaving.place = place(model)
+        leaving = asLeft(leaving)
+        leaving.place.file?.startPage = page
+        history.push(leaving)
+    }
 
     private func record() {
         guard let model else { return }
@@ -483,6 +561,11 @@ final class Navigation {
     /// Opens a course on its Plans tab, showing the list rather than a plan opened earlier.
     func openPlans(courseId: Int) {
         visit(.course(courseId), tab: .plans) {}
+    }
+
+    /// Opens a course on its Resources tab, at the top.
+    func openResources(courseId: Int) {
+        visit(.course(courseId), tab: .materials) { folders[courseId] = nil }
     }
 
     /// Opens one plan on its course's Plans tab.
@@ -634,7 +717,10 @@ final class Navigation {
             case .task:
                 selection = .upcoming
             case .message:
-                if case .thread(let id) = hit.destination { selectedThread = id }
+                if case .thread(let id) = hit.destination {
+                    selectedThread = id
+                    isWritingNewMessage = false
+                }
                 selection = .messages
             case .event:
                 selection = .calendar
@@ -724,7 +810,9 @@ final class Navigation {
     }
 
     @discardableResult
-    func openPlanElement(_ element: PlanPreview.Element, courseId: Int, plan: PlanPreview? = nil) -> Task<Void, Never>? {
+    func openPlanElement(
+        _ element: PlanPreview.Element, courseId: Int, plan: PlanPreview? = nil
+    ) -> Task<Void, Never>? {
         let resource = resource(for: element, courseId: courseId)
         let attached = plan?.elements ?? []
         let readings = attached.contains(element) ? attached.compactMap { attachment -> Resource? in
@@ -747,6 +835,12 @@ final class Navigation {
         return openPlanElement(reading, courseId: courseId, plan: lecture.plan)
     }
 
+    /// A file from Home in the exams, which can lie anywhere in the course.
+    @discardableResult
+    func openStudyFile(_ resource: Resource, courseId: Int) -> Task<Void, Never>? {
+        openMaterial(resource, courseId: courseId, appendFolder: false)
+    }
+
     func openFilesRow(_ resource: Resource, courseId: Int) {
         guard model?.downloadStates[resource.id] != .downloading else { return }
         openMaterial(resource, courseId: courseId, appendFolder: true)
@@ -765,7 +859,7 @@ final class Navigation {
             guard let courseId else { return nil }
             let path = appendFolder ? folder(for: courseId).path : []
             visit(.course(courseId), tab: .materials) {
-                folders[courseId] = FolderPlace(path: path + [resource])
+                folders[courseId] = FolderPlace(path: path + [resource], opening: UUID())
             }
         case .file:
             let session = CollectionSession(model)
@@ -921,7 +1015,7 @@ final class Navigation {
         if let course, let folder = id("FolderId") ?? (elementType == "folder" ? element : nil) {
             let resource = linkedResource(folder, type: "folder", courseId: course, model: model)
                 ?? Resource(elementId: folder, elementType: "Folder", title: "Folder", courseId: course)
-            return visitCourse(course, tab: .materials) { self.folders[course] = FolderPlace(path: [resource]) }
+            return visitCourse(course, tab: .materials) { self.folders[course] = FolderPlace(path: [resource], opening: UUID()) }
         }
         if let element {
             if let task = model.tasks.first(where: {
@@ -1064,6 +1158,8 @@ final class Navigation {
         folders = place.folders
         openTask = place.openTask
         selectedThread = place.thread
+        // Messages with no conversation open is where the new message was being written.
+        isWritingNewMessage = place.selection == .messages && place.thread == nil && newMessage.hasContent
         searchTarget = place.searchTarget
         openedPlan = place.plan
         expandedCourses = entry.expandedCourses
@@ -1083,6 +1179,8 @@ final class Navigation {
                 file.startPage = page ?? loaded.startPage
                 file.searchMatch = searchMatch
             }
+            // The tab may already have been asked for this page once, before moving on from it.
+            if file.startPage != nil, file.id == model.viewerItem?.id { file.pageRequest = UUID() }
             if let url = file.fileURL, !FileManager.default.fileExists(atPath: url.path) {
                 model.viewerItem = nil
                 model.viewerIsFull = false
@@ -1112,7 +1210,9 @@ final class Navigation {
             folders[id] = nil
             if place.tab == .updates { openTask = nil }
         case .upcoming: openTask = nil
-        case .messages: selectedThread = nil
+        case .messages:
+            selectedThread = nil
+            isWritingNewMessage = false
         default: break
         }
     }
@@ -1609,7 +1709,7 @@ struct UpdateProgressView: View {
     private func action(_ title: LocalizedStringKey, primary: Bool = true, perform: @escaping () -> Void) -> some View {
         HStack {
             Spacer(minLength: 0)
-            NewHomeButton(radius: 8, focusAppearance: primary ? .init(
+            NewHomeButton(shaped: true, radius: 8, focusAppearance: primary ? .init(
                 ink: tokens.canvas, fill: tokens.canvas.opacity(0.18), pressedFill: tokens.canvas.opacity(0.26)
             ) : nil, action: perform) {
                 Group {

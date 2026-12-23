@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Observation
 import WebKit
@@ -177,14 +178,37 @@ final class OfficeConversions {
         try? FileManager.default.removeItem(at: cacheRoot)
     }
 
+    /// An earlier version of Laer left running still reads its own PDFs.
+    nonisolated static var isOnlyCopyOpen: Bool {
+        guard let id = Bundle.main.bundleIdentifier else { return false }
+        return NSRunningApplication.runningApplications(withBundleIdentifier: id).allSatisfy { $0 == .current }
+    }
+
+    /// Deletes PDFs an earlier version of Laer made and this one never opens: the ones converted again since into the
+    /// folders below, and the older cache beside this one. Run at launch, off the main thread, and only as the one
+    /// copy of Laer open: an earlier version left running still reads them.
+    nonisolated static func removeSuperseded(in root: URL) {
+        let files = FileManager.default
+        try? files.removeItem(at: root.deletingLastPathComponent().appending(path: "ConvertedSlides", directoryHint: .isDirectory))
+        for document in (try? files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [] {
+            for entry in (try? files.contentsOfDirectory(at: document, includingPropertiesForKeys: nil)) ?? []
+            where ![slidesFolder, wordFolder].contains(entry.lastPathComponent) {
+                try? files.removeItem(at: entry)
+            }
+        }
+    }
+
+    nonisolated private static let slidesFolder = "slides-v2"
+    nonisolated private static let wordFolder = "word-v2"
+
     func cacheDirectory(for id: String, source: URL? = nil) -> URL {
         let safe = id.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
         let directory = cacheRoot.appending(path: safe, directoryHint: .isDirectory)
         // Rebuild slide PDFs captured before text fitting, leaving saved originals intact.
         if let source, Self.isSlides(extension: source.pathExtension) {
-            return directory.appending(path: "slides-v2", directoryHint: .isDirectory)
+            return directory.appending(path: Self.slidesFolder, directoryHint: .isDirectory)
         }
         // Regenerate Word PDFs made before Quick Look's minimum page height was removed.
-        return Self.isWord(source) ? directory.appending(path: "word-v2", directoryHint: .isDirectory) : directory
+        return Self.isWord(source) ? directory.appending(path: Self.wordFolder, directoryHint: .isDirectory) : directory
     }
 }

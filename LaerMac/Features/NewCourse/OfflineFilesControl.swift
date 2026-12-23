@@ -14,6 +14,9 @@ struct OfflineFilesControl: View {
 
     let scope: OfflineFileScope
     var folderHovered = false
+    /// Set to this control's scope by the folder's menu, for whoever does not find the button that shows on hover.
+    /// One binding for every row, which SwiftUI can compare, so hovering one folder does not redraw them all.
+    var saveRequest: Binding<OfflineFileScope?>?
 
     private struct Removal: Identifiable {
         let id = UUID()
@@ -26,7 +29,9 @@ struct OfflineFilesControl: View {
     var body: some View {
         let record = model.offlineFileSaves.record(for: scope)
         let assets = model.offlineFileSaves.savedCopies(for: scope, using: model)
-        let ready = record?.isReady(with: assets) == true
+        let saved = record?.isReady(with: assets) == true
+        let hasNewFiles = saved && model.offlineFileSaves.hasNewFiles(in: scope, using: model)
+        let ready = saved && !hasNewFiles
         let saving = model.offlineFileSaves.progress != nil
         let shown = scope.folderId == nil || folderHovered || focused != nil || showsPlan || removal != nil
         HStack(spacing: Space.s4) {
@@ -50,7 +55,7 @@ struct OfflineFilesControl: View {
                     showsPlan = true
                 } label: {
                     Label {
-                        Text(ready ? String(localized: "Offline ready") : scope.saveTitle)
+                        Text(ready ? String(localized: "Offline ready") : hasNewFiles ? String(localized: "Save new files") : scope.saveTitle)
                             .foregroundStyle(ready ? tokens.muted : tokens.text)
                     } icon: {
                         Image(systemName: ready ? Symbol.saved : Symbol.save)
@@ -93,6 +98,11 @@ struct OfflineFilesControl: View {
         .font(NewUITokens.font(.control, .medium))
         .foregroundStyle(tokens.text)
         .fixedSize(horizontal: true, vertical: false)
+        .onChange(of: saveRequest?.wrappedValue == scope) { _, asks in
+            guard asks else { return }
+            saveRequest?.wrappedValue = nil
+            showsPlan = !saving
+        }
         .popover(item: $removal, arrowEdge: .bottom) { request in
             VStack(alignment: .leading, spacing: Space.s12) {
                 Text("Remove saved files?").font(NewUITokens.font(.subheading, .semibold))
@@ -142,6 +152,11 @@ private struct OfflineFilesPreview: View {
                         Text(plan.downloadLine)
                             .foregroundStyle(tokens.muted)
                     }
+                }
+                if plan.unread > 0 {
+                    Text("Some folders or posts couldn’t be read, so their files aren’t included")
+                        .foregroundStyle(tokens.muted)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if plan.skipped > 0 {
                     Text("\(plan.skipped.formatted()) website-only items skipped")

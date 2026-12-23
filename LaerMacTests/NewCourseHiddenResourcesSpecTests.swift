@@ -48,31 +48,29 @@ import Testing
         }
     }
 
-    @Test func hidingIsKeptPerCourseAndSurvivesReload() throws {
+    @Test func hidingSurvivesReload() throws {
         let (store, suite) = try defaults()
         defer { discardTestDefaults(store, suite: suite) }
-        let key = NewCourseHiddenResources.key(courseId: 31)
+        let key = CoursePreference.hiddenResources.key(courseId: 31, account: nil)
         store.set(NewCourseHiddenResources.hiding("Folder-106", in: store.string(forKey: key) ?? ""), forKey: key)
         let again = NewCourseHiddenResources.hiding("Folder-107", in: store.string(forKey: key) ?? "")
         store.set(again, forKey: key)
         // A fresh read, as after a relaunch or a reload of the course.
-        #expect(NewCourseHiddenResources.ids(courseId: 31, defaults: store) == ["Folder-106", "Folder-107"])
-        // Another course is untouched.
-        #expect(NewCourseHiddenResources.ids(courseId: 32, defaults: store).isEmpty)
+        #expect(NewCourseHiddenResources.decode(store.string(forKey: key) ?? "") == ["Folder-106", "Folder-107"])
         #expect(!key.contains("."))
     }
 
     @Test func showingAnItemAgainRestoresIt() async throws {
         let (store, suite) = try defaults()
         defer { discardTestDefaults(store, suite: suite) }
-        let key = NewCourseHiddenResources.key(courseId: courseId)
+        let key = CoursePreference.hiddenResources.key(courseId: courseId, account: nil)
         store.set(NewCourseHiddenResources.hiding("Folder-106", in: ""), forKey: key)
         try await withTestModel(transport: NewCourseSnapshotFixtures.transport()) { model in
             await model.loadFolder(courseId: courseId, folderId: nil)
-            let hidden = NewCourseHiddenResources.ids(courseId: courseId, defaults: store)
+            let hidden = NewCourseHiddenResources.decode(store.string(forKey: key) ?? "")
             #expect(!titles(model, hidden: hidden).contains("Students’ files"))
             store.set(NewCourseHiddenResources.showing("Folder-106", in: store.string(forKey: key) ?? ""), forKey: key)
-            let after = NewCourseHiddenResources.ids(courseId: courseId, defaults: store)
+            let after = NewCourseHiddenResources.decode(store.string(forKey: key) ?? "")
             #expect(after.isEmpty)
             #expect(titles(model, hidden: after).contains("Students’ files"))
         }

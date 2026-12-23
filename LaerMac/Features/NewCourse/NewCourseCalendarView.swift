@@ -97,8 +97,8 @@ struct NewCourseCalendarView: View {
     }
 
     private func label(_ event: CalendarEvent) -> some View {
-        let title = CourseEventText.title(event, courseNames: courseNames)
-        let location = event.displayLocation.flatMap { $0.isEmpty || $0 == title ? nil : $0 }
+        let plan: PlanPreview? = if case .plan(let match) = model.planMatch(for: event, courseId: course.courseId) { match } else { nil }
+        let (title, location) = Self.naming(event, plan: plan, courseNames: courseNames)
         return HStack(alignment: .top, spacing: Space.s12) {
             Capsule()
                 .fill(tokens.courseColors(for: course.id).hue)
@@ -127,7 +127,7 @@ struct NewCourseCalendarView: View {
                         .foregroundStyle(tokens.muted)
                         .lineLimit(1)
                 }
-                if let materials = materialsCue(for: event) {
+                if let materials = plan.flatMap(materialsCue) {
                     Label(materials, systemImage: Symbol.attach)
                         .labelStyle(NewCourseCalendarInlineLabel())
                         .font(NewUITokens.font(.caption))
@@ -152,10 +152,27 @@ struct NewCourseCalendarView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    /// A row's title and place. With a matching plan the row is named after it, as the lecture is in Plans, and the
+    /// place is read as Home reads it: never the course's own name, which some timetables give as the location
+    /// while the room sits in the event's title.
+    static func naming(_ event: CalendarEvent, plan: PlanPreview?, courseNames: [String]) -> (title: String, room: String?) {
+        let location = event.displayLocation.flatMap { location in
+            let short = Course.shortName(location)
+            let isCourse = courseNames.contains {
+                Course.shortName($0).compare(short, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+            }
+            return location.isEmpty || isCourse ? nil : location
+        }
+        guard let name = NewCourseText.oneLine(plan?.name).nonEmpty else {
+            let title = CourseEventText.title(event, courseNames: courseNames)
+            return (title, location == title ? nil : location)
+        }
+        return (name, location ?? event.title.flatMap(ScheduledEventText.room(inTitle:)))
+    }
+
     /// "3 materials" when the event opens one plan (the match a click makes, from plans already in memory) that
     /// lists files or readings; nothing when there is no match, an ambiguous one, or nothing posted.
-    private func materialsCue(for event: CalendarEvent) -> String? {
-        guard case .plan(let plan) = model.planMatch(for: event, courseId: course.courseId) else { return nil }
+    private func materialsCue(_ plan: PlanPreview) -> String? {
         let count = Self.materialCount(plan, site: model.site?.baseURL)
         guard count > 0 else { return nil }
         return count == 1 ? String(localized: "1 material") : String(localized: "\(count) materials")

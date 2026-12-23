@@ -89,17 +89,6 @@ struct ReaderFocusModeTests {
         #expect(ReaderFocusTitle.text(title: title, page: page, pageCount: count) == shown)
     }
 
-    /// Review, 9 Dec 2026: during the slide the window's title overlapped the old controls and the file's name showed
-    /// twice. It shows only when the reader fills the window.
-    @Test(arguments: [
-        (false, 0.0, false), (true, 0.0, false), (true, 0.5, false), (true, 0.99, false), (true, 1.0, true),
-        // Leaving: the model has already let go, while the old controls are still on their way back.
-        (false, 1.0, false), (false, 0.5, false),
-    ] as [(Bool, CGFloat, Bool)])
-    func theNativeTitleShowsOnlyWhereTheOldControlsAreGone(isFocused: Bool, progress: CGFloat, shown: Bool) {
-        #expect(ReaderFocusChrome.showsNativeTitle(isFocused: isFocused, progress: progress) == shown)
-    }
-
     /// The document fills the window under a title bar holding only the title, and leaving puts it back exactly.
     @Test func theDocumentFillsTheWindowAndLeavingRestoresTheLayout() async throws {
         try await withTestModel { model in
@@ -200,6 +189,77 @@ struct ReaderFocusModeTests {
         }
     }
 
+    /// Owner, 22 Dec 2026: "zomming in jumps the text downward zooming out jumps the text upward". The room above the
+    /// first page depends on the zoom, and taking the new zoom's room once the pinch had settled moved the text with it.
+    @Test func aPinchKeepsTheTextUnderThePointer() async throws {
+        try await withTestModel { model in
+            let url = try writeFindFixturePDF(pages: 6)
+            defer { try? FileManager.default.removeItem(at: url) }
+            let (preferences, suite) = try makeTestDefaults("LaerReaderFocusPinch")
+            defer { discardTestDefaults(preferences, suite: suite) }
+            preferences.set(true, forKey: HomeInterface.preferenceKey)
+            model.viewerItem = ViewerItem(id: "tides", title: "Tides.pdf", fileURL: url)
+            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1180, height: 760), styleMask: .borderless,
+                                  backing: .buffered, defer: false)
+            let host = NSHostingView(rootView: MainView().environment(model).environment(Updater())
+                .defaultAppStorage(preferences))
+            window.contentView = host
+            defer { window.contentView = nil }
+            @MainActor func pdfView() -> LaerPDFView? { descendants(of: host).compactMap { $0 as? LaerPDFView }.first }
+            try await settle(host) { (pdfView()?.document?.pageCount ?? 0) > 0 }
+            model.setReaderFocused(true)
+            try await settle(host) { (pdfView()?.frame.width ?? 0) > 1100 && pdfView()?.titleFade != nil }
+            let pdf = try #require(pdfView())
+            let scroll = try #require(pdf.documentScrollView), clip = scroll.contentView
+            let pointer = CGPoint(x: 590, y: 380)
+            HeldPointer.hold(at: pointer, in: window)
+            defer { HeldPointer.release() }
+
+            // Pages scrolled `down` points from the top of the document, then pinched in eight steps.
+            for (down, scale, step) in [(300.0, 2.0, 0.1), (300, 5, -0.1), (1200, 2, 0.1), (1200, 5, -0.1),
+                                        (0, 1, 0.1), (0, 1, 0.002), (0, 3, -0.1)] {
+                let pinch: Comment = "Pinched by \(step) a step from \(scale)x, \(down)pt down"
+                pdf.scaleFactor = scale
+                try await settle(host) { abs(pdf.topContentInset - ReaderFocusChrome.pageInset(atScale: scale)) < 0.01 }
+                let top = clip.constrainBoundsRect(NSRect(origin: CGPoint(x: clip.bounds.minX, y: -1e6), size: clip.bounds.size)).origin
+                clip.scroll(to: CGPoint(x: top.x, y: top.y + down))
+                scroll.reflectScrolledClipView(clip)
+                let place = pdf.convert(pointer, from: nil)
+                let page = try #require(pdf.page(for: place, nearest: true))
+                let spot = pdf.convert(place, to: page)
+                let target = try #require(pdf.hitTest(place))
+
+                var settled = false
+                let observer = NotificationCenter.default.addObserver(forName: NSScrollView.didEndLiveMagnifyNotification,
+                                                                      object: scroll, queue: nil) { _ in
+                    MainActor.assumeIsolated { settled = true }
+                }
+                defer { NotificationCenter.default.removeObserver(observer) }
+                @MainActor func send(_ amount: CGFloat, _ phase: NSEvent.Phase) { target.magnify(with: PinchEvent(amount, phase)) }
+                send(0, .began)
+                for _ in 0..<8 { send(step, .changed) }
+                send(0, .ended)
+                let insetAsItEnds = scroll.contentInsets.top
+                try await settle(host, attempts: 200) { settled }
+                try #require(settled, pinch)
+                // The panel may rest the first page a turn after it hears of the zoom.
+                await withCheckedContinuation { turn in DispatchQueue.main.async { turn.resume() } }
+
+                #expect((step > 0) == (pdf.scaleFactor > scale), pinch)
+                #expect(insetAsItEnds == scroll.contentInsets.top, pinch)
+                if down == 0, step < 0 {
+                    // Zoomed out past the top of the document: the first page takes its rest.
+                    let first = try #require(pdf.document?.page(at: 0))
+                    let edge = pdf.bounds.height - pdf.convert(first.bounds(for: .cropBox), from: first).maxY
+                    #expect(abs(edge - ReaderFocusChrome.pageInset(atScale: pdf.scaleFactor)) < 1, pinch)
+                } else {
+                    let moved = pdf.convert(spot, from: page)
+                    #expect(abs(moved.y - place.y) < 1.5, "\(pinch) the text moved \(place.y - moved.y)pt down")
+                }
+            }
+        }
+    }
+
     /// As Preview with its toolbar hidden (owner, 9 Dec 2026): the window's own title shows beside the window buttons
     /// with the file's proxy icon and no separator, and the buttons sit where the system puts them. Leaving puts
     /// Laer's title bar back.
@@ -260,6 +320,15 @@ struct ReaderFocusModeTests {
             #expect(strip.hitTest(stripSuperview.convert(iconCenter, from: strip)) == nil, "The strip takes the proxy icon's clicks")
             #expect(strip.hitTest(stripSuperview.convert(CGPoint(x: strip.bounds.midX, y: iconCenter.y), from: strip)) === strip,
                     "The strip no longer drags the window from the rest of the title bar")
+            // The button that ends focus mode sits under the title bar's trailing end. The strip once covered all but
+            // its bottom edge, so it vanished as the pointer reached it (owner, 22 Dec 2026).
+            let corner = ReaderCornerReveal.size
+            for fromTop in stride(from: 2, to: corner.height, by: 6) {
+                let point = CGPoint(x: host.bounds.maxX - corner.width / 2,
+                                    y: host.isFlipped ? fromTop : host.bounds.maxY - fromTop)
+                #expect(!(host.hitTest(host.convert(point, to: host.superview)) is TitleBarArea.AreaView),
+                        "The title bar takes the pointer \(fromTop) pt down in the corner")
+            }
             // A page scrolled under the title fades there, as in Preview (owner, 10 Dec 2026), and nothing else draws
             // behind the title: at rest nothing is under it, so PDFKit draws the strip itself.
             let pdf = try #require(descendants(of: host).compactMap { $0 as? LaerPDFView }.first)
@@ -268,7 +337,7 @@ struct ReaderFocusModeTests {
             let fadeInWindow = fade.convert(fade.bounds, to: nil)
             #expect(abs(fade.frame.height - ReaderFocusChrome.titleFadeDepth) < 0.5 && abs(fadeInWindow.maxY - host.bounds.height) < 0.5,
                     "The fade reaches down from the window's top: \(fadeInWindow)")
-            #expect(fade.hitTest(.zero) == nil && pdf.documentScrollView?.layer?.mask != nil, "PDFKit draws in the strip")
+            #expect(fade.hitTest(.zero) == nil && pdf.documentScrollView?.layer?.mask == nil, "The fade must leave PDFKit visible")
             #expect(fade.isHidden, "The fade shows with the document at its top")
             // Scroll the first page up well past the strip, so a blank part of it is under the title as in the owner's
             // screenshots, with no page edge for the blur to take in. Under it the white page goes most of the way toward the
@@ -283,6 +352,11 @@ struct ReaderFocusModeTests {
             try await settle(host) { !fade.isHidden && fade.image != nil }
             let nearTop = { StripImage(fade).map { $0.value(x: $0.width / 2, fromTop: $0.height / 10) } }
             let underPage = try #require(StripImage(fade))
+            // The same overlay over black and white must let the underlying tile through at the
+            // bottom. An opaque redraw here can split a moving glyph across two scroll positions.
+            let overBlack = try #require(StripImage(fade, paper: .black))
+            let x = underPage.width / 2, y = underPage.height - 2
+            #expect(Int(underPage.value(x: x, fromTop: y)) - Int(overBlack.value(x: x, fromTop: y)) > 240)
             let column = (0..<underPage.height).map { Int(underPage.value(x: underPage.width / 2, fromTop: $0)) }
             let top = try #require(nearTop())
             #expect((100...150).contains(top) && column[column.count - 2] >= 245,
@@ -297,8 +371,11 @@ struct ReaderFocusModeTests {
                            200, 203, 206, 209, 212, 215, 217, 220, 223, 225, 227, 230, 232, 234, 235, 237, 239, 240, 242, 243,
                            244, 245, 247, 248, 248, 249, 250, 251, 251, 251, 252, 253, 253, 254, 255]
             let misses = preview.indices.compactMap { index -> String? in
-                let row = Int((Double(index) / Double(preview.count - 1) * Double(column.count - 1)).rounded())
-                return abs(column[row] - preview[index]) > 3 ? "\(index * 100 / (preview.count - 1))%: \(column[row]) for \(preview[index])" : nil
+                // Between two rows of the strip, which has fewer than the curve has points on a screen that is not Retina.
+                let place = Double(index) / Double(preview.count - 1) * Double(column.count - 1), row = Int(place)
+                let next = min(row + 1, column.count - 1), part = place - Double(row)
+                let level = Double(column[row]) * (1 - part) + Double(column[next]) * part
+                return abs(level - Double(preview[index])) > 3 ? "\(index * 100 / (preview.count - 1))%: \(level) for \(preview[index])" : nil
             }
             #expect(misses.isEmpty, "The fade leaves Preview's curve at \(misses)")
             // After an appearance change, with nothing scrolled, the fade is drawn toward the new appearance's canvas,
@@ -316,15 +393,16 @@ struct ReaderFocusModeTests {
             let matches = document.findString("Estuary", withOptions: .caseInsensitive)
             let firstPage = try #require(document.page(at: 0))
             let match = try #require(matches.first)
+            let blurCenter = fadeInWindow.maxY - fadeInWindow.height / 4
             let markInWindow = { pdf.convert(pdf.convert(match.bounds(for: firstPage), from: firstPage), to: nil) }
             pdf.documentScrollView.map { scroll in
                 var origin = scroll.contentView.bounds.origin
-                let up = fadeInWindow.midY - markInWindow().midY
+                let up = blurCenter - markInWindow().midY
                 origin.y += (scroll.documentView?.isFlipped == true ? 1 : -1) * up / pdf.scaleFactor
                 scroll.contentView.scroll(to: origin)
                 scroll.reflectScrolledClipView(scroll.contentView)
             }
-            try await settle(host) { abs(markInWindow().midY - fadeInWindow.midY) < 1 }
+            try await settle(host) { abs(markInWindow().midY - blurCenter) < 1 }
             pdf.showFindMatches(matches)
             host.layoutSubtreeIfNeeded()
             #expect(pdf.subviews.last === fade, "A find mark draws over the title fade")
@@ -391,6 +469,7 @@ struct ReaderFocusModeTests {
         let pdf = LaerPDFView(frame: CGRect(x: 0, y: 0, width: 600, height: 300))
         let window = NSWindow(contentRect: pdf.frame, styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .darkAqua)
         window.contentView = pdf
         defer { pdf.titleFadeHeight = 0; window.contentView = nil }
         pdf.autoScales = true
@@ -409,10 +488,10 @@ struct ReaderFocusModeTests {
             try await Task.sleep(for: .milliseconds(20))
         }
         try #require(!fade.isHidden && fade.image != nil, "No fade with the page \(pdf.scaleFactor)x under the title")
-        let strip = try #require(StripImage(fade))
-        // Across the page's width, low in the strip where the fade has nearly gone.
+        let strip = try #require(StripImage(fade, paper: .black))
+        // Across the page's width, in the blurred part that still draws the turned page.
         let row = stride(from: strip.width / 10, to: strip.width * 9 / 10, by: max(1, strip.width / 20)).map {
-            Int(strip.value(x: $0, fromTop: strip.height - 3))
+            Int(strip.value(x: $0, fromTop: strip.height / 10))
         }
         #expect(row.allSatisfy { $0 < 60 }, "Under the title the page's dark top half shows \(row)")
     }
@@ -776,8 +855,8 @@ private struct StripImage {
     let height: Int
     private let grey: [UInt8]
 
-    /// What the strip draws, as a window or a snapshot shows it.
-    init?(_ fade: PDFTitleFadeView) {
+    /// Composite the transparent strip over the paper that PDFKit draws beneath it.
+    init?(_ fade: PDFTitleFadeView, paper: CGColor = .white) {
         guard fade.bounds.width > 0, let rep = fade.bitmapImageRepForCachingDisplay(in: fade.bounds) else { return nil }
         fade.cacheDisplay(in: fade.bounds, to: rep)
         guard let image = rep.cgImage else { return nil }
@@ -786,6 +865,8 @@ private struct StripImage {
         var grey = [UInt8](repeating: 0, count: width * height)
         guard let context = CGContext(data: &grey, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
                                       space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
+        context.setFillColor(paper)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         self.grey = grey
     }

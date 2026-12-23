@@ -253,7 +253,7 @@ struct NewHomeNotifications: View {
                     .accessibilityLabel("Couldn’t save notification changes")
                     .help("Couldn’t save notification changes")
             } else if !activity.undoIDs.isEmpty {
-                NewHomeButton(keyboardFocused: focus == .undo, radius: 8, action: { undo(animate: NewHomeInput.isPointer) }) {
+                NewHomeButton(keyboardFocused: focus == .undo, shaped: true, radius: 8, action: { undo(animate: NewHomeInput.isPointer) }) {
                     Text("Undo")
                         .font(NewUITokens.font(.menu, .medium))
                         .padding(.horizontal, 10)
@@ -439,7 +439,7 @@ struct NewHomeNotifications: View {
                     .font(NewUITokens.font(.content, .semibold))
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                NewHomeButton(radius: 12, action: { settle(stack.items, animate: NewHomeInput.isPointer) }) {
+                NewHomeButton(shaped: true, radius: 12, action: { settle(stack.items, animate: NewHomeInput.isPointer) }) {
                     Text("Clear \(stack.items.count)")
                         .font(NewUITokens.font(.secondary, .medium))
                         .padding(.horizontal, 8)
@@ -816,7 +816,7 @@ private struct NewHomeNotificationRow: View {
     }
 
     private var clear: some View {
-        NewHomeButton(keyboardFocused: clearFocused, radius: 12, chromeInset: 3, action: { settle(NewHomeInput.isPointer) }) {
+        NewHomeButton(keyboardFocused: clearFocused, shaped: true, radius: 12, chromeInset: 3, action: { settle(NewHomeInput.isPointer) }) {
             Image(systemName: Symbol.close)
                 .font(.system(size: 9, weight: .semibold))
                 .foregroundStyle(clearHovered || clearFocused ? tokens.text : tokens.muted)
@@ -839,7 +839,7 @@ private struct NewHomeNotificationRow: View {
 
     private func stackActions(_ stack: NewHomeNotification.Stack) -> some View {
         HStack(spacing: 4) {
-            NewHomeButton(radius: 12, focusAppearance: actionFocus, action: toggleStack) {
+            NewHomeButton(shaped: true, radius: 12, focusAppearance: actionFocus, action: toggleStack) {
                 Label(stack.label, systemImage: Symbol.expand)
                     .labelStyle(NotificationStackLabelStyle(flipped: stackIsOpen))
                     .padding(.horizontal, 9)
@@ -872,7 +872,7 @@ private struct NewHomeNotificationRow: View {
                     }
                 }
                 Spacer(minLength: 0)
-                NewHomeButton(radius: 12, focusAppearance: actionFocus, action: { settle(NewHomeInput.isPointer) }) {
+                NewHomeButton(shaped: true, radius: 12, focusAppearance: actionFocus, action: { settle(NewHomeInput.isPointer) }) {
                     Text("Clear")
                         .padding(.horizontal, 8)
                         .frame(minHeight: 24)

@@ -4,6 +4,39 @@ Notable changes to Laer are listed here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-23
+
+A Home for exam season, files that open where you stopped reading, and a calmer Plans.
+
+### Added
+- New interface: when no lectures are near, Home shows one course to study, with what to read next, old exams and your own exam dates.
+- New interface: mark a lecture as done in Plans.
+- Files open on the page you stopped on, and Go to Page jumps to any page.
+- New interface: a new message you haven't sent is kept until you send it.
+
+### Changed
+- New interface: Plans marks your next lecture, and searching for a date finds that day's lecture.
+- New interface: Month in Calendar works with the arrow keys.
+- Back returns to the page you left after a jump inside a file.
+- A new course's plans show sooner, and the files for your next lectures stay on your Mac when space runs low.
+- The download is now always called Laer.dmg.
+
+### Fixed
+- Pins, folded topics and hidden resources belong to your account, not to everyone who uses the Mac.
+- After you switch accounts, search no longer reuses online results from the account before.
+- New interface: Plans shows lecture times in your Mac's time zone, like Home and Calendar.
+- New interface: search in Messages finds accented letters typed without the accent.
+- Zooming out in a PDF no longer shows blank blocks before the page is drawn.
+- Zooming a PDF with a pinch is steady: the page no longer slides when you let go, and the scroll bar no longer flashes.
+- A pinch in a PDF no longer stops while your fingers are still moving.
+- New interface: zooming and scrolling in focus mode no longer stutter.
+- Dark PDF pages turn sharp sooner after a zoom and stay sharp in a fast scroll, and small text is even when zoomed out.
+- New interface: text no longer flickers as it scrolls under the title in focus mode.
+- New interface: in focus mode, the text of a PDF no longer jumps when you finish zooming with a pinch.
+- New interface: the button that ends focus mode shows and works on its whole face, not only its bottom edge.
+- The pointer over a PDF is an arrow, or a text pointer over text. The hand shows only over links and form fields you can click.
+- Saving a whole course carries on when one folder fails, and says when files are missing.
+
 ## [0.1.9] - 2026-12-20
 
 Focus mode and dark pages in the reader, your own shortcuts, and a faster, steadier new interface.
@@ -148,7 +181,9 @@ Bug fixes and polish.
 - Opt-in lecture briefs, made on your Mac with Apple Intelligence.
 - A menu bar icon with upcoming lectures.
 
-[Unreleased]: https://github.com/Ckoba/Laer/compare/v0.1.8...HEAD
+[Unreleased]: https://github.com/Ckoba/Laer/compare/v0.1.10...HEAD
+[0.1.10]: https://github.com/Ckoba/Laer/releases/tag/v0.1.10
+[0.1.9]: https://github.com/Ckoba/Laer/releases/tag/v0.1.9
 [0.1.8]: https://github.com/Ckoba/Laer/releases/tag/v0.1.8
 [0.1.7]: https://github.com/Ckoba/Laer/releases/tag/v0.1.7
 [0.1.62]: https://github.com/Ckoba/Laer/releases/tag/v0.1.62

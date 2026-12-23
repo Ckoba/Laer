@@ -183,21 +183,29 @@ final class ConversationLoader {
         await refresh(using: model)
     }
 
-    func refresh(using model: AppModel) async {
-        await fetchPage(using: model, append: false)
+    /// A read already under way may have begun before what the person just did, so `afterSend` reads again in its place.
+    func refresh(using model: AppModel, afterSend: Bool = false) async {
+        await fetchPage(using: model, append: false, replacing: afterSend)
+    }
+
+    /// Reading a conversation marks it read on the site. A page loaded earlier is not read again to say so. A message
+    /// newer than the last one read, which only the list has heard of, stays unread.
+    func markRead(_ threadId: Int, through message: Int64?) {
+        guard let message, let index = records.firstIndex(where: { $0.threadId == threadId }) else { return }
+        records[index].lastReadMessageId = max(message, records[index].lastReadMessageId ?? message)
     }
 
     func loadMore(using model: AppModel) async {
         await fetchPage(using: model, append: true)
     }
 
-    private func fetchPage(using model: AppModel, append: Bool) async {
+    private func fetchPage(using model: AppModel, append: Bool, replacing: Bool = false) async {
         guard !Task.isCancelled else { return }
         let session = scope(to: model)
         if append {
             guard pendingPage == nil, cursor != nil else { return }
         } else {
-            guard state.phase != .loading else { return }
+            guard replacing || state.phase != .loading else { return }
         }
 
         let request = UUID()
@@ -213,7 +221,9 @@ final class ConversationLoader {
         }
         do {
             let collection = SnapshotCollection.conversations(before: before)
-            let page = try await model.fetch(collection)
+            let page = replacing
+                ? try await model.fetch(key: "\(collection.readKey)-\(request)") { try await collection.read($0) }
+                : try await model.fetch(collection)
             guard session.isCurrent(model), pendingPage?.id == request else { return }
             let next = page.isComplete ? nil : MessageThread.nextConversationCursor(in: page.items, after: before)
             let now = Date()

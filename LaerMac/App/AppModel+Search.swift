@@ -158,7 +158,7 @@ extension AppModel {
                 let collection = SnapshotCollection.bulletins(courseId: id)
                 do {
                     let (result, saved) = try await readAndCommit(collection, session: session, savePartial: false)
-                    let indexed = await indexBulletins(result.items, courseId: id, store: store)
+                    let indexed = await indexBulletins(result.items, courseId: id, complete: result.isComplete, store: store)
                     if !indexed || saved?.isSaved != true { complete = false }
                 } catch {
                     complete = false
@@ -248,6 +248,10 @@ extension AppModel {
             guard session.isCurrent(self) else { return false }
             guard !cursor.pending.isEmpty else { return true }
             let folder = cursor.pending.removeFirst()
+            func checkpoint() async throws {
+                try await store.save(cursor.pending.isEmpty ? [] : [cursor], collection: key,
+                                     coverage: cursor.pending.isEmpty ? .complete : .incomplete, checkpoint: nil, at: Date())
+            }
             do {
                 let result = try await searchCollection(.folder(courseId: courseId, folderId: folder.id), session: session)
                 guard await indexFolder(result, courseId: courseId, folderId: folder.id, context: folder.context, store: store),
@@ -264,11 +268,18 @@ extension AppModel {
                 } else {
                     cursor.pending.append(folder)
                 }
-                try await store.save(cursor.pending.isEmpty ? [] : [cursor], collection: key,
-                                     coverage: cursor.pending.isEmpty ? .complete : .incomplete, checkpoint: nil, at: Date())
+                try await checkpoint()
                 if !result.isComplete { return false }
+            } catch let error as APIError where error == .forbidden || error == .notFound {
+                // The student can't open this folder on the site either; the ones behind it they can.
+                guard let id = folder.id, session.isCurrent(self) else { return false }
+                cursor.visited.insert(id)
+                guard (try? await checkpoint()) != nil else { return false }
             } catch {
-                // The previous checkpoint still includes this folder. Keep its last successful hits.
+                // Keep its last successful hits, and let the next crawl start with the folders behind it.
+                guard folder.id != nil, session.isCurrent(self) else { return false }
+                cursor.pending.append(folder)
+                try? await checkpoint()
                 return false
             }
         }
@@ -284,7 +295,6 @@ extension AppModel {
         var summary = OnlineSearchSummary(total: targets.count, searched: 0, incomplete: capped.count < targets.count)
         guard let store = snapshots else { return summary }
         let query = String(text.prefix(512))
-        let account = ObjectIdentifier(store)
         await withTaskGroup(of: (Course, Result<PagedResult<Resource>, any Error>, Bool).self) { group in
             var queue = capped[...]
             var running = 0
@@ -293,7 +303,7 @@ extension AppModel {
                 while !stopped, running < 3, let course = queue.popFirst() {
                     running += 1
                     let id = course.courseId
-                    let cached = OnlineSearchCache.shared.result(account: account, courseId: id, text: query)
+                    let cached = onlineSearchAnswers.result(courseId: id, text: query)
                     group.addTask {
                         if let cached { return (course, .success(cached), true) }
                         do {
@@ -316,7 +326,7 @@ extension AppModel {
                 switch outcome {
                 case .success(let result):
                     let id = course.courseId
-                    if !wasCached { OnlineSearchCache.shared.store(result, account: account, courseId: id, text: query) }
+                    if !wasCached { onlineSearchAnswers.store(result, courseId: id, text: query) }
                     summary.searched += 1
                     if !result.isComplete { summary.incomplete = true }
                     onResults(result.items.compactMap { resource -> SearchHit? in
@@ -434,8 +444,9 @@ extension AppModel {
         return await indexSearchGroup("events", hits: hits, complete: false, store: store)
     }
 
+    /// `complete` says these are all the course's posts, so any other one was deleted.
     @discardableResult
-    func indexBulletins(_ bulletins: [Bulletin], courseId: Int, store: SnapshotStore?) async -> Bool {
+    func indexBulletins(_ bulletins: [Bulletin], courseId: Int, complete: Bool, store: SnapshotStore?) async -> Bool {
         let hits = bulletins.map { bulletin -> SearchHit in
             let text = PlainText.from(bulletin.text ?? "")
             // One line that reads on past a greeting on its own line ("Dear all,").
@@ -447,7 +458,7 @@ extension AppModel {
             hit.author = bulletin.publishedBy?.fullName ?? ""
             return hit
         }
-        return await indexSearchGroup("bulletins-\(courseId)", hits: hits, complete: false, store: store)
+        return await indexSearchGroup("bulletins-\(courseId)", hits: hits, complete: complete, store: store)
     }
 
     static func courseSearchHit(_ course: Course) -> SearchHit {
@@ -623,24 +634,24 @@ extension AppModel {
     }
 }
 
-/// Online answers for this app run, kept per account for five minutes, so retyping or returning to a
-/// query doesn't send it to the institution again.
-@MainActor
-private final class OnlineSearchCache {
-    static let shared = OnlineSearchCache()
-    private var entries: [String: (at: Date, result: PagedResult<Resource>)] = [:]
-
-    private func key(_ account: ObjectIdentifier, _ courseId: Int, _ text: String) -> String {
-        "\(account.hashValue)|\(courseId)|\(text.lowercased())"
+/// The signed-in account's online answers, kept for five minutes, so retyping or returning to a query doesn't send it
+/// to the institution again. Dropped with the account's other data.
+struct OnlineSearchAnswers {
+    private struct Query: Hashable {
+        let courseId: Int
+        let text: String
     }
 
-    func result(account: ObjectIdentifier, courseId: Int, text: String) -> PagedResult<Resource>? {
-        guard let entry = entries[key(account, courseId, text)], Date().timeIntervalSince(entry.at) < 5 * 60 else { return nil }
+    private var entries: [Query: (at: Date, result: PagedResult<Resource>)] = [:]
+
+    func result(courseId: Int, text: String) -> PagedResult<Resource>? {
+        guard let entry = entries[Query(courseId: courseId, text: text.lowercased())],
+              Date().timeIntervalSince(entry.at) < 5 * 60 else { return nil }
         return entry.result
     }
 
-    func store(_ result: PagedResult<Resource>, account: ObjectIdentifier, courseId: Int, text: String) {
+    mutating func store(_ result: PagedResult<Resource>, courseId: Int, text: String) {
         if entries.count > 200 { entries.removeAll() }
-        entries[key(account, courseId, text)] = (Date(), result)
+        entries[Query(courseId: courseId, text: text.lowercased())] = (Date(), result)
     }
 }

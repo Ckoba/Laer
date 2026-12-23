@@ -33,13 +33,16 @@ struct NewTabPage: View {
 
     // MARK: - Recent
 
+    /// The last ten: older ones are kept only for Home's course rows.
+    private var allRecent: [RecentFile] { Array(model.recentFiles.prefix(AppModel.recentFileLimit)) }
+
     private var shownRecent: [RecentFile] {
-        showsAllRecent ? model.recentFiles : Array(model.recentFiles.prefix(Self.recentShown))
+        showsAllRecent ? allRecent : Array(allRecent.prefix(Self.recentShown))
     }
 
     private var recent: some View {
         ListGroup(title: "Recent") {
-            if model.recentFiles.count > Self.recentShown {
+            if allRecent.count > Self.recentShown {
                 Button {
                     withMotion(Motion.base, reduceMotion: reduceMotion) { showsAllRecent.toggle() }
                 } label: {

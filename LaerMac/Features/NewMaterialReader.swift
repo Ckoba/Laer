@@ -85,7 +85,7 @@ struct NewMaterialReader<Content: View>: View {
     }
 
     private func websiteButton(_ website: URL) -> some View {
-        NewHomeButton {
+        NewHomeButton(shaped: true) {
             NSWorkspace.shared.open(website)
         } label: {
             Label("Open on the website", systemImage: Symbol.open)
