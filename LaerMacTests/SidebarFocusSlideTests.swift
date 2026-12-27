@@ -416,23 +416,25 @@ import Testing
 
     private struct WidthHost: View {
         let frame: WidthFrame
+        let scale: CGFloat
         var body: some View {
             GeometryReader { proxy in
                 let _ = frame.widths.append(proxy.size.width)
                 Color.clear
             }
             .detailWidthSlide(frame.slide, width: 500, travel: -164)
+            .environment(\.displayScale, scale)
         }
     }
 
     /// The end of the slide took about as many samples as its way, and the page was laid out again for each, though none
-    /// moved its edge by a pixel.
-    @Test func thePageIsNotLaidOutAgainForLessThanAPixel() throws {
+    /// moved its edge by a pixel. On an ordinary screen and a Retina one, whichever this Mac has.
+    @Test(arguments: [1, 2] as [CGFloat]) func thePageIsNotLaidOutAgainForLessThanAPixel(scale: CGFloat) throws {
         let frame = WidthFrame()
         let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 700, height: 100), styleMask: .borderless,
                               backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        let host = NSHostingView(rootView: WidthHost(frame: frame))
+        let host = NSHostingView(rootView: WidthHost(frame: frame, scale: scale))
         window.contentView = host
         defer { window.contentView = nil; window.close() }
         @MainActor func widths(at samples: [CGFloat]) -> [CGFloat] {
@@ -443,13 +445,13 @@ import Testing
             }
             return frame.widths
         }
-        let scale = window.backingScaleFactor
         // On the way it is as wide as the room between the edges, to the nearest pixel.
         for sample: CGFloat in [0.25, 0.5, 0.75] {
             let width = try #require(widths(at: [sample]).last)
             #expect(abs(width - (500 + 164 * (1 - sample))) <= 0.5 / scale + 0.001, "at \(sample) the page was \(width) wide")
         }
-        _ = widths(at: [0.998])
+        // The last sample that is still a pixel out, so that the page has its settled width to go to.
+        #expect(widths(at: [1 - 0.75 / scale / 164]).last == 500 + 1 / scale)
         let tail = widths(at: (1...20).map { 1 - 0.0004 / CGFloat($0) } + [1])
         #expect(Set(tail) == [500], "the page was laid out at \(tail)")
         #expect(tail.count <= 2, "the page was laid out \(tail.count) times at its settled width")

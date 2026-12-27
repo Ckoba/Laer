@@ -138,13 +138,30 @@ struct NewMessagesLongConversationTests {
         return page
     }
 
+    /// The scroll bars this Mac would have with a trackpad (overlay) or a mouse (legacy), until the closure returned is
+    /// called. SwiftUI gives a legacy bar its room after the first layout, so the style must be there before the page is.
+    private func preferScrollBars(_ style: NSScroller.Style) throws -> () -> Void {
+        let method = try #require(class_getClassMethod(NSScroller.self, #selector(getter: NSScroller.preferredScrollerStyle)))
+        let answer: @convention(block) (AnyObject) -> Int = { _ in style.rawValue }
+        let block = imp_implementationWithBlock(answer), original = method_setImplementation(method, block)
+        return {
+            method_setImplementation(method, original)
+            imp_removeBlock(block)
+        }
+    }
+
     /// Built are the newest messages and those near the screen, not all 510, and a key in the reply makes none again.
-    @Test(arguments: [30, 510]) func typingMakesNoMessageAgain(size: Int) async throws {
+    /// Beside a scroll bar that always shows, opening built 386.
+    @Test(arguments: [30, 510], [NSScroller.Style.overlay, .legacy])
+    func typingMakesNoMessageAgain(size: Int, scrollBar: NSScroller.Style) async throws {
+        let restore = try preferScrollBars(scrollBar)
+        defer { restore() }
         try await withTestModel(transport: Site(messages: size, firstPage: size)) { model in
             let counter = Counter()
             defer { NewMessageBubble.worked = nil }
             let page = try await opened(model, newest: size)
             defer { page.close() }
+            #expect(try transcript(page).scrollerStyle == scrollBar)
             // On macOS 14 all are built.
             if #available(macOS 15, *) {
                 #expect(counter.ids.count <= NewMessagesTranscript.builtAtOnce + 40, "opening built \(counter.ids.count) messages")
@@ -305,7 +322,10 @@ struct NewMessagesLongConversationTests {
 
     /// The message that was first stays where the person was reading, page after page, also when something else then
     /// changes height.
-    @Test(arguments: [30, 450]) func earlierMessagesLoadAboveTheOneBeingRead(size: Int) async throws {
+    @Test(arguments: [(30, .overlay), (450, .overlay), (450, .legacy)] as [(Int, NSScroller.Style)])
+    func earlierMessagesLoadAboveTheOneBeingRead(size: Int, scrollBar: NSScroller.Style) async throws {
+        let restore = try preferScrollBars(scrollBar)
+        defer { restore() }
         let site = Site(messages: size + 60, firstPage: size)
         try await withTestModel(transport: site) { model in
             let counter = Counter()

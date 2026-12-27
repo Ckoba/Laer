@@ -400,7 +400,14 @@ import Testing
             }
             try #require(hasFailed(), "Home did not look into the next week")
             isOnline.withLock { $0 = true }
+            host.layoutSubtreeIfNeeded()
             await (try #require(probe.action, "Home gives no Refresh")).actions()
+            // Home may ask for the same week again meanwhile, and its answer then replaces the one Refresh waits for.
+            // Without Refresh nothing reads a failed week again.
+            for _ in 0..<200 where lookedInto().state.lastSuccess == nil {
+                host.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(20))
+            }
             #expect(lookedInto().days.flatMap(\.blocks).map(\.event.eventId) == [70])
         }
     }

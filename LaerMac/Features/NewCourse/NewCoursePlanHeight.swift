@@ -20,7 +20,14 @@ import SwiftUI
 
     var value: CGFloat? {
         guard let title, let time, let description, let materials else { return nil }
-        return title + time + description + materials
+        return Self.wholePixels(title + time + description + materials, scale: lines.scale)
+    }
+
+    /// The room a plan of this height gets. A title beside its buttons can end on half a point, which a screen of scale 1
+    /// does not have: AppKit then rounded the plan's view by where it stood, half of them to a point less than was drawn.
+    nonisolated static func wholePixels(_ height: CGFloat, scale: CGFloat) -> CGFloat {
+        // Less a hair, or what adding leaves behind the last digit would take a pixel of its own.
+        (height * scale - 0.01).rounded(.up) / scale
     }
 
     private var title: CGFloat? {
@@ -187,13 +194,14 @@ import SwiftUI
         private struct Setting: Hashable {
             var typeSize: DynamicTypeSize
             var locale: Locale
+            var scale: CGFloat
         }
 
         private static var latest: (setting: Setting, lines: Lines)?
 
-        /// Kept for the latest type size and language only.
-        static func shared(typeSize: DynamicTypeSize, locale: Locale) -> Lines {
-            let setting = Setting(typeSize: typeSize, locale: locale)
+        /// Kept for the latest type size, language and screen scale only.
+        static func shared(typeSize: DynamicTypeSize, locale: Locale, scale: CGFloat) -> Lines {
+            let setting = Setting(typeSize: typeSize, locale: locale, scale: scale)
             if let latest, latest.setting == setting { return latest.lines }
             let lines = Lines(setting)
             latest = (setting, lines)
@@ -202,6 +210,7 @@ import SwiftUI
 
         private let setting: Setting
         private var known: [Key: CGFloat] = [:]
+        var scale: CGFloat { setting.scale }
 
         private init(_ setting: Setting) { self.setting = setting }
 
@@ -215,14 +224,30 @@ import SwiftUI
         private func measured(_ kind: Kind, _ count: Int) -> CGFloat {
             let key = Key(kind: kind, count: count)
             if let height = known[key] { return height }
-            let sample = view(kind, text: Array(repeating: "Ag", count: count).joined(separator: "\n"))
-                .frame(width: 400, alignment: .leading)
+            let text = Array(repeating: "Ag", count: count).joined(separator: "\n")
+            let sample = Magnified { view(kind, text: text).frame(width: 400, alignment: .leading) }
                 .fixedSize(horizontal: false, vertical: true)
                 .environment(\.dynamicTypeSize, setting.typeSize)
                 .environment(\.locale, setting.locale)
-            let height = NSHostingView(rootView: sample).fittingSize.height
+                .environment(\.displayScale, setting.scale)
+            let height = NSHostingView(rootView: sample).fittingSize.height / Magnified.times
             known[key] = height
             return height
+        }
+
+        /// A hosting view gives its size in whole pixels, and a plan adds its parts up before it is rounded: this one says it
+        /// is many times as high, so that the fraction comes through.
+        private struct Magnified: Layout {
+            static let times: CGFloat = 64
+
+            func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+                let size = subviews.first?.sizeThatFits(.init(width: proposal.width, height: nil)) ?? .zero
+                return CGSize(width: size.width, height: size.height * Self.times)
+            }
+
+            func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+                subviews.first?.place(at: bounds.origin, proposal: .init(width: bounds.width, height: nil))
+            }
         }
 
         @ViewBuilder private func view(_ kind: Kind, text: String) -> some View {

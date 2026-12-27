@@ -12,6 +12,8 @@ struct NewConversationView: View {
     @State private var transcript = NewMessagesTranscriptLoader()
     @State private var composerHeight: CGFloat = 60
     @State private var fit = NewMessagesTranscriptFit()
+    /// The transcript's, with its scroll bar. Known before the first messages come.
+    @State private var transcriptWidth: CGFloat = 0
     /// Fixed for the visit, so the New line does not vanish while the person reads.
     @State private var firstUnread: Int64?
     @State private var showsPeople = false
@@ -201,12 +203,14 @@ struct NewConversationView: View {
                     go(to: fit.contentChanged(to: content), proxy)
                 }
                 .padding(.horizontal, edge)
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: rowsWidth)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .contentMargins(.top, NewMessagesTranscript.headerFadeHeight + NewMessagesTranscript.rowFadeDistance,
                             for: .scrollContent)
             .modifier(NewMessagesEndAnchor(fit: fit) { go(to: $0, proxy) })
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { fit.viewportHeight = $0 }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { transcriptWidth = $0 }
             .scrollIndicators(.automatic)
             .overlay(alignment: .top) {
                 LinearGradient(colors: [tokens.canvas, tokens.canvas.opacity(0)],
@@ -233,6 +237,13 @@ struct NewConversationView: View {
             }
             .accessibilityIdentifier("messages.transcript")
         }
+    }
+
+    /// A scroll bar that always shows, as with a mouse, takes its room only after the first layout. The rows then all
+    /// changed width, and a long conversation built hundreds of them again before it opened. So they leave the room at once.
+    private var rowsWidth: CGFloat {
+        guard transcript.builtFrom != nil, NSScroller.preferredScrollerStyle == .legacy, transcriptWidth > 0 else { return .infinity }
+        return max(0, transcriptWidth - NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy))
     }
 
     private func go(to target: NewMessagesTranscriptFit.Target?, _ proxy: ScrollViewProxy) {

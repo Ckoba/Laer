@@ -217,16 +217,27 @@ struct ExamHomeSpecTests {
     }
 
     /// Beside a file at the narrowest windows the course's buttons go on a second line rather than past the edge.
-    @Test(arguments: [280.0, 340.0, 700.0]) func theCoursesButtonsFitTheirColumn(width: Double) async throws {
+    /// They stay on one line for as long as they fit: text is rounded to whole pixels, so how wide that is depends on the screen.
+    @Test func theCoursesButtonsFitTheirColumn() async throws {
         try await withSemester(.exams) { model in
-            let home = HostedHome(model: model, width: width)
-            defer { home.close() }
-            let ids = ["plans", "resources", "examDate"].map { "home.desk.\($0)" }
-            try await home.settle { ids.allSatisfy { home.frame($0) != nil } }
-            let edge = home.window.frame.maxX
-            let frames = try ids.map { try #require(home.frame($0)) }
-            #expect(frames.allSatisfy { $0.maxX <= edge && $0.minX >= home.window.frame.minX }, "\(frames), edge \(edge)")
-            #expect((Set(frames.map(\.minY)).count == 1) == (width > 300), "\(frames)")
+            @MainActor func buttons(width: CGFloat) async throws -> [CGRect] {
+                let home = HostedHome(model: model, width: width)
+                defer { home.close() }
+                let ids = ["plans", "resources", "examDate"].map { "home.desk.\($0)" }
+                try await home.settle { ids.allSatisfy { home.frame($0) != nil } }
+                let edge = home.window.frame.maxX
+                let frames = try ids.map { try #require(home.frame($0)) }
+                #expect(frames.allSatisfy { $0.maxX <= edge && $0.minX >= home.window.frame.minX }, "\(frames), edge \(edge)")
+                return frames
+            }
+            @MainActor func lines(_ frames: [CGRect]) -> Int { Set(frames.map(\.minY)).count }
+            let narrow = try await buttons(width: 280)
+            #expect(lines(narrow) == 2, "\(narrow)")
+            let needed = narrow.reduce(0) { $0 + $1.width } + 2 * (NewUITokens.inset + Space.s16 - Space.rowInset)
+            for (width, expected) in [(needed.rounded(.up) + 1, 1), (needed.rounded(.down) - 3, 2), (700, 1)] {
+                let frames = try await buttons(width: width)
+                #expect(lines(frames) == expected, "\(width) wide, \(needed) needed: \(frames)")
+            }
         }
     }
 

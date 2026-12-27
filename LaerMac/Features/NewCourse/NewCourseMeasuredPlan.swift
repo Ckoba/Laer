@@ -74,6 +74,8 @@ import SwiftUI
         var width: CGFloat
         var typeSize: DynamicTypeSize
         var locale: Locale
+        /// The screen's: a window moved to another one has other pixels to fill.
+        var scale: CGFloat
         var expanded: Bool
         var files: [NewCourseFileRow.Room]
     }
@@ -86,13 +88,14 @@ import SwiftUI
         let inset: CGFloat
         let typeSize: DynamicTypeSize
         let locale: Locale
+        let scale: CGFloat
         let model: AppModel
 
         @MainActor var width: CGFloat { max((block.textWidth ?? NewCourseMetrics.planColumn) - inset, 0) }
 
         @MainActor var layout: Layout {
             Layout(
-                shape: block.shape, width: width, typeSize: typeSize, locale: locale,
+                shape: block.shape, width: width, typeSize: typeSize, locale: locale, scale: scale,
                 expanded: slot.showsDescription && !block.entry.descriptionText.isEmpty,
                 files: block.entry.elements.map {
                     NewCourseFileRow.Room(Resource(planElement: $0, courseId: nil).id, model: model)
@@ -103,7 +106,8 @@ import SwiftUI
         @MainActor func height(in layout: Layout) -> CGFloat? {
             NewCourseRenders.note(.planHeight, item: String(block.entry.id))
             return NewCoursePlanHeight(
-                block: block, width: layout.width, isExpanded: layout.expanded, lines: .shared(typeSize: typeSize, locale: locale), model: model
+                block: block, width: layout.width, isExpanded: layout.expanded,
+                lines: .shared(typeSize: typeSize, locale: locale, scale: scale), model: model
             ).value
         }
     }
@@ -156,6 +160,7 @@ struct NewCourseMeasuredPlan: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.locale) private var locale
+    @Environment(\.displayScale) private var displayScale
     @Environment(\.plansScrollerInset) private var scrollerInset
     @Environment(AppModel.self) private var model
     @State private var measurement: Measurement?
@@ -173,7 +178,8 @@ struct NewCourseMeasuredPlan: View {
     private var question: NewCoursePlanRowHeight.Question {
         var block = block
         block.textWidth = block.showsSpine ? nil : slot.width
-        return .init(slot: slot, block: block, inset: block.showsSpine ? 0 : scrollerInset, typeSize: typeSize, locale: locale, model: model)
+        return .init(slot: slot, block: block, inset: block.showsSpine ? 0 : scrollerInset, typeSize: typeSize, locale: locale,
+                     scale: displayScale, model: model)
     }
 
     var body: some View {
@@ -190,8 +196,8 @@ struct NewCourseMeasuredPlan: View {
             } else {
                 let layout = question.layout
                 // As tall as it wants: the list may still offer its last height, and a file's row gives way to one too small.
-                question.block.measuringOnly
-                    .fixedSize(horizontal: false, vertical: true)
+                // Until its size is told, the row is as tall as this copy, so the copy itself is rounded.
+                WholePixels(scale: displayScale) { question.block.measuringOnly.fixedSize(horizontal: false, vertical: true) }
                     .hidden()
                     .onGeometryChange(for: Measurement.self) { proxy in
                         Measurement(layout: layout, size: proxy.size)
@@ -205,6 +211,20 @@ struct NewCourseMeasuredPlan: View {
                 .padding(.horizontal, -block.sideReach)
                 .padding(.vertical, -block.bleed)
         }
+    }
+}
+
+/// As tall as its content, rounded up as `NewCoursePlanHeight` rounds.
+private struct WholePixels: Layout {
+    let scale: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let size = subviews.first?.sizeThatFits(proposal) ?? .zero
+        return CGSize(width: size.width, height: NewCoursePlanHeight.wholePixels(size.height, scale: scale))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: proposal)
     }
 }
 
@@ -355,6 +375,7 @@ struct NewCoursePlansSurroundingsKey: Equatable {
     var locale: Locale
     var timeZone: TimeZone
     var direction: LayoutDirection
+    var displayScale: CGFloat
     var reduceMotion: Bool
     var voiceOver: Bool
     var isEnabled: Bool
@@ -367,6 +388,7 @@ struct NewCoursePlansSurroundingsKey: Equatable {
         locale = environment.locale
         timeZone = environment.timeZone
         direction = environment.layoutDirection
+        displayScale = environment.displayScale
         reduceMotion = environment.accessibilityReduceMotion
         voiceOver = environment.accessibilityVoiceOverEnabled
         isEnabled = environment.isEnabled

@@ -573,23 +573,22 @@ struct ReaderFindTests {
                 _ = next.accessibilityPerformPress?()
                 try await reader.shown("9 of 11")
             }
-            @MainActor func place() throws -> (Int, CGFloat) {
-                let view = reader.view
-                let place = try #require(view.topPlace), document = try #require(view.document)
-                return (document.index(for: place.page), place.point.y)
-            }
-            let start = try place()
+            let view = reader.view
+            let start = try #require(view.topPlace), page = try #require(view.document).index(for: start.page)
             for text in ["q", "qu"] {
                 try await reader.type(text)
                 await waitUntil { reader.find.query == text }
                 try await reader.shown("1 of 1")
-                #expect(try place().0 != start.0, "the shorter word never left the page, so this proves nothing")
+                #expect(!view.isShowing(page: page), "the shorter word never left the page, so this proves nothing")
             }
             try await reader.type("quxz")
             await waitUntil { reader.find.query == "quxz" }
             try await reader.shown("No results")
-            let end = try place()
-            #expect(end.0 == start.0 && abs(end.1 - start.1) < 2, "began at \(start), ended at \(end)")
+            // Measured on the page it began on: the top of a spread is as near to its one page as to the other.
+            let top = try #require(view.topPlace)
+            let end = view.convert(view.convert(top.point, from: top.page), to: start.page)
+            #expect(view.isShowing(page: page), "page \(page), where it began, is not shown")
+            #expect(abs(end.y - start.point.y) < 2, "began at \(start.point), ended at \(end) on page \(page)")
         }
     }
 

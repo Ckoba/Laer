@@ -90,7 +90,11 @@ jobs:
             '-skip-testing:LaerMacTests/NewCourseHeadFitTests/theMoreMenuStaysReachableAndTheNameReadableAtEveryWidth(width:)' \
             COMPILER_INDEX_STORE_ENABLE=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= \
             LAER_SWIFT_TREAT_WARNINGS_AS_ERRORS=YES LAER_BUNDLE_SUFFIX=.tests \
-            test | xcbeautify --renderer github-actions
+            test | tee "$RUNNER_TEMP/app-tests.log" | xcbeautify --renderer github-actions || {
+              # xcbeautify leaves out what a failed test with arguments expected.
+              grep -E 'recorded an issue|Expectation failed|^↳' "$RUNNER_TEMP/app-tests.log" | cut -c1-400 | head -n 60
+              exit 1
+            }
 
       # On a maintainer's own Mac the ad-hoc signed test runner keeps the hardened runtime of Apple's original, and then
       # refuses our ad-hoc signed tests ("different Team IDs"). Signed again without it, it loads them there too.
