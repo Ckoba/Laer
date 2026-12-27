@@ -224,10 +224,10 @@ struct ReaderScrollPerformanceTests {
         var settledImages: [CGImage] = []
         for _ in 0..<150 {
             settledImages = Self.attachedPreviewImages(in: view)
-            if !settledImages.isEmpty { break }
+            if settledImages.count >= max(1, view.visiblePages.count) { break }
             try await Task.sleep(for: .milliseconds(20))
         }
-        #expect(!settledImages.isEmpty, "Visible page never received a zoom preview after settling")
+        #expect(settledImages.count >= max(1, view.visiblePages.count), "A page in view never received a zoom preview after settling")
         let expectedSpace = try #require(NSColorSpace.displayP3.cgColorSpace)
         for image in settledImages {
             #expect(image.colorSpace == expectedSpace,

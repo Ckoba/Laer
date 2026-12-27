@@ -117,6 +117,36 @@ struct ExamHomeSpecTests {
         }
     }
 
+    /// Back finds Home as far down as it was left and with every earlier exam in view; any other way in starts at the top.
+    @Test func backReturnsToWhereHomeWasLeft() async throws {
+        try await withSemester(.exams) { model in
+            var home = HostedHome(model: model, height: 300)
+            try await home.settle { (home.reach ?? 0) > 90 }
+            let left: CGFloat = 90
+            try #require((home.reach ?? 0) > left, "Home is too short to scroll")
+            home.scroll(to: left)
+            model.navigation.homeOnScreen?.showsAllSets = true
+
+            model.navigation.show(.messages)
+            home.close()
+            model.navigation.goBack()
+            #expect(model.navigation.canGoForward)
+            home = HostedHome(model: model, height: 300)
+            try await home.settle { home.scrolled == left }
+            #expect(home.scrolled == left)
+            #expect(model.navigation.homeOnScreen == NewHomePlace(scrolled: left, showsAllSets: true))
+
+            model.navigation.show(.messages)
+            home.close()
+            model.navigation.show(.home)
+            home = HostedHome(model: model, height: 300)
+            defer { home.close() }
+            try await home.settle { (home.reach ?? 0) > left }
+            #expect(home.scrolled == 0)
+            #expect(model.navigation.homeOnScreen == NewHomePlace())
+        }
+    }
+
     /// Starring an archived course reads it while the page stays, also when that read fails.
     @Test(arguments: [true, false]) func starringACourseKeepsThePageWhileItLoads(succeeds: Bool) async throws {
         let isStarred = OSAllocatedUnfairLock(initialState: false)
@@ -356,8 +386,8 @@ struct ExamHomeSpecTests {
         let window: NSWindow
         let host: NSView
 
-        init(model: AppModel, width: CGFloat = 1180) {
-            window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: width, height: 760),
+        init(model: AppModel, width: CGFloat = 1180, height: CGFloat = 760) {
+            window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: width, height: height),
                               styleMask: .titled, backing: .buffered, defer: false)
             host = NSHostingView(rootView: NewHomeView(activity: NewHomeActivity(), showUpdates: {}, fixedNow: ExamHomeSpecTests.now)
                 .environment(model).environment(model.navigation))
@@ -371,6 +401,22 @@ struct ExamHomeSpecTests {
                 host.layoutSubtreeIfNeeded()
                 try await Task.sleep(for: .milliseconds(20))
             }
+        }
+
+        /// Home's own column: the widest scroll view on the page.
+        private var column: NSScrollView? {
+            func all(_ view: NSView) -> [NSScrollView] { ((view as? NSScrollView).map { [$0] } ?? []) + view.subviews.flatMap(all) }
+            return all(host).max { $0.frame.width < $1.frame.width }
+        }
+
+        /// How far the column can scroll, and how far it is scrolled.
+        var reach: CGFloat? { column.map { ($0.documentView?.frame.height ?? 0) - $0.contentView.bounds.height } }
+        var scrolled: CGFloat? { column?.contentView.bounds.minY }
+
+        func scroll(to offset: CGFloat) {
+            guard let column else { return }
+            column.contentView.scroll(to: CGPoint(x: 0, y: offset))
+            column.reflectScrolledClipView(column.contentView)
         }
 
         func shows(_ text: String) -> Bool {

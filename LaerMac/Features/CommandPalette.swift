@@ -82,6 +82,9 @@ struct CommandPalette: View {
                 openHighlighted()
             }
         }
+        .task(id: usesNewUI ? search.unsearchedRequest(model, recognizesScans: recognizesScans) : nil) {
+            if usesNewUI { await search.countUnsearched(model, recognizesScans: recognizesScans) }
+        }
         .task(id: search.onlineRequest(model, enabled: onlineEnabled)) {
             await search.runOnline(model, enabled: onlineEnabled)
         }
@@ -500,15 +503,27 @@ struct CommandPalette: View {
 
     @ViewBuilder private var status: some View {
         let lines = search.statusLines(model, recognizesScans: recognizesScans)
-        if !lines.isEmpty {
+        let unsearched = usesNewUI ? search.unsearchedCount(model) : 0
+        if !lines.isEmpty || unsearched > 0 {
             VStack(alignment: .leading, spacing: Space.s4) {
-                ForEach(lines, id: \.self) { Text($0) }
+                if !lines.isEmpty {
+                    VStack(alignment: .leading, spacing: Space.s4) {
+                        ForEach(lines, id: \.self) { Text($0) }
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+                if unsearched > 0 {
+                    NewPaletteUnsearched(
+                        count: unsearched, course: search.scopedCourse,
+                        courses: search.scopedCourse == nil ? search.unsearchedCourses(model) : [],
+                        closed: { isFieldFocused = true }
+                    )
+                }
             }
             .font(usesNewUI ? .system(size: 11.5) : Type.t11)
             .foregroundStyle(usesNewUI ? NewUITokens(scheme: scheme).muted : Color.textMuted)
             .padding(.horizontal, usesNewUI ? NewSearchPalette.inset * 2 : Space.s12)
             .padding(.vertical, Space.s6)
-            .accessibilityElement(children: .combine)
         }
     }
 

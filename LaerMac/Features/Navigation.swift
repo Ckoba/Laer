@@ -79,12 +79,20 @@ struct PlansPlace: Equatable {
     var top: CGFloat
 }
 
+/// How Home stands: how far it is scrolled, and whether every earlier exam shows.
+struct NewHomePlace: Equatable {
+    var scrolled: CGFloat = 0
+    var showsAllSets = false
+}
+
 /// One step of history: the place, plus what is put back with it but never counts as a move.
 private struct HistoryEntry {
     var place: Place
     var expandedCourses: Set<Int>
     /// Where Plans was scrolled when it was left.
     var plans: PlansPlace?
+    /// How Home was left.
+    var home: NewHomePlace?
     /// Set when a search result was opened from here; going back reopens the palette as it was.
     var search: SearchReturnState?
 }
@@ -335,6 +343,12 @@ final class Navigation {
     @ObservationIgnored private var plansOnScreenCourse: Int?
     /// Where the Plans list Back or Forward is about to build opens. Any other move drops it.
     @ObservationIgnored private var returningPlans: (courseId: Int, place: PlansPlace)?
+    /// Where each course's Plans was last left. It counts for that day: the next one opens on its own lecture.
+    @ObservationIgnored private var leftPlans: [Int: (place: PlansPlace, at: Date)] = [:]
+    /// How Home stands now; Home writes it, and it is read only as the person leaves.
+    @ObservationIgnored var homeOnScreen: NewHomePlace?
+    /// How the Home that Back or Forward is about to build opens. Any other move drops it.
+    @ObservationIgnored private var returningHome: NewHomePlace?
 
     init(model: AppModel? = nil) {
         self.model = model
@@ -559,6 +573,7 @@ final class Navigation {
         }
         leaving = asLeft(leaving)
         returningPlans = nil
+        returningHome = nil
         history.push(leaving)
         if place.screen != leaving.place.screen || place.tab != leaving.place.tab {
             leave(leaving.place)
@@ -1104,6 +1119,7 @@ final class Navigation {
         leaving.place = previous
         leaving = asLeft(leaving)
         returningPlans = nil
+        returningHome = nil
         if !isArrivingFromSearch && (previous.screen != selection || previous.tab != tab) { leave(previous) }
         self.selection = selection
         openedPlan = nil
@@ -1192,6 +1208,7 @@ final class Navigation {
         // A list still on screen stays where it is; one built again opens where it was.
         returningPlans = if case .course(let id) = place.selection, let plans = entry.plans,
                             place.screen != previous.screen || place.tab != previous.tab { (id, plans) } else { nil }
+        returningHome = place.selection == .home && place.screen != previous.screen ? entry.home : nil
         selection = place.selection
         courseTabs = place.courseTabs
         folders = place.folders
@@ -1265,6 +1282,8 @@ final class Navigation {
         requestsHomeUpdates = false
         history.reset()
         returningPlans = nil
+        returningHome = nil
+        leftPlans = [:]
         pendingMove = nil
         swipeFeedback = nil
         paletteRestore = nil
@@ -1280,9 +1299,11 @@ final class Navigation {
         entry.place.file = withShownPage(entry.place.file)
         if case .course(let id) = entry.place.selection, entry.place.tab == .plans, plansOnScreenCourse == id {
             entry.plans = plansOnScreen?.place
+            if let place = entry.plans { leftPlans[id] = (place, .now) }
         } else {
             entry.plans = nil
         }
+        entry.home = entry.place.selection == .home ? homeOnScreen : nil
         return entry
     }
 
@@ -1291,10 +1312,20 @@ final class Navigation {
         plansOnScreenCourse = courseId
     }
 
-    /// Where a Plans list built by Back or Forward opens, once; nil for a course opened any other way.
-    func takeReturningPlans(courseId: Int) -> PlansPlace? {
+    /// Where a Plans list being built opens: for Back and Forward the place that step was left at, otherwise where
+    /// the course was left earlier the same day, unless one plan was asked for.
+    func takeReturningPlans(courseId: Int, now: Date = .now) -> PlansPlace? {
         defer { returningPlans = nil }
-        return returningPlans.flatMap { $0.courseId == courseId ? $0.place : nil }
+        if let returningPlans, returningPlans.courseId == courseId { return returningPlans.place }
+        guard openedPlanId(in: courseId) == nil, let left = leftPlans[courseId],
+              Calendar.current.isDate(left.at, inSameDayAs: now) else { return nil }
+        return left.place
+    }
+
+    /// How Home opens after Back or Forward, once; nil when it is opened any other way.
+    func takeReturningHome() -> NewHomePlace? {
+        defer { returningHome = nil }
+        return returningHome
     }
 
     private func withShownPage(_ file: ViewerItem?) -> ViewerItem? {

@@ -30,7 +30,8 @@ struct NewHomeDesk: View {
         var opens: [RecentFile]
     }
 
-    @State private var showsAllSets = false
+    /// Home holds it, so Back finds the list as it was left.
+    @Binding var showsAllSets: Bool
 
     /// Old exams come first in the last week, and whenever the student works through them.
     private var examsComeFirst: Bool {

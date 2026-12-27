@@ -28,6 +28,27 @@ struct OnlineSearchSummary {
     var error: String?
 }
 
+/// The files whose words search has not read, because they are not saved on this Mac.
+struct UnsearchedFiles: Equatable {
+    var byCourse: [Int: Set<String>] = [:]
+    /// Counted once with the files, not for each typed letter.
+    var everywhere = 0
+    var active = 0
+
+    func count(in scope: SearchScope) -> Int {
+        switch scope {
+        case .everywhere: everywhere
+        case .activeCourses: active
+        case .course(let id): byCourse[id]?.count ?? 0
+        }
+    }
+
+    /// A file listed in two courses is one file.
+    func count(in courses: [Course]) -> Int {
+        courses.reduce(into: Set<String>()) { $0.formUnion(byCourse[$1.courseId] ?? []) }.count
+    }
+}
+
 struct SearchDocumentWork {
     var asset: LocalAsset
     var resource: Resource?
@@ -54,6 +75,27 @@ extension AppModel {
             if store === snapshots { searchIndexFailed = true }
             return []
         }
+    }
+
+    /// The files search could look inside once they are saved, from the listings already indexed on this Mac.
+    /// Nil when they could not be read.
+    func unsearchedFiles(recognizesScans: Bool) async -> UnsearchedFiles? {
+        guard let index = searchIndex else { return nil }
+        // A picture's words are found only while text recognition is on.
+        let formats = recognizesScans ? DocumentSearchText.formats.union(DocumentOCR.formats) : DocumentSearchText.formats
+        guard let listed = try? await index.listedFiles(formats: formats),
+              !Task.isCancelled, index === searchIndex else { return nil }
+        let saved = Set(savedAssets.values.map(\.id))
+        var files = UnsearchedFiles()
+        for course in courses {
+            // A plan's entry says less about a file than its folder's, so every listing must agree that it can be saved.
+            let byKey = Dictionary(grouping: listed[course.courseId] ?? [], by: \.id)
+            let keys = byKey.filter { key, listings in !saved.contains(key) && listings.allSatisfy(canSaveOffline) }.keys
+            if !keys.isEmpty { files.byCourse[course.courseId] = Set(keys) }
+        }
+        files.everywhere = files.count(in: courses)
+        files.active = files.count(in: activeCourses)
+        return files
     }
 
     func loadSearchIndex() async {

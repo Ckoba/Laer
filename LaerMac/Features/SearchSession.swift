@@ -109,6 +109,8 @@ final class SearchSession {
     private(set) var onlineHits: [SearchHit] = []
     private(set) var onlineSummary: OnlineSearchSummary?
     private(set) var searchingOnline = false
+    /// Nil until the saved listings were read.
+    private(set) var unsearched: UnsearchedFiles?
     private var onlineOverride: Bool?
     private(set) var hasSearched = false
     private(set) var visibleCount = pageSize
@@ -133,6 +135,8 @@ final class SearchSession {
         var sameQuery: Duration = .milliseconds(1_000)
         /// Before an online search starts.
         var online: Duration = .milliseconds(400)
+        /// Before the files not searched inside are counted again after an index write.
+        var recount: Duration = .milliseconds(1_000)
     }
 
     private let pauses: Pauses
@@ -453,6 +457,43 @@ final class SearchSession {
             }
         }
         return lines
+    }
+
+    /// What the count of files not searched inside depends on. Typing is no part of it. Saving or removing a file
+    /// changes the index, and so the revision.
+    struct UnsearchedRequest: Equatable {
+        var revision: Int
+        var recognizesScans: Bool
+        var courses: [Int]
+        var active: [Int]
+    }
+
+    func unsearchedRequest(_ model: AppModel, recognizesScans: Bool) -> UnsearchedRequest {
+        UnsearchedRequest(revision: model.searchRevision, recognizesScans: recognizesScans,
+                          courses: model.courses.map(\.courseId), active: model.activeCourses.map(\.courseId))
+    }
+
+    func countUnsearched(_ model: AppModel, recognizesScans: Bool) async {
+        // Files arriving one after another are counted once they pause.
+        if unsearched != nil { try? await Task.sleep(for: pauses.recount) }
+        guard !Task.isCancelled else { return }
+        let files = await model.unsearchedFiles(recognizesScans: recognizesScans)
+        guard !Task.isCancelled, let files else { return }
+        if unsearched != files { unsearched = files }
+    }
+
+    /// How many files in the scope a typed query was not looked for inside. Only a search that shows files says so.
+    func unsearchedCount(_ model: AppModel) -> Int {
+        guard !query.text.isEmpty, query.kind == nil || query.kind == .material, !model.searchIndexFailed else { return 0 }
+        return unsearched?.count(in: query.scope) ?? 0
+    }
+
+    /// The courses in the scope with such files, for choosing which one to save.
+    func unsearchedCourses(_ model: AppModel) -> [(course: Course, count: Int)] {
+        onlineCourses(model).compactMap { course in
+            let count = unsearched?.count(in: .course(course.courseId)) ?? 0
+            return count > 0 ? (course, count) : nil
+        }
     }
 
     // MARK: Searching

@@ -14,6 +14,8 @@ struct NewHomeView: View {
     /// The day the narrow column lists; nil follows the lecture shown, or today.
     @State private var companionDay: Date?
     @State private var hasLoaded = false
+    @State private var showsAllSets = false
+    @State private var scrollKeeper = NewHomeScrollKeeper()
     /// The active courses when all of them had last been read. One starred since does not count until it is read too, so
     /// Home keeps what it shows meanwhile.
     @State private var readCourses: Set<Int> = []
@@ -123,7 +125,8 @@ struct NewHomeView: View {
                             ScrollView(compact && desk == nil ? [] : .vertical) {
                                 VStack(alignment: .leading, spacing: compact ? NewHomeCompanion.gap : Self.cardScheduleGap) {
                                     if let desk {
-                                        NewHomeDesk(content: desk, now: now, width: leftWidth, compact: compact, showsPosts: !wide)
+                                        NewHomeDesk(content: desk, now: now, width: leftWidth, compact: compact, showsPosts: !wide,
+                                                    showsAllSets: $showsAllSets)
                                     } else {
                                         lectureCard(lecture, now: now, height: compact ? companionSplit.card : heights.card, compact: compact)
                                             .frame(width: leftWidth)
@@ -152,6 +155,7 @@ struct NewHomeView: View {
                                 .frame(width: leftWidth, height: compact && desk == nil ? columnHeight : nil, alignment: .top)
                                 .coordinateSpace(name: "new-home-content")
                                 .padding(.bottom, compact && desk == nil ? 0 : Self.bottomInset)
+                                .background(NewHomeScrollProbe(keeper: scrollKeeper))
                             }
                             .scrollIndicators(.never)
                             .scrollClipDisabled()
@@ -206,7 +210,15 @@ struct NewHomeView: View {
         .tint(tokens.text)
         .navigationTitle("Home")
         .accessibilityIdentifier("home.redesigned")
-        .onAppear { studied = studyNow }
+        .onAppear {
+            studied = studyNow
+            let place = model.navigation.takeReturningHome()
+            showsAllSets = place?.showsAllSets ?? false
+            model.navigation.homeOnScreen = place ?? NewHomePlace()
+            scrollKeeper.scrolled = { [weak navigation = model.navigation] in navigation?.homeOnScreen?.scrolled = $0 }
+            scrollKeeper.returnTo(place?.scrolled ?? 0)
+        }
+        .onChange(of: showsAllSets) { _, shows in model.navigation.homeOnScreen?.showsAllSets = shows }
         .onChange(of: allAreRead ? model.activeCourses.map(\.courseId) : nil, initial: true) { _, courses in
             if let courses { readCourses = Set(courses.prefix(AppModel.activePlanLoadLimit)) }
         }
@@ -551,5 +563,77 @@ struct NewHomeTodayShortcut: NSViewRepresentable {
             default: false
             }
         }
+    }
+}
+
+/// Notes how far Home is scrolled, and after Back returns there once the page has grown long enough again: it is
+/// drawn before its files are read. A scroll by the student ends the wait.
+@MainActor
+final class NewHomeScrollKeeper {
+    var scrolled: (CGFloat) -> Void = { _ in }
+    private var target: CGFloat?
+    private weak var scrollView: NSScrollView?
+    private var observers: [NSObjectProtocol] = []
+
+    func returnTo(_ offset: CGFloat) {
+        target = offset > 0 ? offset : nil
+        update()
+    }
+
+    func attach(to scrollView: NSScrollView?) {
+        guard scrollView !== self.scrollView else { return }
+        observers.forEach(NotificationCenter.default.removeObserver)
+        observers = []
+        self.scrollView = scrollView
+        guard let scrollView, let document = scrollView.documentView else { return }
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        document.postsFrameChangedNotifications = true
+        observe(NSView.boundsDidChangeNotification, scrollView.contentView) { $0.update() }
+        observe(NSView.frameDidChangeNotification, document) { $0.update() }
+        observe(NSScrollView.willStartLiveScrollNotification, scrollView) { $0.target = nil }
+        update()
+    }
+
+    private func observe(_ name: Notification.Name, _ object: AnyObject, _ act: @escaping @MainActor (NewHomeScrollKeeper) -> Void) {
+        observers.append(NotificationCenter.default.addObserver(forName: name, object: object, queue: nil) { [weak self] _ in
+            MainActor.assumeIsolated { self.map(act) }
+        })
+    }
+
+    private func update() {
+        guard let scrollView, let document = scrollView.documentView else { return }
+        let clip = scrollView.contentView
+        guard let target else { return scrolled(max(0, clip.bounds.minY)) }
+        guard document.frame.height - clip.bounds.height >= target - 1 else { return }
+        self.target = nil
+        clip.scroll(to: CGPoint(x: clip.bounds.minX, y: target))
+        scrollView.reflectScrolledClipView(clip)
+        scrolled(target)
+    }
+}
+
+private struct NewHomeScrollProbe: NSViewRepresentable {
+    let keeper: NewHomeScrollKeeper
+
+    func makeNSView(context: Context) -> Probe { Probe(keeper: keeper) }
+    func updateNSView(_ view: Probe, context: Context) {}
+    static func dismantleNSView(_ view: Probe, coordinator: ()) { view.keeper.attach(to: nil) }
+
+    final class Probe: NSView {
+        let keeper: NewHomeScrollKeeper
+
+        init(keeper: NewHomeScrollKeeper) {
+            self.keeper = keeper
+            super.init(frame: .zero)
+        }
+
+        @available(*, unavailable) required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            keeper.attach(to: window == nil ? nil : enclosingScrollView)
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 }

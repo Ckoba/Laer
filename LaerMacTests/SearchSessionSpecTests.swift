@@ -39,7 +39,7 @@ struct SearchSessionSpecTests {
     }
 
     /// The real pauses only pace typing; no spec depends on them, so none waits them out.
-    private static let noPauses = SearchSession.Pauses(newQuery: .zero, sameQuery: .zero, online: .zero)
+    private static let noPauses = SearchSession.Pauses(newQuery: .zero, sameQuery: .zero, online: .zero, recount: .zero)
 
     private func withCoursesLoaded(transport: (any ReadTransport)? = nil, _ body: (AppModel) async throws -> Void) async throws {
         try await withTestModel(transport: transport) { model in
@@ -274,6 +274,78 @@ struct SearchSessionSpecTests {
             search.text = "Robin"
             _ = await search.runLocal(model)
             #expect(search.localHits.map(\.id).contains("announcement-11-1"))
+        }
+    }
+
+    // MARK: Files not searched inside
+
+    private func file(_ id: Int, _ title: String, type: String = "LearningToolElement") -> Resource {
+        Resource(elementId: id, elementType: type, title: title)
+    }
+
+    private func list(_ files: [Resource], in course: Int, folder: Int? = nil, _ model: AppModel) async {
+        let listing = PagedResult(items: files, isComplete: true)
+        #expect(await model.indexFolder(listing, courseId: course, folderId: folder, context: nil, store: model.snapshots))
+    }
+
+    @Test func filesNotSearchedInsideAreCountedOncePerScope() async throws {
+        try await withCoursesLoaded { model in
+            await model.waitForSearchReadyForTesting()
+            try await model.searchIndex?.removeGroups(prefix: "")
+            let search = SearchSession(pauses: Self.noPauses)
+            search.text = "query"
+            #expect(search.unsearchedCount(model) == 0, "Nothing is said before the listings are read")
+            await search.countUnsearched(model, recognizesScans: false)
+            #expect(search.unsearchedCount(model) == 0)
+
+            await list([file(9001, "Reading.pdf"), file(9002, "Notes.docx"), file(9003, "Archive.zip"), file(9004, "Map.png"),
+                        file(9005, "Week.pdf", type: "Folder"), file(9006, "Page.pdf", type: "Note")], in: 11, model)
+            // The same file in another folder, and in another course.
+            await list([file(9001, "Reading.pdf")], in: 11, folder: 9005, model)
+            await list([file(9001, "Reading.pdf"), file(9007, "Essay.pdf")], in: 12, model)
+            await search.countUnsearched(model, recognizesScans: false)
+            #expect(search.unsearchedCount(model) == 3)
+            #expect(search.unsearchedCourses(model).reduce(into: [:]) { $0[$1.course.courseId] = $1.count } == [11: 2, 12: 2])
+            search.scope = .course(11)
+            #expect(search.unsearchedCount(model) == 2)
+
+            // A picture is searched inside only with text recognition on.
+            await search.countUnsearched(model, recognizesScans: true)
+            #expect(search.unsearchedCount(model) == 3)
+
+            search.kind = .message
+            #expect(search.unsearchedCount(model) == 0)
+            search.kind = nil
+            search.text = ""
+            #expect(search.unsearchedCount(model) == 0)
+        }
+    }
+
+    @Test func aSavedFileLeavesTheCountOfFilesNotSearchedInside() async throws {
+        try await withTestModel(fileFetcher: FixtureFiles.fetch) { model in
+            await model.refreshCourses()
+            await model.waitForSearchReadyForTesting()
+            try await model.searchIndex?.removeGroups(prefix: "")
+            var syllabus = file(702, "Syllabus.pdf")
+            syllabus.courseId = 11
+            await list([syllabus], in: 11, model)
+            let search = SearchSession(pauses: Self.noPauses)
+            search.text = "query"
+            search.scope = .course(11)
+            await search.countUnsearched(model, recognizesScans: false)
+            try #require(search.unsearchedCount(model) == 1)
+
+            let request = search.unsearchedRequest(model, recognizesScans: false)
+            await model.download(syllabus)
+            try #require(model.savedAssets[syllabus.id] != nil)
+            await model.searchDocumentWorker?.value
+            #expect(search.unsearchedRequest(model, recognizesScans: false) != request, "The palette counts again by itself")
+            await search.countUnsearched(model, recognizesScans: false)
+            #expect(search.unsearchedCount(model) == 0)
+
+            await model.forgetSavedCopy(syllabus.id)
+            await search.countUnsearched(model, recognizesScans: false)
+            #expect(search.unsearchedCount(model) == 1)
         }
     }
 

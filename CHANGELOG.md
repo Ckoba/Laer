@@ -4,12 +4,13 @@ Notable changes to Laer are listed here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
-## [0.1.11] - 2026-12-27
+## [0.1.12] - 2026-12-27
 
 The new interface for everyone, search inside slides, and many small fixes.
 
 ### Added
 - Search finds words inside saved PowerPoint and Word files, and opens the slide.
+- Search says how many files it hasn't looked inside, and can download them.
 - A task shows the answer you handed in.
 - New interface: exam dates you add show in Calendar and What's due.
 - Files you had open come back after you quit Laer.
@@ -20,6 +21,8 @@ The new interface for everyone, search inside slides, and many small fixes.
 - Return sends a message, and Command-Return starts a new line.
 - Choosing a highlight colour in the reader marks text as you drag, until you choose another tool.
 - New interface: folders in Resources stay open when you come back.
+- Plans returns to where you were when you come back to a course.
+- Going back to Home keeps your place.
 - New interface: Plans has no overview above the lectures in a narrow window.
 
 ### Fixed
@@ -217,8 +220,8 @@ Bug fixes and polish.
 - Opt-in lecture briefs, made on your Mac with Apple Intelligence.
 - A menu bar icon with upcoming lectures.
 
-[Unreleased]: https://github.com/Ckoba/Laer/compare/v0.1.11...HEAD
-[0.1.11]: https://github.com/Ckoba/Laer/releases/tag/v0.1.11
+[Unreleased]: https://github.com/Ckoba/Laer/compare/v0.1.12...HEAD
+[0.1.12]: https://github.com/Ckoba/Laer/releases/tag/v0.1.12
 [0.1.10]: https://github.com/Ckoba/Laer/releases/tag/v0.1.10
 [0.1.9]: https://github.com/Ckoba/Laer/releases/tag/v0.1.9
 [0.1.8]: https://github.com/Ckoba/Laer/releases/tag/v0.1.8

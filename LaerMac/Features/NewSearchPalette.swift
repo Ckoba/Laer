@@ -541,6 +541,66 @@ struct NewPaletteLink: View {
     }
 }
 
+/// "184 files not searched inside", and the way to save them: the course's own preview, which asks first.
+struct NewPaletteUnsearched: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
+    @State private var savingCourse: Int?
+    let count: Int
+    /// The course searched, or nil when the student picks one of `courses`.
+    let course: Int?
+    let courses: [(course: Course, count: Int)]
+    /// The preview is gone, so the field can take the keyboard back.
+    let closed: () -> Void
+
+    var body: some View {
+        HStack(spacing: Space.s4) {
+            Text("\(fileCountLabel(count)) not searched inside")
+                .accessibilityIdentifier("search.unsearched")
+            control
+                .disabled(model.offlineFileSaves.progress != nil)
+                .help("Search looks inside files saved on this Mac")
+                .accessibilityHint("Shows the size and asks before downloading")
+                .accessibilityIdentifier("search.unsearched.download")
+                .popover(isPresented: Binding(get: { savingCourse != nil }, set: { if !$0 { savingCourse = nil } }),
+                         arrowEdge: .bottom) {
+                    if let savingCourse {
+                        OfflineFilesPreview(scope: .init(courseId: savingCourse)) { self.savingCourse = nil }
+                    }
+                }
+        }
+        .onChange(of: savingCourse) { _, saving in
+            if saving == nil { closed() }
+        }
+    }
+
+    @ViewBuilder private var control: some View {
+        if let course {
+            NewHomeButton(radius: Radius.small, action: { savingCourse = course }) { label }
+        } else {
+            Menu {
+                ForEach(courses, id: \.course.courseId) { item in
+                    Button("\(item.course.displayTitle) (\(item.count.formatted()))") { savingCourse = item.course.courseId }
+                }
+            } label: {
+                label
+            }
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .fixedSize()
+        }
+    }
+
+    private var label: some View {
+        Text("Download…")
+            .font(Type.captionEmphasis)
+            .foregroundStyle(NewUITokens(scheme: scheme).text)
+            .padding(.horizontal, Space.s6)
+            .frame(height: 24)
+            .contentShape(Rectangle())
+    }
+}
+
 /// One line saying what was found and an action, centred; no essays.
 struct NewPaletteEmpty: View {
     @Environment(\.colorScheme) private var scheme

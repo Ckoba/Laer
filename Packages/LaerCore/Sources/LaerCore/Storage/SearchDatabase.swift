@@ -287,6 +287,29 @@ public actor SearchDatabase {
         }
     }
 
+    /// The listed files whose names end in one of `formats`, by course. A file listed in several places comes once for each.
+    public func listedFiles(formats: Set<String>) throws -> [Int: [Resource]] {
+        struct Listed: Decodable { var resource: Resource? }
+        guard !formats.isEmpty else { return [:] }
+        return try db.withStatement("""
+            SELECT course, payload FROM search_records
+            WHERE kind = 'material' AND course > 0 AND format IN (\(Self.parameters(formats.count)))
+            AND substr(collection, 1, 9) != 'document-' AND substr(collection, 1, 4) != 'ocr-'
+            """) { statement in
+            try db.bind(formats.map { .text($0) }, to: statement)
+            var files: [Int: [Resource]] = [:]
+            while true {
+                let status = sqlite3_step(statement)
+                if status == SQLITE_DONE { return files }
+                try db.check(status, expected: SQLITE_ROW)
+                try Task.checkCancellation()
+                guard let resource = try? decoder.decode(Listed.self, from: db.data(statement, column: 1)).resource,
+                      !resource.isFolder, resource.elementId > 0 else { continue }
+                files[Int(sqlite3_column_int64(statement, 0)), default: []].append(resource)
+            }
+        }
+    }
+
     public func removeDocument(resourceKey: String) throws {
         let key = "document-" + resourceKey
         try db.transaction {
