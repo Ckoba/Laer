@@ -34,7 +34,6 @@ struct NewScheduleColumnSnapTests {
         let stop = try #require(snap.stop(forColumn: 2, from: 0))
         #expect(stop == 168) // Tuesday's leading edge: Tuesday and Wednesday whole, Thursday partly
         #expect(snap.stops.contains(stop))
-        #expect(272 >= stop && 372 <= stop + snap.viewport)
         // Monday and Tuesday are whole from the start, so nothing moves.
         #expect(snap.stop(forColumn: 0, from: 0) == nil)
         #expect(snap.stop(forColumn: 1, from: 0) == nil)

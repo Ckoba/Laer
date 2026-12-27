@@ -1,7 +1,8 @@
-import Foundation
+import AppKit
 import os
 import LaerCore
 import LaerFixtures
+import SwiftUI
 import Testing
 @testable import Laer
 
@@ -110,7 +111,29 @@ struct NewMessagesSendTests {
         }
     }
 
-    @Test func sendNeedsTextOrAFileAndIsOffWhileSendingOrReadingFiles() {
+    /// A message sent while its files are still being read would go without them.
+    @Test func sendIsOffWhileFilesAreBeingRead() async throws {
+        let compose = NewMessagesCompose()
+        let (started, start) = AsyncStream.makeStream(of: Void.self)
+        let release = DispatchSemaphore(value: 0)
+        let picked = file()
+        let pick = Task {
+            await compose.attachments.pick(choose: { [URL(filePath: "/notes.txt")] }, read: { _, _ in
+                start.yield()
+                release.wait()
+                return [picked]
+            })
+        }
+        for await _ in started { break }
+        #expect(compose.attachments.isLoading)
+        #expect(!compose.canSend(text: "Hello"))
+        release.signal()
+        await pick.value
+        #expect(compose.attachments.files.map(\.name) == ["notes.txt"])
+        #expect(compose.canSend(text: "Hello"))
+    }
+
+    @Test func sendNeedsTextOrAFileAndARecipient() {
         let compose = NewMessagesCompose()
         #expect(!compose.canSend(text: ""))
         #expect(!compose.canSend(text: " \n "))
@@ -139,11 +162,13 @@ struct NewMessagesSendTests {
             #expect(compose.action.phase == .idle)
             #expect(model.navigation.redesignedReplyDrafts[300] == nil)
             #expect(model.navigation.redesignedReplyDrafts[301] == "Another draft")
-            if case .ready(let person) = model.authState {
-                await model.startIsolatedSession(person: person)
-                #expect(model.navigation.redesignedReplyDrafts[300] == nil)
-                #expect(model.navigation.redesignedReplyDrafts[301] == "Another draft")
+            guard case .ready(let person) = model.authState else {
+                Issue.record("Expected a signed-in fixture")
+                return
             }
+            await model.startIsolatedSession(person: person)
+            #expect(model.navigation.redesignedReplyDrafts[300] == nil)
+            #expect(model.navigation.redesignedReplyDrafts[301] == "Another draft")
         }
     }
 
@@ -386,6 +411,245 @@ struct NewMessagesSendTests {
         #expect(draft.hasContent)
         draft.reset()
         #expect(!draft.hasContent)
+    }
+
+    // MARK: Return
+
+    /// The message field of either interface, counting what it sends.
+    @MainActor final class Field {
+        @Observable final class State {
+            var text = ""
+            var isOff = false
+            @ObservationIgnored var sent: [String] = []
+        }
+
+        struct Redesigned: View {
+            @Bindable var state: State
+            @SwiftUI.State private var compose = NewMessagesCompose()
+            var body: some View {
+                NewMessagesComposer(compose: compose, text: $state.text, placeholder: "Message", sendLabel: "Study group",
+                                    needsRecipient: state.isOff) { _ in state.sent.append(state.text) }
+            }
+        }
+
+        struct Classic: View {
+            @Bindable var state: State
+            var body: some View {
+                MessageComposerBar(label: "Message", text: $state.text, canSend: !state.isOff && !state.text.isBlank, isSending: false,
+                                   onAttach: {}, onSend: { state.sent.append(state.text) })
+            }
+        }
+
+        let state = State()
+        let page: NewMessagesLayoutTests.Hosted
+        let editor: NSTextView
+
+        init(redesigned: Bool, isOff: Bool = false) async throws {
+            state.isOff = isOff
+            let view = redesigned ? AnyView(Redesigned(state: state)) : AnyView(Classic(state: state))
+            let page = NewMessagesLayoutTests.Hosted(view.frame(width: 600, height: 200), width: 600, height: 200)
+            func field(in view: NSView) -> NSTextField? {
+                (view as? NSTextField).flatMap { $0.isEditable ? $0 : nil } ?? view.subviews.lazy.compactMap { field(in: $0) }.first
+            }
+            try await page.wait("the field") { field(in: page.host) != nil }
+            page.window.makeFirstResponder(field(in: page.host))
+            self.page = page
+            editor = try #require(page.window.firstResponder as? NSTextView)
+        }
+
+        func type(_ text: String) { editor.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0)) }
+
+        func press(_ characters: String = "\r", _ flags: NSEvent.ModifierFlags = [], isRepeat: Bool = false) async throws {
+            let key = try #require(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: page.window.windowNumber, context: nil,
+                characters: characters, charactersIgnoringModifiers: characters, isARepeat: isRepeat, keyCode: characters == "\r" ? 36 : 76))
+            // Between two keys the view takes in the first.
+            page.host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(30))
+            // As the app does: a shortcut first, then the field.
+            if !(flags.contains(.command) && page.window.performKeyEquivalent(with: key)) { page.window.sendEvent(key) }
+            try await Task.sleep(for: .milliseconds(60))
+        }
+    }
+
+    @Test(arguments: [true, false]) func returnSendsOnceAndLeavesTheTextAlone(redesigned: Bool) async throws {
+        let field = try await Field(redesigned: redesigned)
+        defer { field.page.close() }
+        field.type("Hello there")
+        try await field.press()
+        #expect(field.state.sent == ["Hello there"])
+        try await field.press(isRepeat: true)
+        #expect(field.state.sent.count == 1, "a held key sent again")
+        field.type("!")
+        #expect(field.state.text == "Hello there!", "the next key erased the text")
+        try await field.press("\u{3}")
+        #expect(field.state.sent == ["Hello there", "Hello there!"], "Enter on the number pad")
+    }
+
+    @Test(arguments: [true, false]) func returnDoesNothingWhileSendIsOff(redesigned: Bool) async throws {
+        let field = try await Field(redesigned: redesigned, isOff: true)
+        defer { field.page.close() }
+        field.type("Hello")
+        try await field.press()
+        field.type("!")
+        #expect(field.state.sent.isEmpty)
+        #expect(field.state.text == "Hello!")
+    }
+
+    @Test(arguments: [true, false], [NSEvent.ModifierFlags.command.rawValue, NSEvent.ModifierFlags.shift.rawValue])
+    func commandOrShiftReturnStartsANewLineAtTheCursor(redesigned: Bool, flags: UInt) async throws {
+        let field = try await Field(redesigned: redesigned)
+        defer { field.page.close() }
+        field.type("Hello there")
+        field.editor.setSelectedRange(NSRange(location: 5, length: 0))
+        try await field.press("\r", NSEvent.ModifierFlags(rawValue: flags))
+        field.type("x")
+        #expect(field.state.text == "Hello\nx there")
+        #expect(field.state.sent.isEmpty)
+    }
+
+    /// An accent or Japanese being typed: Return belongs to the word.
+    @Test(arguments: [true, false]) func returnThatEndsAWordBeingComposedDoesNotSend(redesigned: Bool) async throws {
+        let field = try await Field(redesigned: redesigned)
+        defer { field.page.close() }
+        field.type("Hello there")
+        field.editor.setSelectedRange(NSRange(location: 5, length: 0))
+        field.editor.setMarkedText("´", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        try #require(field.editor.hasMarkedText())
+        try await field.press()
+        #expect(field.state.sent.isEmpty)
+        field.type("x")
+        #expect(field.state.text.hasPrefix("Hello") && field.state.text.hasSuffix("x there"), "\(field.state.text)")
+    }
+
+    /// Lines pasted in are text, not a Return for each.
+    @Test(arguments: [true, false]) func pastingSeveralLinesDoesNotSend(redesigned: Bool) async throws {
+        let field = try await Field(redesigned: redesigned)
+        defer { field.page.close() }
+        // Not the person's own clipboard.
+        let board = NSPasteboard(name: .init("LaerTests-\(UUID())"))
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        board.setString("One\nTwo\nThree", forType: .string)
+        #expect(field.editor.readSelection(from: board, type: .string))
+        try await field.press("\r", .shift)
+        #expect(field.state.sent.isEmpty)
+        #expect(field.state.text == "One\nTwo\nThree\n")
+    }
+
+    // MARK: The keyboard after a send
+
+    private static func fields(in view: NSView) -> [NSTextField] {
+        [view as? NSTextField].compactMap { $0 }.filter(\.isEditable) + view.subviews.flatMap(fields)
+    }
+
+    private static func key(_ characters: String, _ code: UInt16, in window: NSWindow) throws -> NSEvent {
+        try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+    }
+
+    /// The real reply field of either interface beside another field, with a reply typed in it.
+    private func withReply(
+        redesigned: Bool, transport: HeldWriteTransport,
+        _ body: @MainActor (AppModel, NewMessagesLayoutTests.Hosted, NSTextField, @escaping @MainActor () -> String) async throws -> Void
+    ) async throws {
+        try await withTestModel(transport: transport) { model in
+            await model.refreshAll()
+            model.navigation.show(.messages)
+            model.navigation.selectThread(300)
+            let thread = MessageFixture.thread(300, name: "Group work", with: ["Maja Holm", "Jonas Lind"])
+            let view = redesigned
+                ? AnyView(NewConversationView(thread: thread, me: 1, back: nil, onChange: { _ in })) : AnyView(MessagesView())
+            let page = NewMessagesLayoutTests.Hosted(
+                VStack { TextField("Other", text: .constant("")); view }.environment(model).environment(model.navigation), width: 1_000)
+            defer { page.close() }
+            try await page.wait("the reply field") { Self.fields(in: page.host).count == 2 }
+            let reply = try #require(Self.fields(in: page.host).first { $0.placeholderString != "Other" })
+            let other = try #require(Self.fields(in: page.host).first { $0 !== reply })
+            page.window.makeFirstResponder(reply)
+            let editor = try #require(page.window.firstResponder as? NSTextView)
+            editor.insertText("Hello", replacementRange: NSRange(location: NSNotFound, length: 0))
+            for _ in 0..<5 { page.host.layoutSubtreeIfNeeded(); try await Task.sleep(for: .milliseconds(20)) }
+            try await body(model, page, other) {
+                redesigned ? model.navigation.replyCompose(for: 300).replyText : model.navigation.replyDrafts[300] ?? ""
+            }
+        }
+    }
+
+    private func settle(_ page: NewMessagesLayoutTests.Hosted) async throws {
+        for _ in 0..<15 { page.host.layoutSubtreeIfNeeded(); try await Task.sleep(for: .milliseconds(20)) }
+    }
+
+    /// The next message is typed on without a click; after a failure the kept text is typed on too.
+    @Test(arguments: [true, false], [200, 500]) func typingGoesOnAfterASend(redesigned: Bool, status: Int) async throws {
+        let transport = HeldWriteTransport(holding: "instantmessages/v2", status: status)
+        try await withReply(redesigned: redesigned, transport: transport) { _, page, _, text in
+            page.window.sendEvent(try Self.key("\r", 36, in: page.window))
+            await transport.gate.waitUntilStarted()
+            try await settle(page)
+            transport.gate.resume()
+            try await page.wait("the end of the send") { status == 500 || text().isEmpty }
+            try await settle(page)
+            page.window.sendEvent(try Self.key("x", 7, in: page.window))
+            try await settle(page)
+            #expect(text() == (status == 200 ? "x" : "Hellox"))
+            #expect(transport.writes.count == 1)
+        }
+    }
+
+    /// Someone who went on to another field meanwhile keeps the cursor there.
+    @Test(arguments: [true, false]) func aSendThatEndsLeavesTheCursorWhereThePersonWent(redesigned: Bool) async throws {
+        let transport = HeldWriteTransport(holding: "instantmessages/v2")
+        try await withReply(redesigned: redesigned, transport: transport) { _, page, other, text in
+            page.window.sendEvent(try Self.key("\r", 36, in: page.window))
+            await transport.gate.waitUntilStarted()
+            try await settle(page)
+            page.window.makeFirstResponder(other)
+            transport.gate.resume()
+            try await page.wait("the end of the send") { text().isEmpty }
+            try await settle(page)
+            #expect((page.window.firstResponder as? NSTextView)?.delegate === other)
+        }
+    }
+
+    /// Before the first has had any time to start.
+    @Test(arguments: [true, false]) func twoQuickReturnsSendOnce(redesigned: Bool) async throws {
+        let transport = HeldWriteTransport(holding: "instantmessages/v2")
+        try await withReply(redesigned: redesigned, transport: transport) { _, page, _, text in
+            let key = try Self.key("\r", 36, in: page.window)
+            page.window.sendEvent(key)
+            page.window.sendEvent(key)
+            await transport.gate.waitUntilStarted()
+            try await settle(page)
+            #expect(transport.writes.count == 1)
+            transport.gate.resume()
+            try await page.wait("the end of the send") { text().isEmpty }
+            try await settle(page)
+            #expect(transport.writes.count == 1)
+        }
+    }
+
+    @Test func returnOnASuggestedPersonPicksThemAndDoesNotSend() async throws {
+        let transport = HeldWriteTransport(holding: "none")
+        try await withTestModel(transport: transport) { model in
+            let draft = NewMessageDraft()
+            draft.add(Recipient(recipientId: 9, label: "Ida Berg"))
+            draft.text = "Hello"
+            let page = NewMessagesLayoutTests.Hosted(NewMessagesNewConversation(draft: draft, back: nil, onClose: {}, onSent: { _ in })
+                .environment(model).environment(model.navigation), width: 900)
+            defer { page.close() }
+            try await page.wait("the fields") { Self.fields(in: page.host).count == 2 }
+            page.window.makeFirstResponder(Self.fields(in: page.host).first { $0.stringValue.isEmpty })
+            let editor = try #require(page.window.firstResponder as? NSTextView)
+            editor.insertText("rob", replacementRange: NSRange(location: NSNotFound, length: 0))
+            try await page.wait("the suggestion") { page.element("Robin Example") != nil }
+            page.window.sendEvent(try Self.key("\r", 36, in: page.window))
+            try await settle(page)
+            #expect(draft.recipients.map(\.recipientId) == [9, 3])
+            #expect(transport.writes.isEmpty)
+            #expect(draft.text == "Hello")
+        }
     }
 }
 

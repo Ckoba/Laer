@@ -58,22 +58,26 @@ enum StressFixtures {
              "PublishedDate": "\#(FixtureResponses.date(days: -2))", "PublishedBy": {"FullName": "Sam Teacher"}}
             """#, count: 2)
         case "calendar/events/v1":
+            let calendar = Calendar.current
+            let today = calendar.startOfDay(for: .now)
             let week = (0..<5).map { day -> String in
-                #"""
-                {"EventId": \#(900 + day * 10), "EventTitle": "\#(longCourse)", "FromDate": "\#(FixtureResponses.date(days: Double(day), hours: 9))", "ToDate": "\#(FixtureResponses.date(days: Double(day), hours: 15))",
+                let start = calendar.date(byAdding: .day, value: day, to: today)!
+                let end = calendar.date(byAdding: .day, value: 1, to: start)!
+                return #"""
+                {"EventId": \#(900 + day * 10), "EventTitle": "\#(longCourse)", "FromDate": "\#(FixtureResponses.date(days: day, hours: 9))", "ToDate": "\#(FixtureResponses.date(days: day, hours: 15))",
                  "EventType": "Course", "CourseId": 14, "LocationId": 14, "LocationTitle": "\#(longCourse)"},
-                {"EventId": \#(901 + day * 10), "EventTitle": "Seminar", "FromDate": "\#(FixtureResponses.date(days: Double(day), hours: 10))", "ToDate": "\#(FixtureResponses.date(days: Double(day), hours: 12))",
+                {"EventId": \#(901 + day * 10), "EventTitle": "Seminar", "FromDate": "\#(FixtureResponses.date(days: day, hours: 10))", "ToDate": "\#(FixtureResponses.date(days: day, hours: 12))",
                  "EventType": "Course", "CourseId": 11, "LocationId": 11, "LocationTitle": "Course one"},
-                {"EventId": \#(902 + day * 10), "EventTitle": "Lab", "FromDate": "\#(FixtureResponses.date(days: Double(day), hours: 11))", "ToDate": "\#(FixtureResponses.date(days: Double(day), hours: 13))",
+                {"EventId": \#(902 + day * 10), "EventTitle": "Lab", "FromDate": "\#(FixtureResponses.date(days: day, hours: 11))", "ToDate": "\#(FixtureResponses.date(days: day, hours: 13))",
                  "EventType": "Course", "CourseId": 12, "LocationId": 12, "LocationTitle": "Course two"},
-                {"EventId": \#(903 + day * 10), "EventTitle": "Open day", "FromDate": "\#(FixtureResponses.date(days: Double(day)))", "ToDate": "\#(FixtureResponses.date(days: Double(day), hours: 23.99))"}
+                {"EventId": \#(903 + day * 10), "EventTitle": "Open day", "FromDate": "\#(start.ISO8601Format())", "ToDate": "\#(end.ISO8601Format())"}
                 """#
             }
             let past = (-7..<0).map { day in
-                #"{"EventId": \#(800 + day + 7), "EventTitle": "Lecture", "FromDate": "\#(FixtureResponses.date(days: Double(day), hours: 9))", "ToDate": "\#(FixtureResponses.date(days: Double(day), hours: 10))"}"#
+                #"{"EventId": \#(800 + day + 7), "EventTitle": "Lecture", "FromDate": "\#(FixtureResponses.date(days: day, hours: 9))", "ToDate": "\#(FixtureResponses.date(days: day, hours: 10))"}"#
             }
             let future = (5..<14).map { day in
-                #"{"EventId": \#(1000 + day), "EventTitle": "Lecture", "FromDate": "\#(FixtureResponses.date(days: Double(day), hours: 9))", "ToDate": "\#(FixtureResponses.date(days: Double(day), hours: 10))"}"#
+                #"{"EventId": \#(1000 + day), "EventTitle": "Lecture", "FromDate": "\#(FixtureResponses.date(days: day, hours: 9))", "ToDate": "\#(FixtureResponses.date(days: day, hours: 10))"}"#
             }
             let items = (past + week + future).joined(separator: ",")
             return FixtureResponses.page(items, count: 7 + 20 + 9)
@@ -84,7 +88,7 @@ enum StressFixtures {
                 {"InstantMessageThreadId": \#(400 + index), "Name": "\#(index == 0 ? "A conversation with a very long name about \(longWord)" : "Conversation \(index + 1)")",
                  "SortIndex": \#(2000 - index), "LastReadInstantMessageId": \#(index.isMultiple(of: 3) ? 0 : 5000 + index),
                  "Participants": [{"PersonId": 3, "FullName": "Robin Example"}, {"PersonId": 2, "FullName": "Sam Teacher"}, {"PersonId": 1001, "FullName": "Alex Example"}],
-                 "LastMessage": {"MessageId": \#(5000 + index), "Text": "\#(longWord) message number \#(index + 1)", "CreatedBy": 3, "CreatedByName": "Robin Example", "Created": "\#(FixtureResponses.date(days: Double(-index)))"}\#(index == 0 ? FixtureRichText.groupMessages(last: 5000, at: FixtureResponses.date(days: -1, hours: 18)) : "")}
+                 "LastMessage": {"MessageId": \#(5000 + index), "Text": "\#(longWord) message number \#(index + 1)", "CreatedBy": 3, "CreatedByName": "Robin Example", "Created": "\#(FixtureResponses.date(days: -index))"}\#(index == 0 ? FixtureRichText.groupMessages(last: 5000, at: FixtureResponses.date(days: -1, hours: 18)) : "")}
                 """#
             }.joined(separator: ",")
             return #"{"Threads": {"EntityArray": [\#(threads)], "Total": 30}, "HasMore": false}"#

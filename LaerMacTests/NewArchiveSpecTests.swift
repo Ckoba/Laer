@@ -1,5 +1,7 @@
-import Foundation
+import AppKit
+import LaerCore
 import LaerFixtures
+import SwiftUI
 import Testing
 @testable import Laer
 
@@ -35,5 +37,62 @@ struct NewArchiveSpecTests {
             #expect(NewArchiveGroup.matching(archive, query: "current").isEmpty)
             #expect(transport.writes.isEmpty)
         }
+    }
+
+    /// With nothing starred every course counts as active, but none has been made active, so choosing adds a star.
+    @Test(arguments: [
+        ([], "Make active"), ([12], "Make active"), ([11], "Remove from active"), ([11, 12, 13, 14, 15, 16], "Remove from active"),
+    ] as [(Set<Int>, String)])
+    func theMenuSaysWhatChoosingItDoes(starred: Set<Int>, title: String) async throws {
+        try await withTestModel(transport: Self.transport()) { model in
+            await model.refreshCourses()
+            model.starredIds = starred
+            try await withHost(ActiveMenuItem(courseId: 11, action: WriteAction()) {}, model: model) { host in
+                #expect(texts(in: host).contains(title), "\(texts(in: host))")
+            }
+        }
+    }
+
+    @Test func aRefusedChangeOfActiveCoursesIsSaid() async throws {
+        let transport = RecordingTransport(
+            writes: ["courses/{id}/toggleFavorite/v1": .json("{}", status: 503)], reads: Self.transport()
+        )
+        try await withTestModel(transport: transport) { model in
+            await model.refreshCourses()
+            model.starredIds = [11]
+            let failure = "The service had a problem."
+            let lists = [("classic", AnyView(ArchiveList()), "Make active"), ("redesigned", AnyView(NewArchivePopover()), "Make Circuits active")]
+            for (name, list, label) in lists {
+                let writes = transport.writes.count
+                try await withHost(list, model: model) { host in
+                    #expect(!texts(in: host).contains { $0.contains(failure) })
+                    let button = try #require(AccessibilityTree.first(in: host) { AccessibilityTree.label(of: $0) == label }, "\(name): \(texts(in: host))")
+                    #expect(button.accessibilityPerformPress?() == true)
+                    for _ in 0..<100 where !texts(in: host).contains(where: { $0.contains(failure) }) {
+                        try await Task.sleep(for: .milliseconds(10))
+                    }
+                    #expect(texts(in: host).contains { $0.contains(failure) }, "\(name) says nothing: \(texts(in: host))")
+                }
+                #expect(transport.writes.count == writes + 1, "One press, one write")
+                #expect(model.starredIds == [11])
+            }
+        }
+    }
+
+    private func texts(in host: NSView) -> [String] {
+        host.layoutSubtreeIfNeeded()
+        return AccessibilityTree.texts(in: host)
+    }
+
+    private func withHost(_ view: some View, model: AppModel, _ body: (NSView) async throws -> Void) async throws {
+        let host = NSHostingView(rootView: view.environment(model).environment(model.navigation).frame(width: 400, height: 500))
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 400, height: 500), styleMask: .titled, backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        for _ in 0..<5 {
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try await body(host)
     }
 }

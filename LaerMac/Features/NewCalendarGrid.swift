@@ -161,7 +161,6 @@ struct NewCalendarChip: View {
     let actions: NewCalendarGridActions
     var showsTime = true
     var showsFill = false
-    var keepsTitle = false
     /// Month's one form for every timed lecture chip; nil lets each chip use its name where it fits.
     var lectureForm: NewCalendarChipForm?
     var now: Date = .now
@@ -186,7 +185,7 @@ struct NewCalendarChip: View {
         switch item {
         case .task(let task):
             let time = task.deadline?.formatted(format.hour().minute())
-            let completed = StudyDates.isCompleted(task)
+            let completed = task.isFinished
             let overdue = !completed && task.deadline.map { $0 < now } == true
             // A deadline's chip has no course initials, so where it is narrow its title stays rather than its time.
             chip(task.title, symbol: completed ? Symbol.saved : Symbol.task, time: time, courseID: task.courseId,
@@ -204,7 +203,8 @@ struct NewCalendarChip: View {
         case .event(let block):
             let event = NewCalendarEventPresentation(block, model: model)
             let time = block.isAllDay ? nil : block.start.formatted(format.hour().minute())
-            chip(event.heading, symbol: event.symbol, time: time, courseID: event.course.courseId)
+            chip(event.heading, symbol: event.symbol, time: time, courseID: event.course.courseId,
+                 spokenTime: OwnExamDay.isOwn(block.event) ? String(localized: "Added by you") : nil)
                 .modifier(NewCalendarDetailsModifier(showDetails: activate))
                 .popover(isPresented: showDetails, arrowEdge: .trailing) {
                     actions.eventDetails(block).onExitCommand(perform: closeDetails)
@@ -236,7 +236,6 @@ struct NewCalendarChip: View {
         _ title: String, symbol: String?, time: String?, courseID: Int?, completed: Bool = false, overdue: Bool = false,
         keepsTitle: Bool = false, spokenTime: String? = nil
     ) -> some View {
-        let keepsTitle = keepsTitle || self.keepsTitle
         let colors = courseID.map { tokens.courseColors(for: $0) }
         let color = completed ? Color.success : overdue ? tokens.courseOverdue : (colors?.hue ?? tokens.cardMuted)
         let initials = symbol == nil && !showsFill && colors != nil ? NewHomeNames.initials(title, locale: locale) : nil
@@ -368,7 +367,7 @@ struct NewCalendarDeadlineStrip: View {
         let spans = ScheduleWeek.allDaySpans(in: days)
         let rows = spans.map(\.row).max().map { $0 + 1 } ?? 0
         let visible = min(shownRows, rows)
-        let shown = max(0, shownRows - visible)
+        let shown = shownRows - visible
         var needed = visible
         for (index, day) in days.enumerated() {
             let tasks = deadlines[day.date]?.count ?? 0
@@ -424,7 +423,7 @@ struct NewCalendarDeadlineStrip: View {
         let tasks = deadlines[day.date] ?? []
         let occupied = spans.filter { ($0.first...$0.last).contains(index) }
         let visible = min(Self.shownRows, allDayRows)
-        let shown = max(0, Self.shownRows - visible)
+        let shown = Self.shownRows - visible
         let hidden = max(0, tasks.count - shown) + occupied.count { $0.row >= Self.shownRows }
         return VStack(spacing: 1) {
             ForEach(tasks.prefix(shown)) { task in taskChip(task) }
@@ -443,7 +442,7 @@ struct NewCalendarDeadlineStrip: View {
 
     private func taskChip(_ task: StudyTask) -> some View {
         NewCalendarChip(item: .task(task), isSelected: selectedTaskID == task.id,
-                        actions: actions, keepsTitle: true, now: now)
+                        actions: actions, now: now)
     }
 }
 

@@ -243,6 +243,46 @@ struct HomeContentSpecTests {
         }
     }
 
+    /// "No courses matched" is only true once the plan's pages have been searched.
+    @Test func examsSayNothingMatchedOnlyAfterLooking() async throws {
+        try await withTestModel(transport: HomeFixtures(.empty)) { model in
+            let defaults = UserDefaults.standard
+            let domain = UserDefaults.argumentDomain
+            let original = defaults.volatileDomain(forName: domain)
+            defer {
+                defaults.removeVolatileDomain(forName: domain)
+                defaults.setVolatileDomain(original, forName: domain)
+            }
+            @MainActor func use(_ address: String) {
+                var arguments = original
+                arguments["examPlanAddress"] = address
+                defaults.removeVolatileDomain(forName: domain)
+                defaults.setVolatileDomain(arguments, forName: domain)
+            }
+            let threads = HomeContent.messageThreads()
+            @MainActor func tiles() -> HomeContent.Tiles {
+                content.tiles(in: model, days: [], threads: threads, now: Date(), hasLoaded: true)
+            }
+
+            use("ftp://example.itslearning.com/exams.pdf")
+            await model.loadExamPlan()
+            #expect(tiles().examFailure != nil, "The saved address opens nothing, and the tile says no courses matched")
+
+            // A copy saved just now is not fetched again, so nothing here uses the network.
+            use("https://example.itslearning.com/exams.pdf")
+            let file = model.localDataRoot.appending(path: "ExamPlan.pdf")
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try readerFindFixture(pages: 5).write(to: file)
+            model.examPlan = ExamPlanState()
+            let load = Task { await model.loadExamPlan() }
+            while model.examPlan.fileURL == nil { await Task.yield() }
+            #expect(tiles().isLoadingExam, "The pages are still being searched")
+            await load.value
+            #expect(!tiles().isLoadingExam)
+            #expect(tiles().examFailure == nil)
+        }
+    }
+
     @Test func emptyAndExpiredSessionsHaveDifferentTileVisibility() async throws {
         try await withTestModel(transport: HomeFixtures(.empty)) { model in
             await model.refreshCourses()
@@ -271,6 +311,70 @@ struct HomeContentSpecTests {
             // Nothing saved and nothing to read: no tile shows, in or out of edit mode.
             #expect(HomeBlock.allCases.allSatisfy { !tiles.shows($0) })
         }
+    }
+
+    /// Home asks for the exam plan while the first course list is still on its way.
+    @Test func aSavedExamPlanIsMatchedAgainWhenTheCoursesChange() async throws {
+        let defaults = UserDefaults.standard
+        let original = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        defer { defaults.setVolatileDomain(original, forName: UserDefaults.argumentDomain) }
+        var arguments = original
+        arguments["examPlanAddress"] = "https://example.itslearning.com/exams.pdf"
+        defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
+        let courses = try await ItslearningClient(transport: FixtureTransport()).allCourses().items
+        let named = courses.filter { [11, 12].contains($0.courseId) }.map(\.shortTitle)
+        try #require(named.count == 2)
+
+        try await withTestModel { model in
+            try FileManager.default.createDirectory(at: model.localDataRoot, withIntermediateDirectories: true)
+            try readerFindFixture(pages: 2, landscape: true, slideCitations: named)
+                .write(to: model.localDataRoot.appending(path: "ExamPlan.pdf"))
+            try #require(model.courses.isEmpty)
+            await model.loadExamPlan()
+            try #require(model.examPlan.fileURL != nil)
+            #expect(model.examPlan.matches.isEmpty)
+
+            await model.refreshCourses()
+            model.starredIds = [11]
+            await model.loadExamPlan()
+            #expect(model.examPlan.matches.map(\.courseId) == [11])
+            #expect(model.examPlan.matches.first?.pages == [0])
+
+            model.starredIds = [11, 12]
+            await model.loadExamPlan()
+            #expect(Set(model.examPlan.matches.map(\.courseId)) == [11, 12])
+        }
+    }
+
+    @Test func choosingTheSameExamPageAgainAsksForItAgain() async throws {
+        try await withTestModel { model in
+            model.examPlan.fileURL = URL(filePath: "ExamPlan.pdf")
+            model.openExamPlan(page: 5)
+            let first = try #require(model.viewerItem)
+            model.openExamPlan(page: 5)
+            #expect(model.viewerItem?.startPage == 5)
+            #expect(model.viewerItem?.pageRequest != first.pageRequest)
+        }
+    }
+
+    /// The profile's zone in the fixtures is never the Mac's.
+    @Test func aWeekLongPlanKeepsTheSchoolsDatesOnAMacInAnotherZone() async throws {
+        let zone = FixtureResponses.profileTimeZone
+        var school = Calendar(identifier: .gregorian)
+        school.timeZone = zone
+        func day(_ day: Int, _ hour: Int, _ minute: Int, in calendar: Calendar) throws -> Date {
+            try #require(calendar.date(from: DateComponents(year: 2026, month: 10, day: day, hour: hour, minute: minute)))
+        }
+        let start = try day(5, 0, 0, in: school)
+        let body = FixtureResponses.plansPage([
+            FixturePlans.plan(id: 1, title: "Reading week", start: start, stop: try day(9, 23, 59, in: school), in: zone),
+        ])
+        let plan = try #require(try await ItslearningClient(
+            transport: RecordingTransport(routes: ["course/{id}/plans/all/v1": body]), profileTimeZone: zone
+        ).plans(courseId: 11).items.first)
+        let now = start.addingTimeInterval(-3 * 24 * 3600)
+        let expected = StudyDates.weekRange(try day(5, 0, 0, in: .current), try day(9, 23, 59, in: .current), now: now)
+        #expect(StudyDates.lecture(plan, now: now, timeZone: zone) == expected)
     }
 }
 

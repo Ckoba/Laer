@@ -43,7 +43,6 @@ struct SavedFilesSettings<Location: View>: View {
             }
             if let storage, !storage.groups.isEmpty {
                 let badges = SidebarCourseInitials.make(for: model.courses, locale: locale)
-                // The course rows are a group of their own, like every other Settings row.
                 SettingsGroup {
                 ScrollView {
                     VStack(spacing: 0) {
@@ -93,10 +92,10 @@ struct SavedFilesSettings<Location: View>: View {
         return ZStack(alignment: .trailing) {
             HStack(spacing: Space.s8) {
                 if let request {
-                    button("Cancel") { changeConfirmation(nil) }
+                    SettingsTextButton(title: "Cancel") { changeConfirmation(nil) }
                     // Remove takes Remove…'s place, so the second click of a double-click lands on it.
                     ArmedAction { remove(request) } content: { action in
-                        button("Remove", destructive: true, action: action)
+                        SettingsTextButton(title: "Remove", destructive: true, action: action)
                     }
                 } else {
                     Text(assets.isEmpty ? String(localized: "None") : SavedFileStorage.size(bytes))
@@ -104,7 +103,7 @@ struct SavedFilesSettings<Location: View>: View {
                         .monospacedDigit()
                         .contentTransition(.numericText(value: Double(bytes)))
                         .foregroundStyle(colors.ui.muted)
-                    button("Remove…") {
+                    SettingsTextButton(title: "Remove…") {
                         guard let store = model.downloads else { return }
                         removalFailed = false
                         changeConfirmation(Removal(target: target, store: store, assets: assets))
@@ -124,16 +123,6 @@ struct SavedFilesSettings<Location: View>: View {
 
     private var confirmationAnimation: Animation? {
         NewHomeInput.pointerAnimation(Motion.crossfade, pointer: NewHomeInput.isPointer, reduceMotion: reduceMotion)
-    }
-
-    private func button(_ title: LocalizedStringKey, destructive: Bool = false, action: @escaping () -> Void) -> some View {
-        SettingsButton(fill: colors.button, edge: colors.edge, action: action) {
-            Text(title)
-                .font(.system(size: TypeScale.control, weight: .medium))
-                .foregroundStyle(destructive ? colors.ui.courseOverdue : colors.ui.text)
-                .padding(.horizontal, Space.s12)
-                .frame(height: SettingsMetrics.buttonHeight)
-        }
     }
 
     private func remove(_ request: Removal) {

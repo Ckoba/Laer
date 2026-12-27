@@ -73,9 +73,10 @@ struct NewCourseRail: View {
     private func ticks(_ marks: [NewCourseRailMark]) -> some View {
         let spacing = spacing(for: marks)
         let falloffs = Geometry.falloffs(of: marks, hovered: hovered, spacing: spacing)
+        let marked = current
         return VStack(alignment: .leading, spacing: spacing) {
             ForEach(Array(marks.enumerated()), id: \.offset) { index, mark in
-                tick(mark, falloff: falloffs[index])
+                tick(mark, falloff: falloffs[index], current: marked)
             }
         }
         .padding(.vertical, Geometry.inset)
@@ -97,12 +98,12 @@ struct NewCourseRail: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Jump to plan")
-        .accessibilityValue(planTitle(current) ?? "")
+        .accessibilityValue(planTitle(marked) ?? "")
         .accessibilityAdjustableAction { direction in step(direction, marks: marks) }
         .accessibilityIdentifier("course.overview.ticks")
     }
 
-    @ViewBuilder private func tick(_ mark: NewCourseRailMark, falloff: CGFloat) -> some View {
+    @ViewBuilder private func tick(_ mark: NewCourseRailMark, falloff: CGFloat, current: Int?) -> some View {
         switch mark {
         case .tick(let id, let isPast):
             let isCurrent = id == current

@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 @MainActor
 @Observable
 final class ReaderPDFMarkup {
-    enum Tool { case select, note, erase }
+    enum Tool { case select, highlight, note, erase }
 
     private weak var view: LaerPDFView?
     private var source: URL?
@@ -21,14 +21,29 @@ final class ReaderPDFMarkup {
     private(set) var loadFailed = false
     private(set) var isOpen = false
     private(set) var tool: Tool = .select
-    var ink: ReaderMark.Ink = .yellow
+    /// The colour last chosen. The toolbar shows it as chosen only while a drag marks with it.
+    private(set) var ink: ReaderMark.Ink = .yellow
+
+    /// How many marked pages `layoutMarks()` has converted into view coordinates.
+    @ObservationIgnored private(set) var layoutTransformCount = 0
 
     init(view: LaerPDFView) { self.view = view }
 
     var isAvailable: Bool { source != nil }
     var canUndo: Bool { markup?.canUndo == true }
     var hasMarks: Bool { markup?.marks.isEmpty == false }
-    var interceptsPageClicks: Bool { tool != .select }
+    var interceptsPageClicks: Bool { tool == .note || tool == .erase }
+    var marksDrags: Bool { markup != nil && tool == .highlight }
+
+    /// Whether the toolbar shows this colour as chosen: dragging over text marks it in this colour.
+    func isChosen(_ ink: ReaderMark.Ink) -> Bool { tool == .highlight && self.ink == ink }
+
+    /// From here each drag over text marks it in `ink`, until another tool is chosen. Text already selected is marked now.
+    func choose(_ ink: ReaderMark.Ink) {
+        self.ink = ink
+        select(.highlight)
+        highlightSelection()
+    }
 
     func attach(source: URL, store: ReaderMarkupStore) {
         guard self.source != source else { return }
@@ -89,7 +104,7 @@ final class ReaderPDFMarkup {
                 try markup.add([.note(page: draft.pageIndex, at: draft.anchor, text: text)])
             }
         }
-        if saved { tool = .select }
+        if saved, tool == .note { tool = .select }
     }
 
     /// Cancel: the only way to throw a note away.
@@ -107,7 +122,7 @@ final class ReaderPDFMarkup {
             return .highlight(page: document.index(for: page), lines: rects, color: ink)
         }
         guard !marks.isEmpty, edit({ try $0.add(marks) }) else { return }
-        tool = .select
+        if tool != .highlight { tool = .select }
         view.clearSelection()
     }
 
@@ -119,7 +134,7 @@ final class ReaderPDFMarkup {
         let rotations = (0..<document.pageCount).map { document.page(at: $0)?.rotation ?? 0 }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
-        panel.nameFieldStringValue = String(localized: "\((title as NSString).deletingPathExtension) — Annotated.pdf")
+        panel.nameFieldStringValue = String(localized: "\(ViewerFiles.baseName(title, of: source)) — Annotated.pdf")
         panel.beginSheetModal(for: window) { response in
             guard response == .OK, let destination = panel.url else { return }
             Task { await FileExport.annotatedPDF(from: source, marks: marks, rotations: rotations, to: destination) }
@@ -136,7 +151,7 @@ final class ReaderPDFMarkup {
         case .note:
             showNote(mark: note(at: point, on: page), on: page, at: point)
             return true
-        case .select:
+        case .select, .highlight:
             guard let note = note(at: point, on: page) else { return false }
             showNote(mark: note, on: page, at: point)
             return true
@@ -198,7 +213,7 @@ final class ReaderPDFMarkup {
         }
         popover.delegate = delegate
         noteDelegate = delegate
-        popover.contentViewController = NSHostingController(rootView: ReaderNoteEditor(
+        popover.contentViewController = ReaderNoteController(rootView: ReaderNoteEditor(
             draft: draft,
             cancel: { [weak self] in self?.cancelNote() },
             save: { [weak self, weak popover] in
@@ -229,6 +244,62 @@ final class ReaderPDFMarkup {
         view?.updatePageOverlays()
     }
 
+    private func candidatePages(in view: LaerPDFView, document: PDFDocument) -> ClosedRange<Int>? {
+        let pageCount = document.pageCount
+        guard pageCount > 0 else { return nil }
+
+        let visible = view.visiblePages
+        let usedFallback = visible.isEmpty
+        let seeds: [PDFPage]
+        if !visible.isEmpty {
+            seeds = visible
+        } else {
+            let center = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+            let nearby = [view.currentPage, view.page(for: center, nearest: true)].compactMap { $0 }
+            seeds = nearby.isEmpty ? [document.page(at: 0)].compactMap { $0 } : nearby
+        }
+        guard !seeds.isEmpty else { return nil }
+
+        var lower = pageCount - 1
+        var upper = 0
+        for page in seeds {
+            let index = document.index(for: page)
+            guard index != NSNotFound, index >= 0, index < pageCount else { continue }
+            if index < lower { lower = index }
+            if index > upper { upper = index }
+        }
+        guard lower <= upper else { return nil }
+
+        // PDFKit's visiblePages can omit pages sitting under the floating controls' content insets
+        // (or be empty in an offscreen window). Expand by at least one page on each side, and
+        // further only if small/zoomed-out pages could still fit inside the inset or viewport.
+        let scale = max(view.scaleFactor, 0.01)
+        let topMargin = usedFallback ? view.bounds.height : max(view.topContentInset, 0)
+        let bottomMargin = usedFallback ? view.bounds.height : max(view.bottomContentInset, 0)
+
+        var covered: CGFloat = 0
+        while lower > 0 {
+            lower -= 1
+            guard let page = document.page(at: lower) else { break }
+            let box = page.bounds(for: view.displayBox)
+            let extent = (page.rotation % 180 == 0 ? box.height : box.width) * scale
+            covered += max(extent, 1)
+            if covered >= topMargin { break }
+        }
+
+        covered = 0
+        while upper + 1 < pageCount {
+            upper += 1
+            guard let page = document.page(at: upper) else { break }
+            let box = page.bounds(for: view.displayBox)
+            let extent = (page.rotation % 180 == 0 ? box.height : box.width) * scale
+            covered += max(extent, 1)
+            if covered >= bottomMargin { break }
+        }
+
+        return lower...upper
+    }
+
     /// Keep the marks over PDFKit's tiles, in the same page coordinates used for export.
     func layoutMarks() {
         guard let view, let document = view.document, !marksByPage.isEmpty else {
@@ -240,24 +311,25 @@ final class ReaderPDFMarkup {
 
         var highlights: [ReaderMark.Ink: [CGRect]] = [:]
         var visiblePins: [ReaderNotePins.Pin] = []
-        // PDFKit's visiblePages can omit a page under the floating controls' content insets.
-        // Check the view's viewport against the marked pages themselves.
-        for (index, marks) in marksByPage {
-            guard let page = document.page(at: index) else { continue }
-            let place = view.transform(from: page)
-            guard view.bounds.intersects(page.bounds(for: view.displayBox).applying(place)) else { continue }
-            for mark in marks {
-                switch mark.content {
-                case let .highlight(lines, ink):
-                    highlights[ink, default: []].append(contentsOf: lines.map { $0.applying(place) })
-                case let .note(point, _):
-                    let rect = ReaderMark.noteBounds(at: point).applying(place)
-                    guard view.bounds.intersects(rect) else { continue }
-                    visiblePins.append(.init(id: mark.id, rect: rect) { [weak self] in
-                        guard let self else { return }
-                        if self.tool == .erase { self.erase(mark) }
-                        else { self.showNote(mark: mark, on: page, at: point) }
-                    })
+        if let candidates = candidatePages(in: view, document: document) {
+            for index in candidates {
+                guard let marks = marksByPage[index], let page = document.page(at: index) else { continue }
+                layoutTransformCount += 1
+                let place = view.transform(from: page)
+                guard view.bounds.intersects(page.bounds(for: view.displayBox).applying(place)) else { continue }
+                for mark in marks {
+                    switch mark.content {
+                    case let .highlight(lines, ink):
+                        highlights[ink, default: []].append(contentsOf: lines.map { $0.applying(place) })
+                    case let .note(point, _):
+                        let rect = ReaderMark.noteBounds(at: point).applying(place)
+                        guard view.bounds.intersects(rect) else { continue }
+                        visiblePins.append(.init(id: mark.id, rect: rect) { [weak self] in
+                            guard let self else { return }
+                            if self.tool == .erase { self.erase(mark) }
+                            else { self.showNote(mark: mark, on: page, at: point) }
+                        })
+                    }
                 }
             }
         }
@@ -360,9 +432,9 @@ struct ReaderMarkupToolbar: View {
             }
             .disabled(!controller.hasSelection)
             ForEach(ReaderMark.Ink.allCases, id: \.self) { ink in
-                NewHomeButton(selected: markup.ink == ink, action: { markup.ink = ink }) {
+                NewHomeButton(selected: markup.isChosen(ink), action: { markup.choose(ink) }) {
                     Group {
-                        if markup.ink == ink {
+                        if markup.isChosen(ink) {
                             Image(systemName: Symbol.saved)
                                 .symbolRenderingMode(.palette)
                                 .foregroundStyle(Color.black, Color(nsColor: ink.color))
@@ -376,7 +448,7 @@ struct ReaderMarkupToolbar: View {
                     .contentShape(Rectangle())
                 }
                 .accessibilityLabel(ink.name)
-                .accessibilityAddTraits(markup.ink == ink ? .isSelected : [])
+                .accessibilityAddTraits(markup.isChosen(ink) ? .isSelected : [])
                 .help(ink.name)
             }
             ReaderActionButton(Symbol.comment, label: "Pin a note", help: "Click a spot on the page to pin a note",
@@ -429,6 +501,13 @@ private final class ReaderNotePopoverDelegate: NSObject, NSPopoverDelegate {
     private let didClose: () -> Void
     init(didClose: @escaping () -> Void) { self.didClose = didClose }
     func popoverDidClose(_ notification: Notification) { didClose() }
+}
+
+/// Keeps the note's typing steps to itself. AppKit asks up from the popover to the reader's window for an undo list, and
+/// the steps left there outlived the note's text view: ⌘Z on one crashed.
+private final class ReaderNoteController: NSHostingController<ReaderNoteEditor> {
+    private let typing = UndoManager()
+    override var undoManager: UndoManager? { typing }
 }
 
 private struct ReaderNoteEditor: View {

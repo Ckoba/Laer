@@ -17,19 +17,23 @@ struct NewCoursePlansChrome: Equatable {
         case head
         /// Just under the head's controls: the name leaves the topic no room beside it.
         case belowHead
-        /// At the top of the list under the overview stacked above it (beside a reader).
-        case belowIndex
     }
 
     var place: Place
-    /// The space above the list's content inside the scroller: the head's band, or none under a stacked index,
-    /// whose lower edge is the scroller's top.
+    /// The space above the list's content inside the scroller: the head's band.
     var inset: CGFloat
     /// The pinned heading's top, below the scroller's top edge.
     var pinTop: CGFloat
     /// How far a pinned heading's backing reaches above its text: to the canvas's top in the head's row, so no
     /// sliver of a row shows above it; a little under the controls.
     var backingAbove: CGFloat { place == .head ? pinTop : Space.s4 }
+    /// How far down the cover under the head hides the list whole.
+    var coverHeight: CGFloat { inset }
+    /// How far down the cover with its fade and a pinned heading's soft backing reach: a heading that comes up to here is
+    /// drawn over them.
+    var headingReach: CGFloat { max(coverHeight + NewCoursePlanPositions.landingLine, pinTop + Self.push) }
+    /// All that the layer over the list's top reaches: down to the foot of a heading that has just come up to it.
+    var layerHeight: CGFloat { headingReach + Self.push }
     /// The widest a heading's line may be, so a heading fits the room it pins into before it moves; nil for the
     /// column's own width.
     var headingRoom: CGFloat?
@@ -61,14 +65,10 @@ struct NewCoursePlansChrome: Equatable {
 
     /// `leading`: where the plans' text starts across the course pane. `controlsMinX`: where the head's controls
     /// start (the tabs). `indexWidth`: the
-    /// overview's width beside the list, zero when closed or stacked.
+    /// overview's width beside the list, zero when closed.
     /// `searchRoom`: what Today and an open search field take before the tabs. Keep the same text origin even
     /// when the remaining space forces the heading below the controls.
-    static func make(leading: CGFloat, controlsMinX: CGFloat?, searchRoom: CGFloat = 0, indexWidth: CGFloat,
-                     stackedIndex: Bool) -> Self {
-        if stackedIndex {
-            return Self(place: .belowIndex, inset: 0, pinTop: Space.s6, headingRoom: nil, titleRoom: nil)
-        }
+    static func make(leading: CGFloat, controlsMinX: CGFloat?, searchRoom: CGFloat = 0, indexWidth: CGFloat) -> Self {
         // The name keeps left of the topic's chevron and, with the overview open, inside the overview's column.
         let titleEnd = min(leading - titleGap, indexWidth > 0 ? indexWidth - Space.s12 : .infinity)
         let titleRoom = titleEnd - Space.pageEdge
@@ -96,49 +96,52 @@ struct NewCoursePlansChrome: Equatable {
 /// The course head's share of the layout with the Plans list: where its controls start (written by the head) and
 /// how much of the course's name it shows (written by the list). Each is written only when it changes.
 @MainActor @Observable final class NewCourseHeadLayout {
-    var controlsMinX: CGFloat?
+    /// From where the controls start to the pane's trailing edge.
+    var controlsRoom: CGFloat?
     /// The room Today and an open search field take before the tabs.
     var searchRoom: CGFloat = 0
     var titleRoom: CGFloat?
 }
 
-/// How far below a sticky heading the next section starts in the content; changes only with the layout.
-@MainActor @Observable final class NewCourseStickySlot {
-    var distance: CGFloat?
+/// The topic whose heading is pinned and the next one coming up to push it out, and where their tops are below the
+/// scroller's top, from the top down. Written only when it changes: with one topic under the head, only while the next
+/// pushes it out.
+@MainActor @Observable final class NewCoursePinnedTopic {
+    struct Place: Equatable, Identifiable {
+        var marker: String
+        var top: CGFloat
+        var id: String { marker }
+    }
+    var places: [Place] = []
 }
 
-/// Pins a topic's heading (see `NewCoursePlansChrome`). Each frame's position comes from the heading's own place
-/// in the scroller, read while drawing, so scrolling redraws no view and the heading moves in the same frame as
-/// the plans. Leaving, it is cut at the top of its backing's pinned place (the canvas's top in the head's row),
-/// and by nothing beside it.
-///
-/// A visual effect's geometry includes the effects of the views around it, so the mask, inside the offset, sees
-/// where the heading is drawn and keeps everything above the pinned line hidden.
-struct NewCourseStickyHeading: ViewModifier {
-    let slot: NewCourseStickySlot
-    let pin: CGFloat
-    /// How far its backing reaches above it, which leaves with it: the cut is that far above the pinned line.
-    let reach: CGFloat
-    /// The scroller's coordinate space.
-    let space: String
+/// What stays put over the Plans list while it scrolls: the cover under the course head and the pinned topic's heading.
+/// It is a layer of its own over the list. In the list, moving these two alone made SwiftUI go through every row at every
+/// step (measured 23 Dec 2026). The list's own heading passes out of sight under them, so from where the cover begins to
+/// hide it the same heading is drawn here, over it.
+struct NewCoursePlansTopLayer<Heading: View>: View {
+    let pinned: NewCoursePinnedTopic
+    let chrome: NewCoursePlansChrome
+    let tokens: NewUITokens
+    @ViewBuilder let heading: (String) -> Heading
 
-    func body(content: Content) -> some View {
-        let distance = slot.distance
-        return content
-            .mask(alignment: .top) {
-                // Reaches past the heading's sides and foot: the hung chevron, the hover fill and the soft backing.
-                Rectangle()
-                    .padding(.horizontal, -200)
-                    .padding(.bottom, -200)
-                    .padding(.top, -reach)
-                    .visualEffect { [pin, space] effect, geometry in
-                        effect.offset(y: max(0, pin - geometry.frame(in: .named(space)).minY))
+    var body: some View {
+        ZStack(alignment: .top) {
+            NewCourseHeadCover(tokens: tokens, height: chrome.coverHeight)
+            // The lower one last, so the soft edge of the one above never lies over its words.
+            ForEach(pinned.places) { place in
+                heading(place.marker)
+                    .offset(y: place.top)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    // Leaving, it is cut at the top of its backing's pinned place, and by nothing beside it.
+                    .mask {
+                        Rectangle().padding(.horizontal, -200).padding(.top, chrome.pinTop - chrome.backingAbove)
                     }
             }
-            .visualEffect { [pin, space] effect, geometry in
-                let natural = geometry.frame(in: .named(space)).minY
-                return effect.offset(y: NewCoursePlansChrome.top(natural: natural, distance: distance, pin: pin) - natural)
-            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        // The list's own headings are what VoiceOver reads and moves through.
+        .accessibilityHidden(true)
     }
 }
 
@@ -148,8 +151,6 @@ struct NewCourseStickyHeading: ViewModifier {
 struct NewCourseHeadCover: View {
     let tokens: NewUITokens
     let height: CGFloat
-    /// The scroller's coordinate space.
-    let space: String
 
     var body: some View {
         VStack(spacing: 0) {
@@ -160,9 +161,6 @@ struct NewCourseHeadCover: View {
                 .allowsHitTesting(false)
         }
         .accessibilityHidden(true)
-        .visualEffect { [space] effect, geometry in
-            effect.offset(y: -geometry.frame(in: .named(space)).minY)
-        }
     }
 }
 

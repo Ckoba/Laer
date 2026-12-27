@@ -282,7 +282,10 @@ struct NewCourseUpdatesView: View {
 
     @ViewBuilder private func detail(_ task: StudyTask, elementId: Int) -> some View {
         if task.opensAssignment {
-            AssignmentView(elementId: elementId, title: task.title, draft: AssignmentDraft(), allowsSubmission: false) {
+            // The shared draft knows of an answer handed in elsewhere before the saved assignment does.
+            AssignmentView(
+                elementId: elementId, title: task.title, draft: navigation.assignmentDraft(for: elementId), allowsSubmission: false
+            ) {
                 navigation.closeTask()
             }
         } else {

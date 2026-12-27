@@ -14,6 +14,31 @@ func stageFile(in root: URL, bytes: Data) throws -> URL {
     let date = Date(timeIntervalSince1970: 1_700_000_000)
     let pdf = Data("%PDF-1.7 synthetic".utf8)
 
+    @Test func batchMatchesIndividualLookupsAfterFinderChanges() async throws {
+        let root = try makeTemporaryRoot()
+        let store = DownloadStore(rootDirectory: root, accountKey: "a")
+        var assets: [LocalAsset] = []
+        for index in 0..<40 {
+            let staged = try stageFile(in: root, bytes: pdf)
+            let asset = try await store.commit(stagedFile: staged, resourceKey: "file-\(index)",
+                                               suggestedName: "Notes.pdf", contentType: "application/pdf", at: date)
+            assets.append(asset)
+        }
+        let removed = await store.fileURL(for: assets[0])
+        try FileManager.default.removeItem(at: removed)
+        let renamed = await store.fileURL(for: assets[1])
+        try FileManager.default.moveItem(at: renamed, to: renamed.deletingPathExtension().appendingPathExtension("PDF"))
+        // The volume decides whether the original spelling still resolves.
+        let expected = assets.filter { store.fileURLIfPresent(for: $0) != nil }
+        var lookups: [String] = []
+        let copies = store.copiesOnDisk(assets) { asset in
+            lookups.append(asset.id)
+            return store.fileURLIfPresent(for: asset)
+        }
+        #expect(copies.map(\.id) == expected.map(\.id))
+        #expect(lookups == [assets[0].id, assets[1].id])
+    }
+
     @Test func commitStoresFileUnderOpaquePath() async throws {
         let root = try makeTemporaryRoot()
         let store = DownloadStore(rootDirectory: root, accountKey: "a")
@@ -108,6 +133,22 @@ func stageFile(in root: URL, bytes: Data) throws -> URL {
         #expect(DownloadStore.sanitizedDisplayName("a\\b:c\u{0}d") == "a-b-c-d")
         #expect(DownloadStore.safeExtension(name: "run.command", contentType: nil) == nil)
         #expect(DownloadStore.safeExtension(name: "file", contentType: "application/pdf; q=1") == "pdf")
+    }
+
+    /// A dot in a title is not a file extension, but an extension this Mac doesn't know may still be one.
+    @Test(arguments: [
+        ("Lecture 3.2", "application/pdf", "pdf"),
+        ("Notes v1.final", "application/pdf", "pdf"),
+        ("Lecture 3.2", "text/plain", "txt"),
+        ("Slides.PPTX", "application/octet-stream", "pptx"),
+        ("Notes.docx", "application/pdf", "docx"),
+        ("model.xyzqa", "application/octet-stream", "xyzqa"),
+        ("model.xyzqa", "application/zip", "xyzqa"),
+        ("model.xyzqa", "text/plain", "xyzqa"),
+        ("model.xyzqa", nil, "xyzqa"),
+    ] as [(String, String?, String)])
+    func aDotInATitleIsNotAnExtension(name: String, contentType: String?, expected: String) {
+        #expect(DownloadStore.safeExtension(name: name, contentType: contentType) == expected)
     }
 
     @Test func manifestEntryWithUnsafePathIsIgnored() async throws {

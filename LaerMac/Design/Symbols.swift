@@ -19,6 +19,8 @@ enum Symbol {
     /// Reset a shortcut to its default.
     static let resetShortcut = "arrow.counterclockwise"
     static let search = "magnifyingglass"
+    /// Ask itslearning when the saved courses have no match.
+    static let searchOnline = "globe"
     static let save = "arrow.down.circle"
     static let stop = "stop.circle"
     static let open = "arrow.up.forward.square"
@@ -50,7 +52,6 @@ enum Symbol {
     static let star = "star"
     static let starFilled = "star.fill"
     static let comment = "text.bubble"
-    static let comments = "bubble.left"
     static let home = "house"
     static let homeFilled = "house.fill"
     static let sidebar = "sidebar.left"
@@ -152,8 +153,6 @@ enum Symbol {
     static let saved = "checkmark.circle.fill"
     static let savedOutline = "checkmark.circle"
     static let unchecked = "circle"
-    /// Sign-in finished, before Home takes over.
-    static let signedIn = "checkmark.circle.fill"
     static let brief = "list.bullet.rectangle"
     /// Calendar's list of what is due.
     static let agenda = "list.bullet"
@@ -163,7 +162,6 @@ enum Symbol {
     static let announcements = "megaphone"
     static let announcementsFilled = "megaphone.fill"
     static let photo = "photo"
-    static let secure = "lock"
 
     private static let imageExtensions: Set<String> = [
         "png", "jpg", "jpeg", "gif", "heic", "tif", "tiff", "webp", "svg",
@@ -188,10 +186,7 @@ enum Symbol {
     static func file(fileName: String, isFolder: Bool = false, isLink: Bool = false) -> String {
         if isFolder { return folderFilled }
         if isLink { return link }
-        let ext = (fileName as NSString).pathExtension.lowercased()
-        if ext.isEmpty { return material }
-        if imageExtensions.contains(ext) { return photo }
-        return file(for: NewCourseFileKind(fileName: fileName))
+        return file(extension: (fileName as NSString).pathExtension)
     }
 
     /// One symbol per file extension, so a PDF looks the same in Home, Plans, Files, Search and the viewer.

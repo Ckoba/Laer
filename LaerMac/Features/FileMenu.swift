@@ -7,7 +7,7 @@ struct FileMenu: View {
     @Environment(AppModel.self) private var model
     @AppStorage(LaerScenePreferences.showsReaderControlsKey) private var showsReaderControls = true
     let item: ViewerItem
-    let onToggleFull: () -> Void
+    let onToggleFull: (() -> Void)?
     let usesNewUI: Bool
     let controller: PDFController?
     @Environment(\.openURL) private var openURL
@@ -62,7 +62,9 @@ struct FileMenu: View {
     }
 
     @ViewBuilder private var classicItems: some View {
-        Button(model.viewerIsFull ? "Exit full size" : "Full size", action: onToggleFull)
+        Button(model.viewerIsFull ? "Exit full size" : "Full size") {
+            if let onToggleFull { onToggleFull() } else { model.setReaderFull(!model.viewerIsFull) }
+        }
         if item.supportsPDFConversion, converted != nil {
             Button(showsOriginal ? "View as PDF" : (item.isWord ? "View as Word" : "View as PowerPoint")) {
                 model.office.setShowsOriginal(!showsOriginal, for: item.id)
@@ -91,7 +93,7 @@ struct FileMenu: View {
     private var resource: Resource? { model.recentFiles.first { $0.id == item.id }?.resource }
     private var websiteURL: URL? { model.absoluteURL(resource?.url) ?? model.absoluteURL(resource?.contentUrl) }
 
-    private var cleanTitle: String { (item.title as NSString).deletingPathExtension.nonEmpty ?? item.title }
+    private var cleanTitle: String { ViewerFiles.baseName(item.title, of: item.fileURL) }
 
     @ViewBuilder private var redesignedItems: some View {
         Text(item.typeAndSize)
@@ -170,7 +172,7 @@ struct FileMenu: View {
         if item.supportsPDFConversion, let converted, let original = item.fileURL {
             choices = showsOriginal ? [original, converted] : [converted, original]
         }
-        let picker = ExportFormatPicker(panel: panel, name: name, choices: choices)
+        let picker = ExportFormatPicker(panel: panel, choices: choices)
         panel.nameFieldStringValue = "\(name).\(choices[0].pathExtension)"
         if choices.count > 1 { panel.accessoryView = picker.view }
         guard panel.runModal() == .OK, let destination = panel.url else { return }
@@ -186,18 +188,16 @@ struct FileMenu: View {
 
 /// The format menu under the save panel's name field. Picking one swaps the name's extension.
 @MainActor
-private final class ExportFormatPicker: NSObject {
+final class ExportFormatPicker: NSObject {
     let view: NSView
-    private let popup: NSPopUpButton
+    let popup: NSPopUpButton
     private let choices: [URL]
     private weak var panel: NSSavePanel?
-    private let name: String
 
     var selected: URL { choices[max(popup.indexOfSelectedItem, 0)] }
 
-    init(panel: NSSavePanel, name: String, choices: [URL]) {
+    init(panel: NSSavePanel, choices: [URL]) {
         self.panel = panel
-        self.name = name
         self.choices = choices
         popup = NSPopUpButton(frame: .zero, pullsDown: false)
         let label = NSTextField(labelWithString: "Format:")
@@ -225,6 +225,12 @@ private final class ExportFormatPicker: NSObject {
     }
 
     @objc private func changed() {
-        panel?.nameFieldStringValue = "\(name).\(selected.pathExtension)"
+        guard let panel else { return }
+        var name = panel.nameFieldStringValue as NSString
+        // Only a format's own extension goes: "Week 3.1" keeps its number.
+        if choices.contains(where: { $0.pathExtension.caseInsensitiveCompare(name.pathExtension) == .orderedSame }) {
+            name = name.deletingPathExtension as NSString
+        }
+        panel.nameFieldStringValue = "\(name).\(selected.pathExtension)"
     }
 }

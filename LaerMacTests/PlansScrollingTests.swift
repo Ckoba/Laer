@@ -9,14 +9,7 @@ import Testing
 @Suite(.serialized)
 struct PlansScrollingTests {
     @Test func keepsPlansScrollWhenSwitchingCourseTabs() async throws {
-        let model = await AppModel.forTesting(transport: LongPlans.transport())
-        do {
-            try await checkTabSwitch(model: model)
-        } catch {
-            await model.cleanupForTesting()
-            throw error
-        }
-        await model.cleanupForTesting()
+        try await withTestModel(transport: LongPlans.transport()) { try await checkTabSwitch(model: $0) }
     }
 
     @Test func showsTopicsKeyIsDotlessAndMigratesLegacyPreference() throws {

@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import LaerCore
 import LaerFixtures
+import os
 import SwiftUI
 import Testing
 @testable import Laer
@@ -9,10 +10,14 @@ import Testing
 /// Home once teaching is over: the lecture read last instead of the next, and a room that stays booked is no lecture.
 @MainActor
 struct ExamHomeSpecTests {
+    /// A Wednesday at noon. Home moves to the next week on Saturday, so what it shows must not depend on the day the
+    /// tests run.
+    nonisolated private static let now = Calendar.current.date(from: DateComponents(year: 2026, month: 10, day: 14, hour: 12))!
+
     private func withSemester(
         _ phase: SemesterFixtures.Phase, questionsIn days: Int? = nil, _ body: (AppModel) async throws -> Void
     ) async throws {
-        let transport = FixtureWorld(FixtureResponses(semester: SemesterFixtures(phase: phase, questionsIn: days)))
+        let transport = FixtureWorld(FixtureResponses(semester: SemesterFixtures(phase: phase, questionsIn: days, now: Self.now)))
         try await withTestModel(transport: transport) { model in
             await model.refreshCourses()
             for course in model.activeCourses { await model.loadPlans(courseId: course.courseId) }
@@ -20,16 +25,18 @@ struct ExamHomeSpecTests {
         }
     }
 
-    private func booking(in model: AppModel, weeksAhead: Int) async throws -> CalendarEvent {
-        let week = try #require(Calendar.current.date(byAdding: .day, value: 7 * weeksAhead, to: Date()))
-        return try #require(await model.events(weekContaining: week).first { $0.eventId == 31_990 })
+    /// The booking with no plan: next Monday in the exams, next week's Friday while teaching. It is read by its own
+    /// day, since the week around any other day depends on the day weeks start.
+    private func booking(in model: AppModel, _ phase: SemesterFixtures.Phase) async throws -> CalendarEvent {
+        let day = try #require(Calendar.current.date(byAdding: .day, value: phase == .exams ? 5 : 9, to: Self.now))
+        return try #require(await model.events(weekContaining: day).first { $0.eventId == 31_990 })
     }
 
     @Test func aRoomStillBookedInTheExamsIsAPlainBooking() async throws {
         try await withSemester(.exams) { model in
-            #expect(model.upcomingLectures().isEmpty)
+            #expect(model.upcomingLectures(now: Self.now).isEmpty)
             #expect(model.upcomingPlansState.lastSuccess != nil)
-            let booking = try await booking(in: model, weeksAhead: 1)
+            let booking = try await booking(in: model, .exams)
             #expect(model.isPlainBooking(booking, courseId: 31))
             // A course whose plans were never read can't say that teaching has ended.
             #expect(!model.isPlainBooking(booking, courseId: 35))
@@ -38,8 +45,8 @@ struct ExamHomeSpecTests {
 
     @Test func anEntryWithoutAPlanDuringTeachingIsStillALecture() async throws {
         try await withSemester(.teaching) { model in
-            #expect(!model.upcomingLectures().isEmpty)
-            let booking = try await booking(in: model, weeksAhead: 1)
+            #expect(!model.upcomingLectures(now: Self.now).isEmpty)
+            let booking = try await booking(in: model, .teaching)
             #expect(!model.isPlainBooking(booking, courseId: 31))
         }
     }
@@ -50,7 +57,7 @@ struct ExamHomeSpecTests {
         try await withSemester(.exams) { model in
             let day: TimeInterval = 24 * 3600
             let lastPlan = try #require(model.plans[31]?.compactMap { $0.stop ?? $0.start }.max())
-            var booking = try await booking(in: model, weeksAhead: 1)
+            var booking = try await booking(in: model, .exams)
             booking.fromDate = lastPlan.addingTimeInterval(5 * day)
             booking.toDate = lastPlan.addingTimeInterval(5 * day + 7200)
             let planned = try #require(await model.events(weekContaining: lastPlan).first {
@@ -88,7 +95,7 @@ struct ExamHomeSpecTests {
             let read = try #require(plans.first), other = try #require(plans.last)
             func opened(_ plan: PlanPreview, _ age: TimeInterval) throws -> RecentFile {
                 RecentFile(resource: Resource(planElement: try #require(plan.elements?.first), courseId: 31),
-                           openedAt: Date(timeIntervalSinceNow: -age))
+                           openedAt: Self.now.addingTimeInterval(-age))
             }
             model.recentFiles = [try opened(read, 60), try opened(other, 3600)]
             let home = HostedHome(model: model)
@@ -98,15 +105,68 @@ struct ExamHomeSpecTests {
             #expect(home.shows(title))
             #expect(!home.shows(String(localized: "Next week")), "the empty week is still drawn")
             let before = try #require(home.frame("home.desk.course.32"))
-            model.studyCoursePick = (32, Date())
+            model.studyCoursePick = (32, Self.now)
             try await home.settle { !home.shows(title) }
             #expect(!home.shows(title), "the first course's lecture is still there")
             #expect(home.frame("home.desk.course.32") == before, "the clicked course moved")
-            let exam = Date(timeIntervalSinceNow: 9 * 86_400)
+            let exam = Self.now.addingTimeInterval(9 * 86_400)
             model.setExamDay(exam, courseId: 32, calendar: .current)
             let day = exam.formatted(.dateTime.day().month(.abbreviated))
             try await home.settle { home.shows(day) }
             #expect(home.shows(day), "the exam date does not reach its course")
+        }
+    }
+
+    /// Starring an archived course reads it while the page stays, also when that read fails.
+    @Test(arguments: [true, false]) func starringACourseKeepsThePageWhileItLoads(succeeds: Bool) async throws {
+        let isStarred = OSAllocatedUnfairLock(initialState: false)
+        let world = FixtureWorld(FixtureResponses(semester: SemesterFixtures(phase: .exams, now: Self.now)),
+                                 isStarred: { id, initially in id == 35 ? isStarred.withLock { $0 } : initially })
+        let gate = Gate()
+        let transport = RecordingTransport(
+            writes: ["courses/{id}/toggleFavorite/v1": .json("{}")], reads: HeldPlans(world: world, gate: gate, succeeds: succeeds))
+        try await withTestModel(transport: transport) { model in
+            await model.refreshCourses()
+            await model.refreshStarred()
+            let archived = try #require(model.archivedCourses.first { $0.courseId == 35 })
+            let home = HostedHome(model: model)
+            defer { home.close() }
+            try await home.settle { home.frame("home.desk.course.31") != nil }
+            try #require(home.frame("home.desk.course.31") != nil)
+
+            isStarred.withLock { $0 = true }
+            try await model.toggleActive(archived)
+            try await home.settle { home.frame("home.desk.course.35") != nil && gate.isWaitedFor }
+            #expect(gate.isWaitedFor, "nobody reads the new course")
+            #expect(home.frame("home.desk.course.31") != nil, "the page went while the course loads")
+            gate.open()
+            try await home.settle { ![nil, .idle, .loading].contains(model.plansState[35]?.phase) || model.plansState[35]?.lastSuccess != nil }
+            #expect((model.plansState[35]?.lastSuccess != nil) == succeeds)
+            home.host.layoutSubtreeIfNeeded()
+            #expect(home.frame("home.desk.course.31") != nil)
+            #expect(!home.shows("Unavailable until the next refresh"))
+        }
+    }
+
+    private final class Gate: Sendable {
+        private let state = OSAllocatedUnfairLock(initialState: (isWaitedFor: false, isOpen: false))
+        var isWaitedFor: Bool { state.withLock { $0.isWaitedFor } }
+        func open() { state.withLock { $0.isOpen = true } }
+        func pass() async throws {
+            state.withLock { $0.isWaitedFor = true }
+            while !state.withLock({ $0.isOpen }) { try await Task.sleep(for: .milliseconds(5)) }
+        }
+    }
+
+    /// Holds the plans of the archived course.
+    private struct HeldPlans: ReadTransport {
+        let world: FixtureWorld
+        let gate: Gate
+        let succeeds: Bool
+        func send(_ request: ReadRequest) async throws -> ReadResponse {
+            guard request.routeTemplate.hasPrefix("course/{id}/plans"), request.path.contains("35") else { return try await world.send(request) }
+            try await gate.pass()
+            return succeeds ? try await world.send(request) : ReadResponse(status: 404, contentType: "application/json", body: Data("{}".utf8))
         }
     }
 
@@ -116,7 +176,7 @@ struct ExamHomeSpecTests {
     func aLoneSessionInTheExamsKeepsTheCourse(days: Int, isTeaching: Bool) async throws {
         try await withSemester(.exams, questionsIn: days) { model in
             let read = try #require(model.plans[31]?.first { ($0.elements?.count ?? 0) > 1 })
-            model.recentFiles = [RecentFile(resource: Resource(planElement: try #require(read.elements?.first), courseId: 31), openedAt: Date())]
+            model.recentFiles = [RecentFile(resource: Resource(planElement: try #require(read.elements?.first), courseId: 31), openedAt: Self.now)]
             let home = HostedHome(model: model)
             defer { home.close() }
             try await home.settle { home.shows("Questions before the exam") }
@@ -126,22 +186,36 @@ struct ExamHomeSpecTests {
         }
     }
 
+    /// Beside a file at the narrowest windows the course's buttons go on a second line rather than past the edge.
+    @Test(arguments: [280.0, 340.0, 700.0]) func theCoursesButtonsFitTheirColumn(width: Double) async throws {
+        try await withSemester(.exams) { model in
+            let home = HostedHome(model: model, width: width)
+            defer { home.close() }
+            let ids = ["plans", "resources", "examDate"].map { "home.desk.\($0)" }
+            try await home.settle { ids.allSatisfy { home.frame($0) != nil } }
+            let edge = home.window.frame.maxX
+            let frames = try ids.map { try #require(home.frame($0)) }
+            #expect(frames.allSatisfy { $0.maxX <= edge && $0.minX >= home.window.frame.minX }, "\(frames), edge \(edge)")
+            #expect((Set(frames.map(\.minY)).count == 1) == (width > 300), "\(frames)")
+        }
+    }
+
     /// An exam tomorrow in a course with nothing in it is no reason to open Home on an empty page.
     @Test func aCourseWithNothingInItIsNotChosen() async throws {
         try await withSemester(.exams) { model in
             let empty = try #require(model.activeCourses.first { $0.courseId == 35 })
             let read = try #require(model.plans[31]?.first { ($0.elements?.count ?? 0) > 1 })
-            model.recentFiles = [RecentFile(resource: Resource(planElement: try #require(read.elements?.first), courseId: 31), openedAt: Date())]
-            model.setExamDay(Date(timeIntervalSinceNow: 86_400), courseId: 35, calendar: .current)
+            model.recentFiles = [RecentFile(resource: Resource(planElement: try #require(read.elements?.first), courseId: 31), openedAt: Self.now)]
+            model.setExamDay(Self.now.addingTimeInterval(86_400), courseId: 35, calendar: .current)
             let home = HostedHome(model: model)
             defer { home.close() }
             let title = try #require(read.name)
             try await home.settle { home.shows(title) }
             #expect(home.shows(title))
-            model.studyCoursePick = (35, Date())
+            model.studyCoursePick = (35, Self.now)
             try await home.settle { home.shows("No plans or files yet") }
             #expect(home.shows(empty.shortTitle), "it can still be opened by hand")
-            model.studyCoursePick = (999, Date())
+            model.studyCoursePick = (999, Self.now)
             try await home.settle { home.shows(title) }
             #expect(home.shows(title), "a chosen course that is gone leaves the choice to Laer")
         }
@@ -190,40 +264,102 @@ struct ExamHomeSpecTests {
         }
     }
 
-    /// The calendar in the exam date popover saves the day that is clicked, and the day the arrow keys reach.
-    @Test @MainActor func aDayPickedInTheCalendarIsTheExamsDate() throws {
-        final class Picked { var days: [Date?] = [] }
-        let picked = Picked(), calendar = Calendar.current
-        let now = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 9, hour: 12)))
-        let host = NSHostingView(rootView: NewHomeDeskDatePopover(course: Course(courseId: 1, title: "Course"), exam: nil, now: now) {
-            picked.days.append($0)
-        })
-        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 220, height: 260), styleMask: .titled, backing: .buffered, defer: false)
+    /// A date that could not be removed from the file is gone from the page, and Remove went with it: only setting the date
+    /// again brought it back. It stays, to be tried again.
+    @Test @MainActor func aDateThatCouldNotBeRemovedCanBeRemovedAgain() throws {
+        final class Log: ObservableObject {
+            @Published var exam: Date? = Date()
+            @Published var isUnsaved = false
+            var removals = 0
+        }
+        struct Popover: View {
+            @ObservedObject var log: Log
+            var body: some View {
+                NewHomeDeskDatePopover(course: Course(courseId: 1, title: "Course"), exam: log.exam, now: Date(), isUnsaved: log.isUnsaved) { date in
+                    log.exam = date
+                    log.removals += date == nil ? 1 : 0
+                    log.isUnsaved = log.removals == 1
+                }
+            }
+        }
+        let log = Log(), host = NSHostingView(rootView: Popover(log: log))
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 220, height: 320), styleMask: .titled, backing: .buffered, defer: false)
         window.contentView = host
         defer { window.contentView = nil }
-        host.layoutSubtreeIfNeeded()
-        func picker(in view: NSView) -> NSDatePicker? {
-            view as? NSDatePicker ?? view.subviews.lazy.compactMap { picker(in: $0) }.first
+        func remove() -> AnyObject? {
+            host.layoutSubtreeIfNeeded()
+            return AccessibilityTree.first(in: host) { $0.accessibilityIdentifier?() == "home.desk.examDate.remove" }
         }
-        let month = try #require(picker(in: host))
-        window.makeFirstResponder(month)
-        month.keyDown(with: try #require(NSEvent.keyEvent(
-            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
-            characters: "\u{F701}", charactersIgnoringModifiers: "\u{F701}", isARepeat: false, keyCode: 125
-        )))
-        #expect(picked.days.map { $0.map { calendar.component(.day, from: $0) } } == [16], "the arrow keys move the day without saving it")
-        month.dateValue = try #require(calendar.date(byAdding: .day, value: 12, to: now))
-        month.sendAction(month.action, to: month.target)
-        #expect(picked.days.last?.map { calendar.component(.day, from: $0) } == 21)
+        #expect(try #require(remove()).accessibilityPerformPress?() == true)
+        #expect(log.exam == nil && log.isUnsaved)
+        let again = try #require(remove(), "Remove is gone though the date is still in the file")
+        #expect(again.accessibilityPerformPress?() == true)
+        #expect(log.removals == 2)
+        #expect(remove() == nil, "Remove stays with no date left")
+    }
+
+    /// The exam date popover marks no day until one is chosen (a tester took today for the exam), saves the day that is
+    /// clicked and the day the arrow keys reach, and says where the date comes from.
+    @Test @MainActor func aDayPickedInTheCalendarIsTheExamsDate() async throws {
+        final class Picked: ObservableObject { @Published var days: [Date] = [] }
+        struct Popover: View {
+            @ObservedObject var picked: Picked
+            let now: Date
+            var body: some View {
+                NewHomeDeskDatePopover(course: Course(courseId: 1, title: "Course"), exam: picked.days.last, now: now) {
+                    if let day = $0 { picked.days.append(day) }
+                }
+            }
+        }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        let picked = Picked(), now = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 9, hour: 12)))
+        let host = NSHostingView(rootView: Popover(picked: picked, now: now)
+            .environment(\.calendar, calendar).environment(\.locale, Locale(identifier: "en_GB")))
+        let window = KeyboardStops.Window(contentRect: CGRect(x: 0, y: 0, width: 220, height: 360), styleMask: .titled, backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        func chosen() -> [String] {
+            host.layoutSubtreeIfNeeded()
+            return AccessibilityTree.elements(in: host).filter { $0.accessibilityRole?() == .button && $0.isAccessibilitySelected?() == true }
+                .compactMap { AccessibilityTree.label(of: $0) }
+        }
+        func press(_ label: String) {
+            host.layoutSubtreeIfNeeded()
+            let button = AccessibilityTree.first(in: host) {
+                $0.accessibilityRole?() == .button && AccessibilityTree.label(of: $0)?.contains(label) == true
+            }
+            #expect(button?.accessibilityPerformPress?() == true, "\(label) in \(AccessibilityTree.texts(in: host))")
+        }
+        #expect(chosen().isEmpty, "a day looks chosen before one is: \(chosen())")
+        #expect(AccessibilityTree.texts(in: host).contains { $0.contains("you add it yourself") })
+        press("21 December 2026")
+        #expect(picked.days.last.map { calendar.component(.day, from: $0) } == 21)
+        #expect(chosen().count == 1)
+        press("Next month")
+        press("6 January 2027")
+        let saved = try #require(picked.days.last)
+        #expect(calendar.dateComponents([.year, .month, .day], from: saved) == DateComponents(year: 2027, month: 1, day: 6))
+
+        window.makeFirstResponder(host)
+        let focused = AccessibilityTree.first(in: host) { AccessibilityTree.label(of: $0)?.contains("6 January 2027") == true }
+        focused?.setAccessibilityFocused?(true)
+        for _ in 0..<100 where picked.days.count == 2 {
+            host.layoutSubtreeIfNeeded()
+            _ = window.firstResponder?.tryToPerform(#selector(NSResponder.moveDown(_:)), with: nil)
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(picked.days.last.map { calendar.component(.day, from: $0) } == 13, "the arrow keys move the day without saving it")
     }
 
     @MainActor private struct HostedHome {
-        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1180, height: 760),
-                              styleMask: .titled, backing: .buffered, defer: false)
+        let window: NSWindow
         let host: NSView
 
-        init(model: AppModel) {
-            host = NSHostingView(rootView: NewHomeView(activity: NewHomeActivity(), showUpdates: {})
+        init(model: AppModel, width: CGFloat = 1180) {
+            window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: width, height: 760),
+                              styleMask: .titled, backing: .buffered, defer: false)
+            host = NSHostingView(rootView: NewHomeView(activity: NewHomeActivity(), showUpdates: {}, fixedNow: ExamHomeSpecTests.now)
                 .environment(model).environment(model.navigation))
             window.contentView = host
         }

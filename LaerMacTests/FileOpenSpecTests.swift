@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import LaerCore
+import Quartz
 import SwiftUI
 import Testing
 @testable import Laer
@@ -312,6 +313,37 @@ struct FileOpenSpecTests {
         }
     }
 
+    /// The tab was closed while its file was still downloading, and Back is pressed later.
+    @Test(arguments: [false, true])
+    func backNeverShowsADownloadThatIsNotRunning(stillRunning: Bool) async throws {
+        let release = AsyncStream<Void>.makeStream()
+        try await withFileOpen(fetch: { _, _, _ in
+            for await _ in release.stream {}
+            throw APIError.offline
+        }) { model, _ in
+            let navigation = model.navigation
+            navigation.show(.course(11))
+            let resource = file("Reading.txt")
+            let opening = Task { await model.open(resource) }
+            defer { release.continuation.finish() }
+            try await waitUntil { model.downloadStates[resource.id] == .downloading }
+            navigation.viewerDidChange()
+            let tab = try #require(model.viewerItem)
+            model.closeTab(tab)
+            navigation.viewerDidChange()
+            if !stillRunning {
+                release.continuation.finish()
+                _ = await opening.value
+            }
+            navigation.goBack()
+            #expect((model.viewerItem?.id == resource.id) == stillRunning)
+            #expect(model.viewerTabs.contains { $0.id == resource.id } == stillRunning)
+            release.continuation.finish()
+            _ = await opening.value
+            #expect(model.viewerItem == nil)
+        }
+    }
+
     @Test func alreadySavedFileReopensWithoutFetching() async throws {
         var fetchCount = 0
         try await withFileOpen(fetch: { resource, _, staging in
@@ -371,6 +403,244 @@ struct FileOpenSpecTests {
             await model.removeSavedFile(files[0])
             model.reopenClosedTab()
             #expect(model.viewerTabs.map(\.id) == [files[1].id, files[2].id])
+        }
+    }
+
+    // MARK: Tabs after quitting
+
+    private func signedInPerson(_ model: AppModel) throws -> Person {
+        guard case .ready(let person) = model.authState else { throw APIError.signedOut }
+        return person
+    }
+
+    /// Laer as it starts next time on this Mac, with the tabs left behind by `model`.
+    private func withRelaunch(of model: AppModel, settlesAfter: Duration = .seconds(60),
+                                _ body: (AppModel, NSMutableArray) async throws -> Void) async throws {
+        let person = try signedInPerson(model)
+        let asked = NSMutableArray()
+        let next = AppModel(
+            site: FixtureTransport.site, transport: FixtureTransport(searchDelay: .milliseconds(1)),
+            storageRoot: model.localDataRoot, hostedNetwork: FixtureNetwork.session,
+            courseFileFetch: { resource, _ in
+                asked.add(resource.id)
+                throw APIError.signedOut
+            }, restoreInjectedSession: {}, retryDelay: .milliseconds(1)
+        )
+        next.shortcuts = ShortcutStore(defaults: nil)
+        next.openTabsSettleDelay = settlesAfter
+        await next.startIsolatedSession(person: person)
+        do { try await body(next, asked) } catch {
+            await next.cleanupForTesting()
+            throw error
+        }
+        await next.cleanupForTesting()
+    }
+
+    private func withThreeOpenFiles(_ body: (AppModel, [Resource]) async throws -> Void) async throws {
+        try await withFileOpen(fetch: { resource, _, staging in
+            try stage(Data(resource.title.utf8), named: resource.title, type: "text/plain", in: staging)
+        }) { model, _ in
+            let files = [file("One.txt", id: 901), file("Two.txt", id: 902), file("Three.txt", id: 903)]
+            for item in files { await model.open(item) }
+            try await body(model, files)
+        }
+    }
+
+    private func savedTabs(of model: AppModel) -> OpenTabs? {
+        model.accountFile(AppModel.openTabsFile).flatMap { try? Data(contentsOf: $0) }.flatMap(OpenTabs.init(data:))
+    }
+
+    @Test func openTabsComeBackAfterLaerIsGoneWithoutQuitting() async throws {
+        try await withThreeOpenFiles { model, files in
+            let ids = files.map(\.id)
+            model.studyLog.read(ids[1], page: 6, of: 9, at: Date())
+            model.saveStudyLog()
+            model.flushStudyLog()
+            model.openNewTab()
+            model.viewerItem = model.viewerTabs[1]
+            // Nothing tells Laer it is about to end.
+            try await waitUntil { savedTabs(of: model)?.front == 1 }
+            try await withRelaunch(of: model) { next, asked in
+                #expect(next.viewerTabs.map(\.id) == ids)
+                #expect(next.viewerTabs.map(\.title) == files.map(\.title))
+                #expect(next.viewerItem?.id == ids[1])
+                #expect(next.viewerItem?.startPage == 6)
+                #expect(!next.navigation.canGoBack)
+
+                // Only the file in front is read; another is once it is chosen.
+                let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 600, height: 500), styleMask: .borderless,
+                                      backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                let host = NSHostingView(rootView: FileViewerHost(onToggleFull: {}).environment(next).environment(next.navigation))
+                window.contentView = host
+                defer { window.contentView = nil }
+                @MainActor func previews(_ view: NSView) -> Int {
+                    (view is QLPreviewView ? 1 : 0) + view.subviews.reduce(0) { $0 + previews($1) }
+                }
+                try await waitUntil { host.layoutSubtreeIfNeeded(); return previews(host) > 0 }
+                #expect(previews(host) == 1)
+                next.viewerItem = next.viewerTabs[0]
+                try await waitUntil { host.layoutSubtreeIfNeeded(); return previews(host) == 2 }
+                #expect(previews(host) == 2)
+                await next.waitForSearchReadyForTesting()
+                #expect(asked.count == 0, "reopening asked for \(asked)")
+            }
+        }
+    }
+
+    @Test func aTabWithoutItsSavedFileIsLeftOutAndTheNextOneIsInFront() async throws {
+        try await withThreeOpenFiles { model, files in
+            model.viewerItem = model.viewerTabs[1]
+            model.viewerItem = ViewerItem(id: "website", title: "Quiz", fileURL: nil,
+                                          websiteURL: URL(string: "https://example.itslearning.com/quiz?ticket=synthetic"))
+            model.viewerItem = model.viewerTabs[1]
+            model.flushOpenTabs()
+            let url = try #require(model.accountFile(AppModel.openTabsFile))
+            let text = try String(contentsOf: url, encoding: .utf8)
+            #expect(!text.contains("http") && !text.contains("ticket") && !text.contains("website"))
+            try FileManager.default.removeItem(at: try #require(model.viewerTabs[1].fileURL))
+            try await withRelaunch(of: model) { next, asked in
+                #expect(next.viewerTabs.map(\.id) == [files[0].id, files[2].id])
+                #expect(next.viewerItem?.id == files[2].id)
+                #expect(asked.count == 0)
+            }
+        }
+    }
+
+    /// A file that ends or hangs Laer while it is shown did so again at every launch.
+    @Test func aFileLaerDidNotSurviveShowingIsNotShownAgainUntilChosen() async throws {
+        try await withThreeOpenFiles { model, files in
+            let ids = files.map(\.id)
+            model.flushOpenTabs()
+            try await withRelaunch(of: model) { crashed, _ in
+                try #require(crashed.viewerItem?.id == ids[2])
+                // Leaving Laer for another app is no proof that the file is safe.
+                crashed.flushOpenTabs()
+                try await withRelaunch(of: crashed) { next, _ in
+                    #expect(next.viewerTabs.map(\.id) == ids)
+                    #expect(next.viewerItem == nil)
+                    #expect(next.unreadTabs == Set(ids))
+                    next.viewerItem = next.viewerTabs[0]
+                    next.flushOpenTabs()
+                    // Chosen by hand, it is in front again at the next launch.
+                    try await withRelaunch(of: next) { later, _ in #expect(later.viewerItem?.id == ids[0]) }
+                }
+            }
+        }
+    }
+
+    @Test(arguments: [true, false]) func aLaunchThatWentWellShowsTheFileAgain(quits: Bool) async throws {
+        try await withThreeOpenFiles { model, files in
+            model.flushOpenTabs()
+            try await withRelaunch(of: model, settlesAfter: quits ? .seconds(60) : .milliseconds(1)) { next, _ in
+                if quits { next.settleOpenTabs() } else { try await waitUntil { savedTabs(of: next)?.isOpening == nil } }
+                try await withRelaunch(of: next) { later, _ in #expect(later.viewerItem?.id == files[2].id) }
+            }
+        }
+    }
+
+    @Test func aSavedFilesListThatCannotBeReadLeavesTheOpenTabsAlone() async throws {
+        try await withThreeOpenFiles { model, files in
+            model.flushOpenTabs()
+            let url = try #require(model.accountFile(AppModel.openTabsFile))
+            let manifest = url.deletingLastPathComponent().appending(path: "download-manifest.json")
+            let list = try Data(contentsOf: manifest), tabs = try Data(contentsOf: url)
+            try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: manifest.path)
+            try await withRelaunch(of: model) { next, _ in
+                #expect(next.viewerTabs.isEmpty)
+                next.settleOpenTabs()
+                let left = try Data(contentsOf: url)
+                #expect(left == tabs)
+                // Laer moved the list it could not read aside.
+                try? FileManager.default.removeItem(at: manifest)
+                try list.write(to: manifest)
+                try await withRelaunch(of: next) { later, _ in #expect(later.viewerTabs.map(\.id) == files.map(\.id)) }
+            }
+        }
+    }
+
+    /// The saved sign-in could not be read for a moment at launch, so the account was put away without signing out.
+    @Test(arguments: [true, false]) func signingInAfterTheKeychainRefusedKeepsOnlyTheSamePersonsTabs(samePerson: Bool) async throws {
+        try await withThreeOpenFiles { model, files in
+            let person = try signedInPerson(model)
+            let url = try #require(model.accountFile(AppModel.openTabsFile))
+            model.putAccountAwayForTesting()
+            #expect(model.viewerTabs.isEmpty)
+            var next = person
+            if !samePerson { next.personId += 1 }
+            await model.startIsolatedSession(person: next)
+            #expect(model.viewerTabs.map(\.id) == (samePerson ? files.map(\.id) : []))
+            #expect(FileManager.default.fileExists(atPath: url.path) == samePerson)
+        }
+    }
+
+    enum Leaving: CaseIterable { case signOut, removeLocalData, anotherAccount }
+
+    @Test(arguments: Leaving.allCases) func leavingAnAccountForgetsItsOpenTabs(how: Leaving) async throws {
+        try await withThreeOpenFiles { model, _ in
+            let person = try signedInPerson(model)
+            model.flushOpenTabs()
+            let url = try #require(model.accountFile(AppModel.openTabsFile))
+            try #require(FileManager.default.fileExists(atPath: url.path))
+            switch how {
+            case .signOut: await model.signOut()
+            case .removeLocalData: await model.signOut(removeLocalData: true)
+            case .anotherAccount:
+                var other = person
+                other.personId += 1
+                await model.startIsolatedSession(person: other)
+                #expect(model.viewerTabs.isEmpty)
+            }
+            #expect(!FileManager.default.fileExists(atPath: url.path))
+            await model.startIsolatedSession(person: person)
+            #expect(model.viewerTabs.isEmpty)
+            #expect(model.viewerItem == nil)
+        }
+    }
+
+    @Test func signingInAgainAsTheSamePersonKeepsTheOpenTabs() async throws {
+        try await withThreeOpenFiles { model, files in
+            let person = try signedInPerson(model)
+            await model.startIsolatedSession(person: person)
+            #expect(model.viewerTabs.map(\.id) == files.map(\.id))
+            #expect(model.viewerItem?.id == files[2].id)
+        }
+    }
+
+    @Test(arguments: [
+        "not JSON", #"{"tabs":[]}"#,
+        #"{"version":0,"tabs":[{"id":"TAB","title":"One.txt"}],"front":0}"#,
+        #"{"version":1,"tabs":[{"id":"TAB","title":"One.txt"}],"front":4}"#,
+        #"{"version":1,"tabs":[{"id":"TAB","title":"One.txt"},{"id":"TAB","title":"One.txt"}],"front":0}"#,
+    ])
+    func openTabsThatCannotBeReadAreIgnored(saved: String) async throws {
+        try await withThreeOpenFiles { model, files in
+            model.flushOpenTabs()
+            let url = try #require(model.accountFile(AppModel.openTabsFile))
+            try Data(saved.replacingOccurrences(of: "TAB", with: files[0].id).utf8).write(to: url)
+            try await withRelaunch(of: model) { next, _ in
+                #expect(next.viewerTabs.isEmpty)
+                await next.open(files[0])
+                next.flushOpenTabs()
+                #expect(savedTabs(of: next)?.tabs.map(\.id) == [files[0].id])
+            }
+        }
+    }
+
+    @Test func savingAgainPreservesAFolderAtTheSavedPath() async throws {
+        try await withFileOpen(fetch: { resource, _, staging in
+            try stage(Data("Reading".utf8), named: resource.title, type: "text/plain", in: staging)
+        }) { model, _ in
+            let resource = file("Reading.txt")
+            await model.download(resource)
+            let saved = try #require(await model.savedFileURL(for: resource))
+            try FileManager.default.removeItem(at: saved)
+            try FileManager.default.createDirectory(at: saved, withIntermediateDirectories: false)
+            let note = saved.appendingPathComponent("Note.txt")
+            let bytes = Data("Keep this note".utf8)
+            try bytes.write(to: note)
+            await model.download(resource)
+            #expect(try Data(contentsOf: note) == bytes)
         }
     }
 
@@ -656,8 +926,7 @@ struct FileOpenSpecTests {
     }
 
     @Test func courseLinkContextMenuDoesNotOfferSave() async throws {
-        let model = await AppModel.forTesting()
-        do {
+        try await withTestModel { model in
             let resources = try await ItslearningClient(transport: FixtureTransport()).rootResources(courseId: 12).items
             let link = try #require(resources.first { $0.elementId == 703 })
             let pdf = try #require(resources.first { $0.elementId == 702 })
@@ -667,11 +936,7 @@ struct FileOpenSpecTests {
             #expect(!linkItems.contains("Save"))
             #expect(linkItems.contains("Open on the website"))
             #expect(pdfItems.contains("Save"))
-        } catch {
-            await model.cleanupForTesting()
-            throw error
         }
-        await model.cleanupForTesting()
     }
 
     private func contextMenuTitles<V: View>(for view: V) throws -> [String] {
@@ -725,16 +990,9 @@ struct FileOpenSpecTests {
         let staging = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: staging) }
-        let model = await AppModel.forTesting(fileFetcher: { resource, preview in
-            try await fetch(resource, preview, staging)
-        })
-        do {
+        try await withTestModel(fileFetcher: { try await fetch($0, $1, staging) }) { model in
             try await body(model, staging)
-        } catch {
-            await model.cleanupForTesting()
-            throw error
         }
-        await model.cleanupForTesting()
     }
 
     private func expectNothingSaved(_ resource: Resource, model: AppModel, staging: URL) async throws {

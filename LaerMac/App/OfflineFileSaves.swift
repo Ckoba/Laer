@@ -45,10 +45,6 @@ struct OfflineFilePlan {
         }
     }
 
-    /// What the files still to download weigh, or nil when none of their sizes is known, so the line
-    /// says only how many there are instead of "Size unavailable".
-    var downloadSize: String? { describedSize(knownBytes) }
-
     var totalSize: String? {
         let (bytes, overflow) = knownBytes.addingReportingOverflow(existingBytes)
         return overflow ? nil : describedSize(bytes)
@@ -63,7 +59,7 @@ struct OfflineFilePlan {
     /// "39 to download · 1.2 MB", the size left out when none of the downloads has a known size.
     var downloadLine: String {
         let count = String(localized: "\(downloadCount.formatted()) to download")
-        return downloadSize.map { "\(count) · \($0)" } ?? count
+        return describedSize(knownBytes).map { "\(count) · \($0)" } ?? count
     }
 
     private func describedSize(_ bytes: Int64) -> String? {
@@ -96,20 +92,25 @@ final class OfflineFileSaves {
     }
 
     private(set) var progress: Progress?
+    /// Explicit (non-auto-prefetched) copies in `progress?.scope` verified on disk while a save is running.
+    /// Kept separate from `progress` so controls that only check `progress != nil` do not redraw on every file.
+    private(set) var progressSavedCount = 0
     private(set) var incomplete: Set<OfflineFileScope> = []
     private var records: [OfflineFileScope: Record] = [:]
     /// The posts with files saved on this Mac for each course, and those of their files read so far.
     private var posts: [Int: (ids: Set<Int>, files: [Resource])] = [:]
     @ObservationIgnored private var transfer: Task<Void, Never>?
+    @ObservationIgnored private var counting: Task<Void, Never>?
 
     func record(for scope: OfflineFileScope) -> Record? { records[scope] }
 
     func savedCopies(for scope: OfflineFileScope, using model: AppModel) -> [LocalAsset] {
         guard let record = records[scope], let store = model.downloads else { return [] }
-        return record.keys.compactMap { key in
-            guard let asset = model.savedAssets[key], store.fileURLIfPresent(for: asset) != nil else { return nil }
-            return asset
+        let assets = record.keys.compactMap { key in
+            NewCourseRenders.note(.offlineCopyCheck)
+            return model.savedAssets[key]
         }
+        return store.copiesOnDisk(assets)
     }
 
     func restore(courseId: Int, using model: AppModel) async {
@@ -154,11 +155,17 @@ final class OfflineFileSaves {
         let record = Record(id: scope, keys: keys, unread: plan.unread, posts: plan.posts)
         records[scope] = record
         incomplete.remove(scope)
+        progressSavedCount = savedCopies(for: scope, using: model).count { !$0.isAutoPrefetched }
         progress = Progress(scope: scope, total: keys.count)
+        let counting = Task { await countSavedFiles(keys, using: model, store: store) }
+        self.counting = counting
         let task = Task {
             defer {
+                counting.cancel()
                 if session.matches(model) {
+                    self.counting = nil
                     self.progress = nil
+                    self.progressSavedCount = 0
                     self.transfer = nil
                 }
             }
@@ -178,6 +185,27 @@ final class OfflineFileSaves {
         return task
     }
 
+    static let countInterval = Duration.milliseconds(250)
+
+    /// Counts afresh when the saved files change, whether by this save or elsewhere in Laer: away from the main thread,
+    /// at most four times a second however fast files arrive, and not at all while a download stalls.
+    private func countSavedFiles(_ keys: [String], using model: AppModel, store: DownloadStore) async {
+        let (stream, change) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+        var changes = stream.makeAsyncIterator()
+        repeat {
+            NewCourseRenders.note(.offlineCount)
+            let assets = withObservationTracking {
+                keys.compactMap { model.savedAssets[$0] }.filter { !$0.isAutoPrefetched }
+            } onChange: { change.yield() }
+            let count = await Task.detached(priority: .utility) {
+                store.copiesOnDisk(assets).count
+            }.value
+            guard !Task.isCancelled else { return }
+            if progressSavedCount != count { progressSavedCount = count }
+            try? await Task.sleep(for: Self.countInterval)
+        } while await changes.next() != nil
+    }
+
     func stop(_ scope: OfflineFileScope) {
         if progress?.scope == scope { transfer?.cancel() }
     }
@@ -185,7 +213,10 @@ final class OfflineFileSaves {
     func reset() {
         transfer?.cancel()
         transfer = nil
+        counting?.cancel()
+        counting = nil
         progress = nil
+        progressSavedCount = 0
         records = [:]
         posts = [:]
         incomplete = []

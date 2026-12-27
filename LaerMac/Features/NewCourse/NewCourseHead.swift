@@ -35,6 +35,11 @@ struct NewCourseHead: View {
     @Environment(\.colorScheme) private var scheme
     @State private var searchOpen = false
     @State private var todayWidth: CGFloat = 0
+    /// Also measured on the other tabs, where there is no layout to tell: Plans takes it from here when it is shown.
+    /// One width for each way the tabs are shown. A row that comes back as it was does not tell its width again.
+    @State private var controlsWidths: [TabStyle: CGFloat] = [:]
+    @State private var shownTabs: TabStyle?
+    private var controlsWidth: CGFloat? { shownTabs.flatMap { controlsWidths[$0] } }
     @FocusState private var searchFocused: Bool
     @FocusState private var focusedTab: CourseTab?
     /// The field lost the keyboard to global Search: it takes it back when Search is dismissed.
@@ -79,10 +84,13 @@ struct NewCourseHead: View {
     static let compactTitleFloor: CGFloat = 64
     /// The narrowest an open search field gets beside the name in the narrowest head.
     static let compactSearchFloor: CGFloat = 110
-    /// The head's own space, which spans the course pane.
-    nonisolated static let space = "course-head"
 
     private enum TabStyle { case segmented, menu }
+    /// Told by the row that is shown, of those that `ViewThatFits` chooses from.
+    private struct ShownTabs: PreferenceKey {
+        static var defaultValue: TabStyle? { nil }
+        static func reduce(value: inout TabStyle?, nextValue: () -> TabStyle?) { value = value ?? nextValue() }
+    }
     private enum SearchStyle { case field, collapsed }
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
 
@@ -94,9 +102,14 @@ struct NewCourseHead: View {
             row(.menu, .collapsed, today: false)
             compactRow
         }
+        .onPreferenceChange(ShownTabs.self) { shown in
+            if let shown { shownTabs = shown }
+        }
+        .onChange(of: layout == nil ? nil : controlsWidth.map { $0 + edge }, initial: true) { _, room in
+            if let layout, let room, layout.controlsRoom != room { layout.controlsRoom = room }
+        }
         .padding(.horizontal, edge)
         .frame(height: Self.band)
-        .coordinateSpace(name: Self.space)
         .background {
             if findsOnCommandF, searchLabel != nil {
                 NewCourseFindShortcut {
@@ -210,7 +223,9 @@ struct NewCourseHead: View {
                 tabMenu(compressible: true).layoutPriority(1)
             }
             // The open field took the tab menu's place, so the tabs move into ⋯ rather than leave no way to switch.
-            moreMenu(searchInMenu: true, tabsInMenu: searchLabel != nil && (searchOpen || !query.isEmpty)).layoutPriority(2)
+            if hasWebsite || searchLabel != nil || showDescriptions != nil {
+                moreMenu(searchInMenu: true, tabsInMenu: searchLabel != nil && (searchOpen || !query.isEmpty)).layoutPriority(2)
+            }
         }
     }
 
@@ -236,21 +251,21 @@ struct NewCourseHead: View {
                     .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { todayWidth = $0 }
             }
             if !searchHidden { search(label: searchLabel ?? "", style: searchStyle) }
-            // Where the controls start, which a topic pinned in the row stays clear of: an open search field's
-            // included. The topic never moves sideways; an opened field shortens its line.
-            Group {
+            // The room the controls take at the trailing edge, which a topic pinned in the row stays clear of: an open
+            // search field's included. The topic never moves sideways; an opened field shortens its line. A wider or
+            // narrower window changes nothing here.
+            HStack(spacing: 8) {
                 switch tabStyle {
                 case .segmented: tabBar
                 case .menu: tabMenu(compressible: false)
                 }
+                if hasWebsite || (searchInMenu && searchLabel != nil) { moreMenu(searchInMenu: searchInMenu) }
             }
-            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.space)).minX } action: { minX in
-                if let layout, layout.controlsMinX != minX { layout.controlsMinX = minX }
-            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { controlsWidths[tabStyle] = $0 }
+            .preference(key: ShownTabs.self, value: tabStyle)
             .onChange(of: controlsBeforeTabs(searchStyle, today: showsTodayHere), initial: true) { _, room in
                 if let layout, layout.searchRoom != room { layout.searchRoom = room }
             }
-            if hasWebsite || (searchInMenu && searchLabel != nil) { moreMenu(searchInMenu: searchInMenu) }
         }
     }
 

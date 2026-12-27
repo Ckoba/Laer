@@ -40,9 +40,6 @@ struct NavigationSpecTests {
         }
     }
 
-    /// Signing in as someone else starts at Home with no history, and the first moves afterwards stick,
-    /// whether or not the main window has appeared yet.
-
     /// ⌃⌘1–4 name and order the course tabs as the head the person sees does: the new head's Resources second.
     @Test(arguments: [
         (false, ["Plans", "Updates", "Files", "Calendar"]),
@@ -53,6 +50,7 @@ struct NavigationSpecTests {
             #expect(navigation.menuCourseTabs(redesigned: redesigned).map(\.title) == titles)
         }
     }
+
     @Test func openingTheFolderAlreadyOpenAddsNoStepBack() async throws {
         try await withTestModel { model in
             await model.refreshCourses()
@@ -69,6 +67,8 @@ struct NavigationSpecTests {
         }
     }
 
+    /// Signing in as someone else starts at Home with no history, and the first moves afterwards stick,
+    /// whether or not the main window has appeared yet.
     @Test func movesAfterAnAccountChangeStick() async throws {
         try await withTestNavigation { model, navigation in
             navigation.show(.messages)
@@ -268,6 +268,56 @@ struct NavigationSpecTests {
         }
     }
 
+    /// Search can open one page task right after another, and Back goes from one to the other.
+    @Test func openingAnotherPageTaskShowsItsOwnPage() async throws {
+        let transport = RecordingTransport(fallback: FixtureWorld()) { request in
+            switch request.routeTemplate {
+            case "tasks/v1":
+                return .json(FixtureResponses.page("""
+                    {"TaskId":801,"Title":"First list","ElementId":70,"ElementType":"CustomActivity","LocationId":11},
+                    {"TaskId":802,"Title":"Second list","ElementId":71,"ElementType":"CustomActivity","LocationId":11}
+                    """, count: 2))
+            case "pages/{id}/v1":
+                let isFirst = request.path.contains("/70/")
+                return .json(#"""
+                    {"elementId": \#(isFirst ? 70 : 71), "title": "\#(isFirst ? "First" : "Second") list", "layout": "OneColumn", "isActive": true,
+                     "contentBlocks": [{"contentBlockId": 1, "type": "Text", "order": 1,
+                                        "processedText": "<p>\#(isFirst ? "Tidal pools" : "River deltas")</p>"}]}
+                    """#)
+            default:
+                return nil
+            }
+        }
+        try await withTestNavigation(transport: transport) { model, navigation in
+            await model.loadTasks()
+            let first = try #require(model.tasks.first { $0.elementId == 70 })
+            let second = try #require(model.tasks.first { $0.elementId == 71 })
+            navigation.openTask(first, fromHome: true)
+
+            let host = NSHostingView(rootView: UpcomingView().environment(model).environment(navigation))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 700),
+                                  styleMask: .borderless, backing: .buffered, defer: true)
+            window.contentView = host
+            defer { window.contentView = nil }
+
+            @MainActor func shows(_ text: String) async throws -> Bool {
+                for _ in 0..<80 {
+                    host.layoutSubtreeIfNeeded()
+                    if AccessibilityTree.texts(in: host).contains(where: { $0.contains(text) }) { return true }
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                return false
+            }
+
+            try #require(try await shows("Tidal pools"))
+            navigation.openTask(second, fromHome: true)
+            #expect(try await shows("River deltas"), "the second task shows the first one's page")
+            navigation.goBack()
+            try #require(navigation.openTask?.elementId == 70)
+            #expect(try await shows("Tidal pools"))
+        }
+    }
+
     @Test func openingAndClosingAnAssignmentFromItsListAreSeparateMoves() async throws {
         try await withTestNavigation { model, navigation in
             await model.loadTasks()
@@ -316,6 +366,35 @@ struct NavigationSpecTests {
             #expect(navigation.openTask == nil)
             #expect(navigation.pendingMove == nil)
             #expect(model.selection == (newInterface ? .calendar : .upcoming))
+        }
+    }
+
+    @Test func removingRecognizedTextPurgesSavedSearchesInBothDirections() async throws {
+        try await withTestNavigation { _, navigation in
+            var scanned = SearchHit(id: "ocr", kind: .material, title: "Scan")
+            scanned.document = SearchDocumentPosition(resourceKey: "scan", version: "v1", page: 1, recognizedText: true)
+            let course = SearchHit(id: "course-11", kind: .course, title: "Course", courseId: 11)
+            var state = searchState(for: scanned)
+            state.localHits.append(course)
+            navigation.openSearchResult(scanned, from: state)
+            navigation.forgetRecognizedText()
+            navigation.goBack()
+            #expect(navigation.paletteRestore?.localHits.map(\.id) == [course.id])
+            #expect(navigation.paletteRestore?.selectedID == nil)
+            navigation.goForward()
+            #expect(navigation.searchTarget == nil)
+        }
+    }
+
+    @Test func openingAFileAfterACourseSearchKeepsTheCourseInHistory() async throws {
+        try await withTestNavigation { model, navigation in
+            let hit = SearchHit(id: "course-11", kind: .course, title: "Course", courseId: 11)
+            navigation.openSearchResult(hit, from: searchState(for: hit))
+            model.viewerItem = ViewerItem(id: "file-1", title: "Reading", fileURL: nil)
+            navigation.viewerDidChange(at: .now.addingTimeInterval(2))
+            navigation.goBack()
+            #expect(model.selection == .course(11))
+            #expect(!navigation.isPaletteOpen)
         }
     }
 
@@ -425,6 +504,21 @@ struct NavigationSpecTests {
         }
     }
 
+    /// Files a teacher added are in Resources; the course's Updates list only what was written.
+    @Test(arguments: [("Maja Holm added Slides 12.pptx and problem set.pdf in Ecology.", CourseTab.materials),
+                      ("Maja Holm har tilføjet Øvelse.PDF i Ecology", .materials),
+                      ("Maja Holm wrote in Ecology. See you at 10.15.", .updates)])
+    func anUpdateAboutAddedFilesOpensResources(text: String, tab: CourseTab) async throws {
+        try await withTestNavigation { model, navigation in
+            await model.refreshCourses()
+            var item = try #require(try await ItslearningClient(transport: FixtureTransport()).notifications().first)
+            item.text = text
+            #expect(navigation.openNotification(item) == nil)
+            #expect(model.selection == .course(11))
+            #expect(navigation.tab(for: 11) == tab)
+        }
+    }
+
     @Test func bellOpensCourseUpdatesAndPlanInTheWindow() async throws {
         try await withTestNavigation { model, navigation in
             await model.refreshCourses()
@@ -473,11 +567,10 @@ struct NavigationSpecTests {
         }
     }
 
-    @Test(arguments: ["Europe/Copenhagen", "America/New_York"], [1, 2])
-    func ambiguousScheduledEventsOpenThePlansList(timeZone: String, firstWeekday: Int) async throws {
+    @Test(arguments: ["Europe/Copenhagen", "America/New_York"])
+    func ambiguousScheduledEventsOpenThePlansList(timeZone: String) async throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try #require(TimeZone(identifier: timeZone))
-        calendar.firstWeekday = firstWeekday
         let exact = try Date("2030-03-14T14:00:00Z", strategy: .iso8601)
         let plans = scheduledPlans([
             FixturePlans.plan(id: 1, start: exact, stop: nil, courseId: 11),

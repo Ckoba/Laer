@@ -4,27 +4,6 @@ import LaerFixtures
 import Testing
 @testable import Laer
 
-/// What an activity's overview read gives the reader for each kind of answer.
-@MainActor
-@Suite(.serialized)
-struct ActivityReadSpecTests {
-    /// Each overview answer either gives the reader the description, or leaves it to fall back.
-    @Test func eachOverviewAnswerIsAcceptedOrRefused() throws {
-        let requests = ActivityRoutes.overviewRequests(for: ActivityAnswers.activity, site: ActivityAnswers.site)
-        try #require(requests.count == 2)
-        for answer in ActivityAnswers.all {
-            for request in requests {
-                let response = answer.response(request)
-                let accepted = ActivityRoutes.acceptsHTML(response, for: request, site: ActivityAnswers.site)
-                let shown = accepted ? ActivityContent.body(in: response.body) : nil
-                #expect(shown?.trimmingCharacters(in: .whitespacesAndNewlines) == answer.shows,
-                        "\(answer.name) for \(request.routeTemplate)")
-            }
-        }
-    }
-
-}
-
 /// The activity read through the `ReadTransport` seam, fed by fixtures.
 @MainActor
 @Suite(.serialized)

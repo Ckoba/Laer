@@ -33,7 +33,7 @@ struct HostedFileRulesTests {
 
     /// Attachments and media: only itslearning hosts; credentials stay on the original origin.
     @Test func attachmentRedirectsStayOnItslearningHostsAndDropCredentialsAcrossOrigins() async {
-        let delegate = attachmentRedirects()
+        let delegate = hop(HostedRedirects(scope: .hostedFile(site: Self.site), cookies: .store(acrossOrigins: false)))
         let original = "https://example.itslearning.com/file"
         let same = await redirect(delegate, from: original, to: "https://example.itslearning.com/next")
         #expect(same?.value(forHTTPHeaderField: "Cookie") == "a=b")
@@ -123,10 +123,6 @@ struct HostedFileRulesTests {
     }
 
     // MARK: Helpers bound to the current rules
-
-    private func attachmentRedirects() -> Hop {
-        hop(HostedRedirects(scope: .hostedFile(site: Self.site), cookies: .store(acrossOrigins: false)))
-    }
 
     private func hop(_ delegate: HostedRedirects) -> Hop {
         { await delegate.urlSession($0, task: $1, willPerformHTTPRedirection: $2, newRequest: $3) }

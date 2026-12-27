@@ -88,7 +88,17 @@ final class UpdatesFeedLoader {
         await read(failed, using: model, session: session, refreshing: true)
     }
 
-    /// One loader per post, kept for the feed's lifetime so a post scrolling back into view
+    /// A visit starts. A course whose read failed, or is still under way, starts over from its saved copy. This is not
+    /// done as the page closes, because a refresh goes on after that and can still fail.
+    func pageOpened() {
+        guard loaders.contains(where: { $0.value.state.phase != .idle }) else { return }
+        loaders = loaders.filter { $0.value.state.phase == .idle }
+    }
+
+    /// The page went away. The next visit looks at each post's files anew: they may have failed, or been read elsewhere.
+    func pageClosed() { attachmentLoaders = [:] }
+
+    /// One loader per post, kept while the page is open so a post scrolling back into view
     /// neither starts over nor reads again.
     func attachments(for bulletinID: Int) -> CollectionLoader<BulletinElement> {
         if let existing = attachmentLoaders[bulletinID] { return existing }
@@ -113,26 +123,35 @@ final class UpdatesFeedLoader {
 
     func load(using model: AppModel, refreshing: Bool = false) async {
         let session = CollectionSession(model)
-        if loadedSession != session {
-            loadedSession = session
-            loaders = [:]
-            attachmentLoaders = [:]
-        }
+        if loadedSession != session { attachmentLoaders = [:] }
         let courseIDs = model.activeCourses.map(\.id)
-        let courseIDSet = Set(courseIDs)
-        loaders = loaders.filter { courseIDSet.contains($0.key) }
-        for id in courseIDs where loaders[id] == nil {
-            loaders[id] = CollectionLoader(.bulletins(courseId: id))
-        }
-        let currentLoaders = courseIDs.compactMap { loaders[$0] }
 
-        // Show all saved posts ahead of network reads, including courses later in the queue.
-        for loader in currentLoaders {
+        // Show all saved posts ahead of network reads, including courses later in the queue, and all at once: the page
+        // is built again for each change to `loaders`.
+        var saved: [Int: CollectionLoader<Bulletin>] = [:]
+        for id in courseIDs {
             guard session.isCurrent(model) else { return }
+            let loader = CollectionLoader<Bulletin>(.bulletins(courseId: id))
             await loader.restore(using: model)
+            saved[id] = loader
+        }
+        guard session.isCurrent(model) else { return }
+        let shown = loadedSession == session ? loaders : [:]
+        let next = saved.merging(shown.filter { id, loader in
+            saved[id].map { Self.isAsNew(loader.state, as: $0.state) } ?? false
+        }) { _, kept in kept }
+        if loadedSession != session || next.count != shown.count || next.contains(where: { shown[$0.key] !== $0.value }) {
+            loadedSession = session
+            loaders = next
         }
 
-        await read(currentLoaders, using: model, session: session, refreshing: refreshing)
+        await read(courseIDs.compactMap { next[$0] }, using: model, session: session, refreshing: refreshing)
+    }
+
+    /// Whether what is shown can stay. A course's own page can have saved a newer copy since. A failed read stays, with
+    /// its Retry: the saved copy is the one it failed to renew.
+    private static func isAsNew(_ shown: CollectionState, as saved: CollectionState) -> Bool {
+        shown.phase == .loading || (shown.lastSuccess ?? .distantPast) >= (saved.lastSuccess ?? .distantPast)
     }
 
     private func read(

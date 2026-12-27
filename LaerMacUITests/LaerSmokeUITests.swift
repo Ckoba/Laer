@@ -10,7 +10,7 @@ final class LaerSmokeUITests: XCTestCase {
 
     func testFirstRunAsksForInstitution() {
         let app = XCUIApplication()
-        app.launchArguments += ["-ApplePersistenceIgnoreState", "YES", "-LaerUITestReset", "YES"]
+        app.launchArguments += ["-ApplePersistenceIgnoreState", "YES", "-LaerUITestReset", "YES", "-LaerUseNewUI", "NO"]
         app.launch()
         XCTAssertTrue(app.textFields["redesigned-institution-search"].waitForExistence(timeout: 10))
     }
@@ -40,7 +40,7 @@ final class LaerSmokeUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments += [
             "-ApplePersistenceIgnoreState", "YES",
-            "-LaerUITestReset", "YES",
+            "-LaerUITestReset", "YES", "-LaerUseNewUI", "NO",
             "-LaerFixtureMode", "YES",
         ]
         app.launch()
@@ -69,7 +69,7 @@ final class LaerSmokeUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments += [
             "-ApplePersistenceIgnoreState", "YES",
-            "-LaerUITestReset", "YES",
+            "-LaerUITestReset", "YES", "-LaerUseNewUI", "NO",
             "-LaerFixtureMode", "YES",
             "-LaerFixtureStress", "YES",
         ]
@@ -105,7 +105,7 @@ final class LaerSmokeUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments += [
             "-ApplePersistenceIgnoreState", "YES",
-            "-LaerUITestReset", "YES",
+            "-LaerUITestReset", "YES", "-LaerUseNewUI", "NO",
             "-LaerFixtureMode", "YES",
             "-LaerFixtureScheduledLectures", "YES",
             "-LaerUITestWindowSize", "1180x760",
@@ -128,7 +128,7 @@ final class LaerSmokeUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments += [
             "-ApplePersistenceIgnoreState", "YES",
-            "-LaerUITestReset", "YES",
+            "-LaerUITestReset", "YES", "-LaerUseNewUI", "NO",
             "-LaerFixtureMode", "YES",
             "-LaerFixturePageMediaRefresh", "YES",
             "-AppleLocale", "en_US",
@@ -177,7 +177,7 @@ final class LaerSmokeUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments += [
             "-ApplePersistenceIgnoreState", "YES",
-            "-LaerUITestReset", "YES",
+            "-LaerUITestReset", "YES", "-LaerUseNewUI", "NO",
             "-LaerFixtureMode", "YES",
             "-LaerFixtureAssignmentDrafts", "YES",
         ]
@@ -221,7 +221,7 @@ final class LaerSmokeUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments += [
             "-ApplePersistenceIgnoreState", "YES",
-            "-LaerUITestReset", "YES",
+            "-LaerUITestReset", "YES", "-LaerUseNewUI", "NO",
             "-LaerFixtureMode", "YES",
             "-viewerPagesLocked", "NO",
         ]

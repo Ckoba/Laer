@@ -12,7 +12,7 @@ public struct DocumentSearchPage: Sendable, Equatable {
 }
 
 public enum DocumentSearchText {
-    public static let formats: Set<String> = ["pdf", "txt", "md", "markdown"]
+    public static let formats: Set<String> = Set(["pdf", "txt", "md", "markdown"]).union(OfficeSearchText.formats)
     static let maxFileSize = 24 * 1024 * 1024
     static let maxPDFPages = 400
     private static let maxTextSize = 400_000
@@ -29,7 +29,9 @@ public enum DocumentSearchText {
         guard formats.contains(format) else { return .unsupported }
         guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
               values.isRegularFile == true, let fileSize = values.fileSize else { return .unreadable }
-        guard fileSize <= maxFileSize else { return .tooLarge }
+        let isOffice = OfficeSearchText.formats.contains(format)
+        guard fileSize <= (isOffice ? OfficeSearchText.maxFileSize : maxFileSize) else { return .tooLarge }
+        if isOffice { return try OfficeSearchText.extract(from: url, format: format, maxText: maxTextSize) }
 
         if format == "pdf" {
             guard let document = PDFDocument(url: url) else { return .unreadable }

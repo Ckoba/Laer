@@ -1,6 +1,7 @@
 import AppKit
 import LaerCore
 import LaerFixtures
+import os
 import PDFKit
 import SnapshotTesting
 import SwiftUI
@@ -33,7 +34,28 @@ private enum MaterialReaderFixture {
 
     static func transport() -> RecordingTransport {
         specTransport { request in
-            guard request.routeTemplate == "pages/{id}/v1" else { return nil }
+            switch request.routeTemplate {
+            case "pages/{id}/v1": break
+            case "tasks/v1":
+                return .json(FixtureResponses.page(#"""
+                    {"TaskId": 851, "Title": "Tide table", "LocationId": 11, "ElementId": 851, "ElementType": "LearningToolElement",
+                     "Deadline": "2026-01-10T22:00:00Z", "Status": "Completed"},
+                    {"TaskId": 852, "Title": "Shoreline sketch", "LocationId": 11, "ElementId": 852, "ElementType": "LearningToolElement",
+                     "Deadline": "2026-01-12T22:00:00Z", "Status": "NotStarted"},
+                    {"TaskId": 853, "Title": "Read the field guide", "LocationId": 12, "ElementId": 853, "ElementType": "CustomActivity", "Status": "NotStarted"}
+                    """#, count: 3))
+            case "assignments/{id}/v1":
+                return .json(#"""
+                    {"ElementId": 851, "Title": "Tide table", "Text": "<p>Measure the water at the harbour every hour for a day.</p>",
+                     "Deadline": "2026-01-10T22:00:00Z", "Files": [{"FileId": 1, "Name": "Harbour map.pdf"}], "AnswerId": 900}
+                    """#)
+            case "assignments/{id}/answers/persons/{id}/v1":
+                return .json(#"""
+                    {"AnswerId": 900, "IsDraft": false, "Submitted": "2026-01-09T10:00:00Z",
+                     "Text": "<p>High water came at <b>noon</b> and again just after midnight.</p>", "Files": [{"FileId": 5, "Name": "Harbour depths.pdf", "Size": 2048}]}
+                    """#)
+            default: return nil
+            }
             if request.path.hasSuffix("/841/v1") {
                 return .json(#"""
                 {"elementId":841,"title":"Measuring coastal erosion","contentBlocks":[
@@ -75,8 +97,9 @@ struct MaterialReaderSpecTests {
             #expect(model.navigation.folder(for: course.id).reading?.id == MaterialReaderFixture.page.id)
             let screen = NewCourseView(course: course)
                 .environment(model).environment(model.navigation).defaultAppStorage(preferences)
-            _ = try await renderSnapshot(screen, appearance: .aqua, size: CGSize(width: 940, height: 660))
-            #expect(transport.requests.contains { $0.routeTemplate == "pages/{id}/v1" })
+            let asked = { transport.requests.contains { $0.routeTemplate == "pages/{id}/v1" } }
+            _ = try await renderSnapshot(screen, appearance: .aqua, size: CGSize(width: 940, height: 660), ready: asked)
+            #expect(asked())
         }
     }
 
@@ -305,7 +328,7 @@ final class ReaderExpansionLayoutTests: XCTestCase {
                 )
                 // The logical state changes before the first animation sample.
                 model.viewerIsFull = true
-                let reader = ViewerSplit(sweep: sweep, dragStartWidth: .constant(nil), onToggleFull: {}) {
+                let reader = ViewerSplit(sweep: sweep, onToggleFull: {}) {
                     Color.clear.onGeometryChange(for: CGFloat.self) { $0.size.width } action: { detailWidth = $0 }
                 }
                 .environment(model)
@@ -366,6 +389,8 @@ final class ScreenSnapshotTests: XCTestCase {
     private let size = CGSize(width: 1180, height: 760)
     private let narrowCourseSize = CGSize(width: 360, height: 560)
     private var captured = 0
+    /// Every screen that could be drawn, so a filter that names none of them is caught.
+    private var offered: [String] = []
 
     /// Comma-separated, case-insensitive name fragments from `just snapshots <filter>`; empty means every screen.
     private let filters: [String] = (ProcessInfo.processInfo.environment["LAER_SNAPSHOTS_FILTER"] ?? "")
@@ -441,7 +466,9 @@ final class ScreenSnapshotTests: XCTestCase {
             throw error
         }
         await model.cleanupForTesting()
-        XCTAssertGreaterThan(captured, 0, "No screen name matched LAER_SNAPSHOTS_FILTER=\(filters.joined(separator: ","))")
+        XCTAssertGreaterThan(captured, 0)
+        let unknown = filters.filter { filter in !offered.contains { $0.contains(filter) } }
+        XCTAssertEqual(unknown, [], "No screen has this in its name")
     }
 
     private func captureReferenceScreens(preferences: UserDefaults) async throws {
@@ -595,12 +622,13 @@ final class ScreenSnapshotTests: XCTestCase {
                 {"ElementId": 78, "ElementType": "LearningToolElement", "Title": "Workshop programme.pdf"}
                 """, count: 2))
         }
-        let model = await AppModel.forTesting(transport: files)
-        for (theme, scheme, appearance) in [
-            ("light", ColorScheme.light, NSAppearance.Name.aqua), ("dark", .dark, .darkAqua)
-        ] {
-            try await attach(expandedCourseUpdate(scheme: scheme).environment(model).environment(model.navigation),
-                             named: "course-updates-expanded-\(theme)", appearance: appearance, size: size)
+        try await withTestModel(transport: files) { model in
+            for (theme, scheme, appearance) in [
+                ("light", ColorScheme.light, NSAppearance.Name.aqua), ("dark", .dark, .darkAqua)
+            ] {
+                try await attach(expandedCourseUpdate(scheme: scheme).environment(model).environment(model.navigation),
+                                 named: "course-updates-expanded-\(theme)", appearance: appearance, size: size)
+            }
         }
     }
 
@@ -786,8 +814,6 @@ final class ScreenSnapshotTests: XCTestCase {
         }
     }
 
-    /// A course with nothing in it yet, or opened offline with nothing saved, one picture per tab, to keep the
-    /// tabs' empty and failed states alike.
     /// A folder opened offline, whose listing was never read: the failure in place, with Retry.
     private func captureCourseFailures(preferences: UserDefaults) async throws {
         guard filters.isEmpty || filters.contains(where: {
@@ -796,15 +822,18 @@ final class ScreenSnapshotTests: XCTestCase {
         preferences.set(true, forKey: HomeInterface.preferenceKey)
         defer { preferences.removeObject(forKey: HomeInterface.preferenceKey) }
         let size = CGSize(width: 740, height: 420)
-        do {
-            let model = await AppModel.forTesting(transport: NewCourseSnapshotFixtures.transport(.foldersOffline))
+        try await withTestModel(transport: NewCourseSnapshotFixtures.transport(.foldersOffline)) { model in
             await model.refreshCourses()
             let course = try XCTUnwrap(model.courses.first { $0.courseId == NewCourseSnapshotFixtures.courseId })
             await model.loadFolder(courseId: course.courseId, folderId: nil)
             await model.loadFolder(courseId: course.courseId, folderId: 102)
             for (theme, scheme, appearance) in [("light", ColorScheme.light, NSAppearance.Name.aqua), ("dark", .dark, .darkAqua)] {
-                func render(_ view: some View, _ name: String) async throws {
-                    let hosted = view
+                // The second is a search that found one file, and says it could not look inside the folders.
+                for (name, query, openFolders) in [
+                    ("course-new-folder-offline", "", ["Folder-102"] as Set<String>), ("course-new-search-unread", "syllabus", [])
+                ] {
+                    let view = NewCourseResourcesView(course: course, account: model.accountKey, query: query, width: size.width,
+                                                      openFolders: openFolders)
                         .environment(model)
                         .environment(model.navigation)
                         .environment(\.colorScheme, scheme)
@@ -812,19 +841,12 @@ final class ScreenSnapshotTests: XCTestCase {
                         .defaultAppStorage(preferences)
                         .frame(width: size.width, height: size.height)
                         .background(NewUITokens(scheme: scheme).canvas)
-                    try await attach(hosted, named: "\(name)-\(theme)", appearance: appearance, size: size)
+                    try await attach(view, named: "\(name)-\(theme)", appearance: appearance, size: size)
                 }
-                try await render(NewCourseResourcesView(course: course, account: model.accountKey, query: "", width: size.width,
-                                                        openFolders: ["Folder-102"]),
-                                 "course-new-folder-offline")
-                // A search that found one file, and says it could not look inside the folders.
-                try await render(NewCourseResourcesView(course: course, account: model.accountKey, query: "syllabus", width: size.width),
-                                 "course-new-search-unread")
             }
         }
         // Updates that failed their first read above tasks that loaded: the failure and its Retry stay in view.
-        do {
-            let model = await AppModel.forTesting(transport: NewCourseSnapshotFixtures.transport(.updatesOffline))
+        try await withTestModel(transport: NewCourseSnapshotFixtures.transport(.updatesOffline)) { model in
             await model.refreshCourses()
             let course = try XCTUnwrap(model.courses.first { $0.courseId == NewCourseSnapshotFixtures.courseId })
             await model.loadTasks()
@@ -849,28 +871,29 @@ final class ScreenSnapshotTests: XCTestCase {
         guard filters.isEmpty || tabs.contains(where: { tab in
             filters.contains { "course-new-\(state)-\(tab.0)-light".contains($0) || "course-new-\(state)-\(tab.0)-dark".contains($0) }
         }) else { return }
-        let model = await AppModel.forTesting(transport: NewCourseSnapshotFixtures.transport(content))
-        await model.refreshCourses()
-        let course = try XCTUnwrap(model.courses.first { $0.courseId == NewCourseSnapshotFixtures.courseId })
-        let id = course.courseId
-        await model.loadPlans(courseId: id)
-        await model.loadTopics(courseId: id)
-        await model.loadTasks()
-        await model.loadFolder(courseId: id, folderId: nil)
-        preferences.set(true, forKey: HomeInterface.preferenceKey)
-        defer { preferences.removeObject(forKey: HomeInterface.preferenceKey) }
-        let size = CGSize(width: 740, height: 420)
-        for (theme, scheme, appearance) in [("light", ColorScheme.light, NSAppearance.Name.aqua), ("dark", .dark, .darkAqua)] {
-            for (name, tab) in tabs {
-                model.navigation.selectCourseTab(tab, courseId: id)
-                let view = NewCourseView(course: course)
-                    .environment(model)
-                    .environment(model.navigation)
-                    .environment(\.colorScheme, scheme)
-                    .environment(\.locale, Locale(identifier: "en_US"))
-                    .defaultAppStorage(preferences)
-                    .frame(width: size.width, height: size.height)
-                try await attach(view, named: "course-new-\(state)-\(name)-\(theme)", appearance: appearance, size: size)
+        try await withTestModel(transport: NewCourseSnapshotFixtures.transport(content)) { model in
+            await model.refreshCourses()
+            let course = try XCTUnwrap(model.courses.first { $0.courseId == NewCourseSnapshotFixtures.courseId })
+            let id = course.courseId
+            await model.loadPlans(courseId: id)
+            await model.loadTopics(courseId: id)
+            await model.loadTasks()
+            await model.loadFolder(courseId: id, folderId: nil)
+            preferences.set(true, forKey: HomeInterface.preferenceKey)
+            defer { preferences.removeObject(forKey: HomeInterface.preferenceKey) }
+            let size = CGSize(width: 740, height: 420)
+            for (theme, scheme, appearance) in [("light", ColorScheme.light, NSAppearance.Name.aqua), ("dark", .dark, .darkAqua)] {
+                for (name, tab) in tabs {
+                    model.navigation.selectCourseTab(tab, courseId: id)
+                    let view = NewCourseView(course: course)
+                        .environment(model)
+                        .environment(model.navigation)
+                        .environment(\.colorScheme, scheme)
+                        .environment(\.locale, Locale(identifier: "en_US"))
+                        .defaultAppStorage(preferences)
+                        .frame(width: size.width, height: size.height)
+                    try await attach(view, named: "course-new-\(state)-\(name)-\(theme)", appearance: appearance, size: size)
+                }
             }
         }
     }
@@ -1106,6 +1129,17 @@ final class ScreenSnapshotTests: XCTestCase {
                     .environment(\.colorScheme, scheme)
                 try await attach(assignment, named: "material-reader-assignment-\(theme)", appearance: appearance,
                                  size: CGSize(width: 640, height: 650))
+                await materialModel.loadTasks()
+                let answered = AssignmentView(elementId: 851, title: "Tide table", draft: AssignmentDraft()) {}
+                    .environment(materialModel).environment(materialModel.navigation)
+                    .defaultAppStorage(preferences).environment(\.colorScheme, scheme)
+                try await attach(answered, named: "material-reader-own-answer-\(theme)", appearance: appearance,
+                                 size: CGSize(width: 640, height: 650))
+                let list = UpcomingView()
+                    .environment(materialModel).environment(materialModel.navigation)
+                    .defaultAppStorage(preferences).environment(\.colorScheme, scheme)
+                try await attach(list, named: "material-reader-tasks-done-\(theme)", appearance: appearance,
+                                 size: CGSize(width: 900, height: 480))
             }
         }
     }
@@ -1129,6 +1163,20 @@ final class ScreenSnapshotTests: XCTestCase {
                                  named: "reader-window-\(layout)-\(theme)", appearance: appearance,
                                  size: CGSize(width: width, height: 760))
             }
+        }
+        model.setReaderFocused(false)
+        let previousWidth = model.viewerWidth
+        defer { model.viewerWidth = previousWidth }
+        model.viewerIsFull = false
+        model.viewerWidth = 500
+        for index in 1...5 {
+            model.viewerItem = ViewerItem(id: "fixture-reading-\(index)", title: "Reading \(index).pdf", fileURL: url)
+        }
+        model.viewerItem = ViewerItem(id: "fixture-syllabus", title: "Syllabus.pdf", fileURL: url)
+        for (theme, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            try await attach(MainView().environment(model).environment(Updater()).defaultAppStorage(preferences),
+                             named: "reader-window-overflow-\(theme)", appearance: appearance,
+                             size: CGSize(width: 1180, height: 760))
         }
     }
 
@@ -1612,9 +1660,11 @@ final class ScreenSnapshotTests: XCTestCase {
         let me = 1001
         let myName = "Alex Example"
         let group = [person(me, myName), person(2, "Maja Holm"), person(3, "Jonas Lind"), person(4, "Sara Ek"), person(5, "Ida Berg")]
+        // The newest message can already appear from the thread preview before the transcript loads.
+        let earlierText = "Change of plan for this week."
         let groupMessages = [
             message(112, 2, "Maja Holm", "We meet Thursday after the lecture instead of Wednesday. Bring §§ 3–4.", ago(0, 7, 2)),
-            message(111, 2, "Maja Holm", "Change of plan for this week.", ago(0, 7, 1)),
+            message(111, 2, "Maja Holm", earlierText, ago(0, 7, 1)),
             message(110, 3, "Jonas Lind", nil, ago(1, 17, 5), deleted: true),
             message(109, 3, "Jonas Lind", "The library also has it as an e-book:", ago(1, 16, 40), link: "Fairness and public rules, e-book", edited: true),
             message(108, me, myName, "I’ll bring printed copies for the two of you who asked.", ago(1, 16, 16)),
@@ -1691,7 +1741,14 @@ final class ScreenSnapshotTests: XCTestCase {
                         .defaultAppStorage(preferences)
                         .frame(width: size.width, height: size.height)
                     try await attach(window, named: "messages-\(state)-\(theme)", appearance: appearance, size: size,
-                                     ready: { polls += 1; return polls > 14 })
+                                     // The transcript scrolls to its end after its messages appear.
+                                     ready: { polls += 1; return polls > 14 },
+                                     prepare: { host in
+                                         let texts = AccessibilityTree.texts(in: host)
+                                         if selected != nil { return texts.contains(earlierText) }
+                                         if threadList.isEmpty { return texts.contains("No messages") }
+                                         return texts.contains { $0.contains("Seminar group 3") }
+                                     })
                 }
             }
         }
@@ -1726,8 +1783,25 @@ final class ScreenSnapshotTests: XCTestCase {
                     .environment(model.navigation)
                     .background(ScheduleSnapshotCanvas())
                     .frame(width: size.width, height: size.height)
-                try await attach(conversation, named: "messages-lone-\(theme)", appearance: appearance, size: size,
-                                 ready: { true })
+                try await attach(conversation, named: "messages-lone-\(theme)", appearance: appearance, size: size)
+            }
+        }
+        // Beside a document at half screen, reading and with a reply under way.
+        try await withTestModel(transport: transport(threads: threads, messages: groupMessages)) { model in
+            await model.refreshAll()
+            model.navigation.show(.messages)
+            model.navigation.selectThread(1)
+            let size = CGSize(width: 230, height: 760)
+            for (theme, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+                for draft in ["", "Can somebody send me the example text?"] {
+                    model.navigation.setRedesignedReplyDraft(draft, threadId: 1)
+                    let page = NewMessagesView()
+                        .environment(model)
+                        .environment(model.navigation)
+                        .frame(width: size.width, height: size.height)
+                    try await attach(page, named: "messages-narrow\(draft.isEmpty ? "" : "-draft")-\(theme)", appearance: appearance,
+                                     size: size, prepare: scrollMessagesToBottom)
+                }
             }
         }
         try await withTestModel(transport: transport(threads: threads, messages: groupMessages)) { model in
@@ -1822,7 +1896,9 @@ final class ScreenSnapshotTests: XCTestCase {
     }
 
     private func captureNotifications(preferences: UserDefaults) async throws {
+        let tasksFail = OSAllocatedUnfairLock(initialState: false)
         let transport = specTransport { request in
+            if request.routeTemplate == "tasks/v1", tasksFail.withLock({ $0 }) { return .json("{}", status: 500) }
             switch request.routeTemplate {
             case "courses/{id}/stream/v1":
                 guard request.path.contains("/21/") else {
@@ -1947,6 +2023,11 @@ final class ScreenSnapshotTests: XCTestCase {
                 await empty.load(using: model)
                 try await capture("empty", stateActivity: empty)
                 activity.undo(using: model)
+                tasksFail.withLock { $0 = true }
+                await model.refreshTasks()
+                try await capture("failed")
+                tasksFail.withLock { $0 = false }
+                await model.refreshTasks()
             }
         }
     }
@@ -2036,6 +2117,9 @@ final class ScreenSnapshotTests: XCTestCase {
                 at: CGSize(width: 280, height: 132)
             )
             try await capture(
+                "app-update-classic-current", UpdateProgressView(usesNewUI: false), at: CGSize(width: 280, height: 76)
+            )
+            try await capture(
                 "app-update-current", UpdateProgressView(usesNewUI: true), at: CGSize(width: 344, height: 112)
             )
 
@@ -2079,12 +2163,19 @@ final class ScreenSnapshotTests: XCTestCase {
             model.briefs.isEnabled = true
             try await capture("home-redesigned", MainView(), at: CGSize(width: 1440, height: 900))
             // The same Home under Increase Contrast, then under Reduce Transparency.
-            NewUIAccessibility.shared.increaseContrast = true
-            try await capture("home-redesigned-contrast", MainView(), at: CGSize(width: 1440, height: 900))
-            NewUIAccessibility.shared.increaseContrast = false
-            NewUIAccessibility.shared.reduceTransparency = true
-            try await capture("home-redesigned-solid", MainView(), at: CGSize(width: 1440, height: 900))
-            NewUIAccessibility.shared.reduceTransparency = false
+            let accessibility = NewUIAccessibility.shared
+            do {
+                let previous = accessibility.increaseContrast
+                defer { accessibility.increaseContrast = previous }
+                accessibility.increaseContrast = true
+                try await capture("home-redesigned-contrast", MainView(), at: CGSize(width: 1440, height: 900))
+            }
+            do {
+                let previous = accessibility.reduceTransparency
+                defer { accessibility.reduceTransparency = previous }
+                accessibility.reduceTransparency = true
+                try await capture("home-redesigned-solid", MainView(), at: CGSize(width: 1440, height: 900))
+            }
             // The source list with a course open on one of its tabs: the tree guide, the indent and the selected tab.
             let openCourse = try XCTUnwrap(model.activeCourses.first)
             navigation.expandedCourses.insert(openCourse.courseId)
@@ -2141,6 +2232,11 @@ final class ScreenSnapshotTests: XCTestCase {
                 let canvas = CGSize(width: width, height: 240)
                 try await capture(name, scheduleSnapshot(events: events, width: canvas.width, height: canvas.height),
                                   at: canvas)
+            }
+            // Over a saved week, and with nothing saved.
+            for (name, events) in [("home-week-failed", Self.scheduleEvents), ("home-week-failed-empty", [])] {
+                try await capture(name, scheduleSnapshot(events: events, width: 720, height: 300, failure: "The request timed out."),
+                                  at: CGSize(width: 720, height: 300))
             }
             let monthBoundary = Self.scheduleDate(30, 10)
             let monthBoundaryEvents = [
@@ -2380,11 +2476,12 @@ final class ScreenSnapshotTests: XCTestCase {
         let sites = [primary, long, Site(shortName: "academy", title: "Example Academy",
                                         baseURL: host, customerId: 3)]
 
-        func capture(_ state: String, _ stage: SignInOverlay.Stage, query: String = "",
+        func capture(_ state: String, _ stage: SignInOverlay.Stage, query: String = "", lookupFails: Bool = false,
                      at captureSize: CGSize? = nil) async throws {
             let captureSize = captureSize ?? CGSize(width: 1440, height: 880)
             var search = NewSignInSearch()
             search.edit(query)
+            if lookupFails, let request = search.startLookup() { _ = search.finishLookup(request, result: .failure(.unavailable)) }
             try await attach(
                 SignInOverlay(search: .constant(search), stage: stage)
                     .environment(\.colorScheme, scheme)
@@ -2413,6 +2510,7 @@ final class ScreenSnapshotTests: XCTestCase {
         try await capture("offline", .search(directory: .unavailable, sites: []))
         try await capture("half", directory, at: CGSize(width: 760, height: 820))
         try await capture("half-results", directory, query: "Ex", at: CGSize(width: 760, height: 560))
+        try await capture("half-lookup-failed", directory, query: "Ex", lookupFails: true, at: CGSize(width: 760, height: 560))
     }
 
     private func captureCalendarDetails() async throws {
@@ -2438,6 +2536,15 @@ final class ScreenSnapshotTests: XCTestCase {
                 .environment(\.locale, CalendarDetailsFixture.locale)
                 .environment(\.colorScheme, scheme)
                 try await attach(content, named: "calendar-event-popover-\(theme)", appearance: appearance, size: size)
+                for (name, exam) in [("unset", nil), ("set", event.start.addingTimeInterval(9 * 24 * 3600))] as [(String, Date?)] {
+                    let popover = NewHomeDeskDatePopover(course: Course(courseId: 12, title: "Marine Ecology"), exam: exam, now: event.start) { _ in }
+                        .background(NewHomeBell.popoverSurface(scheme))
+                        .environment(\.calendar, CalendarDetailsFixture.calendar)
+                        .environment(\.locale, CalendarDetailsFixture.locale)
+                        .environment(\.colorScheme, scheme)
+                    try await attach(popover, named: "exam-date-popover-\(name)-\(theme)", appearance: appearance,
+                                     size: CGSize(width: 200, height: 340))
+                }
                 var personal = CalendarEvent(eventId: 8, title: "Dentist", fromDate: event.start,
                                              toDate: event.start.addingTimeInterval(3600))
                 personal.eventType = "Personal"
@@ -2620,18 +2727,19 @@ final class ScreenSnapshotTests: XCTestCase {
 
     private func scheduleSnapshot(
         events: [CalendarEvent], width: CGFloat, height: CGFloat, now: Date = scheduleDate(11, 10, 38),
-        locale: Locale = scheduleLocale
+        locale: Locale = scheduleLocale, failure: String? = nil
     ) -> some View {
         var calendar = Self.scheduleCalendar
         calendar.locale = locale
         let days = WeekSchedule.days(events: events, weekContaining: now, calendar: calendar)
         let week = ScheduleWeek(start: ScheduleWeek.start(of: now, calendar: calendar), days: days,
-                                state: CollectionState(lastSuccess: now), hasResult: true)
+                                state: failure.map { CollectionState(phase: .failed($0)) } ?? CollectionState(lastSuccess: now),
+                                hasResult: failure == nil || !events.isEmpty)
         return NewHomeSchedule(
             week: week, scale: NewHomeScheduleScale(days: days, calendar: calendar),
             now: now, selected: days.flatMap(\.blocks).first { $0.event.eventId == 3 },
             width: width, availableHeight: height - 20, todayScroll: 0, select: { _ in },
-            weekControls: .init(previous: {}, today: {}, next: {})
+            weekControls: .init(previous: {}, today: {}, next: {}), retry: {}
         )
         .frame(width: width, height: height, alignment: .topLeading)
         .background { ScheduleSnapshotCanvas() }
@@ -2713,6 +2821,7 @@ final class ScreenSnapshotTests: XCTestCase {
         if referenceRun != nil {
             guard Self.referenceNames.contains(name) else { return }
         } else {
+            offered.append(name.lowercased())
             guard filters.isEmpty || filters.contains(where: name.lowercased().contains) else { return }
         }
         captured += 1

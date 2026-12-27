@@ -165,4 +165,25 @@ struct NewMessagesTranscriptTests {
         #expect(entries(result).map(\.position) == [.only, .only])
         #expect(result.contains { if case .notice(let message) = $0 { message.id == 2 } else { false } })
     }
+
+    /// The newest messages are built at once. One on the page never changes sides, whatever is loaded.
+    @Test func theRowsBuiltAtOnceNeverLoseAMessageOnThePage() {
+        let limit = Int64(NewMessagesTranscript.builtAtOnce)
+        func from(_ current: Int64?, _ shown: ClosedRange<Int64>, before: ClosedRange<Int64>?) -> Int64? {
+            NewMessagesTranscript.builtFrom(current, shown: Array(shown), before: before.map(Array.init) ?? [])
+        }
+        // Short, and growing to the limit: all.
+        #expect(from(nil, 1_001...1_030, before: nil) == nil)
+        #expect(from(nil, 1_001...1_000 + limit, before: 1_031...1_000 + limit) == nil)
+        // Past it: what was on the page, or the newest ones when that was next to nothing.
+        #expect(from(nil, 1_001...1_510, before: 1_510...1_510) == 1_511 - limit)
+        #expect(from(nil, 971...1_000 + limit, before: 1_001...1_000 + limit) == 1_001)
+        #expect(from(nil, 1_000...1_000 + limit, before: 1_000...999 + limit) == 1_000)
+        #expect(from(nil, 971...970 + limit + 15, before: 1_001...970 + limit + 15) == 1_001)
+        // Settled: earlier and newer pages change nothing.
+        #expect(from(1_001, 941...1_000 + limit, before: 971...1_000 + limit) == 1_001)
+        #expect(from(1_001, 971...1_300, before: 971...1_000 + limit) == 1_001)
+        // A gap leaves only newer messages.
+        #expect(from(1_001, 2_001...2_030, before: 971...1_300) == nil)
+    }
 }

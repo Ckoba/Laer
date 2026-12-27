@@ -6,7 +6,7 @@ struct NewHomeScheduleScale: Equatable {
     let parity: Int
 
     init(days: [ScheduleDay], calendar: Calendar) {
-        hours = WeekSchedule.hours(for: days, calendar: calendar)
+        hours = WeekSchedule.clockHours(for: days, calendar: calendar)
         let starts = days.flatMap(\.blocks).filter { !$0.isAllDay }.map {
             calendar.component(.hour, from: $0.start)
         }
@@ -16,10 +16,15 @@ struct NewHomeScheduleScale: Equatable {
 
     var labels: [Int] { hours.filter { $0 % 2 == parity && $0 < 24 } }
 
-    static func start(_ block: ScheduleBlock, on day: Date, calendar: Calendar) -> Double {
-        let hour = WeekSchedule.hour(of: block.start, on: day, calendar: calendar)
+    /// Where a block is drawn from: the hour line for a start up to 15 minutes past it, but never over one of `others`
+    /// that ended by its real start, which would put the two side by side as if they overlapped.
+    static func start(_ block: ScheduleBlock, among others: [ScheduleBlock] = [], on day: Date, calendar: Calendar) -> Double {
+        let hour = WeekSchedule.clockHour(of: block.start, on: day, calendar: calendar)
         let line = hour.rounded(.down)
-        return hour - line <= 0.25 ? line : hour
+        guard hour - line <= 0.25 else { return hour }
+        let ended = others.filter { $0.start < block.start && $0.end <= block.start }
+            .map { WeekSchedule.clockHour(of: $0.end, on: day, calendar: calendar) }.max()
+        return max(line, ended ?? line)
     }
 }
 
@@ -59,8 +64,8 @@ enum NewHomeScheduleLayout {
         var last: Int?
         for day in days {
             for block in day.blocks where !block.isAllDay {
-                let start = Int(WeekSchedule.hour(of: block.start, on: day.date, calendar: calendar).rounded(.down))
-                let end = Int(WeekSchedule.hour(of: block.end, on: day.date, calendar: calendar).rounded(.up))
+                let start = Int(WeekSchedule.clockHour(of: block.start, on: day.date, calendar: calendar).rounded(.down))
+                let end = Int(WeekSchedule.clockHour(of: block.end, on: day.date, calendar: calendar).rounded(.up))
                 first = min(first ?? start, start)
                 last = max(last ?? end, end)
             }
@@ -89,7 +94,7 @@ enum NewHomeScheduleLayout {
     static let minimumTarget: CGFloat = 24
     // Keep room for a five-character clock time beside the stripe, even in an overlapping lane.
     static let minimumTimedWidth: CGFloat = 45
-    static let gridMargin: CGFloat = 9
+    nonisolated static let gridMargin: CGFloat = 9
     static let lineHeight: CGFloat = 15
     static let inset: CGFloat = 20
     static let headerHeight: CGFloat = 30
@@ -134,15 +139,9 @@ enum NewHomeScheduleLayout {
         return min(max(widest, monthAreaRange.lowerBound), monthAreaRange.upperBound)
     }
 
-    /// Hour labels share the month label's leading edge (and the hero card's text line above it).
-    static func hourLabelLeading(monthWidth: CGFloat, hourWidth: CGFloat) -> CGFloat {
-        0
-    }
-
     /// The axis cell: wide enough for the month area, and for the hour labels plus their stubs.
     static func axisCellWidth(monthWidth: CGFloat, hourWidth: CGFloat) -> CGFloat {
-        let leading = hourLabelLeading(monthWidth: monthWidth, hourWidth: hourWidth)
-        return max(leading + hourWidth + stubReserve, monthWidth)
+        max(hourWidth + stubReserve, monthWidth)
     }
 
     /// The width each day's blocks use. When the last column is widened only so its header holds the
@@ -158,14 +157,9 @@ enum NewHomeScheduleLayout {
         return widths
     }
 
-    /// Length of the hour line between the end of its label and the axis line.
-    static func stubLength(labelWidth: CGFloat, axis: CGFloat, leading: CGFloat) -> CGFloat {
-        axisLineX(axis: axis) - (leading + labelWidth + labelGap)
-    }
-
     /// An hour's label shows only whole. The grid rests a fraction of a point off its hours, so a label level with
     /// the edge within a point counts as whole; without that the first hour lost its label.
-    static func showsHourLabel(center: CGFloat, visible: ClosedRange<CGFloat>) -> Bool {
+    nonisolated static func showsHourLabel(center: CGFloat, visible: ClosedRange<CGFloat>) -> Bool {
         center - gridMargin >= visible.lowerBound - 1 && center + gridMargin <= visible.upperBound + 1
     }
 
@@ -260,7 +254,7 @@ struct NewHomeSchedule: View {
     @Environment(\.calendar) private var calendar
     @Environment(\.locale) private var locale
     @FocusState private var focusedEvent: String?
-    @State private var visibleGridTop: CGFloat = 0
+    @State private var scrollTracker = NewScheduleScrollTracker()
     @State private var periodDirection = PeriodSlideDirection()
     @State private var scrollOffset = NewScheduleScrollOffset()
 
@@ -274,6 +268,8 @@ struct NewHomeSchedule: View {
     let select: (ScheduleBlock) -> Void
     var revealInHome: (RevealTarget) -> Void = { _ in }
     var weekControls: WeekControls?
+    /// Home's: Calendar says itself that a read failed.
+    var retry: (() -> Void)?
     var calendarPage: CalendarPage?
 
     struct CalendarPage {
@@ -365,16 +361,18 @@ struct NewHomeSchedule: View {
     }
     private static let scrollSpace = "schedule-scroll"
 
+    /// The hours stay in place as the days pass under them, so a day rests against the hours, not the window's edge.
     private func columnSnap(widths: [CGFloat], axis: CGFloat, innerWidth: CGFloat) -> NewScheduleColumnSnap {
-        var leading = scheduleInset + (axis > 0 ? axis + 4 : 0)
+        let hours = scheduleInset + axis + Metrics.axisGap
+        var leading: CGFloat = 0
         var leadings: [CGFloat] = []
         for width in widths {
             leadings.append(leading)
             leading += width + 4
         }
         return NewScheduleColumnSnap(
-            leadings: leadings, widths: widths, inset: scheduleInset, viewport: width,
-            contentWidth: innerWidth + scheduleInset * 2
+            leadings: leadings, widths: widths, inset: scheduleInset, viewport: width - hours,
+            contentWidth: innerWidth + scheduleInset * 2 - hours
         )
     }
     private var weekControlsWidth: CGFloat { weekControls == nil || separateControls ? 0 : NewSchedulePeriodButtons.width }
@@ -420,13 +418,13 @@ struct NewHomeSchedule: View {
     }
 
     var body: some View {
+        let _ = NewScheduleRenders.noteScheduleBody()
         let timed = calendarPage != nil || blocks.contains { !$0.isAllDay }
         let monthWidth = monthAxisWidth
         let hourWidth = axisWidth
         let axis = Metrics.axisCellWidth(monthWidth: monthWidth, hourWidth: hourWidth)
-        let hourLeading = Metrics.hourLabelLeading(monthWidth: monthWidth, hourWidth: hourWidth)
         let tracks = days.map(dayTracks)
-        let minimumWidths = columnMinimums(tracks, controls: weekControlsWidth)
+        let minimumWidths = squeezed(columnMinimums(tracks, controls: weekControlsWidth), axis: axis)
         let gapWidth = Self.gapWidth(days: days.count, axis: axis)
         let minimum = minimumInnerWidth(minimumWidths, axis: axis, controls: weekControlsWidth)
         let innerWidth = max(minimum, width - scheduleInset * 2)
@@ -436,10 +434,10 @@ struct NewHomeSchedule: View {
         let trackWidths = trackWidths(minimumWidths, available: available, compact: compactColumns, axis: axis)
         let blockWidths = Metrics.blockWidths(
             trackWidths, minimums: tracks.map(\.minimumWidth), lanes: tracks.map(\.laneCount),
-            widenedForControls: weekControlsWidth > 0 && !isCalendarWeek
+            widenedForControls: weekControlsWidth > 0
         )
-        let content = scheduleContent(tracks, widths: trackWidths, blockWidths: blockWidths, axis: axis,
-                                      hourLeading: hourLeading, timed: timed)
+        let content = scheduleContent(tracks, widths: trackWidths, blockWidths: blockWidths, axis: axis, timed: timed,
+                                      pinsHours: scrollsHorizontally)
             .frame(width: innerWidth, alignment: .leading)
         // The whole grid, axis and weekday row included, slides to a new week or day; the
         // controls and the month label above it stay put. One slide covers both layouts, so a
@@ -507,9 +505,8 @@ struct NewHomeSchedule: View {
                         }
                         // And when that day first becomes known or changes, such as a week whose events arrive
                         // after it is shown. Only then, so a sideways scroll by hand stays where it was left.
-                        .onChange(of: selectedDay) { old, day in
-                            guard let day, day != old else { return }
-                            reveal(day)
+                        .onChange(of: selectedDay) { _, day in
+                            if let day { reveal(day) }
                         }
                     }
                 } else {
@@ -553,6 +550,17 @@ struct NewHomeSchedule: View {
             // The final column shares its header with the controls. Keep the compact date legible.
             return max(track.minimumWidth, 40 + controls)
         }
+    }
+
+    /// Calendar's week that is only a few points too wide gives them up between its days. Scrolled to today at its end, it
+    /// rested on the next whole day and showed no Monday, with nothing to say so (27 Dec 2026).
+    private func squeezed(_ minimumWidths: [CGFloat], axis: CGFloat) -> [CGFloat] {
+        guard isCalendarWeek, !minimumWidths.isEmpty else { return minimumWidths }
+        let excess = minimumInnerWidth(minimumWidths, axis: axis, controls: weekControlsWidth) + scheduleInset * 2 - width
+        let share = excess / CGFloat(minimumWidths.count)
+        // More than this and the day names would touch the next day.
+        guard share > 0, share <= 4 else { return minimumWidths }
+        return minimumWidths.map { $0 - share - 0.01 }
     }
 
     private static func gapWidth(days: Int, axis: CGFloat) -> CGFloat {
@@ -606,49 +614,66 @@ struct NewHomeSchedule: View {
     private func dayTracks(_ day: ScheduleDay) -> DayTracks {
         let timed = day.blocks.filter { !$0.isAllDay }
         let pointsPerSecond = hourHeight / 3600
-        let drawing = timed.map { block in
+        // On the clock's hours, as the lines are. An event over the hour the clocks go back may end before it starts there.
+        let ends = timed.map { block in
+            day.date.addingTimeInterval(WeekSchedule.clockHour(of: block.end, on: day.date, calendar: calendar) * 3600)
+        }
+        let drawing = zip(timed, ends).map { block, end in
             var adjusted = block
-            let start = NewHomeScheduleScale.start(block, on: day.date, calendar: calendar)
+            let start = NewHomeScheduleScale.start(block, among: timed, on: day.date, calendar: calendar)
             adjusted.start = day.date.addingTimeInterval(start * 3600)
             // Reserve enough lane space for the actual hit target, including short events.
-            adjusted.end = max(adjusted.end, adjusted.start.addingTimeInterval(Double((Metrics.minimumTarget + 2) / pointsPerSecond)))
+            adjusted.end = max(end, adjusted.start.addingTimeInterval(Double((Metrics.minimumTarget + 2) / pointsPerSecond)))
             return adjusted
         }
         let lanes = ScheduleWeek.lanes(drawing)
-        return DayTracks(day: day, events: zip(timed, drawing).map { block, adjusted in
+        return DayTracks(day: day, events: zip(zip(timed, ends), drawing).map { timed, adjusted in
+            let (block, end) = timed
             let lane = lanes[adjusted.id] ?? (0, 1)
             let start = CGFloat(adjusted.start.timeIntervalSince(day.date)) * pointsPerSecond + 1
-            let height = max(Metrics.minimumTarget, CGFloat(block.end.timeIntervalSince(adjusted.start)) * pointsPerSecond - 2)
+            let height = max(Metrics.minimumTarget, CGFloat(end.timeIntervalSince(adjusted.start)) * pointsPerSecond - 2)
             return (block, start, height, lane.index, lane.count)
         })
     }
 
     private func scheduleContent(
-        _ tracks: [DayTracks], widths: [CGFloat], blockWidths: [CGFloat], axis: CGFloat, hourLeading: CGFloat,
-        timed: Bool
+        _ tracks: [DayTracks], widths: [CGFloat], blockWidths: [CGFloat], axis: CGFloat, timed: Bool,
+        pinsHours: Bool
     ) -> some View {
         let columns = zip(tracks, blockWidths).map { $0.placements(in: $1) }
         let allDay = tracks.map { $0.day.blocks.filter(\.isAllDay) }
         let allDayCount = allDay.map(\.count).max() ?? 0
-        let baseHours = WeekSchedule.hours(for: days, calendar: calendar)
+        let baseHours = WeekSchedule.clockHours(for: days, calendar: calendar)
         let start = min(scale.hours.lowerBound, baseHours.lowerBound)
         return VStack(alignment: .leading, spacing: 0) {
             dayHeader(widths: widths, axis: axis)
-            if let calendarPage {
-                NewCalendarDeadlineStrip(
-                    days: days, widths: widths, axis: axis, deadlines: calendarPage.deadlines, selectedEvent: selected,
-                    selectedTaskID: calendarPage.selectedTaskID, now: now, actions: calendarPage.actions
-                )
-            } else if allDayCount > 0 {
-                allDayRows(allDay, widths: blockWidths, axis: axis, count: allDayCount)
+                .overlay(alignment: .leading) {
+                    if pinsHours {
+                        hoursCover(axis: axis) {
+                            if calendarPage == nil, !monthNeedsOwnRow { monthLabel.frame(width: axis, alignment: .leading) }
+                        }
+                    }
+                }
+            Group {
+                if let calendarPage {
+                    NewCalendarDeadlineStrip(
+                        days: days, widths: widths, axis: axis, deadlines: calendarPage.deadlines, selectedEvent: selected,
+                        selectedTaskID: calendarPage.selectedTaskID, now: now, actions: calendarPage.actions
+                    )
+                } else if allDayCount > 0 {
+                    allDayRows(allDay, widths: blockWidths, axis: axis, count: allDayCount)
+                }
             }
+            .overlay(alignment: .leading) { if pinsHours { hoursCover(axis: axis) { EmptyView() } } }
             if timed {
                 let headerGap = allDayCount == 0 && calendarPage == nil ? Metrics.headerGridGap : 0
                 let strip = calendarPage == nil ? CGFloat(allDayCount) * 27 : stripHeight
                 let extraHeader = controlsRowHeight
-                let viewport = availableHeight - dayHeaderHeight - strip - headerGap - extraHeader
-                timedGrid(columns, widths: blockWidths, axis: axis, hourLeading: hourLeading,
-                          viewport: viewport, baseHours: baseHours)
+                // The line under a saved week that could not be refreshed stays in view.
+                let failureLine = savedWeekFailure == nil ? 0 : Size.control
+                let viewport = availableHeight - dayHeaderHeight - strip - headerGap - extraHeader - failureLine
+                timedGrid(columns, widths: blockWidths, axis: axis,
+                          viewport: viewport, baseHours: baseHours, pinsHours: pinsHours)
                     .padding(.top, headerGap)
                     .overlay(alignment: .top) {
                         if let calendarPage, week.hasResult, !week.state.isIncomplete,
@@ -670,9 +695,14 @@ struct NewHomeSchedule: View {
                         .padding(.top, 16)
                 } else {
                     EmptyState(state: week.state, empty: "No lectures this week")
+                    retryButton
                 }
-            } else if calendarPage == nil, case .failed(let message) = week.state.phase {
-                Text(message).font(NewUITokens.font(.secondary)).foregroundStyle(tokens.muted)
+            } else if let savedWeekFailure {
+                HStack(spacing: Space.s8) {
+                    Text(savedWeekFailure).font(NewUITokens.font(.secondary)).foregroundStyle(tokens.muted).lineLimit(1)
+                    retryButton
+                }
+                .frame(height: Size.control)
             }
         }
         .onMoveCommand { direction in
@@ -688,6 +718,20 @@ struct NewHomeSchedule: View {
                 } + columns[index]
             }
             moveFocus(direction, columns: placements, widths: widths)
+        }
+    }
+
+    /// Why Home's week, drawn from its saved copy, could not be refreshed.
+    private var savedWeekFailure: String? {
+        guard calendarPage == nil, !blocks.isEmpty, case .failed(let message) = week.state.phase else { return nil }
+        return message
+    }
+
+    /// Under a week that could not be read, unless the person has to sign in first.
+    @ViewBuilder private var retryButton: some View {
+        if let retry, case .failed(let message) = week.state.phase, message != AppModel.signedOutMessage {
+            NewUIEmptyAction(title: "Retry", small: true, action: retry)
+                .accessibilityIdentifier("home.redesigned.schedule.retry")
         }
     }
 
@@ -825,7 +869,7 @@ struct NewHomeSchedule: View {
         .font(NewUITokens.font(.secondary, .semibold))
         .foregroundStyle(tokens.text)
         .accessibilityLabel(names.range)
-        .help(calendarPage == nil ? names.range : (days.first?.date ?? week.start).formatted(timeStyle.month(.wide).year()))
+        .help(names.range)
     }
 
     private func periodButtons(_ actions: WeekControls) -> some View {
@@ -892,8 +936,8 @@ struct NewHomeSchedule: View {
     }
 
     private func timedGrid(
-        _ columns: [[Placement]], widths: [CGFloat], axis: CGFloat, hourLeading: CGFloat,
-        viewport: CGFloat, baseHours: ClosedRange<Int>
+        _ columns: [[Placement]], widths: [CGFloat], axis: CGFloat,
+        viewport: CGFloat, baseHours: ClosedRange<Int>, pinsHours: Bool
     ) -> some View {
         let start = min(scale.hours.lowerBound, baseHours.lowerBound)
         let lastTarget = columns.joined().map { $0.frame.maxY }.max() ?? 0
@@ -914,7 +958,7 @@ struct NewHomeSchedule: View {
         let top = CGFloat(extendedStart) * hourHeight - Metrics.gridMargin
         let gridHeight = CGFloat(extendedEnd - extendedStart) * hourHeight + Metrics.gridMargin * 2
         let placements = Dictionary(columns.joined().map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let eventTop = selected.flatMap { placements[$0.id] }.map { $0.frame.minY - top }
+        let event = selected.flatMap { placements[$0.id] }.map { (top: $0.frame.minY - top, height: $0.frame.height) }
         let opening = Opening(
             week: week.start, todayScroll: todayScroll, hasResult: week.hasResult,
             calendarDay: calendarPage?.mode == .day ? days.first?.date : nil,
@@ -923,23 +967,38 @@ struct NewHomeSchedule: View {
         let labels = (extendedStart...extendedEnd).filter { $0 % 2 == scale.parity && $0 < 24 }
         let labelTops = labels.map { CGFloat($0) * hourHeight - top - Metrics.gridMargin }
         let viewportHeight = max(1, min(viewport, gridHeight))
-        let visible = scrolls ? visibleGridTop...(visibleGridTop + viewportHeight) : 0...gridHeight
+        let trackedBlocks = columns.joined().map { (id: $0.id, top: $0.frame.minY - top, height: $0.frame.height) }
+        scrollTracker.prepare(blocks: trackedBlocks, scrolls: scrolls)
+        let lines = hourLines(labels, top: top, viewportHeight: viewportHeight, gridHeight: gridHeight, scrolls: scrolls)
+        let axisLine = Rectangle().fill(tokens.scheduleLine)
+            .frame(width: 0.5, height: gridHeight)
+            .padding(.leading, Metrics.axisLineX(axis: axis) - 0.25)
+            .accessibilityHidden(true)
+            .allowsHitTesting(false)
         let grid = ZStack(alignment: .topLeading) {
-            hourLines(labels, leading: hourLeading, top: top, visible: visible)
-            Rectangle().fill(tokens.scheduleLine)
-                .frame(width: 0.5, height: gridHeight)
-                .padding(.leading, Metrics.axisLineX(axis: axis) - 0.25)
-                .accessibilityHidden(true)
-                .allowsHitTesting(false)
+            lines
+            axisLine
             HStack(alignment: .top, spacing: 4) {
                 Color.clear.frame(width: axis)
                 ForEach(days.indices, id: \.self) { index in
                     timedColumn(days[index], events: columns[index], width: widths[index],
-                                top: top, height: gridHeight, visibleTop: visible.lowerBound)
+                                top: top, height: gridHeight)
                 }
             }
         }
         .frame(height: gridHeight)
+        .overlay(alignment: .topLeading) {
+            if pinsHours {
+                hoursCover(axis: axis) {
+                    ZStack(alignment: .topLeading) {
+                        lines
+                        axisLine
+                    }
+                    .frame(width: axis + Metrics.axisGap, height: gridHeight, alignment: .topLeading)
+                    .clipped()
+                }
+            }
+        }
         return Group {
             if scrolls {
                 ScrollViewReader { proxy in
@@ -947,15 +1006,11 @@ struct NewHomeSchedule: View {
                         let target = calendarPage != nil
                             ? Metrics.calendarOpeningOffset(
                                 firstHour: calendarRange.lowerBound, hourHeight: hourHeight,
-                                event: eventTop.flatMap { y in
-                                    selected.flatMap { placements[$0.id] }.map { (y, $0.frame.height) }
-                                },
+                                event: event,
                                 viewport: viewportHeight, labelTops: labelTops, maxOffset: gridHeight - viewportHeight)
-                            : eventTop.flatMap { y in
-                                selected.flatMap { placements[$0.id] }.map {
-                                    Metrics.initialOffset(eventTop: y, eventHeight: $0.frame.height, viewport: viewport,
-                                                          labelTops: labelTops, maxOffset: gridHeight - viewportHeight)
-                                }
+                            : event.map {
+                                Metrics.initialOffset(eventTop: $0.top, eventHeight: $0.height, viewport: viewport,
+                                                      labelTops: labelTops, maxOffset: gridHeight - viewportHeight)
                             } ?? 0
                         grid
                             .overlay(alignment: .topLeading) {
@@ -968,7 +1023,7 @@ struct NewHomeSchedule: View {
                             }
                             .id("home-schedule-grid")
                             .onGeometryChange(for: CGFloat.self) { -$0.frame(in: .named("home-schedule-hours")).minY } action: {
-                                visibleGridTop = $0
+                                scrollTracker.update(visibleGridTop: $0)
                             }
                     }
                     .coordinateSpace(name: "home-schedule-hours")
@@ -978,6 +1033,7 @@ struct NewHomeSchedule: View {
                     .onChange(of: focusedEvent) { _, id in
                         guard let id, let frame = placements[id]?.frame, gridHeight > viewportHeight else { return }
                         let event = (frame.minY - top)...(frame.maxY - top)
+                        let visible = scrollTracker.visibleGridTop...(scrollTracker.visibleGridTop + viewportHeight)
                         guard let edge = Metrics.revealAnchor(event: event, viewport: visible) else { return }
                         // Align equal fractions of the grid and viewport to reach the desired offset.
                         // An event's positioned button has a different scroll target frame.
@@ -992,6 +1048,22 @@ struct NewHomeSchedule: View {
                     if let id, placements[id] != nil { revealInHome(RevealTarget(eventID: id)) }
                 }
             }
+        }
+    }
+
+    /// The hour column where the days scroll sideways under it: what it holds, on the page's own colour, kept at the
+    /// window's leading edge. It moves as it is drawn, so scrolling rebuilds nothing.
+    private func hoursCover(axis: CGFloat, @ViewBuilder _ content: () -> some View) -> some View {
+        // The clear colour stands in where there is nothing to hold: a modifier on no view draws nothing.
+        ZStack(alignment: .leading) {
+            Color.clear
+            content()
+        }
+        .frame(width: axis + Metrics.axisGap)
+        .background { tokens.canvas.padding(.leading, -scheduleInset) }
+        .contentShape(Rectangle())
+        .visualEffect { [scheduleInset] content, geometry in
+            content.offset(x: max(0, scheduleInset - geometry.frame(in: .named(Self.scrollSpace)).minX))
         }
     }
 
@@ -1018,7 +1090,7 @@ struct NewHomeSchedule: View {
     }
 
     private func hourLines(
-        _ labels: [Int], leading: CGFloat, top: CGFloat, visible: ClosedRange<CGFloat>
+        _ labels: [Int], top: CGFloat, viewportHeight: CGFloat, gridHeight: CGFloat, scrolls: Bool
     ) -> some View {
         ZStack(alignment: .topLeading) {
             ForEach(labels, id: \.self) { hour in
@@ -1032,8 +1104,17 @@ struct NewHomeSchedule: View {
                         .anchorPreference(key: NewHomeScheduleAxisBounds.self, value: .bounds) { [.hour(hour): $0] }
                     Rectangle().fill(tokens.scheduleLine).frame(height: 0.5)
                 }
-                .padding(.leading, leading)
-                .opacity(Metrics.showsHourLabel(center: center, visible: visible) ? 1 : 0)
+                .visualEffect { content, geometry in
+                    let shows: Bool
+                    if scrolls {
+                        let frame = geometry.frame(in: .scrollView(axis: .vertical))
+                        let height = geometry.bounds(of: .scrollView(axis: .vertical))?.height ?? viewportHeight
+                        shows = Metrics.showsHourLabel(center: frame.midY, visible: 0...height)
+                    } else {
+                        shows = Metrics.showsHourLabel(center: center, visible: 0...gridHeight)
+                    }
+                    return content.opacity(shows ? 1 : 0)
+                }
                 .offset(y: center - Metrics.gridMargin)
             }
         }
@@ -1042,10 +1123,10 @@ struct NewHomeSchedule: View {
     }
 
     private func timedColumn(
-        _ day: ScheduleDay, events: [Placement], width: CGFloat, top: CGFloat, height: CGFloat, visibleTop: CGFloat
+        _ day: ScheduleDay, events: [Placement], width: CGFloat, top: CGFloat, height: CGFloat
     ) -> some View {
         let today = calendar.isDate(day.date, inSameDayAs: now)
-        let nowY = CGFloat(WeekSchedule.hour(of: now, on: day.date, calendar: calendar)) * hourHeight
+        let nowY = CGFloat(WeekSchedule.clockHour(of: now, on: day.date, calendar: calendar)) * hourHeight
         let showNow = today && nowY >= top + Metrics.gridMargin && nowY <= top + height - Metrics.gridMargin
         return ZStack(alignment: .topLeading) {
             Color.clear
@@ -1072,7 +1153,7 @@ struct NewHomeSchedule: View {
                 let crosses = showNow && (frame.minY..<frame.maxY).contains(nowY)
                 interactiveEvent(placement.block, width: frame.width, height: frame.height,
                                  nowY: crosses ? nowY - frame.minY : nil,
-                                 clippedTop: max(0, visibleTop - (frame.minY - top)))
+                                 clip: scrollTracker.clip(for: placement.id))
                     .background {
                         // The positioned ForEach child spans the column. Target the button's bounds.
                         Color.clear
@@ -1088,9 +1169,9 @@ struct NewHomeSchedule: View {
     }
 
     @ViewBuilder private func interactiveEvent(
-        _ block: ScheduleBlock, width: CGFloat, height: CGFloat, nowY: CGFloat?, clippedTop: CGFloat
+        _ block: ScheduleBlock, width: CGFloat, height: CGFloat, nowY: CGFloat?, clip: NewScheduleEventClip?
     ) -> some View {
-        let button = event(block, width: width, height: height, nowY: nowY, clippedTop: clippedTop)
+        let button = event(block, width: width, height: height, nowY: nowY, clip: clip)
         if let calendarPage {
             button
                 .modifier(NewCalendarDetailsModifier(showDetails: { showCalendarDetails(block) }))
@@ -1112,73 +1193,47 @@ struct NewHomeSchedule: View {
     }
 
     private func event(
-        _ block: ScheduleBlock, width: CGFloat, height: CGFloat, nowY: CGFloat? = nil, clippedTop: CGFloat = 0
+        _ block: ScheduleBlock, width: CGFloat, height: CGFloat, nowY: CGFloat? = nil,
+        clip: NewScheduleEventClip? = nil
     ) -> some View {
-        // A block that starts above the scrolled grid keeps its label at the visible top.
-        let visibleHeight = max(0, height - clippedTop)
-        let hideContent = visibleHeight < Metrics.minimumTarget
-        // Only what is drawn fades: the button stays for the keyboard and VoiceOver, which scroll it back in.
-        let drawn = calendarPage == nil ? Metrics.topEdgeOpacity(height: height, clippedTop: clippedTop) : 1
+        let _ = NewScheduleRenders.noteEventButton()
         let text = ScheduledEventText(event: block.event, courses: model.courses)
         let lecture = calendarPage.map { _ in NewCalendarEventPresentation(block, model: model) }
         let isSelected = selected?.id == block.id
         let state: NewUITokens.EventState = isSelected ? .selected : block.end <= now ? .past : .upcoming
         let narrow = width < 90
-        let lines = Metrics.lines(height: visibleHeight, narrow: narrow)
         // The calendar's Day and Week name the whole range; Home names the start.
         let (time, compactTime) = calendarPage != nil && !block.isAllDay && block.end > block.start
             ? StudyDates.blockRange(block.start, block.end, calendar: calendar, locale: locale)
             : (full: block.start.formatted(timeStyle.hour().minute()),
                compact: block.start.formatted(timeStyle.hour(.defaultDigits(amPM: .omitted)).minute()))
         let heading = lecture?.heading ?? text.heading
-        let title = Metrics.usesInitials(isAllDay: block.isAllDay, narrow: narrow, lines: lines,
-                                         hasSymbol: lecture?.symbol != nil)
-            ? NewHomeNames.initials(heading, locale: locale) : heading
         let fill = RoundedRectangle(cornerRadius: 6, style: .continuous)
         let when = block.isAllDay ? String(localized: "All day") : ScheduleWeek.timeLabel(for: block, as: .calendar)
-        let hasNewMaterial = calendarPage == nil && lines > 1 &&
+        let eventHasNewMaterial = calendarPage == nil &&
             model.hasNewHomeMaterial(in: model.plan(for: block.event, courseId: text.courseId), courseId: text.courseId)
         let planTitle = lecture?.plan?.name
         let exam = lecture?.isExam == true && state == .upcoming
         let personal = lecture?.symbol == "person" && state == .upcoming
         let secondary = exam ? tokens.canvas : tokens.eventSecondary(state)
-        // Calendar's timed blocks of three lines or more hold the whole name and the plan (`NewCalendarBlockText`).
-        let blockSize = calendarPage == nil || block.isAllDay || lines < 3 ? nil
-            : Self.calendarTextSize(width: width, height: visibleHeight, narrow: narrow)
+        let unclippedHasNewMaterial = eventHasNewMaterial && Metrics.lines(height: height, narrow: narrow) > 1
         let fullDetails = [heading, planTitle ?? text.title, text.room, when,
-                           hasNewMaterial ? String(localized: "New material") : nil]
+                           unclippedHasNewMaterial ? String(localized: "New material") : nil]
             .compactMap { $0 }.joined(separator: " · ")
+        let fadeTopEdge = calendarPage == nil
         return NewHomeButton(
             keyboardFocused: focusedEvent == block.id, eventState: state, radius: 6,
             itemFocus: ($focusedEvent, block.id), action: {
                 if calendarPage != nil { showCalendarDetails(block) } else { select(block) }
             }
         ) {
-            // Keep the focus target's label mounted when its text crosses the scroll edge.
-            Group {
-                if let blockSize {
-                    NewCalendarBlockText(
-                        title: heading, time: time, compactTime: compactTime, room: text.room, planTitle: planTitle,
-                        symbol: lecture?.symbol, size: blockSize,
-                        ink: state == .past || exam ? secondary : tokens.text, secondary: secondary
-                    )
-                } else {
-                    eventLines(title, time: time, compactTime: compactTime, room: text.room,
-                               // A name the new-material glyph leaves no room for gives way to its initials, not to "Mathem…".
-                               shortTitle: hasNewMaterial && title == heading ? NewHomeNames.initials(heading, locale: locale) : nil,
-                               state: state, lines: lines, narrow: narrow, hasNewMaterial: hasNewMaterial,
-                               planTitle: planTitle, symbol: lecture?.symbol, inverted: exam)
-                }
-            }
-                .opacity(hideContent ? 0 : 1)
-                .transformPreference(NewHomeScheduleTextBounds.self) { bounds in
-                    if hideContent { bounds.removeAll() }
-                }
-                .padding(.leading, lines == 1 ? 5 : narrow ? 7 : 11)
-                .padding(.trailing, lines == 1 ? 1 : narrow ? 3 : 8)
-                .padding(.top, lines == 1 ? 0 : narrow ? 4 : 6)
-                .frame(width: width, height: visibleHeight, alignment: lines == 1 ? .leading : .topLeading)
-                .frame(width: width, height: height, alignment: .bottom)
+            EventLabelContent(
+                clip: clip, isAllDay: block.isAllDay, isCalendarPage: calendarPage != nil,
+                width: width, height: height, narrow: narrow, heading: heading,
+                time: time, compactTime: compactTime, room: text.room, planTitle: planTitle,
+                symbol: lecture?.symbol, state: state, exam: exam, secondary: secondary,
+                eventHasNewMaterial: eventHasNewMaterial, tokens: tokens, locale: locale
+            )
         }
         .background {
             fill.fill(exam ? tokens.text : personal ? tokens.card : tokens.eventBackground(state))
@@ -1187,7 +1242,7 @@ struct NewHomeSchedule: View {
                 }
                 .overlay { fill.strokeBorder(tokens.eventHairline(state), lineWidth: 0.5) }
                 .shadow(color: .black.opacity(isSelected ? 0.22 : 0), radius: 5, y: 3)
-                .opacity(drawn)
+                .modifier(TopEdgeFadeModifier(clip: clip, height: height, enabled: fadeTopEdge))
         }
         .overlay(alignment: .leading) {
             if let courseID = text.courseId, !exam {
@@ -1196,7 +1251,7 @@ struct NewHomeSchedule: View {
                     .frame(width: 3)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .clipShape(fill)
-                    .opacity(drawn)
+                    .modifier(TopEdgeFadeModifier(clip: clip, height: height, enabled: fadeTopEdge))
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
@@ -1229,99 +1284,177 @@ struct NewHomeSchedule: View {
         return size.width >= NewCalendarBlockText.minimumNameWidth ? size : nil
     }
 
-    private func titleRow(
-        _ title: String, symbol: String?, state: NewUITokens.EventState, secondary: Color, inverted: Bool,
-        hasNewMaterial: Bool, wraps: Bool
-    ) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 3) {
-            if let symbol {
-                Image(systemName: symbol).font(.system(size: GlyphSize.micro, weight: .medium))
-                    .foregroundStyle(secondary)
-                    .accessibilityHidden(true)
-            }
-            Text(title)
-                .font(NewUITokens.font(.caption, .medium))
-                .lineLimit(wraps ? 2 : 1)
-                .foregroundStyle(state == .past || inverted ? secondary : tokens.text)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(minHeight: Metrics.lineHeight)
-                .scheduleTextBounds()
-            if hasNewMaterial {
-                Image(systemName: Symbol.material)
-                    .font(.system(size: GlyphSize.micro))
-                    .foregroundStyle(secondary)
-                    .scheduleTextBounds()
-            }
-        }
-    }
+    /// Leaf view that observes only its own block's `NewScheduleEventClip`, so scrolling never rebuilds
+    /// unclipped or scrolled-past events, `NewHomeButton`, or `NewHomeSchedule.body`.
+    private struct EventLabelContent: View {
+        let clip: NewScheduleEventClip?
+        let isAllDay: Bool
+        let isCalendarPage: Bool
+        let width: CGFloat
+        let height: CGFloat
+        let narrow: Bool
+        let heading: String
+        let time: String
+        let compactTime: String
+        let room: String?
+        let planTitle: String?
+        let symbol: String?
+        let state: NewUITokens.EventState
+        let exam: Bool
+        let secondary: Color
+        let eventHasNewMaterial: Bool
+        let tokens: NewUITokens
+        let locale: Locale
 
-    private func eventLines(
-        _ title: String, time: String, compactTime: String, room: String?, shortTitle: String? = nil,
-        state: NewUITokens.EventState, lines: Int, narrow: Bool, hasNewMaterial: Bool,
-        planTitle: String? = nil, symbol: String? = nil, inverted: Bool = false
-    ) -> some View {
-        let secondary = inverted ? tokens.canvas : tokens.eventSecondary(state)
-        return VStack(alignment: .leading, spacing: 0) {
-            let wraps = lines >= 4 && !narrow && planTitle == nil
-            if let shortTitle, !wraps {
-                ViewThatFits(in: .horizontal) {
-                    titleRow(title, symbol: symbol, state: state, secondary: secondary, inverted: inverted,
-                             hasNewMaterial: true, wraps: false)
-                        .fixedSize(horizontal: true, vertical: false)
-                    titleRow(shortTitle, symbol: symbol, state: state, secondary: secondary, inverted: inverted,
-                             hasNewMaterial: true, wraps: false)
+        var body: some View {
+            let _ = NewScheduleRenders.noteEventLabel()
+            // A block that starts above the scrolled grid keeps its label at the visible top.
+            let clippedTop = clip?.clippedTop ?? 0
+            let visibleHeight = max(0, height - clippedTop)
+            let hideContent = visibleHeight < Metrics.minimumTarget
+            let lines = Metrics.lines(height: visibleHeight, narrow: narrow)
+            let title = Metrics.usesInitials(isAllDay: isAllDay, narrow: narrow, lines: lines,
+                                             hasSymbol: symbol != nil)
+                ? NewHomeNames.initials(heading, locale: locale) : heading
+            let hasNewMaterial = eventHasNewMaterial && lines > 1
+            // Calendar's timed blocks of three lines or more hold the whole name and the plan (`NewCalendarBlockText`).
+            let blockSize = !isCalendarPage || isAllDay || lines < 3 ? nil
+                : NewHomeSchedule.calendarTextSize(width: width, height: visibleHeight, narrow: narrow)
+            // Keep the focus target's label mounted when its text crosses the scroll edge.
+            return Group {
+                if let blockSize {
+                    NewCalendarBlockText(
+                        title: heading, time: time, compactTime: compactTime, room: room, planTitle: planTitle,
+                        symbol: symbol, size: blockSize,
+                        ink: state == .past || exam ? secondary : tokens.text, secondary: secondary
+                    )
+                } else {
+                    eventLines(title, time: time, compactTime: compactTime, room: room,
+                               // A name the new-material glyph leaves no room for gives way to its initials, not to "Mathem…".
+                               shortTitle: hasNewMaterial && title == heading ? NewHomeNames.initials(heading, locale: locale) : nil,
+                               state: state, lines: lines, narrow: narrow, hasNewMaterial: hasNewMaterial,
+                               planTitle: planTitle, symbol: symbol, inverted: exam)
                 }
-            } else {
-                titleRow(title, symbol: symbol, state: state, secondary: secondary, inverted: inverted,
-                         hasNewMaterial: hasNewMaterial, wraps: wraps)
             }
-            if lines >= 2 {
-                // Day and Week: time range, then room, dropped room first as the block shortens; Home: start time.
-                let fullClock = clockLine(time)
-                let clock = ViewThatFits(in: .horizontal) {
-                    fullClock.fixedSize(horizontal: true, vertical: false)
-                    clockLine(compactTime)
-                }
-                Group {
-                    if let room {
-                        ViewThatFits(in: .horizontal) {
-                            if !narrow {
-                                HStack(spacing: 9) {
-                                    fullClock
-                                    NewScheduleRoom(room: room, narrow: false)
-                                }
-                                .fixedSize()
-                            }
-                            VStack(alignment: .leading, spacing: 0) {
-                                clock
-                                if lines >= 3 { NewScheduleRoom(room: room, narrow: narrow) }
-                            }
-                        }
-                    } else {
-                        clock
-                    }
-                }
-                .font(NewUITokens.font(.secondary))
-                .monospacedDigit()
-                .foregroundStyle(secondary)
-                if lines >= (room == nil ? 3 : 4), !narrow, let planTitle {
-                    Text(planTitle)
-                        .font(NewUITokens.font(.secondary))
+            .opacity(hideContent ? 0 : 1)
+            .transformPreference(NewHomeScheduleTextBounds.self) { bounds in
+                if hideContent { bounds.removeAll() }
+            }
+            .padding(.leading, lines == 1 ? 5 : narrow ? 7 : 11)
+            .padding(.trailing, lines == 1 ? 1 : narrow ? 3 : 8)
+            .padding(.top, lines == 1 ? 0 : narrow ? 4 : 6)
+            .frame(width: width, height: visibleHeight, alignment: lines == 1 ? .leading : .topLeading)
+            .frame(width: width, height: height, alignment: .bottom)
+        }
+
+        private func titleRow(
+            _ title: String, symbol: String?, state: NewUITokens.EventState, secondary: Color, inverted: Bool,
+            hasNewMaterial: Bool, wraps: Bool
+        ) -> some View {
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                if let symbol {
+                    Image(systemName: symbol).font(.system(size: GlyphSize.micro, weight: .medium))
                         .foregroundStyle(secondary)
-                        .lineLimit(lines >= 5 ? 2 : 1)
+                        .accessibilityHidden(true)
+                }
+                Text(title)
+                    .font(NewUITokens.font(.caption, .medium))
+                    .lineLimit(wraps ? 2 : 1)
+                    .foregroundStyle(state == .past || inverted ? secondary : tokens.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(minHeight: Metrics.lineHeight)
+                    .scheduleTextBounds()
+                if hasNewMaterial {
+                    Image(systemName: Symbol.material)
+                        .font(.system(size: GlyphSize.micro))
+                        .foregroundStyle(secondary)
                         .scheduleTextBounds()
                 }
             }
         }
-        .fixedSize(horizontal: false, vertical: true)
+
+        private func eventLines(
+            _ title: String, time: String, compactTime: String, room: String?, shortTitle: String? = nil,
+            state: NewUITokens.EventState, lines: Int, narrow: Bool, hasNewMaterial: Bool,
+            planTitle: String? = nil, symbol: String? = nil, inverted: Bool = false
+        ) -> some View {
+            let secondary = inverted ? tokens.canvas : tokens.eventSecondary(state)
+            return VStack(alignment: .leading, spacing: 0) {
+                let wraps = lines >= 4 && !narrow && planTitle == nil
+                if let shortTitle, !wraps {
+                    ViewThatFits(in: .horizontal) {
+                        titleRow(title, symbol: symbol, state: state, secondary: secondary, inverted: inverted,
+                                 hasNewMaterial: true, wraps: false)
+                            .fixedSize(horizontal: true, vertical: false)
+                        titleRow(shortTitle, symbol: symbol, state: state, secondary: secondary, inverted: inverted,
+                                 hasNewMaterial: true, wraps: false)
+                    }
+                } else {
+                    titleRow(title, symbol: symbol, state: state, secondary: secondary, inverted: inverted,
+                             hasNewMaterial: hasNewMaterial, wraps: wraps)
+                }
+                if lines >= 2 {
+                    // Day and Week: time range, then room, dropped room first as the block shortens; Home: start time.
+                    let fullClock = clockLine(time)
+                    let clock = ViewThatFits(in: .horizontal) {
+                        fullClock.fixedSize(horizontal: true, vertical: false)
+                        clockLine(compactTime)
+                    }
+                    Group {
+                        if let room {
+                            ViewThatFits(in: .horizontal) {
+                                if !narrow {
+                                    HStack(spacing: 9) {
+                                        fullClock
+                                        NewScheduleRoom(room: room, narrow: false)
+                                    }
+                                    .fixedSize()
+                                }
+                                VStack(alignment: .leading, spacing: 0) {
+                                    clock
+                                    if lines >= 3 { NewScheduleRoom(room: room, narrow: narrow) }
+                                }
+                            }
+                        } else {
+                            clock
+                        }
+                    }
+                    .font(NewUITokens.font(.secondary))
+                    .monospacedDigit()
+                    .foregroundStyle(secondary)
+                    if lines >= (room == nil ? 3 : 4), !narrow, let planTitle {
+                        Text(planTitle)
+                            .font(NewUITokens.font(.secondary))
+                            .foregroundStyle(secondary)
+                            .lineLimit(lines >= 5 ? 2 : 1)
+                            .scheduleTextBounds()
+                    }
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+
+        private func clockLine(_ time: String) -> some View {
+            Text(time)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .frame(height: Metrics.lineHeight)
+                .scheduleTextBounds()
+        }
     }
 
-    private func clockLine(_ time: String) -> some View {
-        Text(time)
-            .lineLimit(1)
-            .minimumScaleFactor(0.8)
-            .frame(height: Metrics.lineHeight)
-            .scheduleTextBounds()
+    /// Only what is drawn fades on Home: the button stays for the keyboard and VoiceOver, which scroll it back in.
+    private struct TopEdgeFadeModifier: ViewModifier {
+        let clip: NewScheduleEventClip?
+        let height: CGFloat
+        let enabled: Bool
+
+        func body(content: Content) -> some View {
+            let drawn = enabled
+                ? NewHomeScheduleLayout.topEdgeOpacity(height: height, clippedTop: clip?.clippedTop ?? 0)
+                : 1
+            return content.opacity(drawn)
+        }
     }
 
     private func moveFocus(_ direction: MoveCommandDirection, columns: [[Placement]], widths: [CGFloat]) {
@@ -1492,4 +1625,111 @@ private struct AxisWidthKey: Hashable {
 private enum AxisWidthCache {
     static var month: [AxisWidthKey: CGFloat] = [:]
     static var hours: [AxisWidthKey: CGFloat] = [:]
+}
+
+@MainActor
+@Observable
+final class NewScheduleEventClip {
+    private(set) var clippedTop: CGFloat
+    /// The same value, unobserved: `prepare` compares it inside `NewHomeSchedule.body`, which must not subscribe.
+    @ObservationIgnored private(set) var current: CGFloat
+
+    init(clippedTop: CGFloat = 0) {
+        self.clippedTop = clippedTop
+        current = clippedTop
+    }
+
+    func set(_ next: CGFloat) {
+        guard next != current else { return }
+        current = next
+        clippedTop = next
+    }
+}
+
+/// Tracks the vertical scroll offset without invalidating `NewHomeSchedule.body`, updating only the
+/// per-event clip boxes for blocks crossing the top edge of the viewport.
+@MainActor
+final class NewScheduleScrollTracker {
+    private(set) var visibleGridTop: CGFloat = 0
+    private var clips: [String: NewScheduleEventClip] = [:]
+    private var geometry: [String: (top: CGFloat, height: CGFloat)] = [:]
+    private var scrolls = false
+
+    static func clippedTop(visibleGridTop: CGFloat, blockTop: CGFloat, height: CGFloat) -> CGFloat {
+        min(height, max(0, visibleGridTop - blockTop))
+    }
+
+    func prepare(blocks: [(id: String, top: CGFloat, height: CGFloat)], scrolls: Bool) {
+        if !scrolls {
+            visibleGridTop = 0
+        }
+        self.scrolls = scrolls
+        var nextGeometry: [String: (top: CGFloat, height: CGFloat)] = Dictionary(minimumCapacity: blocks.count)
+        for block in blocks where nextGeometry[block.id] == nil {
+            nextGeometry[block.id] = (block.top, block.height)
+            let desired = scrolls
+                ? Self.clippedTop(visibleGridTop: visibleGridTop, blockTop: block.top, height: block.height)
+                : 0
+            if let existing = clips[block.id] {
+                if existing.current != desired {
+                    // Replace rather than mutating an already-observed clip during `body`.
+                    clips[block.id] = NewScheduleEventClip(clippedTop: desired)
+                }
+            } else {
+                clips[block.id] = NewScheduleEventClip(clippedTop: desired)
+            }
+        }
+        geometry = nextGeometry
+        if clips.count > nextGeometry.count {
+            clips = clips.filter { nextGeometry[$0.key] != nil }
+        }
+    }
+
+    func clip(for id: String) -> NewScheduleEventClip? {
+        clips[id]
+    }
+
+    func update(visibleGridTop: CGFloat) {
+        self.visibleGridTop = visibleGridTop
+        guard scrolls else { return }
+        for (id, rect) in geometry {
+            guard let clip = clips[id] else { continue }
+            clip.set(Self.clippedTop(visibleGridTop: visibleGridTop, blockTop: rect.top, height: rect.height))
+        }
+    }
+}
+
+/// Counts schedule body and event-label evaluations in Debug builds so tests can verify
+/// scrolling neither rebuilds `NewHomeSchedule` nor untouched event blocks.
+@MainActor
+enum NewScheduleRenders {
+    #if DEBUG
+    static var scheduleBodies = 0
+    static var eventButtons = 0
+    static var eventLabels = 0
+
+    static func reset() {
+        scheduleBodies = 0
+        eventButtons = 0
+        eventLabels = 0
+    }
+    #endif
+
+    static func noteScheduleBody() {
+        #if DEBUG
+        scheduleBodies += 1
+        #endif
+    }
+
+    static func noteEventButton() {
+        #if DEBUG
+        eventButtons += 1
+        #endif
+    }
+
+    static func noteEventLabel() {
+        #if DEBUG
+        eventLabels += 1
+        #endif
+    }
 }

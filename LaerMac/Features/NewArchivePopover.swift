@@ -23,6 +23,7 @@ struct NewArchivePopover: View {
                 .font(Type.subheading)
                 .accessibilityAddTraits(.isHeader)
             search
+            if case .failed(let message) = action.phase { ErrorLine(message) }
             ScrollView {
                 let groups = NewArchiveGroup.matching(model.archivedCourses, query: query)
                 // The same initials as the sidebar, worked out over all courses so collisions resolve alike.
@@ -153,7 +154,7 @@ struct NewArchivePopover: View {
     }
 
     private func makeActive(_ course: Course, animation: Animation? = nil) async {
-        await action.run { await model.toggleActive(course, animation: animation) }
+        await action.run { try await model.toggleActive(course, animation: animation) }
         if starring == course.id { starring = nil }
     }
 }

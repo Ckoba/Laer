@@ -48,7 +48,7 @@ struct ParticipantsView: View {
 struct PageReaderView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.courseTabActive) private var courseTabActive
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
     let resource: Resource
     let onClose: () -> Void
     @State private var loader: CollectionLoader<PageContent>
@@ -88,6 +88,7 @@ struct PageReaderView: View {
                                   websiteOnly: fallback != nil,
                                   websiteHost: host == model.site?.baseURL.host() ? nil : host,
                                   showsFind: canFind && find.isOpen, onBack: onClose) {
+                    taskLine
                     pageContent(content, website: route.website, openSiteViewer: openSiteViewer)
                 }
                 .environment(\.pageTextFind, canFind ? find : nil)
@@ -123,6 +124,7 @@ struct PageReaderView: View {
                         }
                     }
                     .accessibilityIdentifier(headerID)
+                    taskLine
                     pageContent(content, website: route.website, openSiteViewer: openSiteViewer)
                 }
             }
@@ -135,6 +137,22 @@ struct PageReaderView: View {
         .onExitCommand {
             if usesNewUI, find.isOpen { find.close() }
             else { onClose() }
+        }
+    }
+
+    /// A task opened from its course's Resources says when it is due and that it is done, as from Assignments.
+    @ViewBuilder private var taskLine: some View {
+        if let task = model.tasks.first(where: { $0.elementId == resource.elementId }) {
+            let due = StudyDates.usable(task.deadline).map { String(localized: "Due \(StudyDates.relative($0))") }
+            let status = task.isFinished ? StudyDates.statusText(task.status) : nil
+            let facts = [due, status].compactMap { $0 }
+            if !facts.isEmpty {
+                Text(facts.joined(separator: " · "))
+                    .font(Type.t12)
+                    .monospacedDigit()
+                    .foregroundStyle(Color.textMuted)
+                    .accessibilityIdentifier("material.page.task")
+            }
         }
     }
 

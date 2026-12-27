@@ -9,12 +9,18 @@ enum ReaderPDFScannedDocument {
     static let pageCover: CGFloat = 0.7
     private static let paperShare = 0.45
 
-    static func decide(_ document: CGPDFDocument) -> Bool {
+    /// Returns nil when cancelled before sampling all representative pages so callers do not cache
+    /// a partial result.
+    static func decide(_ document: CGPDFDocument, isCancelled: () -> Bool) -> Bool? {
         let count = document.numberOfPages
         guard count >= 2 else { return false }
         let samples = min(5, count)
         let numbers = samples == count ? Array(1...count) : (0..<samples).map { 1 + $0 * (count - 1) / (samples - 1) }
-        let scanned = numbers.filter { document.page(at: $0).map(isScanned) ?? false }.count
+        var scanned = 0
+        for number in numbers {
+            if isCancelled() { return nil }
+            if document.page(at: number).map(isScanned) ?? false { scanned += 1 }
+        }
         return scanned * 2 >= samples && scanned >= 2
     }
 
@@ -48,18 +54,36 @@ enum ReaderPDFScannedDocument {
 /// A document's scan decision, made once on first use, off the main thread.
 final class ReaderPDFScanDecision: @unchecked Sendable {
     private let document: CGPDFDocument?
+    private let isCancelledCheck: @Sendable () -> Bool
     private let lock = NSLock()
     private var decided: Bool?
 
-    init(document: CGPDFDocument?) {
+    init(document: CGPDFDocument?, isCancelled: @escaping @Sendable () -> Bool = { false }) {
         self.document = document
+        self.isCancelledCheck = isCancelled
     }
 
-    var isScanned: Bool {
+    var hasDecided: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return decided != nil
+    }
+
+    /// Computes or returns the cached scan decision, or nil if cancelled before completing so a
+    /// re-attached document can still decide accurately later.
+    func resolve(isCancelled: () -> Bool = { false }) -> Bool? {
+        if isCancelledCheck() || isCancelled() { return nil }
         lock.lock()
         defer { lock.unlock() }
         if let decided { return decided }
-        let scanned = document.map(ReaderPDFScannedDocument.decide) ?? false
+        if isCancelledCheck() || isCancelled() { return nil }
+        guard let document else {
+            decided = false
+            return false
+        }
+        guard let scanned = ReaderPDFScannedDocument.decide(document, isCancelled: { self.isCancelledCheck() || isCancelled() }) else {
+            return nil
+        }
         decided = scanned
         return scanned
     }
@@ -68,7 +92,7 @@ final class ReaderPDFScanDecision: @unchecked Sendable {
     func prepare(whileActive active: @escaping @Sendable () -> Bool = { true }) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self, active() else { return }
-            _ = self.isScanned
+            _ = self.resolve(isCancelled: { !active() })
         }
     }
 }

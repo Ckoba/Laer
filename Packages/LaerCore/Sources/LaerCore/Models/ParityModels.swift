@@ -127,11 +127,15 @@ public struct PageContent: Codable, Sendable, Hashable, Identifiable {
 
     public var id: Int { elementId }
 
-    /// Blocks in reading order: by `order`, then as the site lists them.
+    /// Numbered blocks first. Keep site order for ties and for blocks without an order.
     public var orderedBlocks: [ContentBlock] {
         (contentBlocks ?? []).enumerated().sorted { lhs, rhs in
-            if let a = lhs.element.order, let b = rhs.element.order, a != b { return a < b }
-            return lhs.offset < rhs.offset
+            switch (lhs.element.order, rhs.element.order) {
+            case let (a?, b?) where a != b: return a < b
+            case (_?, nil): return true
+            case (nil, _?): return false
+            default: return lhs.offset < rhs.offset
+            }
         }.map(\.element)
     }
 
@@ -472,6 +476,47 @@ public struct AssignmentAnswer: Codable, Sendable, Hashable, Identifiable {
         case submitted = "Submitted"
         case text = "Text"
         case files = "Files"
+    }
+
+    /// A saved copy has lost the signature of a link in its text, so the text is read again.
+    public var needsFreshText: Bool { text?.contains(SignedQuery.redactedValue) == true }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(answerId, forKey: .answerId)
+        try c.encodeIfPresent(isDraft, forKey: .isDraft)
+        try c.encodeIfPresent(submitted, forKey: .submitted)
+        try c.encodeIfPresent(text.map(SignedQuery.redactHTML), forKey: .text)
+        try c.encodeIfPresent(files, forKey: .files)
+    }
+}
+
+extension AssignmentAnswer {
+    /// No submitted answer has been seen from itslearning yet, so only its ID is required: a field of another shape is
+    /// left out, and the rest still shows.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        answerId = try c.decode(Int.self, forKey: .answerId)
+        isDraft = try? c.decodeIfPresent(Bool.self, forKey: .isDraft)
+        submitted = try? c.decodeIfPresent(Date.self, forKey: .submitted)
+        text = try? c.decodeIfPresent(String.self, forKey: .text)
+        files = (try? c.decodeIfPresent([LooseFile].self, forKey: .files))?.compactMap(\.file)
+    }
+
+    private struct LooseFile: Decodable {
+        let file: AssignmentFile?
+
+        init(from decoder: any Decoder) throws {
+            guard let c = try? decoder.container(keyedBy: AssignmentFile.CodingKeys.self) else { file = nil; return }
+            let id = try? c.decodeIfPresent(Int.self, forKey: .fileId)
+            let name = try? c.decodeIfPresent(String.self, forKey: .name)
+            // Without an ID the file is still named; it opens on the website.
+            file = id == nil && name == nil ? nil : AssignmentFile(
+                fileId: id ?? 0, name: name,
+                mimeType: try? c.decodeIfPresent(String.self, forKey: .mimeType),
+                size: try? c.decodeIfPresent(Int64.self, forKey: .size),
+                lastModified: try? c.decodeIfPresent(Date.self, forKey: .lastModified))
+        }
     }
 }
 

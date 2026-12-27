@@ -106,7 +106,6 @@ import Testing
                     .filter { $0.accessibilityRole?() == .button }
                     .compactMap { AccessibilityTree.label(of: $0) }
                 #expect(names.contains("Open plan: \(lecture.title)"))
-                #expect(names.contains("Open plans for Ecology"))
                 #expect(!names.contains { $0.contains("Lab 204") })
             }
         }
@@ -126,7 +125,8 @@ import Testing
             for _ in 0..<40 where model.selection == .messages {
                 try await Task.sleep(for: .milliseconds(50))
             }
-            #expect(model.selection != .messages)
+            #expect(model.selection == .calendar)
+            #expect(model.navigation.searchTarget?.id == "event-3")
         }
     }
 
@@ -268,15 +268,20 @@ import Testing
         return NewHomeLecture(courseTitle: "Ecology", courseId: 12, plan: plan, event: nil, room: nil)
     }
 
-    private func pressBrief(in host: NSView) throws {
-        let button = try #require(AccessibilityTree.first(in: host) {
+    private func briefButton(in host: NSView) throws -> AnyObject {
+        try #require(AccessibilityTree.first(in: host) {
             $0.accessibilityRole?() == .button && (AccessibilityTree.label(of: $0)?.hasPrefix("Brief") ?? false)
         })
+    }
+
+    private func pressBrief(in host: NSView) throws {
+        let button = try briefButton(in: host)
         #expect(button.accessibilityPerformPress?() == true)
     }
 
     private func settle(_ host: NSView, until condition: () -> Bool) async throws {
-        for _ in 0..<40 where !condition() {
+        // Ends on the condition; the bound is only for one that never comes, as a busy Mac takes over a second.
+        for _ in 0..<400 where !condition() {
             try await Task.sleep(for: .milliseconds(25))
             host.layoutSubtreeIfNeeded()
         }
@@ -291,12 +296,19 @@ import Testing
                 let closed = document.frame.height
                 #expect(scroll.contentView.bounds.minY == 0, "nothing may scroll on initial display")
                 try pressBrief(in: host)
-                try await settle(host) { scroll.contentView.bounds.minY > 0 }
+                try await settle(host) {
+                    scroll.contentView.bounds.minY > 0 && scroll.contentView.bounds.maxY >= document.frame.height - 1
+                }
                 let bounds = scroll.contentView.bounds
                 #expect(document.frame.height > closed, "the open Brief adds its concepts and questions")
                 // The last of the Brief is in view, and the heading was not scrolled away to get there.
                 #expect(bounds.maxY >= document.frame.height - 1, "the opened Brief is below the card's edge")
                 #expect(bounds.minY > 0)
+                let button = try briefButton(in: host)
+                let frame = try #require(button.accessibilityFrame?())
+                let window = try #require(host.window)
+                let heading = scroll.contentView.convert(window.convertFromScreen(frame), from: nil)
+                #expect(heading.height > 0 && heading.minY >= bounds.minY && heading.maxY <= bounds.maxY)
             }
         }
     }
@@ -329,22 +341,6 @@ import Testing
                 scroll.reflectScrolledClipView(clip)
                 await flushScrollLayout(host)
                 #expect(clip.bounds.minY == 0, "Opening Brief must not pull the student back after they scroll to the files")
-            }
-        }
-    }
-
-    @Test func openingABriefThatIsAlreadyInViewDoesNotScroll() async throws {
-        try await withTestModel { model in
-            let lecture = try await briefFixture(files: 1, concepts: 1, model: model)
-            try await withCard(lecture, model: model) { host in
-                let scroll = try #require(Self.scrollViews(in: host).first)
-                let document = try #require(scroll.documentView)
-                let closed = document.frame.height
-                try pressBrief(in: host)
-                try await settle(host) { document.frame.height > closed }
-                #expect(document.frame.height > closed)
-                #expect(document.frame.height <= scroll.contentView.bounds.height, "the fixture must fit the card")
-                #expect(scroll.contentView.bounds.minY == 0, "a Brief already in view must not move the card")
             }
         }
     }

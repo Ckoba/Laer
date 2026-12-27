@@ -24,7 +24,7 @@ struct NewCourseDescription: View {
     private static let iconSlot: CGFloat = 18
     static let lineSpacing: CGFloat = 3
     static let lineHeight = ceil(NSLayoutManager().defaultLineHeight(for: NewUITokens.nativeFont(.body)))
-    private static let textLeading = Space.rowInset + iconSlot + Space.s8
+    static let textLeading = Space.rowInset + iconSlot + Space.s8
     private static let textTop = (rowHeight - lineHeight) / 2
 
     var body: some View {

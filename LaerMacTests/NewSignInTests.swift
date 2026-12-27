@@ -113,6 +113,9 @@ struct NewSignInTests {
         let startedAgain = search.startLookup(fallback: campus)
         let second = try #require(startedAgain)
         #expect(search.finishLookup(second, result: .failure(.unavailable)) == nil)
+        #expect(search.feedback(matches: [campus], directory: .available) == .lookupUnavailable)
+        search.edit("example-")
+        #expect(search.feedback(matches: [campus], directory: .available) == nil)
     }
 
     @Test func returnOpensTheListedExactMatchTheArrowedRowOrTheTopNameMatch() {
@@ -183,11 +186,11 @@ struct NewSignInTests {
     @Test(arguments: [true, false])
     func signInKeepsTheWindowNarrowInEitherInterface(usesNewUI: Bool) {
         for state in [AppModel.AuthState.choosingSite, .signingIn] {
-            #expect(LaerWindowContent.minimumWidth(usesNewUI: usesNewUI, authState: state, selection: nil) == 640)
+            #expect(LaerWindowContent.minimumWidth(usesNewUI: usesNewUI, authState: state) == 640)
         }
         let ready = AppModel.AuthState.ready(Person(personId: 1))
         #expect(LaerWindowContent.minimumWidth(
-            usesNewUI: usesNewUI, authState: ready, selection: .home, showsSignInCompletion: true
+            usesNewUI: usesNewUI, authState: ready, showsSignInCompletion: true
         ) == 640)
     }
 }

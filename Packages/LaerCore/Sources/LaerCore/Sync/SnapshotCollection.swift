@@ -190,6 +190,15 @@ extension SnapshotCollection where Record == Assignment {
     }
 }
 
+extension SnapshotCollection where Record == AssignmentAnswer {
+    /// The person's own answer. Ask only for an assignment that names one: without it the route answers 404.
+    public static func assignmentAnswer(elementId: Int, personId: Int) -> Self {
+        Self(key: "assignment-answer-\(elementId)") { client in
+            PagedResult(items: [try await client.assignmentAnswer(elementId: elementId, personId: personId)], isComplete: true)
+        }
+    }
+}
+
 extension SnapshotCollection where Record == ParityNotification {
     public static var notifications: Self {
         Self(key: "notifications", coverage: .recentWindow) { client in

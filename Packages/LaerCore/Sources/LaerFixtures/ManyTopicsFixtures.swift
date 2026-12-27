@@ -21,10 +21,9 @@ public enum ManyTopicsFixtures {
     public static func plans(now: Date = Date()) -> [String] {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = FixtureResponses.profileTimeZone
-        let today = calendar.startOfDay(for: now)
         let line = "Read the example chapter before class and bring two questions about it. "
         return (0..<planCount).map { index in
-            let start = today.addingTimeInterval(Double(index - planCount / 2) * 2 * 86_400 + 10.25 * 3600)
+            let start = FixtureResponses.relativeDate(days: (index - planCount / 2) * 2, hours: 10.25, now: now, calendar: calendar)
             let files = (0..<(index * 7 % 5)).map { (planID(index) * 10 + $0, "Example reading \(index + 1)-\($0 + 1).pdf") }
             let note: String? = switch index % 3 {
             case 0: "<p>" + String(repeating: line, count: 1 + index % 5) + "</p>"

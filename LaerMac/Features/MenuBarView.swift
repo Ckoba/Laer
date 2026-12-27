@@ -11,6 +11,7 @@ struct MenuBarView: View {
     @Environment(\.menuBarBodyEvaluated) private var bodyEvaluated
     #endif
     @State private var expanded: Set<Int> = []
+    @State private var hasShownLectures = false
 
     var body: some View {
         #if DEBUG
@@ -19,8 +20,10 @@ struct MenuBarView: View {
         let lectures = model.upcomingLectures()
         VStack(alignment: .leading, spacing: 0) {
             header
-            content(lectures)
-                .padding(.horizontal, Space.s8)
+            HeightLimit(height: Self.contentLimit) {
+                ScrollView { content(lectures).padding(.horizontal, Space.s8) }
+                    .scrollBounceBehavior(.basedOnSize)
+            }
             footer
         }
         .frame(width: 340)
@@ -30,9 +33,15 @@ struct MenuBarView: View {
         .onAppear {
             model.menuBarOpened()
             // The soonest lecture opens to its readings the first time.
-            if expanded.isEmpty, let first = lectures.first { expanded = [first.id] }
+            if !hasShownLectures, let first = lectures.first {
+                expanded = [first.id]
+                hasShownLectures = true
+            }
         }
     }
+
+    /// What the smallest screen has room for beside the panel's header and footer.
+    private static var contentLimit: CGFloat { (NSScreen.screens.map(\.visibleFrame.height).min() ?? 640) - 160 }
 
     private var header: some View {
         HStack(alignment: .firstTextBaseline) {
@@ -115,8 +124,7 @@ struct MenuBarView: View {
         if expanded.contains(id) { expanded.remove(id) } else { expanded.insert(id) }
     }
 
-    /// Closes the panel, brings the main window forward and then applies the change, so the
-    /// window's first frame already shows it.
+    /// Applies the change before the main window comes forward, so its first frame already shows it.
     private func show(_ change: () -> Void) {
         change()
         NSApp.windows.first { $0.className.contains("MenuBarExtra") && $0.isVisible }?.orderOut(nil)
@@ -142,6 +150,22 @@ extension EnvironmentValues {
     @Entry var menuBarBodyEvaluated: MenuBarBodyObserver?
 }
 #endif
+
+/// Its content's own height, up to a limit past which the content scrolls. Settled in one layout pass, so the
+/// panel's first frame already has its size.
+private struct HeightLimit: Layout {
+    let height: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let content = subviews.first else { return .zero }
+        let size = content.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        return CGSize(width: size.width, height: min(size.height, height))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
+    }
+}
 
 private struct MenuLectureCard: View {
     @Environment(AppModel.self) private var model

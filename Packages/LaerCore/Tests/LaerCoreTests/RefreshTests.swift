@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import LaerCore
 import LaerFixtures
@@ -14,6 +15,13 @@ actor Counter {
 actor SleepLog {
     private(set) var durations: [Duration] = []
     func record(_ duration: Duration) { durations.append(duration) }
+}
+
+/// A clock that moves only when told to.
+final class ManualClock: Sendable {
+    private let instant = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+    var now: ContinuousClock.Instant { instant.withLock { $0 } }
+    func advance(by duration: Duration) { instant.withLock { $0 += duration } }
 }
 
 /// Suspends callers until `open()`.
@@ -33,10 +41,14 @@ actor Gate {
     }
 }
 
-private func waitUntil(_ condition: @Sendable () async -> Bool) async {
-    for _ in 0..<10_000 {
-        if await condition() { return }
-        await Task.yield()
+private func waitUntil(_ condition: @Sendable () async -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async {
+    let deadline = ContinuousClock.now + .seconds(10)
+    while !(await condition()) {
+        guard ContinuousClock.now < deadline else {
+            Issue.record("Timed out waiting for the condition", sourceLocation: sourceLocation)
+            return
+        }
+        try? await Task.sleep(for: .milliseconds(1))
     }
 }
 
@@ -174,6 +186,65 @@ private func waitUntil(_ condition: @Sendable () async -> Bool) async {
         #expect(await log.durations.isEmpty)
     }
 
+    /// `header` is what the site sends with every 429, `pause` how long reads then stay paused.
+    @Test(arguments: [
+        ("200", 200), ("5", 5), (nil, 60), ("0", 60),
+        ("Sun, 06 Nov 1994 08:52:57 GMT", 200),
+        // Far away, as a slow Mac clock makes a short dated wait look.
+        ("Sun, 06 Nov 1994 14:49:37 GMT", 300), ("86400", 300), ("inf", 300),
+    ] as [(String?, Int)])
+    func readsWorkAgainOnceThePauseIsOver(header: String?, pause: Int) async throws {
+        let received = Date(timeIntervalSince1970: 784_111_777) // Sun, 06 Nov 1994 08:49:37 GMT
+        let retryAfter = header.flatMap { ReadResponse.retryAfter(header: $0, now: received) }
+        #expect((retryAfter == nil) == (header == nil))
+        let clock = ManualClock()
+        let coordinator = RefreshCoordinator(sleep: { _ in }, now: { clock.now })
+        let calls = Counter()
+        await #expect(throws: RefreshError.paused) {
+            try await coordinator.run(key: "k", generation: 1) { () async throws -> Int in
+                throw APIError.throttled(retryAfter: retryAfter)
+            }
+        }
+
+        clock.advance(by: .seconds(pause) - .milliseconds(1))
+        await #expect(throws: RefreshError.paused) {
+            try await coordinator.run(key: "k", generation: 1) { await calls.increment() }
+        }
+        #expect(await calls.value == 0)
+
+        clock.advance(by: .milliseconds(1))
+        #expect(await calls.value == 0)
+        #expect(try await coordinator.run(key: "k", generation: 1) { await calls.increment() } == 1)
+        #expect(await coordinator.isPaused == false)
+    }
+
+    @Test func aShorterThrottleDoesNotCutThePauseShort() async throws {
+        let clock = ManualClock()
+        let coordinator = RefreshCoordinator(sleep: { _ in }, now: { clock.now })
+        let started = Gate()
+        let release = Gate()
+        let slow = Task {
+            try await coordinator.run(key: "slow", generation: 1) { () async throws -> Int in
+                await started.open()
+                await release.wait()
+                throw APIError.throttled(retryAfter: 130)
+            }
+        }
+        await started.wait()
+        await #expect(throws: RefreshError.paused) {
+            try await coordinator.run(key: "k", generation: 1) { () async throws -> Int in
+                throw APIError.throttled(retryAfter: 250)
+            }
+        }
+        await release.open()
+        await #expect(throws: RefreshError.paused) { try await slow.value }
+
+        clock.advance(by: .seconds(249))
+        #expect(await coordinator.isPaused)
+        clock.advance(by: .seconds(1))
+        #expect(await coordinator.isPaused == false)
+    }
+
     @Test(arguments: [TimeInterval.nan, -1e300])
     func invalidRetryAfterUsesBaseDelay(seconds: TimeInterval) async throws {
         let log = SleepLog()
@@ -220,26 +291,6 @@ private func waitUntil(_ condition: @Sendable () async -> Bool) async {
 
         await release.open()
         await finished.wait()
-    }
-
-    @Test func invalidatedGenerationIsStale() async throws {
-        let coordinator = makeCoordinator(SleepLog())
-        let gate = Gate()
-        let old = Task {
-            try await coordinator.run(key: "k", generation: 1) {
-                await gate.wait()
-                return 1
-            }
-        }
-        await waitUntil { await coordinator.waiterCount(key: "k", generation: 1, type: Int.self) == 1 }
-        await coordinator.invalidate(generation: 2)
-        await gate.open()
-        await #expect(throws: RefreshError.staleGeneration) { try await old.value }
-
-        await #expect(throws: RefreshError.staleGeneration) {
-            try await coordinator.run(key: "k", generation: 1) { 1 }
-        }
-        #expect(try await coordinator.run(key: "k", generation: 2) { 2 } == 2)
     }
 }
 

@@ -75,12 +75,22 @@ struct NewHomeLecture {
 
         let style = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
         let day = start.formatted(style.weekday(.wide))
-        if event == nil, let plan, NewCoursePlanZones.isWholeDay(plan, in: calendar.timeZone) { return day }
+        if isWholeDay(calendar) {
+            // An all-day event ends at the midnight after its last day.
+            guard event != nil, let last = end?.addingTimeInterval(-1), !calendar.isDate(last, inSameDayAs: start) else { return day }
+            return "\(day)–\(last.formatted(style.weekday(.wide)))"
+        }
         let clock = style.hour().minute()
         let from = start.formatted(clock)
         guard let end else { return "\(day) \(from)" }
         let to = end.formatted(calendar.isDate(start, inSameDayAs: end) ? clock : clock.weekday(.wide))
         return "\(day) \(from)–\(to)"
+    }
+
+    /// It fills its day, so it has no hours to name.
+    func isWholeDay(_ calendar: Calendar) -> Bool {
+        if let event { return WeekSchedule.isAllDay(event, calendar: calendar) }
+        return plan.map { NewCoursePlanZones.isWholeDay($0, in: calendar.timeZone) } ?? false
     }
 
     enum Brief: Equatable {
@@ -252,19 +262,16 @@ struct NewHomeLectureCard: View {
                     .padding(.top, lecture.description == nil ? Space.s12 : Space.s8)
             }
             if let brief {
-                NewHomeLectureBrief(brief: brief, isExpanded: briefInitiallyExpanded) { animation in
+                NewHomeLectureBrief(brief: brief, isExpanded: briefInitiallyExpanded, scrollSpace: Self.scrollSpace) { animation in
                     pendingReveal = RevealRequest(animation: animation)
+                } openLaidOut: { edges in
+                    // With the space above it, which its scroll anchor holds too.
+                    revealBrief(edges.lowerBound - Space.s12...edges.upperBound, proxy: proxy)
                 }
                     // The inner id resets the Brief per lecture; the outer one is the scroll anchor for its top.
                     .id(lecture.planKey)
                     .padding(.top, Space.s12)
                     .id(Self.briefTop)
-                    .onGeometryChange(for: ClosedRange<CGFloat>.self) { proxy in
-                        let frame = proxy.frame(in: .named(Self.scrollSpace))
-                        return frame.minY...frame.maxY
-                    } action: { edges in
-                        revealBrief(edges, proxy: proxy)
-                    }
             }
         }
         .foregroundStyle(tokens.text)
@@ -438,7 +445,9 @@ struct NewHomeLectureCard: View {
         guard let start = lecture.start, !(lecture.end.map { start <= now && now < $0 } ?? false) else {
             return [lecture.courseTitle, lecture.room].compactMap { $0 }.joined(separator: " · ")
         }
-        let time = lecture.end.flatMap { $0 > start ? StudyDates.timeRange(start, $0) : nil } ?? StudyDates.time(start)
+        let time = lecture.isWholeDay(calendar)
+            ? lecture.time(now: now, calendar: calendar, locale: locale)
+            : lecture.end.flatMap { $0 > start ? StudyDates.timeRange(start, $0) : nil } ?? StudyDates.time(start)
         return [lecture.courseTitle, time, lecture.room].compactMap { $0 }.joined(separator: " · ")
     }
 }
@@ -507,8 +516,7 @@ struct NewHomeLectureFile: View {
     }
     private var hasLink: Bool { !resource.isFolder && !classification.showsFileActions && localFile == nil }
     private var title: String {
-        let base = (resource.title as NSString).deletingPathExtension
-        return classification.showsFileActions || localFile != nil ? (base.nonEmpty ?? resource.title) : resource.title
+        classification.showsFileActions || localFile != nil ? NewMaterialFileRow.displayName(resource.title) : resource.title
     }
     private var symbol: String {
         Symbol.file(fileName: resource.title, isFolder: resource.isFolder, isLink: hasLink)
@@ -660,10 +668,24 @@ struct NewHomeLectureBrief: View {
     @State var isExpanded: Bool
     /// Told, with the animation the disclosure uses, when the person opens it and there is more to show.
     var willOpen: ((Animation?) -> Void)?
+    /// Told its top and bottom edge in `scrollSpace` whenever it is laid out open. On a busy Mac the closed layout can
+    /// still be reported after the click, and that says nothing about where the open one ends.
+    var openLaidOut: ((ClosedRange<CGFloat>) -> Void)?
+    private let scrollSpace: String
 
-    init(brief: NewHomeLecture.Brief, isExpanded: Bool, willOpen: ((Animation?) -> Void)? = nil) {
+    private struct Edges: Equatable {
+        let isOpen: Bool
+        let top: CGFloat, bottom: CGFloat
+    }
+
+    init(
+        brief: NewHomeLecture.Brief, isExpanded: Bool, scrollSpace: String = "",
+        willOpen: ((Animation?) -> Void)? = nil, openLaidOut: ((ClosedRange<CGFloat>) -> Void)? = nil
+    ) {
         self.brief = brief
+        self.scrollSpace = scrollSpace
         self.willOpen = willOpen
+        self.openLaidOut = openLaidOut
         _isExpanded = State(initialValue: isExpanded)
     }
 
@@ -717,6 +739,12 @@ struct NewHomeLectureBrief: View {
         }
         .motion(.easeOut(duration: 0.2), value: isWriting)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: Edges.self) { [isExpanded, scrollSpace] proxy in
+            let frame = proxy.frame(in: .named(scrollSpace))
+            return Edges(isOpen: isExpanded, top: frame.minY, bottom: frame.maxY)
+        } action: { edges in
+            if edges.isOpen { openLaidOut?(edges.top...edges.bottom) }
+        }
     }
 
     private var disclosure: some View {
@@ -805,7 +833,7 @@ struct NewHomeLectureBrief: View {
 
 /// A reading the teacher wrote in the plan: a citation to fetch elsewhere, or a link. It lines up with
 /// the file rows under it, as in Plans, and keeps every word of the citation.
-private struct NewHomeLectureReading: View {
+struct NewHomeLectureReading: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.openURL) private var openURL
     let reading: NewCourseReading
@@ -813,7 +841,7 @@ private struct NewHomeLectureReading: View {
     var body: some View {
         let tokens = NewUITokens(scheme: scheme)
         if let link = reading.link {
-            NewHomeButton(selected: false, keyboardFocused: false, radius: 8, action: { openURL(link) }) {
+            NewHomeButton(radius: 8, action: { openURL(link) }) {
                 label(symbol: Symbol.link, tint: tokens.fileKindColor(fileName: "", isFolder: false, isLink: true), tokens: tokens)
             }
             .help(link.absoluteString)

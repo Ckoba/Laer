@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import LaerCore
 import LaerFixtures
+import Observation
 import os
 import SwiftUI
 import Testing
@@ -101,6 +102,9 @@ struct NewCalendarTests {
             .flatMap(\.blocks).first)
         let plan = FixturePlans.plan(id: 7, title: "Tidal pools", start: start, stop: end, courseId: 11)
         let transport = specTransport { request in
+            if request.routeTemplate == "course/{id}/plans/{planId}/v2" {
+                return .json(#"{"fields":[{"headingText":"Readings","text":"Tidal handbook, chapter four","isPlainText":true,"type":0}]}"#)
+            }
             guard request.routeTemplate == "course/{id}/plans/all/v1" else { return nil }
             return .json(FixtureResponses.plansPage(hasPlan ? [plan] : []))
         }
@@ -110,6 +114,9 @@ struct NewCalendarTests {
             model.navigation.show(.calendar)
             let view = NewCalendarInspector(event: block, task: nil, now: start, findTask: { _ in })
             try await withView(view, model: model) { host in
+                if hasPlan {
+                    #expect(AccessibilityTree.texts(in: host).contains { $0.contains("Tidal handbook") })
+                }
                 let buttons = AccessibilityTree.elements(in: host).filter {
                     $0.accessibilityRole?() == .button
                 }
@@ -141,7 +148,7 @@ struct NewCalendarTests {
                 ScheduleWeeks.Request(weekContaining: $0, model: model, calendar: fixture.calendar)
             }
             await model.scheduleWeeks.loadCalendar(requests, using: model)
-            @MainActor func day(after selection: NewCalendarPosition.Selection) async throws -> Date? {
+            @MainActor func day(after selection: NewCalendarPosition.Selection) async throws -> Date {
                 position = NewCalendarPosition(mode: .week, selection: selection)
                 let view = NewCalendarView(position: Binding(get: { position }, set: { position = $0 }), fixedNow: now)
                     .environment(\.calendar, fixture.calendar).environment(\.locale, fixture.locale)
@@ -152,12 +159,138 @@ struct NewCalendarTests {
                     #expect(button.accessibilityPerformPress?() == true)
                     await Task { @MainActor in }.value
                 }
-                return position.date.map(fixture.calendar.startOfDay)
+                return fixture.calendar.startOfDay(for: position.anchor(now: now))
             }
             let unpicked = try await day(after: .nextLecture)
             #expect(unpicked == fixture.calendar.startOfDay(for: now))
             let picked = try await day(after: .event(7))
             #expect(picked == fixture.calendar.startOfDay(for: fixture.start))
+        }
+    }
+
+    /// The word Today shows only away from today, whatever is selected (docs/ui-redesign.md).
+    @Test(arguments: [NewCalendarMode.day, .week, .month], [true, false])
+    func theWordTodayShowsOnlyAwayFromToday(mode: NewCalendarMode, away: Bool) async throws {
+        let fixture = CalendarDetailsFixture.self
+        try await withTestModel(transport: fixture.transport()) { model in
+            await model.refreshCourses()
+            for selection in [NewCalendarPosition.Selection.nextLecture, .event(7), .none] {
+                let date = away ? fixture.start.addingTimeInterval(40 * 24 * 3600) : nil
+                let view = NewCalendarView(position: .constant(.init(mode: mode, date: date, selection: selection)), fixedNow: fixture.start)
+                    .environment(\.calendar, fixture.calendar).environment(\.locale, fixture.locale)
+                try await withView(view, model: model) { host in
+                    @MainActor func button(_ label: String) -> Bool {
+                        host.layoutSubtreeIfNeeded()
+                        // Month's own name covers the labels of its buttons, so their help is read too.
+                        return AccessibilityTree.first(in: host) {
+                            [AccessibilityTree.label(of: $0), $0.accessibilityHelp?()].contains { $0?.hasPrefix(label) == true }
+                        } != nil
+                    }
+                    for _ in 0..<60 where !(button("Next \(mode)") && button("Today (") == away) { try await Task.sleep(for: .milliseconds(20)) }
+                    let today = button("Today (")
+                    #expect(today == away, "\(mode) with \(selection)")
+                }
+            }
+        }
+    }
+
+    /// The exam dates a student sets on Home stand in every view and in What's due, follow each change at once, and give
+    /// way to itslearning's own exam for the course on that day.
+    @Test(arguments: [NewCalendarMode.day, .week, .month], [true, false])
+    func anExamDateSetOnHomeStandsInCalendar(mode: NewCalendarMode, siteHasIt: Bool) async throws {
+        let fixture = CalendarDetailsFixture.self
+        let calendar = fixture.calendar
+        let now = fixture.start, day = calendar.startOfDay(for: now).addingTimeInterval(24 * 3600)
+        let site = #"{"EventId":70,"EventTitle":"Written exam","EventType":"Exam","CourseId":12,"FromDate":"\#(day.addingTimeInterval(9 * 3600).ISO8601Format())","ToDate":"\#(day.addingTimeInterval(12 * 3600).ISO8601Format())"}"#
+        let base = fixture.transport()
+        let transport = RecordingTransport(fallback: base) { request in
+            guard siteHasIt, request.routeTemplate == "calendar/events/v1" else { return nil }
+            return .json(FixtureResponses.page(site, count: 1))
+        }
+        try await withTestModel(transport: transport) { model in
+            await model.refreshCourses()
+            var position = NewCalendarPosition(mode: mode, date: day, selection: .none)
+            let requests = position.weeks(now: now, calendar: calendar)
+                .map { ScheduleWeeks.Request(weekContaining: $0, model: model, calendar: calendar) }
+            await model.scheduleWeeks.loadCalendar(requests, using: model)
+            let view = NewCalendarView(position: Binding(get: { position }, set: { position = $0 }), fixedNow: now)
+                .environment(\.calendar, calendar).environment(\.locale, fixture.locale)
+            try await withView(view, model: model) { host in
+                @MainActor func shown(_ text: String) -> Int {
+                    host.layoutSubtreeIfNeeded()
+                    return AccessibilityTree.elements(in: host).count {
+                        $0.accessibilityRole?() == .button && AccessibilityTree.label(of: $0)?.contains(text) == true
+                    }
+                }
+                #expect(shown("Marine Ecology exam") == 0)
+                model.setExamDay(day, courseId: 12, calendar: calendar)
+                if siteHasIt {
+                    try await waitUntil { shown("exam") > 0 }
+                    try await Task.sleep(for: .milliseconds(100))
+                    #expect(shown("Marine Ecology exam") == 0, "the exam stands twice")
+                    let due = NewCalendarInspector(event: nil, task: nil, now: now, findTask: { _ in })
+                        .environment(\.calendar, calendar).environment(\.locale, fixture.locale)
+                    try await withView(due, model: model) { list in
+                        let texts = AccessibilityTree.texts(in: list)
+                        #expect(!texts.isEmpty && !texts.contains { $0.contains("Marine Ecology exam") }, "\(texts)")
+                    }
+                } else {
+                    try await waitUntil { shown("Marine Ecology exam, Added by you") == 1 }
+                }
+                model.setExamDay(day.addingTimeInterval(60 * 24 * 3600), courseId: 12, calendar: calendar)
+                try await waitUntil { shown("Marine Ecology exam") == 0 }
+                model.setExamDay(day, courseId: 12, calendar: calendar)
+                model.setExamDay(nil, courseId: 12, calendar: calendar)
+                try await waitUntil { shown("Marine Ecology exam") == 0 }
+            }
+        }
+    }
+
+    @Test(arguments: [(-1, false), (0, true), (13, true), (15, false)])
+    func anExamWithinTwoWeeksIsInWhatsDue(days: Int, shows: Bool) async throws {
+        let fixture = CalendarDetailsFixture.self
+        try await withTestModel(transport: fixture.transport()) { model in
+            await model.refreshCourses()
+            await model.loadTasks()
+            model.setExamDay(fixture.calendar.date(byAdding: .day, value: days, to: fixture.start), courseId: 12, calendar: fixture.calendar)
+            var found: OwnExamDay?
+            let view = NewCalendarInspector(event: nil, task: nil, now: fixture.start, findTask: { _ in }, findExam: { found = $0 })
+                .environment(\.calendar, fixture.calendar).environment(\.locale, fixture.locale)
+            try await withView(view, model: model) { host in
+                let row = AccessibilityTree.first(in: host) {
+                    $0.accessibilityRole?() == .button && AccessibilityTree.label(of: $0)?.contains("Marine Ecology exam") == true
+                }
+                #expect((row != nil) == shows, "\(AccessibilityTree.texts(in: host))")
+                #expect(!AccessibilityTree.texts(in: host).contains { $0.contains("Overdue") && $0.contains("exam") })
+                if shows {
+                    #expect(row?.accessibilityPerformPress?() == true)
+                    #expect(found?.courseId == 12)
+                }
+            }
+        }
+    }
+
+    /// Today, and the view switch on the current period, mean now: a calendar left open follows the date.
+    @Test(arguments: ["Today", "Month"])
+    func theCurrentPeriodFollowsTheDate(control: String) async throws {
+        let fixture = CalendarDetailsFixture.self
+        let now = fixture.start
+        try await withTestModel(transport: fixture.transport()) { model in
+            await model.refreshCourses()
+            // Today is offered away from it.
+            var position = NewCalendarPosition(mode: .week, date: control == "Today" ? now.addingTimeInterval(14 * 24 * 3600) : nil)
+            let view = NewCalendarView(position: Binding(get: { position }, set: { position = $0 }), fixedNow: now)
+                .environment(\.calendar, fixture.calendar).environment(\.locale, fixture.locale)
+            try await withView(view, model: model) { host in
+                let button = try #require(AccessibilityTree.first(in: host) {
+                    $0.accessibilityRole?() == .button && AccessibilityTree.label(of: $0)?.hasPrefix(control) == true
+                }, "\(AccessibilityTree.texts(in: host))")
+                #expect(button.accessibilityPerformPress?() == true)
+                await Task { @MainActor in }.value
+            }
+            #expect(fixture.calendar.isDate(position.anchor(now: now), inSameDayAs: now))
+            let later = now.addingTimeInterval(40 * 24 * 3600)
+            #expect(fixture.calendar.isDate(position.anchor(now: later), inSameDayAs: later))
         }
     }
 
@@ -229,8 +362,6 @@ struct NewCalendarTests {
         }
     }
 
-    /// An overdue deadline says so in its spoken label and tooltip at any width (the visible words in Day are
-    /// checked in the calendar snapshots), never by the red time alone (UI council, 16 Dec 2026); a finished one never does.
     @Test func escapeClosesOpenDetailsBeforeClearingTheSelection() {
         var position = NewCalendarPosition(mode: .week, date: nil, selection: .event(7))
         position.details = .event("7")
@@ -251,6 +382,8 @@ struct NewCalendarTests {
         #expect(open == .event("7"))
     }
 
+    /// An overdue deadline says so in its spoken label and tooltip at any width (the visible words in Day are
+    /// checked in the calendar snapshots), never by the red time alone (UI council, 16 Dec 2026); a finished one never does.
     @Test(arguments: [(260.0, true), (40.0, true), (260.0, false)])
     func overdueDeadlineChipSaysOverdueInWordsAndInItsLabel(width: Double, overdue: Bool) async throws {
         var calendar = Calendar(identifier: .gregorian)
@@ -492,6 +625,386 @@ struct NewCalendarTests {
                 Issue.record("Expected an error for each retained week")
                 return
             }
+        }
+    }
+
+    /// Scrolling the week grid must not rebuild `NewHomeSchedule.body`, while preserving top-edge sticky clipping
+    /// and keyboard focus reveal.
+    @Test func scrollingWeekGridAvoidsRebuildingScheduleAndKeepsClipAndKeyboardReveal() async throws {
+        // 1. Direct tracker check: only blocks crossing the top edge notify observers; unclipped and passed blocks stay silent.
+        let tracker = NewScheduleScrollTracker()
+        let tracked = (0..<60).map { i in
+            (id: "ev-\(i)", top: CGFloat((i % 10) * 60), height: CGFloat(50))
+        }
+        tracker.prepare(blocks: tracked, scrolls: true)
+        func measureNotified(at offset: CGFloat) -> Set<String> {
+            let changed = OSAllocatedUnfairLock(initialState: Set<String>())
+            for block in tracked {
+                if let clip = tracker.clip(for: block.id) {
+                    withObservationTracking {
+                        _ = clip.clippedTop
+                    } onChange: {
+                        changed.withLock { _ = $0.insert(block.id) }
+                    }
+                }
+            }
+            tracker.update(visibleGridTop: offset)
+            return changed.withLock { $0 }
+        }
+        // Moving from 0 -> 20 only clips the 6 blocks at top=0 (height 50); the other 54 blocks stay untouched.
+        let firstStep = measureNotified(at: 20)
+        #expect(firstStep == Set((0..<60).filter { $0 % 10 == 0 }.map { "ev-\($0)" }))
+        #expect(tracker.clip(for: "ev-0")?.clippedTop == 20)
+        #expect(tracker.clip(for: "ev-1")?.clippedTop == 0)
+        // Moving to 55 finishes clipping top=0 blocks (clamped at height=50) without touching top>=60 blocks.
+        let secondStep = measureNotified(at: 55)
+        #expect(secondStep == Set((0..<60).filter { $0 % 10 == 0 }.map { "ev-\($0)" }))
+        #expect(tracker.clip(for: "ev-0")?.clippedTop == 50)
+        // Moving from 55 -> 58 (between blocks: top=0 already clamped at 50, top=60 still at 0) notifies ZERO blocks.
+        #expect(measureNotified(at: 58).isEmpty)
+        // Resize / non-scrolling layout replaces stale clips without mutating previously observed ones.
+        let oldClip = try #require(tracker.clip(for: "ev-0"))
+        let mutatedDuringPrepare = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = oldClip.clippedTop
+        } onChange: {
+            mutatedDuringPrepare.withLock { $0 = true }
+        }
+        tracker.prepare(blocks: tracked, scrolls: false)
+        #expect(!mutatedDuringPrepare.withLock { $0 })
+        #expect(tracker.clip(for: "ev-0")?.clippedTop == 0)
+
+        // 2. Live week grid: 0 NewHomeSchedule / NewHomeButton rebuilds on scroll, sticky-top clipping & keyboard reveal work.
+        var calendar = Calendar(identifier: .iso8601)
+        calendar.timeZone = .gmt
+        let locale = Locale(identifier: "en_GB")
+        let monday = try #require(ISO8601DateFormatter().date(from: "2030-03-11T00:00:00Z"))
+        let now = monday.addingTimeInterval(10 * 3600)
+
+        var events: [CalendarEvent] = [
+            // Tall morning lecture on Monday so we can test sticky-top clipping directly (midY = 12:00).
+            CalendarEvent(eventId: 1, title: "Morning Seminar",
+                          fromDate: monday.addingTimeInterval(10 * 3600),
+                          toDate: monday.addingTimeInterval(14 * 3600), courseId: 41),
+            // Late evening lecture on Monday (starts off-screen below, only event below 12:00) to verify keyboard reveal.
+            CalendarEvent(eventId: 2, title: "Evening Colloquium",
+                          fromDate: monday.addingTimeInterval(19 * 3600),
+                          toDate: monday.addingTimeInterval(21 * 3600), courseId: 42),
+        ]
+        // Fill the rest of the week with events across Tue–Sun (total 60 events, all midY < 12:00, fitting without horizontal scroll).
+        for index in 0..<58 {
+            let dayOffset = 1 + (index % 6)
+            let slot = index / 6
+            let start = monday.addingTimeInterval(Double(dayOffset) * 86_400 + Double(7 * 3600 + 1_800 + slot * 1_500))
+            events.append(CalendarEvent(
+                eventId: 100 + index, title: "Lecture \(index)",
+                fromDate: start, toDate: start.addingTimeInterval(1_500), courseId: 41 + (index % 8)
+            ))
+        }
+        let days = WeekSchedule.days(events: events, weekContaining: monday, calendar: calendar)
+        let week = ScheduleWeek(start: ScheduleWeek.start(of: monday, calendar: calendar), days: days,
+                                state: CollectionState(lastSuccess: now), hasResult: true)
+
+        var selectedEventID: Int?
+        let actions = NewCalendarGridActions(
+            details: .constant(nil), openDay: { _ in }, openWeek: { _ in },
+            selectEvent: { _ in }, selectTask: { _ in }, openTask: { _ in }, clear: {},
+            eventDetails: { _ in AnyView(EmptyView()) }, taskDetails: { _ in AnyView(EmptyView()) }
+        )
+        let calendarPage = NewHomeSchedule.CalendarPage(
+            days: days, mode: .week, isToday: true, deadlines: [:], selectedTaskID: nil,
+            actions: actions
+        )
+        try await withTestModel { model in
+            let size = CGSize(width: 1180, height: 420)
+            let scale = NewHomeScheduleScale(days: days, calendar: calendar)
+            let frames = GridFrames()
+            let host = NSHostingView(rootView: Self.weekGrid(now: now, week: week, scale: scale, size: size, page: calendarPage, frames: frames,
+                calendar: calendar, locale: locale, model: model) { selectedEventID = $0 })
+            let window = NSWindow(contentRect: CGRect(origin: .zero, size: size),
+                                  styleMask: .titled, backing: .buffered, defer: false)
+            window.contentView = host
+            defer { window.contentView = nil }
+            // The grid opens scrolled to the first event, so the offset shows when that has happened.
+            for _ in 0..<100 where (Self.verticalScrollView(in: host)?.contentView.bounds.minY ?? 0) <= 0 || frames.axis.isEmpty {
+                host.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(10))
+            }
+
+            let scroll = try #require(Self.verticalScrollView(in: host))
+            try #require(scroll.contentView.bounds.minY > 0, "The grid should open scrolled to its first event")
+            let docHeight = scroll.documentView?.frame.height ?? 0
+            let clipHeight = scroll.contentView.bounds.height
+            try #require(docHeight > clipHeight + 100, "Expected scrollable week grid (doc \(docHeight), clip \(clipHeight))")
+
+            let maxOffset = docHeight - clipHeight
+            let hourHeight = NewHomeScheduleLayout.weekHourHeight
+            let topOffset = 8 * hourHeight
+            let viewport = host.convert(scroll.contentView.bounds, from: scroll.contentView)
+            let hour = 12 + scale.parity
+            let hourCenter = CGFloat(hour) * hourHeight + NewHomeScheduleLayout.gridMargin
+
+            // Returns once the grid has drawn itself at the new offset, however long that takes.
+            @MainActor func move(to y: CGFloat) async throws -> CGRect {
+                scroll.contentView.scroll(to: CGPoint(x: 0, y: y))
+                scroll.reflectScrolledClipView(scroll.contentView)
+                let expected = viewport.minY + hourCenter - y
+                for _ in 0..<200 {
+                    host.layoutSubtreeIfNeeded()
+                    if let frame = frames.axis[.hour(hour)], abs(frame.midY - expected) < 1 { return frame }
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                let frame = try #require(frames.axis[.hour(hour)])
+                try #require(abs(frame.midY - expected) < 1)
+                return frame
+            }
+
+            // The second pass follows a render made while scrolled (the minute tick, a selection), which must not
+            // subscribe the whole schedule to the blocks it lays out.
+            for pass in ["first render", "a later render"] {
+                if pass == "a later render" {
+                    NewScheduleRenders.reset()
+                    host.rootView = Self.weekGrid(now: now.addingTimeInterval(60), week: week, scale: scale, size: size, page: calendarPage, frames: frames,
+                        calendar: calendar, locale: locale, model: model) { selectedEventID = $0 }
+                    for _ in 0..<200 where NewScheduleRenders.scheduleBodies == 0 {
+                        host.layoutSubtreeIfNeeded()
+                        try await Task.sleep(for: .milliseconds(10))
+                    }
+                    try #require(NewScheduleRenders.scheduleBodies > 0, "The minute tick should render the schedule again")
+                }
+                _ = try await move(to: 0)
+                NewScheduleRenders.reset()
+                for step in 1...10 { _ = try await move(to: maxOffset * CGFloat(step) / 10) }
+                #expect(NewScheduleRenders.scheduleBodies == 0, "Scrolling after \(pass) rebuilt the schedule")
+                #expect(NewScheduleRenders.eventButtons == 0, "Scrolling after \(pass) rebuilt event buttons")
+                // Only blocks crossing the top edge update their label, far below 60 blocks × 10 steps.
+                #expect(NewScheduleRenders.eventLabels > 0 && NewScheduleRenders.eventLabels < 200,
+                        "Scrolling after \(pass) updated \(NewScheduleRenders.eventLabels) labels")
+            }
+
+            // The button exposes one combined accessibility label. Its text anchors locate the
+            // actual heading and time, even while the button itself extends above the viewport.
+            @MainActor func seminarFrame() throws -> (block: CGRect, heading: CGRect) {
+                let button = try #require(AccessibilityTree.first(in: host) {
+                    AccessibilityTree.label(of: $0)?.contains("Morning Seminar") == true
+                })
+                let screen = try #require(button.accessibilityFrame?())
+                let block = host.convert(window.convertFromScreen(screen), from: nil)
+                let labels = frames.text.filter { !$0.isEmpty && block.contains($0) }
+                try #require(labels.count == 2, "Expected both the seminar heading and its time")
+                return (block, try #require(labels.min { $0.minY < $1.minY }))
+            }
+
+            @MainActor func hasInk(_ area: CGRect) throws -> Bool {
+                let rect = area.intersection(viewport).integral
+                try #require(!rect.isEmpty)
+                let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: rect))
+                host.cacheDisplay(in: rect, to: bitmap)
+                let background = bitmap.colorAt(x: 0, y: 0)
+                for y in 0..<bitmap.pixelsHigh {
+                    for x in 0..<bitmap.pixelsWide where bitmap.colorAt(x: x, y: y) != background {
+                        return true
+                    }
+                }
+                return false
+            }
+
+            // Sample the same hour fully visible, then bisected by each viewport edge.
+            let label = try await move(to: topOffset)
+            let whole = try seminarFrame()
+            #expect(viewport.contains(whole.heading))
+            #expect(try hasInk(whole.heading))
+            #expect(viewport.contains(label))
+            #expect(try hasInk(label))
+            let bottom = try await move(to: hourCenter - viewport.height)
+            #expect(try !hasInk(bottom))
+            let top = try await move(to: hourCenter)
+            #expect(try !hasInk(top))
+
+            // From 08:00 to noon the grid moves four hours, but the heading travels only
+            // from the seminar's 10:00 start to the top of the viewport.
+            _ = try await move(to: 12 * hourHeight)
+            let sticky = try seminarFrame()
+            #expect(abs(whole.block.minY - sticky.block.minY - 4 * hourHeight) <= 1)
+            #expect(sticky.block.minY < viewport.minY)
+            #expect(viewport.contains(sticky.heading))
+            let inset = whole.heading.minY - whole.block.minY
+            #expect(abs(sticky.heading.minY - viewport.minY - inset) <= 1)
+            #expect(try hasInk(sticky.heading))
+
+            // Keyboard focus reveal: from top (Morning Seminar visible, Evening Colloquium off-screen below),
+            // pressing Down moves focus to Evening Colloquium and scrolls it into view.
+            _ = try await move(to: topOffset)
+            let offsetBeforeKey = scroll.contentView.bounds.minY
+            let matches = AccessibilityTree.elements(in: host).filter {
+                AccessibilityTree.label(of: $0)?.contains("Morning Seminar") == true
+            }
+            let morningFocusTarget = try #require(matches.first)
+            morningFocusTarget.setAccessibilityFocused?(true)
+            for _ in 0..<10 where morningFocusTarget.isAccessibilityFocused?() != true {
+                host.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try #require(morningFocusTarget.isAccessibilityFocused?() == true, "Morning Seminar must accept keyboard focus")
+            host.layoutSubtreeIfNeeded()
+            let downKey = try #require(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, characters: "\u{F701}",
+                charactersIgnoringModifiers: "\u{F701}", isARepeat: false, keyCode: 125
+            ))
+            window.sendEvent(downKey)
+            for _ in 0..<25 where scroll.contentView.bounds.minY <= offsetBeforeKey + 20 {
+                host.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            #expect(selectedEventID == 2, "Down arrow should select Evening Colloquium")
+            #expect(scroll.contentView.bounds.minY > offsetBeforeKey + 20,
+                    "Expected keyboard focus on off-screen evening event to scroll grid down (before \(offsetBeforeKey), after \(scroll.contentView.bounds.minY))")
+            #expect(!window.isVisible)
+        }
+    }
+
+    /// A week a few points too wide shows all its days: scrolled to a Sunday it hid Monday, a class and all.
+    @Test func aWeekThatNearlyFitsShowsAllItsDays() async throws {
+        var calendar = Calendar(identifier: .iso8601)
+        calendar.timeZone = .gmt
+        let locale = Locale(identifier: "en_GB")
+        let monday = try #require(ISO8601DateFormatter().date(from: "2030-03-11T00:00:00Z"))
+        let events = (0..<5).map { day in
+            CalendarEvent(eventId: day + 1, title: "Seminar \(day)", fromDate: monday.addingTimeInterval(Double(day) * 86_400 + 10 * 3600),
+                          toDate: monday.addingTimeInterval(Double(day) * 86_400 + 12 * 3600), courseId: 41)
+        }
+        let days = WeekSchedule.days(events: events, weekContaining: monday, calendar: calendar)
+        let week = ScheduleWeek(start: ScheduleWeek.start(of: monday, calendar: calendar), days: days,
+                                state: CollectionState(lastSuccess: monday), hasResult: true)
+        let page = NewHomeSchedule.CalendarPage(
+            days: days, mode: .week, isToday: false, deadlines: [:], selectedTaskID: nil,
+            actions: NewCalendarGridActions(
+                details: .constant(nil), openDay: { _ in }, openWeek: { _ in }, selectEvent: { _ in }, selectTask: { _ in },
+                openTask: { _ in }, clear: {}, eventDetails: { _ in AnyView(EmptyView()) }, taskDetails: { _ in AnyView(EmptyView()) }
+            )
+        )
+        try await withTestModel { model in
+            @MainActor func scrollsSideways(at width: CGFloat) async throws -> Bool {
+                let size = CGSize(width: width, height: 620)
+                let host = NSHostingView(rootView: Self.weekGrid(
+                    now: monday.addingTimeInterval(6 * 86_400), week: week, scale: NewHomeScheduleScale(days: days, calendar: calendar),
+                    size: size, page: page, frames: GridFrames(), calendar: calendar, locale: locale, model: model) { _ in })
+                let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: true)
+                window.contentView = host
+                defer { window.contentView = nil }
+                for _ in 0..<8 { host.layoutSubtreeIfNeeded(); try await Task.sleep(for: .milliseconds(10)) }
+                @MainActor func scrolls(_ view: NSView) -> [NSScrollView] { [view as? NSScrollView].compactMap { $0 } + view.subviews.flatMap(scrolls) }
+                return scrolls(host).contains { ($0.documentView?.frame.width ?? 0) > $0.contentView.bounds.width + 1 }
+            }
+            // The days want 500 points here; down to 470 they give up 4 each.
+            for width in [CGFloat(475), 490, 510] {
+                let scrolls = try await scrollsSideways(at: width)
+                #expect(!scrolls, "a day is out of view at \(width)")
+            }
+            let scrolls = try await scrollsSideways(at: 440)
+            #expect(scrolls)
+        }
+    }
+
+    /// Beside a file the seven days do not fit and scroll sideways. The hours stay where they are, and a day rests
+    /// against them.
+    @Test func theHoursStayWhileTheWeekScrollsSideways() async throws {
+        var calendar = Calendar(identifier: .iso8601)
+        calendar.timeZone = .gmt
+        let locale = Locale(identifier: "en_GB")
+        let monday = try #require(ISO8601DateFormatter().date(from: "2030-03-11T00:00:00Z"))
+        let events = (0..<5).map { day in
+            CalendarEvent(eventId: day + 1, title: "Seminar \(day)", fromDate: monday.addingTimeInterval(Double(day) * 86_400 + 10 * 3600),
+                          toDate: monday.addingTimeInterval(Double(day) * 86_400 + 12 * 3600), courseId: 41)
+        }
+        let days = WeekSchedule.days(events: events, weekContaining: monday, calendar: calendar)
+        let week = ScheduleWeek(start: ScheduleWeek.start(of: monday, calendar: calendar), days: days,
+                                state: CollectionState(lastSuccess: monday), hasResult: true)
+        let page = NewHomeSchedule.CalendarPage(
+            days: days, mode: .week, isToday: false, deadlines: [:], selectedTaskID: nil,
+            actions: NewCalendarGridActions(
+                details: .constant(nil), openDay: { _ in }, openWeek: { _ in }, selectEvent: { _ in }, selectTask: { _ in },
+                openTask: { _ in }, clear: {}, eventDetails: { _ in AnyView(EmptyView()) }, taskDetails: { _ in AnyView(EmptyView()) }
+            )
+        )
+        try await withTestModel { model in
+            let size = CGSize(width: 380, height: 620)
+            let frames = GridFrames()
+            let host = NSHostingView(rootView: Self.weekGrid(
+                now: monday.addingTimeInterval(-30 * 86_400), week: week, scale: NewHomeScheduleScale(days: days, calendar: calendar),
+                size: size, page: page, frames: frames, calendar: calendar, locale: locale, model: model) { _ in })
+            let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: true)
+            window.contentView = host
+            defer { window.contentView = nil }
+            @MainActor func scrolls(_ view: NSView) -> [NSScrollView] { [view as? NSScrollView].compactMap { $0 } + view.subviews.flatMap(scrolls) }
+            @MainActor func sideways() -> NSScrollView? {
+                scrolls(host).first { ($0.documentView?.frame.width ?? 0) > $0.contentView.bounds.width + 1 }
+            }
+            try await waitUntil { host.layoutSubtreeIfNeeded(); return sideways() != nil && !frames.axis.isEmpty }
+            let scroll = try #require(sideways())
+            // The hours with the corner above them, short of the line the days begin at.
+            let edge = try #require(frames.axis.values.map(\.maxX).max())
+            let hours = CGRect(x: 10, y: 0, width: (edge - 12).rounded(.down), height: size.height)
+            @MainActor func picture(_ area: CGRect) throws -> Data {
+                host.layoutSubtreeIfNeeded()
+                let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: area))
+                host.cacheDisplay(in: area, to: bitmap)
+                return try #require(bitmap.tiffRepresentation)
+            }
+            let all = CGRect(origin: .zero, size: size)
+            let (hoursBefore, before) = (try picture(hours), try picture(all))
+            NewScheduleRenders.reset()
+            scroll.contentView.scroll(to: CGPoint(x: 150, y: 0))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            for _ in 0..<20 { host.layoutSubtreeIfNeeded(); try await Task.sleep(for: .milliseconds(10)) }
+            #expect(scroll.contentView.bounds.minX == 150)
+            #expect(try picture(all) != before, "the days did not move")
+            #expect(try picture(hours) == hoursBefore, "the hours moved or a day shows through them")
+            #expect(NewScheduleRenders.scheduleBodies == 0)
+        }
+    }
+
+    private final class GridFrames {
+        var text: [CGRect] = []
+        var axis: [NewHomeScheduleAxisBounds.Label: CGRect] = [:]
+    }
+
+    private static func weekGrid(
+        now: Date, week: ScheduleWeek, scale: NewHomeScheduleScale, size: CGSize, page: NewHomeSchedule.CalendarPage,
+        frames: GridFrames, calendar: Calendar, locale: Locale, model: AppModel, select: @escaping (Int) -> Void
+    ) -> some View {
+        NewHomeSchedule(
+            week: week, scale: scale, now: now, selected: nil, width: size.width, availableHeight: size.height,
+            todayScroll: 0, select: { select($0.event.eventId) }, calendarPage: page
+        )
+        .overlayPreferenceValue(NewHomeScheduleTextBounds.self) { anchors in
+            GeometryReader { proxy in
+                Color.clear.onChange(of: anchors.map { proxy[$0] }, initial: true) { _, value in frames.text = value }
+            }
+        }
+        .overlayPreferenceValue(NewHomeScheduleAxisBounds.self) { anchors in
+            GeometryReader { proxy in
+                Color.clear.onChange(of: anchors.mapValues { proxy[$0] }, initial: true) { _, value in frames.axis = value }
+            }
+        }
+        .environment(\.calendar, calendar)
+        .environment(\.locale, locale)
+        .environment(model)
+        .environment(model.navigation)
+        .frame(width: size.width, height: size.height, alignment: .topLeading)
+    }
+
+    private static func verticalScrollView(in root: NSView) -> NSScrollView? {
+        var found: [NSScrollView] = []
+        func walk(_ view: NSView) {
+            if let scroll = view as? NSScrollView { found.append(scroll) }
+            view.subviews.forEach(walk)
+        }
+        walk(root)
+        return found.max {
+            (($0.documentView?.frame.height ?? 0) - $0.contentView.bounds.height)
+                < (($1.documentView?.frame.height ?? 0) - $1.contentView.bounds.height)
         }
     }
 }

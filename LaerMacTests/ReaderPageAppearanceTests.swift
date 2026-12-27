@@ -57,6 +57,21 @@ final class ReaderPageAppearanceTests {
         }
     }
 
+    /// Every photo on a page is dimmed, however many there are.
+    @Test func everyPhotoOfAFullGridIsDimmed() throws {
+        let page = try fixturePage(.photoGrid)
+        let light = try render(page, dark: false)
+        let dark = try render(page, dark: true)
+        for index in 0..<20 {
+            for height in [15, 40, 65] {
+                let x = 70 + 100 * (index % 4), y = 450 - 100 * (index / 4) + height
+                let before = try color(in: light, x: x, y: y), after = try color(in: dark, x: x, y: y)
+                #expect(abs(before.redComponent * 0.88 - after.redComponent) < 0.03
+                    && abs(before.blueComponent * 0.88 - after.blueComponent) < 0.03, "photo \(index + 1) at \(height)")
+            }
+        }
+    }
+
     @Test func highlightedTextReadsOnADarkTintOfItsHighlight() throws {
         let dark = try render(try fixturePage(.reading), dark: true)
         let band = try color(in: dark, x: 330, y: 427)
@@ -108,6 +123,141 @@ final class ReaderPageAppearanceTests {
         #expect(luminance(tint) < 0.08)
         let title = try lightest(in: pale, CGRect(x: 40, y: 244, width: 180, height: 26))
         #expect(contrast(title, tint) >= 7)
+    }
+
+    /// The hole in a big "o" shows the page, and the title's letters share one readable colour, whatever the slide's
+    /// colour and however light the title's. "C" and "&" have open bays and "." is small.
+    @Test(arguments: [NSColor.white, NSColor(srgbRed: 0.98, green: 0.93, blue: 0.82, alpha: 1), NSColor(srgbRed: 0.05, green: 0.1, blue: 0.3, alpha: 1)],
+          [NSColor(srgbRed: 0.9, green: 0.2, blue: 0.13, alpha: 1), NSColor(srgbRed: 0.95, green: 0.55, blue: 0.1, alpha: 1)])
+    func bigColouredTitlesKeepOneColourAndShowThePageInTheirHoles(slide: NSColor, ink: NSColor) throws {
+        for (title, face) in [("Pond & Bed Co.", "Helvetica-Bold"), ("Pebble Cod.", "TimesNewRomanPS-BoldMT"), ("A. Dodge", "Arial-Black")] {
+            let page = try drawnPage { context, bounds in
+                context.setFillColor(slide.cgColor)
+                context.fill(bounds)
+                Self.text(title, 30, 160, size: 62, face: face, colour: ink, in: context)
+            }
+            let light = try render(page, dark: false), dark = try render(page, dark: true)
+            let lightPage = try color(in: light, x: 5, y: 5), darkPage = try color(in: dark, x: 5, y: 5)
+            var litHoles = 0, inks: [NSColor] = []
+            for y in stride(from: 130 * 2, to: 230 * 2, by: 2) {
+                for x in stride(from: 20 * 2, to: 540 * 2, by: 2) {
+                    let before = try color(in: light, x: x, y: y, scale: 1), after = try color(in: dark, x: x, y: y, scale: 1)
+                    if distance(before, lightPage) < 0.02, distance(after, darkPage) > 0.1 { litHoles += 1 }
+                    if distance(before, ink) < 0.02 { inks.append(after) }
+                }
+            }
+            #expect(litHoles == 0, "\(title): lit pixels in the holes")
+            let shade = try #require(inks.first)
+            #expect(inks.count > 500 && inks.allSatisfy { distance($0, shade) < 0.06 }, "\(title): one colour")
+            // A dark slide keeps its own colours; on dark paper the title must read.
+            if luminance(slide) < 0.1 {
+                #expect(distance(shade, ink) < 0.02, "\(title): the slide's own colour")
+            } else {
+                #expect(contrast(shade, darkPage) >= 4.5, "\(title): readable")
+            }
+        }
+    }
+
+    /// Beside a big title in their own colour, a badge, buttons and chart bars are still shapes that hold text.
+    @Test func shapesThatHoldTextAreNotTakenForTheTitleBesideThem() throws {
+        let red = NSColor(srgbRed: 0.9, green: 0.2, blue: 0.13, alpha: 1)
+        func shapes(_ context: CGContext) {
+            context.setFillColor(red.cgColor)
+            context.fillEllipse(in: CGRect(x: 20, y: 230, width: 60, height: 60))
+            Self.text("8", 38, 245, size: 40, face: "Helvetica-Bold", colour: .white, in: context)
+            for (x, width, word) in [(20.0, 60.0, "In"), (90, 74, "On"), (174, 95, "Later")] {
+                context.setFillColor(red.cgColor)
+                context.addPath(CGPath(roundedRect: CGRect(x: x, y: 150, width: width, height: 44), cornerWidth: 8, cornerHeight: 8, transform: nil))
+                context.fillPath()
+                Self.text(word, x + 20, 165, size: 20, face: "Helvetica-Bold", colour: .white, in: context)
+            }
+            for (index, height) in [40.0, 90, 60, 75].enumerated() {
+                context.setFillColor(red.cgColor)
+                context.fill(CGRect(x: 20 + 34 * Double(index), y: 30, width: 26, height: height))
+                Self.text("\(index + 1)", 28 + 34 * Double(index), 36, size: 16, face: "Helvetica-Bold", colour: .white, in: context)
+            }
+        }
+        let alone = try render(try drawnPage { context, _ in shapes(context) }, dark: true)
+        let titled = try render(try drawnPage { context, _ in
+            shapes(context)
+            Self.text("Pond Bed", 95, 240, size: 60, face: "Helvetica-Bold", colour: red, in: context)
+        }, dark: true)
+        for (x, y) in [(26, 260), (30, 156), (100, 156), (184, 156), (24, 60), (58, 100), (92, 80), (126, 95)] {
+            expectSameColor(try color(in: titled, x: x, y: y), try color(in: alone, x: x, y: y), within: 0.01)
+        }
+        let button = try color(in: titled, x: 30, y: 156)
+        #expect(contrast(try lightest(in: titled, CGRect(x: 40, y: 163, width: 50, height: 18)), button) >= 4.5)
+    }
+
+    /// In a small table the words of a grey heading row touch the rule under it. The row still holds text, so it goes dark
+    /// with its words readable, and the rows below stay clean. Without words the same bar is a figure and stays light.
+    @Test func aGreyHeadingRowWhoseWordsTouchTheRuleBelowGoesDark() throws {
+        func page(words: Bool) throws -> NSBitmapImageRep {
+            try render(try drawnPage { context, _ in
+                context.setFillColor(CGColor(gray: 0.85, alpha: 1))
+                context.fill(CGRect(x: 40, y: 200, width: 200, height: 16))
+                context.setFillColor(.black)
+                context.fill([CGRect(x: 40, y: 199, width: 200, height: 1), CGRect(x: 40, y: 216, width: 200, height: 1),
+                              CGRect(x: 39, y: 120, width: 1, height: 97), CGRect(x: 240, y: 120, width: 1, height: 97)])
+                guard words else { return }
+                // Upright strokes like small bold letters, down to the rule.
+                for index in 0..<12 { context.fill(CGRect(x: 60 + 5 * index, y: 200, width: 2, height: 7)) }
+            }, dark: true)
+        }
+        let named = try page(words: true)
+        let row = try color(in: named, x: 200, y: 210), paper = try color(in: named, x: 400, y: 60)
+        #expect(luminance(row) < 0.06)
+        #expect(contrast(try lightest(in: named, CGRect(x: 60, y: 202, width: 57, height: 4)), row) >= 4.5)
+        expectSameColor(try color(in: named, x: 90, y: 190), paper, within: 0.02)
+        #expect(luminance(try color(in: try page(words: false), x: 200, y: 210)) > 0.3)
+    }
+
+    /// A round badge beside a plain block in its colour is not a title: with no letter on the line, both keep the
+    /// dark fill and the white lettering they have when they stand apart.
+    @Test func aRoundBadgeAndABlockAloneDoNotMakeATitle() throws {
+        let navy = NSColor(srgbRed: 0.05, green: 0.1, blue: 0.3, alpha: 1)
+        func page(blockAt x: CGFloat) throws -> NSBitmapImageRep {
+            try render(try drawnPage { context, _ in
+                context.setFillColor(navy.cgColor)
+                context.fillEllipse(in: CGRect(x: 40, y: 150, width: 60, height: 60))
+                context.fill(CGRect(x: x, y: 150, width: 30, height: 60))
+                context.setFillColor(.white)
+                context.fill(CGRect(x: 67, y: 162, width: 6, height: 36))
+            }, dark: true)
+        }
+        let beside = try page(blockAt: 110), apart = try page(blockAt: 400)
+        expectSameColor(try color(in: beside, x: 50, y: 180), try color(in: apart, x: 50, y: 180), within: 0.01)
+        expectSameColor(try color(in: beside, x: 70, y: 180), try color(in: apart, x: 70, y: 180), within: 0.01)
+        expectSameColor(try color(in: beside, x: 114, y: 156), try color(in: apart, x: 404, y: 156), within: 0.01)
+        #expect(contrast(try color(in: beside, x: 70, y: 180), try color(in: beside, x: 50, y: 180)) >= 4.5)
+    }
+
+    /// In a pattern of small rings each stands near the next, so the whole pattern is one line of shapes. The search for
+    /// titles compares each ring with its neighbours once, and leaves a page with thousands of them alone.
+    @Test(arguments: [(rows: 40, most: 720 * 200), (rows: 108, most: 0)])
+    func aPatternOfAlikeShapesIsSearchedForTitlesOnce(rows: Int, most: Int) throws {
+        let side = 900
+        let space = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        let context = try #require(CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4,
+                                             space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(.white)
+        context.fill(CGRect(x: 0, y: 0, width: side, height: side))
+        for row in 0..<rows {
+            for column in 0..<18 {
+                // A hollow rounded rectangle on whole pixels, so that all of them are exactly alike.
+                let ring = CGRect(x: 10 + 48 * column + 16 * (row % 3), y: 6 + 8 * row, width: 12, height: 20)
+                context.setFillColor(CGColor(srgbRed: 0.05, green: 0.1, blue: 0.3, alpha: 1))
+                context.fill([ring.insetBy(dx: 2, dy: 0), ring.insetBy(dx: 1, dy: 1), ring.insetBy(dx: 0, dy: 2)])
+                context.setFillColor(.white)
+                context.fill(ring.insetBy(dx: 4, dy: 4))
+            }
+        }
+        let data = try #require(context.data)
+        let analysis = try #require(ReaderPDFDarkAnalysis.analyzeIfActive(
+            pixels: UnsafeBufferPointer(start: data.assumingMemoryBound(to: UInt8.self), count: side * side * 4),
+            bytesPerRow: side * 4, width: side, height: side, scale: 1, origin: .zero, images: [], isCancelled: { false }))
+        #expect(analysis.letteringComparisons <= most)
+        #expect(most == 0 || analysis.letteringComparisons > 0, "the pattern reaches the search")
     }
 
     /// The antialiased edge of a shape or glyph is as wide in dark as in light: the same pixels are
@@ -479,21 +629,42 @@ final class ReaderPageAppearanceTests {
         let renderer = try #require(ReaderPDFDarkRenderer.shared)
         document.pageStyle.isDark = true
 
-        let group = DispatchGroup()
-        let results = OSAllocatedUnfairLock(initialState: [Bool]())
-        for _ in 0..<4 {
-            group.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                let gotMap = page.pageMap(for: .cropBox, renderer: renderer, wait: true) != nil
-                results.withLock { $0.append(gotMap) }
-                group.leave()
+        let builds = OSAllocatedUnfairLock(initialState: 0)
+        let invalidateFirstBuild: @Sendable () -> Void = {
+            let first = builds.withLock { count in
+                count += 1
+                return count == 1
+            }
+            if first {
+                page.discardAnalysis()
+                page.discardAnalysis()
             }
         }
-        // Invalidate while builds are racing.
+        func readMaps(threads: Int) throws -> [Bool] {
+            let group = DispatchGroup()
+            let results = OSAllocatedUnfairLock(initialState: [Bool]())
+            for _ in 0..<threads {
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let gotMap = LaerPDFPage.$mapBuildStartedForTesting.withValue(invalidateFirstBuild) {
+                        page.pageMap(for: .cropBox, renderer: renderer, wait: true) != nil
+                    }
+                    results.withLock { $0.append(gotMap) }
+                    group.leave()
+                }
+            }
+            try #require(group.wait(timeout: .now() + 30) == .success)
+            return results.withLock { $0 }
+        }
+
+        // Alone, so no other thread's build can stand in for the retry of the discarded one.
+        #expect(try readMaps(threads: 1) == [true])
+        #expect(builds.withLock { $0 } == 2, "A map discarded mid-build must be built again, not kept")
+
         page.discardAnalysis()
-        page.discardAnalysis()
-        #expect(group.wait(timeout: .now() + 30) == .success)
-        #expect(results.withLock { $0 } == [true, true, true, true])
+        builds.withLock { $0 = 0 }
+        #expect(try readMaps(threads: 4) == [true, true, true, true])
+        #expect(builds.withLock { $0 } >= 2, "Discarding an in-flight map must start a new build")
         #expect(page.holdsMap)
     }
 
@@ -895,17 +1066,18 @@ final class ReaderPageAppearanceTests {
         check(paperLayers(in: view))
         spin(0.3)
         #expect(checked > 0, "no paper layers were found, so nothing was checked")
+        view.setPageAppearance(dark ? .light : .dark)
+        let toggled = paperLayers(in: view)
+        try #require(!toggled.isEmpty, "No paper layers after toggling the page appearance")
         if !dark {
-            view.setPageAppearance(.dark)
-            for paper in paperLayers(in: view) {
+            for paper in toggled {
                 let isDark = paper.background.components.map { $0.dropLast().allSatisfy { $0 < 0.2 } } ?? false
                 #expect(isDark, "toggling light to dark must immediately darken paper \(paper.background)")
                 #expect(!paper.animatesBackground, "toggling light to dark must not fade from white")
                 #expect(paper.provisionalCorner == nil, "toggling light to dark must clear stale light provisional images")
             }
         } else {
-            view.setPageAppearance(.light)
-            for paper in paperLayers(in: view) {
+            for paper in toggled {
                 let isDark = paper.background.components.map { $0.dropLast().allSatisfy { $0 < 0.2 } } ?? false
                 #expect(!isDark, "toggling dark to light must restore white paper \(paper.background)")
                 #expect(!paper.animatesBackground, "toggling dark to light must not animate paper")
@@ -990,6 +1162,33 @@ final class ReaderPageAppearanceTests {
         return try #require(document.page(at: 0))
     }
 
+    /// A slide-sized page with what `draw` puts on it.
+    private func drawnPage(_ draw: (CGContext, CGRect) -> Void) throws -> PDFPage {
+        let output = NSMutableData()
+        var bounds = CGRect(x: 0, y: 0, width: 560, height: 315)
+        let consumer = try #require(CGDataConsumer(data: output))
+        let context = try #require(CGContext(consumer: consumer, mediaBox: &bounds, nil))
+        context.beginPDFPage(nil)
+        draw(context, bounds)
+        context.endPDFPage()
+        context.closePDF()
+        let document = try #require(LaerPDFDocument(data: output as Data))
+        documents.append(document)
+        return try #require(document.page(at: 0))
+    }
+
+    private static func text(_ string: String, _ x: CGFloat, _ y: CGFloat, size: CGFloat, face: String, colour: NSColor,
+                             in context: CGContext) {
+        context.textPosition = CGPoint(x: x, y: y)
+        CTLineDraw(CTLineCreateWithAttributedString(NSAttributedString(string: string, attributes: [
+            .font: NSFont(name: face, size: size) ?? .boldSystemFont(ofSize: size), .foregroundColor: colour,
+        ])), context)
+    }
+
+    private func distance(_ a: NSColor, _ b: NSColor) -> CGFloat {
+        max(abs(a.redComponent - b.redComponent), abs(a.greenComponent - b.greenComponent), abs(a.blueComponent - b.blueComponent))
+    }
+
     /// The page drawn as a reader tile draws it, at 2x.
     private func render(_ page: PDFPage, dark: Bool, scale: CGFloat = 2) throws -> NSBitmapImageRep {
         let document = try #require(page.document as? LaerPDFDocument)
@@ -1060,11 +1259,11 @@ private final class MismatchedImageMethod: NSObject {
 }
 
 enum ReaderAppearanceFixturePage {
-    case reading, scan, beigeScan, shadedScan, darkSlide, colourSlide, webPage
+    case reading, scan, beigeScan, shadedScan, darkSlide, colourSlide, webPage, photoGrid
 
     var size: CGSize {
         switch self {
-        case .reading, .scan, .beigeScan, .shadedScan: CGSize(width: 440, height: 560)
+        case .reading, .scan, .beigeScan, .shadedScan, .photoGrid: CGSize(width: 440, height: 560)
         case .darkSlide, .colourSlide: CGSize(width: 560, height: 315)
         case .webPage: CGSize(width: 612, height: 6400)
         }
@@ -1180,6 +1379,18 @@ func readerPageAppearanceFixture(pages: [ReaderAppearanceFixturePage] = [.readin
                     text("Tide gauges record water level every minute, and the record is filtered.", 40, y, size: 11, in: pdf)
                 }
                 y -= 20
+            }
+        case .photoGrid:
+            // Twenty small photos, four to a row.
+            for index in 0..<20 {
+                let photo = try #require(CGContext(data: nil, width: 80, height: 80, bitsPerComponent: 8,
+                    bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+                let sky = try #require(CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                    colors: [NSColor(srgbRed: 0.24, green: 0.51, blue: 0.7, alpha: 1).cgColor,
+                             NSColor(srgbRed: 0.83, green: 0.87, blue: 0.76, alpha: 1).cgColor] as CFArray, locations: nil))
+                photo.drawLinearGradient(sky, start: CGPoint(x: 0, y: 80), end: .zero, options: [])
+                pdf.draw(try #require(photo.makeImage()),
+                         in: CGRect(x: 30 + 100 * Double(index % 4), y: 450 - 100 * Double(index / 4), width: 80, height: 80))
             }
         case .darkSlide, .colourSlide:
             let dark = page == .darkSlide

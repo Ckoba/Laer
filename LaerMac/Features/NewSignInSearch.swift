@@ -149,12 +149,11 @@ struct NewSignInSearch {
     }
 
     func feedback(matches: [Site], directory: Directory) -> Feedback? {
-        guard request == nil, matches.isEmpty else { return nil }
-        switch lookupError {
-        case .noMatch: return .noMatch
-        case .unavailable: return .lookupUnavailable
-        case nil: break
-        }
+        guard request == nil else { return nil }
+        // Return was pressed and nothing opened: the suggestions alone do not say why.
+        if lookupError == .unavailable { return .lookupUnavailable }
+        guard matches.isEmpty else { return nil }
+        if lookupError == .noMatch { return .noMatch }
         if directory == .unavailable { return .directoryUnavailable }
         if directory == .available, !trimmed.isEmpty { return .noMatch }
         return nil

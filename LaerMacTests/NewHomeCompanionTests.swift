@@ -43,6 +43,8 @@ import Testing
     private struct HomeFixture {
         let first = "Shoreline workshop"
         let second = "Estuary workshop"
+        let firstRoom = "B2.14"
+        let secondRoom = "C3.07"
     }
 
     /// Two lectures with plans in next week (always upcoming), a Brief for the first, Wednesday and Friday.
@@ -53,20 +55,21 @@ import Testing
             let day = try #require(calendar.date(byAdding: .day, value: offset, to: nextWeek))
             return day.addingTimeInterval(12 * 3600)
         }
-        let lectures = [(70, fixture.first, try noon(2)), (71, fixture.second, try noon(4))]
+        let lectures = [(70, fixture.first, fixture.firstRoom, try noon(2)), (71, fixture.second, fixture.secondRoom, try noon(4))]
         return specTransport { request in
             switch request.routeTemplate {
             case "calendar/events/v1":
-                let events = lectures.map { id, title, start in
+                let events = lectures.map { id, title, room, start in
                     """
                     {"EventId": \(id), "EventTitle": "\(title)", "CourseId": 12, "EventType": "Course",
+                     "LocationFriendlyName": "\(room)",
                      "FromDate": "\(start.ISO8601Format())", "ToDate": "\(start.addingTimeInterval(3600).ISO8601Format())"}
                     """
                 }
                 return .json(FixtureResponses.page(events.joined(separator: ","), count: events.count))
             case "course/{id}/plans/all/v1":
                 let plans = request.path.contains("/12/") ? lectures.enumerated().map { index, lecture in
-                    FixturePlans.plan(id: 611 + index, title: lecture.1, start: lecture.2, stop: lecture.2.addingTimeInterval(3600))
+                    FixturePlans.plan(id: 611 + index, title: lecture.1, start: lecture.3, stop: lecture.3.addingTimeInterval(3600))
                 } : []
                 return .json(FixtureResponses.plansPage(plans))
             default:
@@ -151,9 +154,10 @@ import Testing
             try await press(host, { $0.contains(" · \(fixture.second) · ") }, "the second lecture in the grid")
             try await waitFor(host, "the second lecture on the card") { $0.contains { $0.hasSuffix(": \(fixture.second)") } }
             try await resize(window, host, to: Self.narrowWidth)
-            // The day browsed to with the arrow holds no lecture, so a row can only be the chosen lecture's day.
+            // Only the room tells the two days' rows apart: same course, same time.
             try await waitFor(host, "the day list on the chosen lecture's day") { labels in
-                labels.contains { $0.hasPrefix("Course two, ") }
+                let rows = labels.filter { $0.hasPrefix("Course two, ") }
+                return rows.contains { $0.contains(fixture.secondRoom) } && !rows.contains { $0.contains(fixture.firstRoom) }
             }
         }
     }

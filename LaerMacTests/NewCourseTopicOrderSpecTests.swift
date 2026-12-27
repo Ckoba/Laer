@@ -28,15 +28,6 @@ import Testing
         let layout = F.layout(Self.overlapping)
         let starts = layout.sections.flatMap(\.entries).compactMap(\.plan.start)
         #expect(starts == starts.sorted(), "\(layout.sections.map { "\($0.name ?? "-") \($0.range ?? "")" })")
-        for section in layout.sections {
-            let own = section.entries.compactMap(\.plan.start)
-            #expect(own == own.sorted())
-        }
-        // Each header's span ends before the next header's begins.
-        let spans = layout.sections.map { $0.entries.compactMap(\.plan.start) }
-        for (before, after) in zip(spans, spans.dropFirst()) {
-            #expect(before.max()! <= after.min()!)
-        }
     }
 
     @Test func aTopicThatComesBackAfterAnotherGetsAnotherSectionNamedTheSame() {

@@ -2,8 +2,9 @@ import Foundation
 import Testing
 @testable import LaerCore
 
-private func task(_ id: Int, deadline: String?, course: Int? = 1) -> StudyTask {
+private func task(_ id: Int, deadline: String?, course: Int? = 1, status: String? = nil) -> StudyTask {
     var parts = ["\"TaskId\":\(id)", "\"Title\":\"Task \(id)\""]
+    if let status { parts.append("\"Status\":\"\(status)\"") }
     if let deadline { parts.append("\"Deadline\":\"\(deadline)\"") }
     if let course { parts.append("\"LocationId\":\(course)") }
     let decoder = JSONDecoder()
@@ -28,6 +29,21 @@ private func task(_ id: Int, deadline: String?, course: Int? = 1) -> StudyTask {
         #expect(sections.thisWeek.map(\.taskId) == [3])
         #expect(sections.later.map(\.taskId) == [4])
         #expect(sections.noDeadline.map(\.taskId) == [5])
+    }
+
+    /// Finished work is neither overdue nor due: it stands apart, the newest deadline first.
+    @Test(arguments: ["Completed", "done", "Submitted", "HandedIn"])
+    func finishedTasksStandUnderDone(status: String) {
+        let sections = UpcomingList.sections([
+            task(1, deadline: "2030-03-10T12:00:00Z", status: status),
+            task(2, deadline: "2030-03-12T18:00:00Z", status: status),
+            task(3, deadline: nil, status: status),
+            task(4, deadline: "2030-03-11T12:00:00Z", status: "InProgress"),
+        ], activeCourseIds: [], now: now, calendar: utc)
+        #expect(sections.overdue.map(\.taskId) == [4])
+        #expect(sections.today.isEmpty)
+        #expect(sections.noDeadline.isEmpty)
+        #expect(sections.done.map(\.taskId) == [2, 1, 3])
     }
 
     @Test func thisWeekRollsOverOnSaturdayAtNoon() {

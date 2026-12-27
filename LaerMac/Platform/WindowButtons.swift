@@ -470,6 +470,8 @@ struct TitleBarArea: NSViewRepresentable {
                 default: window.performZoom(nil)
                 }
             } else {
+                // The file tabs hold the window still while the pointer is on them; here it is on empty title bar.
+                window.isMovable = true
                 window.performDrag(with: event)
             }
         }

@@ -89,8 +89,7 @@ struct NewHomeNotificationSwipe: NSViewRepresentable {
         }
 
         private func handle(_ event: NSEvent) -> NSEvent? {
-            guard let window, event.window === window, event.hasPreciseScrollingDeltas,
-                  event.momentumPhase.isEmpty else { return event }
+            guard let window, event.window === window else { return event }
             if event.phase == .began {
                 state = isOver(event.locationInWindow) ? .deciding : .idle
                 dx = 0

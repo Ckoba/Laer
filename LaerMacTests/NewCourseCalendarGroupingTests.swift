@@ -57,6 +57,15 @@ struct NewCourseCalendarGroupingTests {
         #expect(NewCourseCalendarView.materialCount(plan, site: nil) == 5)
     }
 
+    /// "Readings:" written over a list says what follows; it is nothing to read itself.
+    @Test func aHeadingOverReadingsIsNoMaterial() throws {
+        let plan = try plan("""
+        {"id": 5, "title": "Lecture 3", "elements": [{"id": 1, "title": "Slides.pdf"}],
+         "fields": [{"headingText": "Readings", "text": "Readings:\\nExample handbook, ch. 4\\nSecond citation", "isPlainText": true, "type": 0}]}
+        """)
+        #expect(NewCourseCalendarView.materialCount(plan, site: nil) == 3)
+    }
+
     @Test func aPlanWithNothingPostedCountsNone() throws {
         let plan = try plan(#"{"id": 6, "title": "Lecture 4", "displayDescription": "Bring a laptop."}"#)
         #expect(NewCourseCalendarView.materialCount(plan, site: nil) == 0)

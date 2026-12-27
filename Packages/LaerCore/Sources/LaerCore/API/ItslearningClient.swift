@@ -224,7 +224,10 @@ public struct SiteDirectory: Sendable {
         let data = try await read(ReadRequest(
             percentEncodedPath: "/restapi/sites/shortnames/\(encoded)/v1", routeTemplate: "sites/shortnames/{name}/v1"
         ))
-        let site = try ItslearningClient.decode(Site.self, from: data, route: "sites/shortnames/{name}/v1")
+        // An unknown short name is answered with 200 and a JSON null.
+        guard let site = try ItslearningClient.decode(Site?.self, from: data, route: "sites/shortnames/{name}/v1") else {
+            throw APIError.notFound
+        }
         guard Self.isItslearningHost(site) else {
             throw APIError.schema("site base URL is not an itslearning host")
         }
@@ -270,6 +273,11 @@ public struct SiteDirectory: Sendable {
 
     private func read(_ request: ReadRequest) async throws -> Data {
         let read = try await transport.send(request)
+        switch read.status {
+        case 429: throw APIError.throttled(retryAfter: read.retryAfter)
+        case 500..<600: throw APIError.server(status: read.status)
+        default: break
+        }
         // The lookup is public, so an HTML answer means no such site rather than a lost session.
         guard read.status == 200, read.contentType.lowercased().contains("json") else { throw APIError.notFound }
         return read.body

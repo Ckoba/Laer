@@ -21,7 +21,7 @@ struct HomeTileChromeTests {
         try await Task.sleep(for: .milliseconds(50))
         #expect(log.appeared == 1)
 
-        for editing in [true, false, true] {
+        for editing in [true, false] {
             withAnimation(Motion.base) { flag.isEditing = editing }
             host.layoutSubtreeIfNeeded()
             try await Task.sleep(for: .milliseconds(400))

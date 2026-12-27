@@ -28,7 +28,7 @@ enum ReadingExtractor {
         if ext == "pdf" || isSlides(url) {
             text = PDFDocument(url: url)?.string
         } else if ["txt", "md", "markdown"].contains(ext) {
-            text = try? String(contentsOf: url, encoding: .utf8)
+            text = plainText(of: url)
         } else if documentExtensions.contains(ext) {
             text = (try? NSAttributedString(url: url, options: [:], documentAttributes: nil))?.string
         } else {
@@ -36,6 +36,14 @@ enum ReadingExtractor {
         }
         guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return String(text.prefix(maxCharacters))
+    }
+
+    /// UTF-8, UTF-16 with its byte-order mark, or else what older Windows editors save.
+    private static func plainText(of url: URL) -> String? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        if let text = String(data: data, encoding: .utf8) { return text }
+        let isUTF16 = data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF])
+        return String(data: data, encoding: isUTF16 ? .utf16 : .windowsCP1252)
     }
 
     /// The dominant language as an ISO 639-1 code, such as "da" or "en".
@@ -56,22 +64,6 @@ enum OnDeviceModel {
         }
         #endif
         return false
-    }
-
-    /// A short reason category for the log. Never includes content.
-    static var unavailableReason: String {
-        #if canImport(FoundationModels)
-        if #available(macOS 26, *) {
-            switch SystemLanguageModel.default.availability {
-            case .available: return "available"
-            case .unavailable(.deviceNotEligible): return "device not eligible"
-            case .unavailable(.appleIntelligenceNotEnabled): return "apple intelligence off"
-            case .unavailable(.modelNotReady): return "model not ready"
-            case .unavailable: return "unavailable"
-            }
-        }
-        #endif
-        return "requires macOS 26"
     }
 }
 
@@ -125,6 +117,10 @@ struct LectureBriefOutput {
 @available(macOS 26, *)
 struct OnDeviceBriefWriter {
     var language: String?
+    /// These answer in the model's place in specs.
+    var notes: (@Sendable (ReadingChunk) async throws -> ChunkNotesOutput)?
+    var combined: (@Sendable () async throws -> ChunkNotesOutput)?
+    var written: (@Sendable () async throws -> LectureBriefOutput)?
     #if compiler(>=6.4)
     var options = GenerationOptions(samplingMode: .greedy)
     #else
@@ -143,16 +139,16 @@ struct OnDeviceBriefWriter {
         var digests: [ChunkDigest] = []
         for chunk in chunks {
             try Task.checkCancellation()
-            digests += await digest(chunk)
+            digests += try await digest(chunk)
         }
         guard !digests.isEmpty else { throw OnDeviceBriefError.nothingUsable }
-        // Combine until one request can hold every note. Each round at least halves the count.
+        // Combine until one request can hold every note.
         var rounds = 0
         while digests.count > 1, BriefChunker.groups(digests).count > 1, rounds < 4 {
             try Task.checkCancellation()
             var next: [ChunkDigest] = []
             for group in BriefChunker.groups(digests) {
-                next.append(group.count == 1 ? group[0] : await combine(group))
+                next.append(group.count == 1 ? group[0] : try await combine(group))
             }
             digests = next
             rounds += 1
@@ -161,43 +157,53 @@ struct OnDeviceBriefWriter {
         return try await brief(from: digests, lectureTitle: lectureTitle)
     }
 
+    /// What the model says about the text itself, as `category` names it. It would say the same again.
+    private static let passageErrors: Set<String> = ["context window", "guardrail", "language", "refusal", "decoding"]
+
     /// Notes on one chunk. A chunk that overflows the window is halved once; one the model
-    /// declines is skipped, so one passage never blocks the brief.
-    private func digest(_ chunk: ReadingChunk, canSplit: Bool = true) async -> [ChunkDigest] {
+    /// declines is skipped, so one passage never blocks the brief. Any other error stops the brief: once
+    /// saved it is not written again, so it must not miss a passage because the model was busy.
+    func digest(_ chunk: ReadingChunk, canSplit: Bool = true) async throws -> [ChunkDigest] {
         let session = LanguageModelSession(instructions: """
             You help a university student prepare for a lecture. You get one excerpt from a course \
             reading. Describe only what the excerpt says. Write in \(languageName).
             """)
         do {
+            if let notes { return [Self.digest(try await notes(chunk))] }
             let response = try await session.respond(to: "Reading: \(chunk.title)\n\n\(chunk.text)", generating: ChunkNotesOutput.self, options: options)
             return [Self.digest(response.content)]
-        } catch LanguageModelSession.GenerationError.exceededContextWindowSize where canSplit {
+        } catch where canSplit && Self.category(error) == "context window" {
             var result: [ChunkDigest] = []
             for half in BriefChunker.chunks(chunk.text, limit: max(chunk.text.count / 2 + 1, 200)) {
-                result += await digest(ReadingChunk(title: chunk.title, index: chunk.index, text: half), canSplit: false)
+                result += try await digest(ReadingChunk(title: chunk.title, index: chunk.index, text: half), canSplit: false)
             }
             return result
         } catch {
-            BriefLog.log.notice("chunk skipped: \(Self.category(error), privacy: .public)")
+            let category = Self.category(error)
+            guard Self.passageErrors.contains(category) else { throw error }
+            BriefLog.log.notice("chunk skipped: \(category, privacy: .public)")
             return []
         }
     }
 
-    private func combine(_ group: [ChunkDigest]) async -> ChunkDigest {
+    func combine(_ group: [ChunkDigest]) async throws -> ChunkDigest {
         let session = LanguageModelSession(instructions: """
             You combine notes on parts of course readings into one set of notes, keeping the main \
             argument and dropping repetition. Use only the notes. Write in \(languageName).
             """)
         let notes = group.map(\.promptText).joined(separator: "\n\n")
         do {
+            if let combined { return Self.digest(try await combined()) }
             return Self.digest(try await session.respond(to: notes, generating: ChunkNotesOutput.self, options: options).content)
         } catch {
-            BriefLog.log.notice("combine fell back: \(Self.category(error), privacy: .public)")
+            let category = Self.category(error)
+            guard Self.passageErrors.contains(category) else { throw error }
+            BriefLog.log.notice("combine fell back: \(category, privacy: .public)")
             return BriefMerger.combined(group)
         }
     }
 
-    private func brief(from digests: [ChunkDigest], lectureTitle: String?) async throws -> BriefDraft {
+    func brief(from digests: [ChunkDigest], lectureTitle: String?) async throws -> BriefDraft {
         let session = LanguageModelSession(instructions: """
             You write a short pre-lecture brief for a university student from notes on the lecture's \
             readings. Be concrete and faithful to the notes; do not add facts. Write in \(languageName).
@@ -205,15 +211,19 @@ struct OnDeviceBriefWriter {
         let notes = digests.map(\.promptText).joined(separator: "\n\n")
         let prompt = (lectureTitle.map { "Lecture: \($0)\n\n" } ?? "") + "Notes on the readings:\n\(notes)"
         do {
-            let output = try await session.respond(to: prompt, generating: LectureBriefOutput.self, options: options).content
+            let output = if let written { try await written() } else {
+                try await session.respond(to: prompt, generating: LectureBriefOutput.self, options: options).content
+            }
             return BriefDraft(
                 summary: BriefMerger.sentences(output.summary, limit: 5),
                 keyQuestions: BriefMerger.lines([output.keyQuestions], limit: 4),
                 concepts: BriefMerger.concepts([output.concepts.map(Self.concept), digests.flatMap(\.concepts)], limit: 6)
             )
         } catch {
-            // Notes without questions are still worth showing.
-            BriefLog.log.notice("brief fell back: \(Self.category(error), privacy: .public)")
+            let category = Self.category(error)
+            guard Self.passageErrors.contains(category) else { throw error }
+            // Notes without questions are still worth showing when the model won't write from them.
+            BriefLog.log.notice("brief fell back: \(category, privacy: .public)")
             let combined = BriefMerger.combined(digests)
             guard !combined.summary.isEmpty else { throw error }
             return BriefDraft(summary: combined.summary, keyQuestions: [], concepts: Array(combined.concepts.prefix(6)))
@@ -229,6 +239,23 @@ struct OnDeviceBriefWriter {
     }
 
     static func category(_ error: Error) -> String {
+        #if compiler(>=6.4)
+        // macOS 27 throws these in place of `GenerationError`.
+        if #available(macOS 27, *) {
+            switch error {
+            case LanguageModelError.contextSizeExceeded: return "context window"
+            case LanguageModelError.guardrailViolation: return "guardrail"
+            case LanguageModelError.unsupportedLanguageOrLocale: return "language"
+            case LanguageModelError.refusal: return "refusal"
+            case LanguageModelError.rateLimited: return "rate limited"
+            case LanguageModelError.timeout: return "timeout"
+            case is GeneratedContent.ParsingError: return "decoding"
+            case LanguageModelSession.Error.concurrentRequests: return "concurrent requests"
+            case is SystemLanguageModel.Error: return "assets unavailable"
+            default: break
+            }
+        }
+        #endif
         guard let error = error as? LanguageModelSession.GenerationError else {
             return error is CancellationError ? "cancelled" : "other"
         }

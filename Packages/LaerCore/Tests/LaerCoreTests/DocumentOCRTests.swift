@@ -9,7 +9,7 @@ import UniformTypeIdentifiers
 
 @Suite(.serialized) struct DocumentOCRTests {
     @Test func skipsEmbeddedTextAndResumesAfterTheLastScannedPage() throws {
-        let root = try makeWorkspace()
+        let root = try makeTemporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let file = root.appendingPathComponent("reading.pdf")
         try writePDF(file, imagePages: [false, true, true, true])
@@ -28,9 +28,64 @@ import UniformTypeIdentifiers
         #expect(DocumentOCR.needsRecognition("Page 2"))
     }
 
+    /// Text is recognized in the languages set on the Mac, in their order, whatever region they carry.
+    @Test(arguments: [
+        (["de-AT", "da-DK"], ["de-DE", "da-DK"]),
+        (["en-GB", "en-US"], ["en-US"]),
+        (["zh-Hant-HK", "zh-Hans-CN"], ["zh-Hant", "zh-Hans"]),
+        (["is-IS", "fr"], ["fr-FR"]),
+        (["is-IS"], []),
+    ])
+    func recognitionFollowsTheMacsLanguages(preferred: [String], expected: [String]) {
+        let supported = ["en-US", "fr-FR", "de-DE", "zh-Hans", "zh-Hant", "da-DK"]
+        #expect(DocumentOCR.recognitionLanguages(preferred: preferred, supported: supported) == expected)
+    }
+
+    /// A page smaller than the raster is drawn up to its full size, whichever way it is turned.
+    @Test(arguments: [0, 90, 180, 270])
+    func aSmallPageFillsTheRaster(rotation: Int) throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("scan.pdf")
+        // The page shows a crop of a larger sheet. The crop is black but for a white top left quarter.
+        var sheet = CGRect(x: 0, y: 0, width: 700, height: 900)
+        let crop = CGRect(x: 50, y: 30, width: 595, height: 842)
+        let pdf = try #require(CGContext(file as CFURL, mediaBox: &sheet, nil))
+        pdf.beginPDFPage(nil)
+        pdf.setFillColor(gray: 0, alpha: 1)
+        pdf.fill(crop)
+        pdf.setFillColor(gray: 1, alpha: 1)
+        pdf.fill(CGRect(x: crop.minX, y: crop.midY, width: crop.width / 2, height: crop.height / 2))
+        pdf.endPDFPage()
+        pdf.closePDF()
+        let document = try #require(PDFDocument(url: file))
+        let page = try #require(document.page(at: 0))
+        page.setBounds(crop, for: .cropBox)
+        page.rotation = rotation
+        try #require(document.write(to: file))
+
+        var raster: CGImage?
+        _ = try DocumentOCR.readPDF(from: file, startPage: 0) { image in
+            raster = image
+            return ""
+        }
+        let image = try #require(raster)
+        #expect(max(image.width, image.height) == 1_536)
+        #expect((image.width > image.height) == (rotation % 180 == 90))
+        let context = try #require(CGContext(
+            data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: image.width,
+            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        let pixels = try #require(context.data).assumingMemoryBound(to: UInt8.self)
+        // Just inside each corner, clockwise from the top left. Rows run from the top.
+        let (left, right, top, bottom) = (8, image.width - 9, 8, image.height - 9)
+        let corners = [(left, top), (right, top), (right, bottom), (left, bottom)].map { pixels[$0.1 * image.width + $0.0] > 128 }
+        #expect(corners == (0..<4).map { $0 == rotation / 90 })
+    }
+
     @Test(arguments: ["png", "jpg"])
     func recognizesSavedImageWithoutAPageNumber(_ fileExtension: String) throws {
-        let root = try makeWorkspace()
+        let root = try makeTemporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let file = root.appendingPathComponent("scan.\(fileExtension)")
         let type = fileExtension == "png" ? UTType.png : UTType.jpeg
@@ -60,7 +115,7 @@ import UniformTypeIdentifiers
     }
 
     @Test func cancellationDuringRecognitionDiscardsTheUncommittedBatch() async throws {
-        let root = try makeWorkspace()
+        let root = try makeTemporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let file = root.appendingPathComponent("scan.pdf")
         try writePDF(file, imagePages: [true, true])
@@ -71,12 +126,6 @@ import UniformTypeIdentifiers
             }
         }
         await #expect(throws: CancellationError.self) { try await worker.value }
-    }
-
-    private func makeWorkspace() throws -> URL {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        return root
     }
 
     private func writePDF(_ url: URL, imagePages: [Bool]) throws {

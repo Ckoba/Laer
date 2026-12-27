@@ -26,14 +26,9 @@ struct SceneContentTests {
                 nil
             }
         }
-        let model = await AppModel.forTesting(transport: transport)
-        do {
+        try await withTestModel(transport: transport) { model in
             try await checkSceneContent(model: model, renameCourse: { renamedCourse.withLock { $0 = true } })
-        } catch {
-            await model.cleanupForTesting()
-            throw error
         }
-        await model.cleanupForTesting()
     }
 
     @Test func refreshesOncePerActivationAndWake() async throws {
@@ -56,6 +51,75 @@ struct SceneContentTests {
         try await update(host)
         #expect(calls == 3)
         #expect(!window.isVisible)
+    }
+
+    /// The window owns what Updates shows, so a page made anew on each visit has the posts of the last one.
+    @Test func updatesFillsTheLoaderTheWindowKeeps() async throws {
+        let transport = specTransport { request in
+            guard request.routeTemplate == "courses/{id}/bulletins/v1" else { return nil }
+            return .json(FixtureResponses.page(#"{"LightBulletinId": 7, "Text": "<p>Example announcement</p>"}"#, count: 1))
+        }
+        try await withTestModel(transport: transport) { model in
+            await model.refreshCourses()
+            let suite = "LaerUpdatesLoader-\(UUID())"
+            let defaults = try #require(UserDefaults(suiteName: suite))
+            defer { discardTestDefaults(defaults, suite: suite) }
+            defaults.set(true, forKey: HomeInterface.preferenceKey)
+            model.navigation.show(.updates)
+            let feed = UpdatesFeedLoader()
+            let host = NSHostingView(rootView: MainView(updatesLoader: feed)
+                .environment(model).environment(Updater()).defaultAppStorage(defaults))
+            let window = offscreenWindow(host)
+            defer { window.contentView = nil }
+            await waitUntil {
+                host.layoutSubtreeIfNeeded()
+                return !feed.content(in: model, courseID: nil).posts.isEmpty
+            }
+            #expect(!feed.content(in: model, courseID: nil).posts.isEmpty)
+        }
+    }
+
+    /// Each visit to Updates starts from the saved posts: a failure of the last visit does not come along.
+    @Test(arguments: [AppModel.Selection.home, .course(12)])
+    func updatesStartsAVisitWithoutTheLastOnesFailure(leavingFor other: AppModel.Selection) async throws {
+        let failing = OSAllocatedUnfairLock(initialState: false)
+        let transport = specTransport { request in
+            guard request.routeTemplate == "courses/{id}/bulletins/v1" else { return nil }
+            if failing.withLock({ $0 }), request.path.contains("/11/") { return .json("{}", status: 503) }
+            return .json(FixtureResponses.page(#"{"LightBulletinId": 7, "Text": "<p>Example announcement</p>"}"#, count: 1))
+        }
+        try await withTestModel(transport: transport) { model in
+            await model.refreshCourses()
+            let suite = "LaerUpdatesVisit-\(UUID())"
+            let defaults = try #require(UserDefaults(suiteName: suite))
+            defer { discardTestDefaults(defaults, suite: suite) }
+            defaults.set(true, forKey: HomeInterface.preferenceKey)
+            model.navigation.show(.updates)
+            let feed = UpdatesFeedLoader()
+            let host = NSHostingView(rootView: MainView(updatesLoader: feed)
+                .environment(model).environment(Updater()).defaultAppStorage(defaults))
+            let window = offscreenWindow(host)
+            defer { window.contentView = nil }
+            @MainActor func pageIsOpen() -> Bool {
+                host.layoutSubtreeIfNeeded()
+                return AccessibilityTree.first(in: host) { $0.accessibilityIdentifier?() == "updates.redesigned" } != nil
+            }
+            @MainActor func status() -> UpdatesFeed.Status { feed.content(in: model, courseID: nil).status }
+            await waitUntil { pageIsOpen() && status() == .current }
+            try #require(pageIsOpen() && status() == .current)
+
+            failing.withLock { $0 = true }
+            await feed.load(using: model, refreshing: true)
+            try #require(status() == .failed)
+            model.navigation.show(other)
+            await waitUntil { !pageIsOpen() }
+            try #require(!pageIsOpen())
+
+            model.navigation.show(.updates)
+            await waitUntil { pageIsOpen() && status() == .current }
+            #expect(status() == .current)
+            #expect(feed.content(in: model, courseID: 11).posts.map(\.bulletin.id) == [7])
+        }
     }
 
     @Test func calendarLoadsTheSharedNotificationsBeforeTheBellOpens() async throws {
@@ -114,16 +178,16 @@ struct SceneContentTests {
             for _ in 0..<3 {
                 NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
             }
-            for _ in 0..<50 where activity.loadProblem(in: model) == nil {
+            for _ in 0..<50 where activity.isLoading || activity.loadProblem(in: model) == nil {
                 try await Task.sleep(for: .milliseconds(20))
             }
-            #expect(activity.loadProblem(in: model) != nil)
+            try #require(!activity.isLoading)
+            try #require(activity.loadProblem(in: model) != nil)
             #expect(activity.items(in: model).map(\.id) == cached)
 
-            NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
-            let reads = { transport.requests.count { $0.routeTemplate == "notifications/v2" } }
-            for _ in 0..<50 where reads() < 2 { try await Task.sleep(for: .milliseconds(20)) }
-            #expect(reads() == 2)
+            await activity.refreshOnActivation(using: model)
+            let reads = transport.requests.count { $0.routeTemplate == "notifications/v2" }
+            #expect(reads == 2)
         }
     }
 
@@ -164,6 +228,8 @@ struct SceneContentTests {
 
         let suite = "LaerSceneContent.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
+        // The menu bar item checked below is the classic interface's.
+        defaults.set(false, forKey: HomeInterface.preferenceKey)
         defaults.set(true, forKey: LaerScenePreferences.showsMenuBarKey)
         defer { discardTestDefaults(defaults, suite: suite) }
 

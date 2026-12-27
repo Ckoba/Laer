@@ -14,9 +14,7 @@ func plan(
 
 /// Course 42's plans as the plans read returns `records`, keyed by plan ID.
 func readPlans(_ records: [String]) async throws -> [Int: PlanPreview] {
-    let plans = try await FixturePlans.read(records, courseId: 42, timeZone: .gmt)
-    try #require(plans.count == records.count)
-    return Dictionary(uniqueKeysWithValues: plans.map { ($0.planId, $0) })
+    Dictionary(uniqueKeysWithValues: try await planList(records).map { ($0.planId, $0) })
 }
 
 /// Course 42's plans as the plans read returns `records`, in route order.

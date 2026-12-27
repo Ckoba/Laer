@@ -50,7 +50,7 @@ public struct WriteRequest: Sendable, Hashable {
     public var relativeURLString: String {
         var components = URLComponents()
         components.path = path
-        if !query.isEmpty { components.queryItems = query }
+        components.setRequestQuery(query)
         return components.string ?? path
     }
 
@@ -314,7 +314,7 @@ public struct ItslearningWriter: Sendable {
     }
 
     public func uploadMessageAttachment(_ part: UploadPart) async throws -> [MessageAttachment] {
-        let attachments: [MessageAttachment] = try await send(WriteRequest(
+        let attachments: [MessageAttachment] = try await upload(WriteRequest(
             method: .post, path: "/restapi/personal/instantmessages/attachment/v1",
             body: .multipart([part]), routeTemplate: "instantmessages/attachment/v1"))
         guard !attachments.isEmpty, attachments.allSatisfy({
@@ -347,7 +347,9 @@ public struct ItslearningWriter: Sendable {
             return "This assignment isn't open for submissions yet"
         }
         if let deadline = realDate(assignment.deadline), deadline < now, assignment.isSubmissionAfterDeadlineAllowed != true {
-            return "The deadline has passed and late answers are not accepted"
+            // Without the rule from itslearning the form stays closed, but nothing claims that late answers are refused.
+            return assignment.isSubmissionAfterDeadlineAllowed == false
+                ? "The deadline has passed and late answers are not accepted" : "The deadline has passed"
         }
         if let activeTo = realDate(assignment.activeTo), activeTo < now {
             return "This assignment is no longer open for submissions"
@@ -384,7 +386,7 @@ public struct ItslearningWriter: Sendable {
     }
 
     public func uploadTempFile(_ part: UploadPart) async throws -> UploadedTempFile {
-        try await send(WriteRequest(
+        try await upload(WriteRequest(
             method: .post, path: "/restapi/personal/fileupload/temp/v1",
             body: .multipart([part]), routeTemplate: "fileupload/temp/v1"))
     }
@@ -482,7 +484,18 @@ public struct ItslearningWriter: Sendable {
         WriteRequest(method: method, path: path, body: .json(try JSONEncoder().encode(body)), routeTemplate: route)
     }
 
+    /// The service accepted the write, so an answer that can't be read leaves its outcome unknown.
     private func send<T: Decodable>(_ request: WriteRequest) async throws -> T {
+        let data = try await transport.sendWrite(request).validatedWrite()
+        do {
+            return try ItslearningClient.decode(T.self, from: data, route: request.routeTemplate, dates: .macZone)
+        } catch {
+            throw WriteError.unconfirmed
+        }
+    }
+
+    /// Puts a file in temporary storage. An answer that can't be read stops there, before anything is submitted.
+    private func upload<T: Decodable>(_ request: WriteRequest) async throws -> T {
         let data = try await transport.sendWrite(request).validatedWrite()
         return try ItslearningClient.decode(T.self, from: data, route: request.routeTemplate, dates: .macZone)
     }

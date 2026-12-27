@@ -18,29 +18,37 @@ extension AppModel {
     func refreshStarred() async {
         let session = CollectionSession(self)
         let collection = SnapshotCollection<StoredId>.starred
+        // A read begun before a change may not know it, so one begun after never joins it and it never replaces the list.
+        let change = starChanges
         do {
-            let result = try await fetch(collection)
-            guard session.isCurrent(self), result.isComplete,
+            let result = try await fetch(key: "\(collection.readKey)-\(change)") { try await collection.read($0) }
+            guard session.isCurrent(self), change == starChanges, result.isComplete,
                   let saved = await session.store?.commit(result, to: collection, at: Date()),
-                  session.isCurrent(self) else { return }
+                  session.isCurrent(self), change == starChanges else { return }
             starredIds = Set(saved.records.map(\.value))
+            keepCourseColors()
         } catch {
             // The saved list stays. Courses still show, grouped as they were.
         }
     }
 
-    func toggleActive(_ course: Course, animation: Animation? = nil) async {
+    /// Throws when the site did not confirm the change, so the place that asked for it can say so.
+    func toggleActive(_ course: Course, animation: Animation? = nil) async throws {
         let session = CollectionSession(self)
         let id = course.courseId
         do {
             try await write { try await $0.toggleFavorite(courseId: id) }
             guard session.isCurrent(self) else { return }
+            starChanges += 1
+            keepCourseColors()
             NewHomeInput.animate(animation) {
                 if starredIds.contains(id) { starredIds.remove(id) } else { starredIds.insert(id) }
             }
             await refreshStarred()
         } catch {
-            if session.isCurrent(self) { sessionNoticeIfNeeded(error) }
+            guard session.isCurrent(self) else { return }
+            sessionNoticeIfNeeded(error)
+            throw error
         }
     }
 
@@ -93,7 +101,7 @@ extension AppModel {
                   let url = downloads.fileURLIfPresent(for: asset) else { return }
             let item = ViewerItem(id: asset.id, title: hit.title, fileURL: url, startPage: document.page,
                                   searchMatch: document.recognizedText == true ? nil : hit.matchedText,
-                                  courseId: hit.courseId ?? hit.resource?.courseId)
+                                  courseId: hit.courseId ?? hit.resource?.courseId, pageRequest: UUID())
             showOpenedFile(item, focusSession: focusSession)
             if let resource = hit.resource { noteRecent(resource) }
         }

@@ -8,6 +8,7 @@ struct NewMessagesNewConversation: View {
     @Environment(Navigation.self) private var navigation
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.messagesAreNarrow) private var narrow
     @State private var query = ""
     @State private var confirmsDiscard = false
     @State private var recipientSearch = RecipientSearch()
@@ -24,6 +25,7 @@ struct NewMessagesNewConversation: View {
     private var compose: NewMessagesCompose { draft.compose }
     private var recipients: [Recipient] { draft.recipients }
 
+    private var edge: CGFloat { narrow ? 0 : Space.pageEdge }
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
     private var choices: [Recipient] { recipientSearch.matches(query).filter { r in !recipients.contains { $0.id == r.id } } }
 
@@ -33,7 +35,7 @@ struct NewMessagesNewConversation: View {
                 if let back {
                     NewMessagesBackButton(action: back)
                 }
-                Text("New message").font(NewUITokens.font(.subheading, .semibold)).accessibilityAddTraits(.isHeader)
+                Text("New message").font(NewUITokens.font(.subheading, .semibold)).lineLimit(1).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 0)
                 if draft.hasContent {
                     NewMessagesDiscardButton { confirmsDiscard = true }
@@ -48,12 +50,12 @@ struct NewMessagesNewConversation: View {
                 .help("Close (Esc)")
                 .accessibilityLabel("Close new message")
             }
-            .padding(.horizontal, Space.pageEdge)
+            .padding(.horizontal, edge)
             .frame(height: NewMessagesBackButton.barHeight)
             toField
-                .padding(.horizontal, Space.pageEdge)
+                .padding(.horizontal, edge)
                 .padding(.top, Space.s12)
-                .overlay(alignment: .topLeading) { suggestions.padding(.top, 56).padding(.leading, Space.pageEdge) }
+                .overlay(alignment: .topLeading) { suggestions.padding(.top, 56).padding(.horizontal, edge) }
                 .zIndex(1)
             Spacer(minLength: 0)
         }
@@ -70,7 +72,13 @@ struct NewMessagesNewConversation: View {
         }
         .onChange(of: query) { highlighted = 0 }
         .onChange(of: compose.attachments.files.map(\.name)) { draft.attachedFilesChanged(from: $0, to: $1) }
-        .onAppear { toFocused = true }
+        // Also when asked for again while it is open. As it appears, the window has not taken the field in yet and gives
+        // the keyboard to the first field it knows, the list's Search; so To asks once the window has it.
+        .task(id: navigation.newMessageRequests) {
+            toFocused = false
+            await Task.yield()
+            toFocused = true
+        }
         // Kept like a reply: after a pause in typing and on leaving.
         .onChange(of: draft.saved) { navigation.flushReplyDraftsSoon() }
         .onDisappear { navigation.flushReplyDrafts() }
@@ -166,7 +174,7 @@ struct NewMessagesNewConversation: View {
             .onChange(of: highlighted) { _, index in
                 if shown.indices.contains(index) { scroller.scrollTo(shown[index].id) }
             } }
-            .frame(width: 380, height: min(300, CGFloat(shown.count) * 42 + 12))
+            .frame(maxWidth: 380).frame(height: min(300, CGFloat(shown.count) * 42 + 12))
             .newMessagesGlass(RoundedRectangle(cornerRadius: 14, style: .continuous))
             .shadow(color: .black.opacity(0.14), radius: 14, y: 8)
             .transition(.opacity.combined(with: .scale(0.97, anchor: .topLeading)))
@@ -201,8 +209,8 @@ struct NewMessagesNewConversation: View {
     }
 }
 
-/// Tokens that wrap onto the next line, like the To field of any mail app.
-private struct FlowTokens: Layout {
+/// Views that wrap onto the next line, like the To field of any mail app.
+struct FlowTokens: Layout {
     var spacing: CGFloat = 5
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {

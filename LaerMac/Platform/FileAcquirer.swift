@@ -351,7 +351,9 @@ final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate
             finish(with: nil)
             return .cancel
         }
-        guard let value = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+        // As for the script's answers: a third-party frame can name no file, by moving itself to an address that does.
+        guard action.targetFrame?.isMainFrame == true || Self.isTrustedFrame(action.sourceFrame, site: session.site.baseURL),
+              let value = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
             .first(where: { $0.name == "FileDownloadUrl" })?.value,
               let file = URL(string: value, relativeTo: url)?.absoluteURL,
               ItslearningHosts.isHostedFile(file, site: session.site.baseURL) else { return .allow }

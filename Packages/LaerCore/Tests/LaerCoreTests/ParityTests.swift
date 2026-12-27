@@ -4,6 +4,18 @@ import Testing
 import LaerFixtures
 
 @Suite struct ParityTests {
+    @Test func stressCalendarIncludesWholeLocalDays() async throws {
+        let client = ItslearningClient(transport: FixtureWorld(FixtureResponses(stress: true)))
+        let events = try await client.calendarEvents(from: .now).items.filter { $0.title == "Open day" }
+        #expect(!events.isEmpty)
+        let calendar = Calendar.current
+        for event in events {
+            let start = try #require(event.fromDate)
+            #expect(calendar.startOfDay(for: start) == start)
+            #expect(event.toDate == calendar.date(byAdding: .day, value: 1, to: start))
+        }
+    }
+
     @Test func personalCalendarSendsFromDateAndDecodes() async throws {
         let transport = RecordingTransport(routes: ["calendar/events/v1": FixtureResponses.page(#"""
             {"EventId": 41, "EventTitle": "Lecture", "FromDate": "2026-11-02T09:00:00Z", "ToDate": "2026-11-02T10:00:00Z",
@@ -49,6 +61,17 @@ import LaerFixtures
         #expect(blocks[2].files?.first?.name == "notes.pdf")
     }
 
+    @Test func pagePreservesSourceOrderForUnnumberedBlocksAfterNumberedOnes() throws {
+        let json = #"""
+            {"elementId": 90, "contentBlocks": [
+              {"contentBlockId": 2, "order": 2}, {"contentBlockId": 3},
+              {"contentBlockId": 1, "order": 1}, {"contentBlockId": 4}
+            ]}
+            """#
+        let page = try JSONDecoder().decode(PageContent.self, from: Data(json.utf8))
+        #expect(page.orderedBlocks.map(\.contentBlockId) == [1, 2, 3, 4])
+    }
+
     @Test func pageWithoutBlocksIsValid() async throws {
         let transport = RecordingTransport(routes: ["pages/{id}/v1": #"{"elementId": 91, "title": "Empty", "contentBlocks": null}"#])
         let page = try await ItslearningClient(transport: transport).page(elementId: 91)
@@ -83,6 +106,26 @@ import LaerFixtures
         let answer = try await client.assignmentAnswer(elementId: 70, personId: 1001)
         #expect(answer.isDraft == false)
         #expect(answer.submitted != nil)
+    }
+
+    /// No real answer has been seen, so a field of another shape leaves out that field and nothing else.
+    @Test func anAnswerWithUnexpectedFieldsKeepsTheRest() async throws {
+        let client = ItslearningClient(transport: RecordingTransport(routes: ["assignments/{id}/answers/persons/{id}/v1": #"""
+            {"AnswerId": 5, "IsDraft": "no", "Submitted": {"At": 1}, "Text": "<p>Kept</p>", "Grade": {"Value": 7},
+             "Files": [{"FileId": "x7", "Name": "notes.pdf", "Size": "2 kB"}, {"FileId": 8, "Name": null}, 4]}
+            """#]))
+        let answer = try await client.assignmentAnswer(elementId: 70, personId: 1001)
+        #expect(answer.isDraft == nil && answer.submitted == nil && answer.text == "<p>Kept</p>")
+        #expect(answer.files?.map(\.fileId) == [0, 8])
+        #expect(answer.files?.map(\.name) == ["notes.pdf", nil])
+    }
+
+    @Test func aSavedAnswerKeepsNoSignatureOfALink() async throws {
+        let body = #"{"AnswerId": 5, "Text": "<a href='/file/11?document=1&amp;signature=fixture-secret'>Mine</a>"}"#
+        let answer = try JSONDecoder().decode(AssignmentAnswer.self, from: Data(body.utf8))
+        let saved = try JSONEncoder().encode(answer)
+        #expect(!String(decoding: saved, as: UTF8.self).contains("fixture-secret"))
+        #expect(try JSONDecoder().decode(AssignmentAnswer.self, from: saved).text?.contains("document=1") == true)
     }
 
     @Test func topicsAndParticipantsDecode() async throws {
@@ -327,5 +370,85 @@ import LaerFixtures
             .paragraph([RichRun(text: "Thanks \u{00C6}\u{00E6}")]),
         ])
         #expect(RichText.preview(blocks) == "Hi all, see https://example.itslearning.com/a today. Thanks \u{00C6}\u{00E6}")
+    }
+
+    /// "<" starts a tag only where a browser would start one. Everything else is the author's text.
+    @Test func angleBracketsThatAreNotTagsStayAsText() {
+        func text(_ html: String) -> String { RichText.plainText(RichText.blocks(fromHTML: html)) }
+        #expect(text("See <https://example.com/a> today") == "See <https://example.com/a> today")
+        #expect(text("if a<b and c>d stop") == "if a<b and c>d stop")
+        #expect(text("Hand in <name>.pdf\nby Friday") == "Hand in <name>.pdf\nby Friday")
+        #expect(text("Ask <sam@example.com>") == "Ask <sam@example.com>")
+        #expect(RichText.blocks(fromHTML: "<p>x < 3 and y > 2</p>") == [.paragraph([RichRun(text: "x < 3 and y > 2")])])
+        #expect(RichText.blocks(fromHTML: "<p>See <https://example.com/a> or <mailto:sam@example.com></p>") == [.paragraph([
+            RichRun(text: "See "), RichRun(text: "https://example.com/a", link: "https://example.com/a"), RichRun(text: " or "),
+            RichRun(text: "sam@example.com", link: "mailto:sam@example.com"),
+        ])])
+        // Word's own tags, comments and declarations are still markup.
+        #expect(RichText.blocks(fromHTML: "<!DOCTYPE html><!-- a > b --><P >One<o:p></o:p><br/>two</P>") == [
+            .paragraph([RichRun(text: "One\ntwo")]),
+        ])
+    }
+
+    @Test func oneLetterTagsMayCarryBareAttributes() {
+        func text(_ html: String) -> String { RichText.plainText(RichText.blocks(fromHTML: html)) }
+        #expect(text("<p hidden>x</p>") == "x")
+        #expect(text("<p>see <a name>anchor</a> x</p>") == "see anchor x")
+        #expect(text("<p nowrap>Hello</p><p>there</p>") == "Hello\n\nthere")
+        #expect(text("<P NOWRAP hidden/>Hello</P>") == "Hello")
+        #expect(text("<p>if a<b and c>d stop</p>") == "if a<b and c>d stop")
+    }
+
+    @Test func aListItemKeepsItsLaterParagraphs() {
+        #expect(RichText.blocks(fromHTML: "<ol><li><p>one</p><p>two</p></li><li>three</li></ol>") == [
+            .listItem(ordered: true, number: 1, depth: 0, runs: [RichRun(text: "one"), RichRun(text: "\n"), RichRun(text: "two")]),
+            .listItem(ordered: true, number: 2, depth: 0, runs: [RichRun(text: "three")]),
+        ])
+        #expect(RichText.blocks(fromHTML: "<ul><li>a</ul><p>after</p>") == [
+            .listItem(ordered: false, number: 1, depth: 0, runs: [RichRun(text: "a")]),
+            .paragraph([RichRun(text: "after")]),
+        ])
+        #expect(RichText.blocks(fromHTML: "<ol><li>a<ul><li>b</li></ul>c</li><li>d</li></ol>") == [
+            .listItem(ordered: true, number: 1, depth: 0, runs: [RichRun(text: "a")]),
+            .listItem(ordered: false, number: 1, depth: 1, runs: [RichRun(text: "b")]),
+            .listItem(ordered: true, number: nil, depth: 0, runs: [RichRun(text: "c")]),
+            .listItem(ordered: true, number: 2, depth: 0, runs: [RichRun(text: "d")]),
+        ])
+    }
+
+    @Test func anUnclosedPreKeepsItsText() {
+        #expect(RichText.blocks(fromHTML: "<p>Run</p><pre>swift test") == [.paragraph([RichRun(text: "Run")]), .code("swift test")])
+        #expect(RichText.blocks(fromHTML: "<table><tr><td>Run</td><td><pre>swift test") == [
+            .table(rows: [[RichTableCell(runs: [RichRun(text: "Run")]), RichTableCell(runs: [RichRun(text: "swift test", code: true)])]]),
+        ])
+    }
+
+    /// A table cell holds text and pictures, so a video in one follows the table.
+    @Test func mediaInATableFollowsIt() {
+        let embed = "<iframe src='https://example.com/v'></iframe>"
+        #expect(RichText.blocks(fromHTML: "<table><tr><td>\(embed)</td></tr></table>") == [.embed(source: "https://example.com/v")])
+        let video = "<video><source src='https://example.com/a.mp4'></video>"
+        #expect(RichText.blocks(fromHTML: "<table><tr><td>Watch</td><td>\(video)</td></tr></table><p>after</p>") == [
+            .table(rows: [[RichTableCell(runs: [RichRun(text: "Watch")]), RichTableCell(runs: [])]]),
+            .media(sources: ["https://example.com/a.mp4"], kind: .video),
+            .paragraph([RichRun(text: "after")]),
+        ])
+    }
+
+    @Test(arguments: ["video", "audio"])
+    func unclosedMediaInACellEndsWithTheCell(tag: String) {
+        let kind: CourseMedia.Kind = tag == "video" ? .video : .audio
+        let html = "<table><tr><td><\(tag) src='https://example.com/a'></td><td>text</td></tr></table><p>after</p>"
+        #expect(RichText.blocks(fromHTML: html) == [
+            .table(rows: [[RichTableCell(runs: []), RichTableCell(runs: [RichRun(text: "text")])]]),
+            .media(sources: ["https://example.com/a"], kind: kind),
+            .paragraph([RichRun(text: "after")]),
+        ])
+    }
+
+    @Test func symbolGreekAndWindowsEntities() {
+        #expect(RichText.Entities.decode("&alpha;&Omega;&thetasym; &le; &infin; &sum; &dagger; &hArr;") == "αΩϑ ≤ ∞ ∑ † ⇔")
+        #expect(RichText.Entities.decode("1&#150;2 it&#146;s &#x80;5") == "1–2 it’s €5")
+        #expect(RichText.Entities.decode("&unknown; &AMP; &#233;") == "&unknown; & é")
     }
 }

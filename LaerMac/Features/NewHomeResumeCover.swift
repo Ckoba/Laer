@@ -80,8 +80,10 @@ enum NewHomeDateStamp {
         if let yesterday = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(date, inSameDayAs: yesterday) {
             return relative(days: -1, context: .beginningOfSentence, locale: locale)
         }
-        return date.formatted(calendar.isDate(date, equalTo: now, toGranularity: .weekOfYear)
-            ? style.weekday(.abbreviated) : style.day().month(.abbreviated))
+        guard !calendar.isDate(date, equalTo: now, toGranularity: .weekOfYear) else {
+            return date.formatted(style.weekday(.abbreviated))
+        }
+        return NewCoursePlanTime.day(date, month: .abbreviated, now: now, calendar: calendar, locale: locale)
     }
 
     /// "today", "yesterday", "12 days ago": the day only, for the middle of a sentence.

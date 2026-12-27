@@ -153,7 +153,8 @@ final class SearchSession {
             localLimit = state.visibleCount
         }
         hasSearched = true
-        keepsRestoredOnline = state.onlineSummary != nil || !state.onlineHits.isEmpty
+        // Without a summary the search was left before every course had answered, so it runs again.
+        keepsRestoredOnline = state.onlineSummary != nil
     }
 
     // MARK: Query
@@ -378,10 +379,12 @@ final class SearchSession {
     private func trimmedDetail(_ hit: SearchHit, course: String?) -> String? {
         guard let detail = hit.detail, !detail.isEmpty else { return nil }
         guard scopedCourse != nil, let course, !course.isEmpty,
-              detail.range(of: course, options: [.anchored, .caseInsensitive, .diacriticInsensitive]) != nil
+              let match = detail.range(of: course, options: [.anchored, .caseInsensitive, .diacriticInsensitive])
         else { return detail }
-        var rest = Substring(detail.dropFirst(course.count))
-        while let first = rest.first, " ›/,·-–".contains(first) { rest = rest.dropFirst() }
+        let suffix = detail[match.upperBound...]
+        let separators = " ›/,·-–"
+        guard suffix.first.map({ separators.contains($0) }) ?? true else { return detail }
+        let rest = suffix.drop(while: { separators.contains($0) })
         return rest.isEmpty ? nil : String(rest)
     }
 

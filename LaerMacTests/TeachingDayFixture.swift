@@ -9,6 +9,7 @@ struct TeachingDayTransport: ReadTransport {
     /// Weekends teach too, so Home has a next lecture at any hour: from Friday evening until Home moves on to
     /// next week, at Saturday noon, a weekday-only week has none left.
     var weekends = false
+    var now = Date()
 
     static func events(around now: Date, calendar: Calendar = .current, weekends: Bool = false) -> String {
         let today = calendar.startOfDay(for: now)
@@ -29,6 +30,6 @@ struct TeachingDayTransport: ReadTransport {
 
     func send(_ request: ReadRequest) async throws -> ReadResponse {
         guard request.routeTemplate == "calendar/events/v1" else { return try await FixtureTransport().send(request) }
-        return ReadResponse(status: 200, contentType: "application/json", body: Data(Self.events(around: Date(), weekends: weekends).utf8))
+        return ReadResponse(status: 200, contentType: "application/json", body: Data(Self.events(around: now, weekends: weekends).utf8))
     }
 }

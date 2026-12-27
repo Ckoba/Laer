@@ -36,9 +36,15 @@ struct HomeView: View {
     /// The height of a row a tile can be dropped into that no tile sizes yet.
     private let dropRowHeight: CGFloat = 152
 
-    init(layout: HomeLayout = HomeLayout.load(), isEditing: Bool = false) {
+    /// The time now; a spec sets its own.
+    private let clock: () -> Date
+    /// Counts the midnights Home stayed open through. Reading it draws Home again at each one.
+    @State private var midnights = 0
+
+    init(layout: HomeLayout = HomeLayout.load(), isEditing: Bool = false, clock: @escaping () -> Date = { Date() }) {
         _layout = State(initialValue: layout)
         _isEditing = State(initialValue: isEditing)
+        self.clock = clock
     }
 
     private var innerWidth: CGFloat { Self.innerWidth(paneWidth.value) }
@@ -64,7 +70,8 @@ struct HomeView: View {
     }
 
     var body: some View {
-        let now = Date()
+        let _ = midnights
+        let now = clock()
         let request = scheduleRequest
         let week = model.scheduleWeeks.week(request, on: .home)
         let tiles = content.tiles(in: model, days: week.days, threads: threads, now: now, hasLoaded: hasLoaded)
@@ -137,8 +144,12 @@ struct HomeView: View {
         }
         .navigationTitle("Home")
         .task { await load() }
+        .onChange(of: model.activeCourses.map(\.courseId)) { Task { await model.loadExamPlan() } }
         .task(id: request) { await loadSchedule(request) }
         .onDefaultScheduleWeekChange { scheduleWeek = $0 }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: RunLoop.main)) { _ in
+            midnights += 1
+        }
         .refreshAction {
             let week = WeekSchedule.defaultWeek()
             if week != scheduleWeek {
@@ -902,7 +913,7 @@ struct HomeView: View {
         if tiles.shows(.updates) {
             HomeSection(title: "Updates") {
                 if items.isEmpty {
-                    HomeEmpty("No recent updates")
+                    EmptyState(state: tiles.updatesState, empty: "No recent updates")
                 } else {
                     switch size {
                     case .s1x1:
@@ -1127,11 +1138,15 @@ struct HomeView: View {
         ].filter { !$0.tasks.isEmpty }
 
         if effectiveColumns >= 2, rawGroups.count >= 2 {
-            let maxColumns = effectiveColumns >= 3 ? min(rawGroups.count, 3) : 2
-            let visibleGroups = Array(rawGroups.prefix(maxColumns))
+            // With two columns a third group goes under the second.
+            let columns = effectiveColumns >= 3 ? rawGroups.map { [$0] } : [[rawGroups[0]], Array(rawGroups.dropFirst())]
             HStack(alignment: .top, spacing: Space.s24) {
-                ForEach(visibleGroups) { group in
-                    dueGroupColumn(group, now: now, limit: 5)
+                ForEach(columns, id: \.first?.id) { groups in
+                    VStack(alignment: .leading, spacing: Space.s12) {
+                        ForEach(groups) { group in
+                            dueGroupColumn(group, now: now, limit: 5)
+                        }
+                    }
                 }
             }
         } else if effectiveColumns >= 2, let single = rawGroups.first, single.tasks.count >= 4 {
@@ -1549,7 +1564,6 @@ private struct HomeGridLayout: Layout {
         let metrics = computeMetrics(width: bounds.width, subviews: subviews, placements: cache.placements)
         if heldRows == nil { placedRows.value = metrics.rows }
         for (index, subview) in subviews.enumerated() {
-            guard index < metrics.frames.count else { continue }
             let frame = metrics.frames[index]
             subview.place(
                 at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
@@ -2210,12 +2224,10 @@ private struct HomeEmpty: View {
 /// A course's own hue as a small dot, before its name or a class named after it.
 struct CourseDot: View {
     let courseId: Int
-    var isFaint = false
 
     var body: some View {
         Circle()
             .fill(Color.course(courseId))
-            .opacity(isFaint ? 0.5 : 1)
             .frame(width: 7, height: 7)
             .accessibilityHidden(true)
     }
@@ -2250,11 +2262,10 @@ private struct LinkChip: View {
     }
 }
 
-/// A link as an icon, its name on hover. Quiet ones have no fill, such as the edit button.
+/// A link as an icon, its name on hover.
 struct LinkIconButton: View {
     let symbol: String
     let label: String
-    var isQuiet = false
     let action: () -> Void
     @State private var isHovering = false
 
@@ -2266,7 +2277,7 @@ struct LinkIconButton: View {
                 .foregroundStyle(isHovering ? Color.text : Color.textMuted)
                 .frame(width: Size.control, height: Size.control)
                 .background(ZStack {
-                    shape.fill(isQuiet ? Color.clear : Color.raised)
+                    shape.fill(Color.raised)
                     shape.fill(isHovering ? Color.hover : Color.clear)
                 })
                 .contentShape(shape)
@@ -2346,7 +2357,7 @@ struct LinksEditor: View {
             HStack(spacing: Space.s6) {
                 FieldBox(label: "PDF address", text: $examAddress, onSubmit: saveExam)
                 TextButton("Save", action: saveExam)
-                    .disabled(examAddress.trimmingCharacters(in: .whitespaces) == (model.examPlanAddress ?? ""))
+                    .disabled(!canSaveExam || examAddress.trimmingCharacters(in: .whitespaces) == (model.examPlanAddress ?? ""))
             }
         }
         .padding(Space.s16)
@@ -2373,7 +2384,11 @@ struct LinksEditor: View {
         model.setStudyLinks(model.studyLinks.map { $0.id == link.id ? StudyLink(id: $0.id, title: $0.title, address: $0.address, symbol: symbol) : $0 })
     }
 
+    /// An empty address removes the exam plan.
+    private var canSaveExam: Bool { examAddress.isBlank || StudyLink(title: "", address: examAddress).url != nil }
+
     private func saveExam() {
+        guard canSaveExam else { return }
         model.examPlanAddress = examAddress
     }
 }

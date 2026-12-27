@@ -16,7 +16,7 @@ final class LaerPlansPerformanceUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments += [
             "-ApplePersistenceIgnoreState", "YES",
-            "-LaerUITestReset", "YES",
+            "-LaerUITestReset", "YES", "-LaerUseNewUI", "NO",
             "-LaerFixtureMode", "YES",
             "-LaerFixtureStress", "YES",
             "-showsMenuBarExtra", "YES",

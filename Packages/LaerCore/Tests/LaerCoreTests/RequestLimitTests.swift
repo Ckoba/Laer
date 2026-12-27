@@ -111,4 +111,98 @@ struct RequestLimitTests {
         site.answer("/c")
         try await next.value
     }
+
+    /// Someone opens what background work is still waiting to read: it goes at once, past the other background reads.
+    @Test func aForegroundJoinMovesAQueuedBackgroundReadForward() async throws {
+        let site = HeldSite()
+        let limit = RequestLimitTransport(base: site, limit: 3, backgroundLimit: 1)
+        let coordinator = RefreshCoordinator()
+        @Sendable func wanted(_ lane: RequestLane) -> Task<Void, any Error> {
+            Task {
+                try await RequestLane.$current.withValue(lane) {
+                    _ = try await coordinator.run(key: "wanted", generation: 0) {
+                        _ = try await limit.send(ReadRequest(path: "/wanted", routeTemplate: "test"))
+                        return try await limit.send(ReadRequest(path: "/wanted/next", routeTemplate: "test"))
+                    }
+                }
+            }
+        }
+        let running = read("/b1", through: limit, lane: .background)
+        await site.waitUntil { site.started == ["/b1"] }
+        let queued = read("/b2", through: limit, lane: .background)
+        await site.waitUntil { limit.waitingCount == 1 }
+        let prefetch = wanted(.background)
+        await site.waitUntil { limit.waitingCount == 2 }
+        let opened = wanted(.foreground)
+        await site.waitUntil { site.started.count == 2 }
+        #expect(site.started == ["/b1", "/wanted"])
+        site.answer("/wanted")
+        await site.waitUntil { site.started.count == 3 }
+        #expect(site.started == ["/b1", "/wanted", "/wanted/next"], "the rest of that read goes in the foreground too")
+
+        // The moved read gave its slots back: the other background read still waits for the background one.
+        site.answer("/wanted/next")
+        #expect(limit.waitingCount == 1)
+        site.answer("/b1")
+        await site.waitUntil { site.started.last == "/b2" }
+        #expect(site.started == ["/b1", "/wanted", "/wanted/next", "/b2"])
+
+        let answers = Task {
+            while !Task.isCancelled {
+                for path in site.held { site.answer(path) }
+                try? await Task.sleep(for: .milliseconds(2))
+            }
+        }
+        defer { answers.cancel() }
+        for task in [running, queued, prefetch, opened] { try await task.value }
+        #expect(limit.waitingCount == 0)
+    }
+
+    /// A prefetch joined a read other background work had started. Someone then opens what the prefetch reads.
+    @Test func movingAJoinedBackgroundReadForwardMovesTheReadItWaitsOn() async throws {
+        let site = HeldSite()
+        let limit = RequestLimitTransport(base: site, limit: 3, backgroundLimit: 1)
+        let coordinator = RefreshCoordinator()
+        @Sendable func wanted(_ promotion: LanePromotion?) -> Task<Void, any Error> {
+            Task {
+                try await RequestLane.$current.withValue(.background) {
+                    try await RequestLane.$promotion.withValue(promotion) {
+                        _ = try await coordinator.run(key: "wanted", generation: 0) {
+                            try await limit.send(ReadRequest(path: "/wanted", routeTemplate: "test"))
+                        }
+                    }
+                }
+            }
+        }
+        @Sendable func waitForWaiters(_ count: Int) async {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while await coordinator.waiterCount(key: "wanted", generation: 0, type: ReadResponse.self) != count,
+                  ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(2)) }
+        }
+        let running = read("/b1", through: limit, lane: .background)
+        await site.waitUntil { site.started == ["/b1"] }
+        let crawl = wanted(nil)
+        await site.waitUntil { limit.waitingCount == 1 }
+
+        // One that gave up no longer has a say in it.
+        let leftPromotion = LanePromotion()
+        let left = wanted(leftPromotion)
+        await waitForWaiters(2)
+        left.cancel()
+        await #expect(throws: CancellationError.self) { try await left.value }
+        leftPromotion.promote()
+        #expect(limit.waitingCount == 1)
+
+        let promotion = LanePromotion()
+        let prefetch = wanted(promotion)
+        await waitForWaiters(2)
+        promotion.promote()
+        #expect(limit.waitingCount == 0)
+        await site.waitUntil { site.started.count == 2 }
+        #expect(site.started == ["/b1", "/wanted"])
+
+        site.answer("/b1")
+        site.answer("/wanted")
+        for task in [running, crawl, prefetch] { try await task.value }
+    }
 }

@@ -17,7 +17,7 @@ enum LaerEntryPoint {
     /// A live probe the Debug app was launched to run instead of its windows. Release builds have none.
     @MainActor private static var debugProbeRequest: (() -> Void)? {
         #if DEBUG
-        if let selection = ReaderPerfProbe.requested { return { ReaderPerfProbe.runAndQuit(selection) } }
+        if !LiveCopy.isBuild, let selection = ReaderPerfProbe.requested { return { ReaderPerfProbe.runAndQuit(selection) } }
         #endif
         return nil
     }
@@ -80,33 +80,22 @@ struct LaerApp: App {
 struct LaerWindowContent: View {
     let model: AppModel
     let updater: Updater
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
 
     static func minimumWidth(
-        usesNewUI: Bool, authState: AppModel.AuthState, selection: AppModel.Selection?,
-        showsSignInCompletion: Bool = false
+        usesNewUI: Bool, authState: AppModel.AuthState, showsSignInCompletion: Bool = false
     ) -> CGFloat {
         // The sign-in is the redesigned one in both interfaces, so the window stays narrow through its check.
         switch authState {
         case .choosingSite, .signingIn: return 640
         case .ready where showsSignInCompletion: return 640
-        default: break
+        default: return usesNewUI ? 640 : 860
         }
-        if usesNewUI {
-            switch authState {
-            case .launching, .choosingSite, .signingIn: return 640
-            case .ready:
-                switch selection {
-                case nil, .home, .updates, .messages, .calendar, .upcoming, .course: return 640
-                }
-            }
-        }
-        return 860
     }
 
     var body: some View {
         let minimumWidth = Self.minimumWidth(
-            usesNewUI: usesNewUI, authState: model.authState, selection: model.selection,
+            usesNewUI: usesNewUI, authState: model.authState,
             showsSignInCompletion: model.showsSignInCompletion
         )
         RootView()
@@ -117,10 +106,12 @@ struct LaerWindowContent: View {
             .modifier(RefreshOnActivation(refresh: model.refreshIfStale))
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                 model.flushStudyLog()
+                model.settleOpenTabs()
                 model.navigation.flushReplyDrafts()
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in
                 model.flushStudyLog()
+                model.flushOpenTabs()
                 model.navigation.flushReplyDrafts()
             }
     }
@@ -157,7 +148,7 @@ enum LaerScenePreferences {
 @MainActor
 struct MenuBarInsertion: DynamicProperty {
     @AppStorage(LaerScenePreferences.showsMenuBarKey) private var isInserted = true
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
 
     // AppKit writes back through `isInserted` on scene and focus updates. An unchanged write
     // would post UserDefaults.didChangeNotification and can cause another redraw.

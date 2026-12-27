@@ -204,6 +204,14 @@ private func instant(_ text: String) -> Date { try! Date(text, strategy: Date.IS
         #expect(LectureNoteParser.parse("---\ntype: lecture-prep\n", path: "g.md") == nil)
     }
 
+    @Test(arguments: [("2026-junk-02-28", "09:junk:30"), ("2026--02-28", "09::30"), ("2026-02-29", "09:30:")])
+    func malformedLectureDatesDoNotBecomeRealAppointments(date: String, start: String) throws {
+        let text = "---\ntype: lecture-prep\ndate: \(date)\nstart: \(start)\n---\n"
+        let note = try #require(LectureNoteParser.parse(text, path: "lecture.md"))
+        #expect(note.day == nil)
+        #expect(note.startMinute == nil)
+    }
+
     @Test func toleratesWindowsLineEndingsAndBadValues() throws {
         let text = "---\r\ntype: lecture-prep\r\ndate: 2026-13-40\r\nstart: \"25:00\"\r\nitslearning_course_id: abc\r\n---\r\n## Pre-lecture brief\r\nHi\r\n"
         let note = try #require(LectureNoteParser.parse(text, path: "h.md"))

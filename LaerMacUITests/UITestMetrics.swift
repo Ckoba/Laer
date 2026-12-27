@@ -3,14 +3,17 @@ import Darwin
 
 /// Shared target-process CPU measurement for UI responsiveness and performance tests.
 enum UITestMetrics {
+    /// Xcode builds the UI test runner alongside the target. Another checkout can have the same bundle ID.
     @MainActor
     static func targetAppPID() -> pid_t? {
-        for bundleID in ["app.laer.Laer.tests", "app.laer.Laer"] {
-            if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).last {
-                return running.processIdentifier
-            }
+        let appURL = Bundle.main.bundleURL.deletingLastPathComponent().appending(path: "Laer.app")
+        guard let target = Bundle(url: appURL), let bundleID = target.bundleIdentifier,
+              let executable = target.executableURL?.resolvingSymlinksInPath() else { return nil }
+        let matches = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).filter {
+            $0.executableURL?.resolvingSymlinksInPath() == executable
         }
-        return nil
+        guard matches.count == 1 else { return nil }
+        return matches.first?.processIdentifier
     }
 
     static func processCPUTimeSeconds(pid: pid_t) -> Double? {

@@ -45,12 +45,8 @@ private struct NewUIGlass<S: InsettableShape>: ViewModifier {
                 .overlay {
                     if edged { shape.strokeBorder(tokens.glassHairline, lineWidth: 0.5).allowsHitTesting(false) }
                 }
-        } else if liquid {
-            if #available(macOS 26, *) {
-                content.glassEffect(.regular, in: shape)
-            } else {
-                content.background(.regularMaterial, in: shape)
-            }
+        } else if liquid, #available(macOS 26, *) {
+            content.glassEffect(.regular, in: shape)
         } else {
             content.background(.regularMaterial, in: shape)
         }

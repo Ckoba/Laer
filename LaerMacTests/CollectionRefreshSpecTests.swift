@@ -1,9 +1,11 @@
+import AppKit
 import Foundation
 import LaerCore
 import LaerFixtures
 import Observation
 import os
 import SQLite3
+import SwiftUI
 import Testing
 @testable import Laer
 @testable import LaerCore
@@ -27,6 +29,39 @@ struct CollectionRefreshSpecTests {
             #expect(model.coursesState.lastSuccess != nil)
             #expect(model.tasksState.lastSuccess != nil)
             #expect(model.updatesState[Kind.courseId]?.lastSuccess != nil)
+        }
+    }
+
+    /// The gradebook's columns and a person's results are two reads. "Not graded" is an answer only the second gives.
+    @Test(arguments: [500, 200])
+    func gradesSayNotGradedOnlyOnceTheResultsAreRead(status: Int) async throws {
+        let transport = specTransport { request in
+            switch request.routeTemplate {
+            case "course/{id}/assessmentrecord/assessmentrecordelements/v1":
+                .json(#"{"AssessmentRecordItems": [{"GradeBookItemId": 1, "Title": "Field report", "MaxScore": 10}]}"#)
+            case "course/{id}/assessmentrecord/assessmentrecordpersonitems/v1":
+                .json(status == 200 ? FixtureResponses.page(#"{"PersonId": 1001, "PersonAssessments": []}"#, count: 1) : "{}", status: status)
+            default: nil
+            }
+        }
+        try await withTestModel(transport: transport) { model in
+            let host = NSHostingView(rootView: GradesView(course: Course(courseId: 11, title: "Course one"))
+                .environment(model).environment(model.navigation))
+            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 800, height: 600), styleMask: .borderless,
+                                  backing: .buffered, defer: true)
+            window.contentView = host
+            defer { window.contentView = nil }
+            var texts: [String] = []
+            @MainActor func says(_ text: String) -> Bool { texts.contains { $0.contains(text) } }
+            for _ in 0..<100 {
+                host.layoutSubtreeIfNeeded()
+                texts = AccessibilityTree.texts(in: host)
+                if says("Field report"), says("Not graded") || says("had a problem") { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try #require(says("Field report"), "\(texts)")
+            #expect(says("Not graded") == (status == 200), "\(texts)")
+            #expect(says("had a problem") == (status != 200), "\(texts)")
         }
     }
 
@@ -381,10 +416,11 @@ struct CollectionRefreshSpecTests {
         }
     }
 
-    /// A saved copy younger than five minutes is shown without a read; an older one is read again.
+    /// A saved copy younger than five minutes is shown without a read; an older one is read again. The ages are far from
+    /// the limit, which `SnapshotCollectionTests.dueAfterFiveMinutes` checks exactly, so a busy Mac changes nothing.
     @Test(arguments: Kind.allCases)
     func savedCopyIsDueAfterFiveMinutes(kind: Kind) async throws {
-        for (age, reads) in [(TimeInterval(5 * 60 - 2), 0), (5 * 60 + 2, 1)] {
+        for (age, reads) in [(TimeInterval(60), 0), (10 * 60, 1)] {
             let transport = specTransport { _ in nil }
             try await withSearchReadyModel(transport: transport) { model in
                 let (_, ids) = try await switchToSeededAccount(model) { try await kind.seed($0, at: Self.savedAt(age)) }
@@ -428,6 +464,33 @@ struct CollectionRefreshSpecTests {
         let courses = try await ItslearningClient(transport: FixtureTransport()).allCourses().items
         let course = try #require(courses.first { $0.courseId == Kind.courseId })
         try await store.save([course], collection: "courses", coverage: .complete, checkpoint: nil, at: Date())
+    }
+
+    @Test func missingSearchDatabaseRebuildsDespiteFreshCoverage() async throws {
+        try await withSearchReadyModel { model in
+            let (store, _) = try await switchToSeededAccount(model, seedOnlyCourse)
+            await model.waitForSearchReadyForTesting()
+            await model.refreshSearchIndexIfStale()
+            try #require(model.searchIndexedAt != nil)
+            func notes() async -> [SearchHit] {
+                await model.search("Notes", scope: .course(11), kinds: [.material], fileExtension: nil)
+            }
+            let before = await notes()
+            try #require(before.contains { $0.title == "Notes.pdf" })
+            let coverage = await store.fileURL(for: "search-coverage")
+            let database = coverage.deletingLastPathComponent().appendingPathComponent("search.sqlite")
+            await model.installVerifiedIdentityForTesting(Person(personId: 2003))
+            await model.waitForSearchReadyForTesting()
+            try FileManager.default.removeItem(at: database)
+            try #require(FileManager.default.fileExists(atPath: coverage.path))
+
+            await model.installVerifiedIdentityForTesting(Person(personId: 2002))
+            await model.waitForSearchReadyForTesting()
+            await model.refreshSearchIndexIfStale()
+            let plans = await model.search("Week one", scope: .course(11), kinds: [.plan], fileExtension: nil)
+            #expect(!plans.isEmpty)
+            #expect(await notes() == before)
+        }
     }
 
     /// Plans a search crawl read but could not save are not kept offline, so the crawl is not complete.
@@ -694,7 +757,8 @@ struct CollectionRefreshSpecTests {
             let left = Task { await model.loadFolder(courseId: Kind.courseId, folderId: nil) }
             await transport.gate.waitUntilStarted()
             let stays = Task { await model.loadFolder(courseId: Kind.courseId, folderId: nil) }
-            await Task.yield()
+            await waitUntil { model.folderReadWaiters[Kind.folder.key]?.count == 1 }
+            try #require(model.folderReadWaiters[Kind.folder.key]?.count == 1, "the second screen never waited on the first")
             left.cancel()
             transport.gate.resume()
             _ = await (left.value, stays.value)
@@ -744,6 +808,61 @@ struct CollectionRefreshSpecTests {
 
             let after = await model.search("silted up", scope: .everywhere, kinds: [.material], fileExtension: nil)
             #expect(after.first { $0.document != nil }?.title == current.title)
+        }
+    }
+
+    @Test func unchangedSearchGroupsDoNotAnnounceChanges() async throws {
+        try await withSearchReadyModel { model in
+            let store = try #require(model.snapshots)
+            let groups = (0..<73).map { group in
+                (0..<10).map { item in
+                    SearchHit(id: "fixture-\(group)-\(item)", kind: .plan, title: "Week \(item)",
+                              detail: String(repeating: "Seminar reading and exercises. ", count: 15))
+                }
+            }
+            func refresh() async throws {
+                for (number, hits) in groups.enumerated() {
+                    let success = await model.indexSearchGroup("fixture-\(number)", hits: hits, complete: true, store: store)
+                    try #require(success)
+                }
+            }
+            try await refresh()
+            let revision = model.searchRevision
+            try await refresh()
+            #expect(model.searchRevision == revision)
+        }
+    }
+
+    @Test func alternatingFolderAndPlanEnrichKeepsSearchRevisionUnchanged() async throws {
+        try await withSearchReadyModel { model in
+            _ = try await switchToSeededAccount(model) { try await seedOnlyCourse($0) }
+            await model.waitForSearchReadyForTesting()
+            let courseId = Kind.courseId
+            await model.loadFolder(courseId: courseId, folderId: nil)
+            let key = AppModel.folderKey(courseId: courseId, folderId: nil)
+            var folderResource = try #require(model.resources[key]?.first { $0.title == "Syllabus.pdf" })
+            folderResource.courseId = courseId
+            folderResource.path = "Course / Folder"
+            folderResource.active = true
+            folderResource.isTopicOrPlanFolder = false
+
+            await model.download(folderResource)
+            await model.waitForDocumentSearchForTesting()
+            let asset = try #require(model.savedAssets[folderResource.id])
+
+            model.queueDocumentSearch(asset, resource: folderResource)
+            await model.waitForDocumentSearchForTesting()
+            let revision = model.searchRevision
+
+            let planResource = Resource(
+                elementId: folderResource.elementId, elementType: folderResource.elementType,
+                title: folderResource.title, courseId: courseId, url: folderResource.url
+            )
+            model.queueDocumentSearch(asset, resource: planResource)
+            await model.waitForDocumentSearchForTesting()
+            model.queueDocumentSearch(asset, resource: folderResource)
+            await model.waitForDocumentSearchForTesting()
+            #expect(model.searchRevision == revision)
         }
     }
 
@@ -846,6 +965,112 @@ struct CollectionRefreshSpecTests {
             #expect(await kind.savedLastSuccess(other) == nil)
         }
     }
+
+    /// A screen that is still open reads for itself when the read it waited for is cancelled with another screen.
+    @Test(arguments: [Kind.updates, .plans])
+    func aCourseReadIsTakenOverByWhoeverStillWantsIt(kind: Kind) async throws {
+        let transport = GatedTransport(route: kind.route)
+        try await withTestModel(transport: transport) { model in
+            @MainActor func read() async {
+                if kind == .updates { await model.refreshUpdates(courseId: Kind.courseId) } else { await kind.load(model) }
+            }
+            transport.arm()
+            let left = Task { await read() }
+            await transport.gate.waitUntilStarted()
+            let stays = Task { await read() }
+            @MainActor func waiting() -> Int? {
+                (kind == .updates ? model.updatesReadWaiters : model.plansReadWaiters)[Kind.courseId]?.count
+            }
+            await waitUntil { waiting() == 1 }
+            try #require(waiting() == 1, "the second screen never waited on the first")
+            left.cancel()
+            transport.gate.resume()
+            _ = await (left.value, stays.value)
+            #expect(kind.state(model)?.lastSuccess != nil)
+            #expect(kind.shown(model)?.isEmpty == false)
+        }
+    }
+
+    /// A starred list read before the star was changed must not undo it.
+    @Test func aStarredReadFromBeforeTheChangeIsDropped() async throws {
+        let site = AnsweredThenHeldTransport(route: "courses/cards/starred/v1")
+        try await withTestModel(transport: site) { model in
+            await model.refreshCourses()
+            await model.refreshStarred()
+            try #require(model.starredIds == [12])
+            let course = try #require(model.courses.first { $0.courseId == 11 })
+
+            site.arm()
+            let before = Task { await model.refreshStarred() }
+            await site.gate.waitUntilStarted()
+            let toggle = Task { try await model.toggleActive(course) }
+            await waitUntil { model.starredIds == [11, 12] }
+            site.gate.resume()
+            await before.value
+            try await toggle.value
+            #expect(model.starredIds == [11, 12])
+            let saved = await model.snapshots?.saved(SnapshotCollection<StoredId>.starred)
+            #expect(Set(saved?.records.map(\.value) ?? []) == [11, 12])
+        }
+    }
+
+    /// Archived courses are switched on while the crawl reads its only course.
+    @Test func archivedCoursesSwitchedOnDuringTheLastReadAreIndexed() async throws {
+        let key = "LaerIndexArchivedCourses"
+        let defaults = UserDefaults.standard
+        let original = defaults.object(forKey: key)
+        defer { if let original { defaults.set(original, forKey: key) } else { defaults.removeObject(forKey: key) } }
+        defaults.set(false, forKey: key)
+        let transport = GatedTransport(route: Kind.plans.route)
+        try await withSearchReadyModel(transport: transport) { model in
+            await model.refreshCourses()
+            model.starredIds = [12]
+            transport.arm()
+            let crawl = Task { await model.refreshSearchIndexIfStale() }
+            await transport.gate.waitUntilStarted()
+            defaults.set(true, forKey: key)
+            await model.changeSearchCoverage()
+            transport.gate.resume()
+            await crawl.value
+            await waitUntil { !model.isIndexing && model.searchIndexedAt != nil }
+
+            #expect(await model.snapshots?.saved(.plans(courseId: 11)) != nil)
+            let hits = await model.search("Week one", scope: .course(11), kinds: [.plan], fileExtension: nil)
+            #expect(!hits.isEmpty)
+            #expect(model.searchIndexedAt != nil)
+        }
+    }
+
+    /// The saved file stays, but the text of a course the student lost does not come back at the next launch.
+    @Test func aLostCoursesSavedFileStaysOutOfSearchAfterALaunch() async throws {
+        let isLost = OSAllocatedUnfairLock(initialState: false)
+        let transport = specTransport { request in
+            guard request.routeTemplate == "courses/v4", isLost.withLock({ $0 }) else { return nil }
+            return .json(FixtureResponses.page(#"{"CourseId":12,"Title":"Course two","Url":"/Course/12"}"#, count: 1))
+        }
+        try await withSearchReadyModel(transport: transport) { model in
+            await model.refreshCourses()
+            await model.loadFolder(courseId: Kind.courseId, folderId: nil)
+            var file = try #require(model.resources[Kind.folder.key]?.first { $0.title == "Syllabus.pdf" })
+            file.courseId = Kind.courseId
+            await model.download(file)
+            await model.waitForDocumentSearchForTesting()
+            func hits() async -> [SearchHit] {
+                await model.search("silted up", scope: .everywhere, kinds: [.material], fileExtension: nil)
+            }
+            try #require(await hits().contains { $0.document != nil })
+
+            isLost.withLock { $0 = true }
+            await model.refreshCourses()
+            try #require(model.courses.map(\.courseId) == [12])
+            #expect(await hits().isEmpty)
+
+            await model.loadSearchIndex()
+            await model.waitForDocumentSearchForTesting()
+            #expect(await hits().isEmpty)
+            #expect(model.savedAssets[file.id] != nil)
+        }
+    }
 }
 
 /// The fixture app's routes, where one armed route waits for the test before it answers.
@@ -871,4 +1096,29 @@ final class GatedTransport: ReadTransport, Sendable {
         if held { await gate.pause() }
         return try await base.send(request)
     }
+}
+
+/// The fixture app's routes, where the armed route's next answer is made at once but held until `gate.resume()`,
+/// so it says what was true before anything the test does meanwhile.
+final class AnsweredThenHeldTransport: WriteTransport, Sendable {
+    let gate = SuspendedOperation()
+    private let route: String
+    private let armed = OSAllocatedUnfairLock(initialState: false)
+    private let base = FixtureTransport()
+
+    init(route: String) { self.route = route }
+
+    func arm() { armed.withLock { $0 = true } }
+
+    func send(_ request: ReadRequest) async throws -> ReadResponse {
+        let held = request.routeTemplate == route && armed.withLock { armed in
+            defer { armed = false }
+            return armed
+        }
+        let answer = try await base.send(request)
+        if held { await gate.pause() }
+        return answer
+    }
+
+    func sendWrite(_ request: WriteRequest) async throws -> ReadResponse { try await base.sendWrite(request) }
 }

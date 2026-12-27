@@ -6,6 +6,7 @@ import SwiftUI
 struct NewMessagesComposer: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.messagesAreNarrow) private var narrow
     @Bindable var compose: NewMessagesCompose
     @Binding var text: String
     let placeholder: String
@@ -20,6 +21,7 @@ struct NewMessagesComposer: View {
     let send: (Animation?) async -> Void
     /// The clicking send's animation, kept only for the run it started (its start and finish are async).
     @State private var sendAnimation: Animation?
+    @State private var keyboard = MessageKeyboard()
     @FocusState private var focused: Bool
 
     private var canSend: Bool { compose.canSend(text: text, recipients: recipients, needsRecipient: needsRecipient) }
@@ -53,8 +55,9 @@ struct NewMessagesComposer: View {
                     .lineLimit(1...6)
                     .focused($focused)
                     .onAppear { if focusesOnAppear { Task { focused = true } } }
+                    .messageReturnKeys(keyboard, isSending: compose.action.isRunning, canSend: { canSend }, send: startSend)
                     .focusEffectDisabled()
-                    .padding(.horizontal, Space.s16)
+                    .padding(.horizontal, narrow ? Space.s12 : Space.s16)
                     .padding(.vertical, Space.s8)
                     .frame(maxWidth: .infinity, minHeight: Size.controlGlass, alignment: .leading)
                     .newMessagesGlass(RoundedRectangle(cornerRadius: Size.controlGlass / 2, style: .continuous))
@@ -66,7 +69,7 @@ struct NewMessagesComposer: View {
                 sendButton(tokens)
             }
         }
-        .padding(.horizontal, Space.pageEdge)
+        .padding(.horizontal, narrow ? 0 : Space.pageEdge)
         .padding(.bottom, Space.s16)
     }
 
@@ -90,14 +93,15 @@ struct NewMessagesComposer: View {
         .animation(reduceMotion ? nil : sendAnimation, value: compose.action.isRunning)
         .onChange(of: compose.action.isRunning) { _, running in if !running { sendAnimation = nil } }
         .disabled(!canSend)
-        .keyboardShortcut(.return, modifiers: .command)
-        .help("Send (⌘↩)")
+        .help("Send (↩)")
         .accessibilityLabel(canSend ? Text("Send to \(sendLabel)") : Text("Send"))
         .accessibilityValue(compose.action.isRunning ? Text("Sending") : Text(""))
     }
 
     private func files(_ tokens: NewUITokens) -> some View {
-        HStack(spacing: Space.s6) {
+        // Under each other where two do not fit beside each other.
+        let layout = narrow ? AnyLayout(VStackLayout(alignment: .leading, spacing: Space.s6)) : AnyLayout(HStackLayout(spacing: Space.s6))
+        return layout {
             ForEach(compose.attachments.files) { file in
                 HStack(spacing: Space.s6) {
                     Image(systemName: Symbol.file(fileName: file.name))
@@ -130,10 +134,11 @@ struct NewMessagesComposer: View {
                 .newMessagesGlass(RoundedRectangle(cornerRadius: Radius.m, style: .continuous))
             }
         }
-        .padding(.leading, Size.controlGlass + Space.s8)
+        .padding(.leading, narrow ? 0 : Size.controlGlass + Space.s8)
     }
 
     private func startSend() {
+        keyboard.willSend()
         let pointer = NewHomeInput.isPointer
         sendAnimation = NewHomeInput.pointerAnimation(
             .spring(duration: 0.2, bounce: 0.15), pointer: pointer, reduceMotion: reduceMotion
@@ -165,6 +170,6 @@ struct NewMessagesComposer: View {
         .font(NewUITokens.font(.caption))
         .padding(.horizontal, Space.s12).padding(.vertical, Space.s4)
         .newMessagesGlass(RoundedRectangle(cornerRadius: Radius.popover, style: .continuous))
-        .padding(.leading, Size.controlGlass + Space.s8)
+        .padding(.leading, narrow ? 0 : Size.controlGlass + Space.s8)
     }
 }

@@ -129,7 +129,6 @@ final class ReaderPagesHover {
 
     var config = Config()
     var token: Any?
-    weak var lastWindow: NSWindow?
 
     private var samples: [Sample] = []
     private var openPendingSince: TimeInterval?

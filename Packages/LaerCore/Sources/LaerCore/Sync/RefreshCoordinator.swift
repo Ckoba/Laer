@@ -7,6 +7,10 @@ public struct RetryPolicy: Sendable {
     public var baseDelay: Duration
     /// A longer Retry-After pauses the coordinator instead of waiting.
     public var maxRetryAfter: Duration
+    /// How long a pause lasts when the site names no wait.
+    public var defaultPause: Duration = .seconds(60)
+    /// The longest pause. A dated Retry-After looks hours away when the Mac's clock is wrong.
+    public var maxPause: Duration = .seconds(300)
 
     public init(maxTransientRetries: Int = 2, baseDelay: Duration = .seconds(1), maxRetryAfter: Duration = .seconds(120)) {
         self.maxTransientRetries = maxTransientRetries
@@ -18,7 +22,7 @@ public struct RetryPolicy: Sendable {
 public enum RefreshError: Error, Equatable, Sendable {
     /// The result belongs to a generation that has since been invalidated, for example after an account switch.
     case staleGeneration
-    /// The site throttled repeatedly. Nothing runs until `resume()`.
+    /// The site asked for a long wait or throttled repeatedly. Reads fail at once until the pause is over.
     case paused
 }
 
@@ -34,21 +38,27 @@ public actor RefreshCoordinator {
         var id: UUID
         var task: Task<Void, Never>
         var waiters: [UUID: CheckedContinuation<any Sendable, any Error>]
+        /// Set on a flight background work started.
+        var promotion: LanePromotion?
     }
 
     private let policy: RetryPolicy
     private let sleep: @Sendable (Duration) async throws -> Void
+    private let now: @Sendable () -> ContinuousClock.Instant
     private var flights: [Key: Flight] = [:]
     private var minimumGeneration = Int.min
     private var latestGeneration = 0
-    public private(set) var isPaused = false
+    private var pausedUntil: ContinuousClock.Instant?
+    public var isPaused: Bool { pausedUntil.map { now() < $0 } ?? false }
 
     public init(
         policy: RetryPolicy = .init(),
-        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
     ) {
         self.policy = policy
         self.sleep = sleep
+        self.now = now
     }
 
     /// Runs `work`, or joins an identical run already in flight for the same key and generation.
@@ -61,6 +71,7 @@ public actor RefreshCoordinator {
         try Task.checkCancellation()
         let flightKey = Key(key: key, generation: generation, type: ObjectIdentifier(T.self))
         let waiterID = UUID()
+        defer { RequestLane.promotion?.forget(waiterID) }
 
         let result: Result<any Sendable, any Error>
         do {
@@ -101,12 +112,12 @@ public actor RefreshCoordinator {
     @discardableResult
     public func invalidateAll() -> Int {
         invalidate(generation: latestGeneration + 1)
-        isPaused = false
+        pausedUntil = nil
         return latestGeneration
     }
 
     public func resume() {
-        isPaused = false
+        pausedUntil = nil
     }
 
     func waiterCount(key: String, generation: Int, type: Any.Type) -> Int {
@@ -126,19 +137,29 @@ public actor RefreshCoordinator {
         }
         if flights[key] != nil {
             flights[key]?.waiters[waiterID] = continuation
+            if let promotion = flights[key]?.promotion {
+                if RequestLane.isForeground {
+                    promotion.promote()
+                } else if let joiner = RequestLane.promotion, joiner !== promotion {
+                    joiner.whenPromoted(waiterID) { promotion.promote() }
+                }
+            }
             return
         }
         let id = UUID()
-        let task = Task {
-            let result: Result<any Sendable, any Error>
-            do {
-                result = .success(try await self.perform { try await work() })
-            } catch {
-                result = .failure(error)
+        let promotion = RequestLane.current == .background ? RequestLane.promotion ?? LanePromotion() : nil
+        let task = RequestLane.$promotion.withValue(promotion) {
+            Task {
+                let result: Result<any Sendable, any Error>
+                do {
+                    result = .success(try await self.perform { try await work() })
+                } catch {
+                    result = .failure(error)
+                }
+                self.finish(key, id: id, result: result)
             }
-            self.finish(key, id: id, result: result)
         }
-        flights[key] = Flight(id: id, task: task, waiters: [waiterID: continuation])
+        flights[key] = Flight(id: id, task: task, waiters: [waiterID: continuation], promotion: promotion)
     }
 
     private func finish(_ key: Key, id: UUID, result: Result<any Sendable, any Error>) {
@@ -159,6 +180,17 @@ public actor RefreshCoordinator {
     }
 
     // MARK: - Retry
+
+    /// Never shortens a pause that another read started.
+    private func pause(for retryAfter: TimeInterval?) {
+        let wait: Duration = if let retryAfter, retryAfter > 0 {
+            retryAfter < policy.maxPause / .seconds(1) ? .seconds(retryAfter) : policy.maxPause
+        } else {
+            policy.defaultPause
+        }
+        let end = now() + wait
+        pausedUntil = max(pausedUntil ?? end, end)
+    }
 
     private func perform(_ work: @Sendable () async throws -> any Sendable) async throws -> any Sendable {
         var transientRetries = 0
@@ -183,7 +215,7 @@ public actor RefreshCoordinator {
                         policy.baseDelay
                     }
                     guard !throttledOnce, let wait, wait <= policy.maxRetryAfter else {
-                        isPaused = true
+                        pause(for: retryAfter)
                         throw RefreshError.paused
                     }
                     throttledOnce = true

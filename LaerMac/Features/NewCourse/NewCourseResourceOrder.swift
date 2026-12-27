@@ -13,27 +13,40 @@ enum NewCourseResourceSort: CaseIterable {
         }
     }
 
-    func ordered(_ resources: [Resource], descending: Bool, saved: Set<String>) -> [Resource] {
-        if self == .courseOrder { return descending ? Array(resources.reversed()) : resources }
-        return resources.enumerated().sorted { lhs, rhs in
-            let left = lhs.element
-            let right = rhs.element
-            switch self {
-            case .courseOrder, .name:
-                if left.isFolder != right.isFolder { return left.isFolder }
-            case .kind:
-                let leftRank = NewCourseResourceFilter.kind(for: left).rank
-                let rightRank = NewCourseResourceFilter.kind(for: right).rank
-                if leftRank != rightRank { return descending ? leftRank > rightRank : leftRank < rightRank }
-            case .savedFirst:
-                let lhsSaved = saved.contains(left.id)
-                let rhsSaved = saved.contains(right.id)
-                if lhsSaved != rhsSaved { return descending ? rhsSaved : lhsSaved }
+    func ordered(
+        _ resources: [Resource],
+        descending: Bool,
+        saved: Set<String>,
+        kind: (Resource) -> NewCourseFileKind = NewCourseResourceFilter.kind(for:)
+    ) -> [Resource] {
+        guard resources.count > 1 else { return resources }
+
+        let keyed: [(offset: Int, rank: Int)]
+        switch self {
+        case .courseOrder:
+            return descending ? resources.reversed() : resources
+        case .name:
+            keyed = resources.enumerated().map { (offset: $0.offset, rank: $0.element.isFolder ? 0 : 1) }
+        case .kind:
+            keyed = resources.enumerated().map {
+                let rank = kind($0.element).rank
+                return (offset: $0.offset, rank: descending ? -rank : rank)
             }
-            let name = left.title.localizedStandardCompare(right.title)
+        case .savedFirst:
+            let hasSaved = !saved.isEmpty
+            keyed = resources.enumerated().map {
+                let isSaved = hasSaved && saved.contains($0.element.id)
+                return (offset: $0.offset, rank: (isSaved != descending) ? 0 : 1)
+            }
+        }
+
+        let reverseTitle = self == .name && descending
+        return keyed.sorted { lhs, rhs in
+            if lhs.rank != rhs.rank { return lhs.rank < rhs.rank }
+            let name = resources[lhs.offset].title.localizedStandardCompare(resources[rhs.offset].title)
             if name == .orderedSame { return lhs.offset < rhs.offset }
-            return self == .name && descending ? name == .orderedDescending : name == .orderedAscending
-        }.map(\.element)
+            return reverseTitle ? name == .orderedDescending : name == .orderedAscending
+        }.map { resources[$0.offset] }
     }
 }
 

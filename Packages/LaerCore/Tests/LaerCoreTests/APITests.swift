@@ -32,7 +32,12 @@ import LaerFixtures
 
     @Test func invalidEnvelopeIsSchemaErrorNotEmpty() async {
         let client = ItslearningClient(transport: RecordingTransport(fallback: nil) { _ in .json(#"{"Unexpected":true}"#) })
-        await #expect(throws: APIError.self) { try await client.allCourses() }
+        await #expect {
+            try await client.allCourses()
+        } throws: { error in
+            guard case APIError.schema = error else { return false }
+            return true
+        }
     }
 
     @Test func pagingFollowsTotal() async throws {
@@ -74,10 +79,13 @@ import LaerFixtures
     }
 
     @Test func safetyCapReportsIncomplete() async throws {
-        let client = ItslearningClient(transport: RecordingTransport(fallback: nil) { _ in
-            .json(#"{"EntityArray":[{"CourseId":1,"Title":"A"}],"Total":100000,"CurrentPageIndex":0,"PageSize":1}"#)
-        })
-        let result = try await client.allCourses()
+        let transport = RecordingTransport(fallback: nil) { request in
+            let index = request.query.first { $0.name == "PageIndex" }?.value ?? "0"
+            return .json(#"{"EntityArray":[{"CourseId":\#(index),"Title":"A"}],"Total":100000,"CurrentPageIndex":\#(index),"PageSize":1}"#)
+        }
+        let result = try await ItslearningClient(transport: transport).allCourses()
+        #expect(transport.requests.count == ItslearningClient.pageLimit)
+        #expect(result.items.count == ItslearningClient.pageLimit)
         #expect(!result.isComplete)
     }
 
@@ -102,6 +110,14 @@ import LaerFixtures
         let result = try await client.searchResources(courseId: 17, text: "CO2 & øvelse")
         #expect(result.items.map(\.elementId) == [5])
         #expect(!result.isComplete)
+    }
+
+    /// Servers read a bare "+" in a query as a space.
+    @Test func aPlusSignInAQueryIsEscaped() {
+        let query = [URLQueryItem(name: "searchText", value: "C++ & x")]
+        #expect(ReadRequest(path: "/a", query: query, routeTemplate: "a").relativeURLString == "/a?searchText=C%2B%2B%20%26%20x")
+        #expect(WriteRequest(method: .post, path: "/a", query: query, routeTemplate: "a").relativeURLString
+            == "/a?searchText=C%2B%2B%20%26%20x")
     }
 
     @Test func missingDeadlineStaysMissing() async throws {
@@ -298,12 +314,25 @@ import LaerFixtures
         ReadResponse(status: 200, contentType: "text/html", body: Data("<html>".utf8)),
         ReadResponse(status: 302, contentType: "application/json", body: Data("{}".utf8)),
         ReadResponse(status: 404, contentType: "application/json", body: Data("{}".utf8)),
-        ReadResponse(status: 500, contentType: "application/json", body: Data("{}".utf8)),
     ])
-    func anyAnswerButJSON200IsNotFound(_ response: ReadResponse) async {
+    func anAnswerWithoutASiteIsNotFound(_ response: ReadResponse) async {
         let transport = RecordingTransport(fallback: nil) { _ in response }
         await #expect(throws: APIError.notFound) { try await SiteDirectory(transport: transport).site(shortName: "example") }
         await #expect(throws: APIError.notFound) { try await SiteDirectory(transport: transport).allSites() }
+    }
+
+    /// The live lookup answers an unknown short name with 200 and a JSON null.
+    @Test func aNullAnswerIsAMissingSite() async {
+        let transport = RecordingTransport(fallback: nil) { _ in .json("null", status: 200) }
+        await #expect(throws: APIError.notFound) { try await SiteDirectory(transport: transport).site(shortName: "example") }
+    }
+
+    /// An outage says nothing about whether the institution exists.
+    @Test(arguments: [(500, APIError.server(status: 500)), (503, .server(status: 503)), (429, .throttled(retryAfter: nil))])
+    func anOutageIsNotAMissingSite(status: Int, error: APIError) async {
+        let transport = RecordingTransport(fallback: nil) { _ in .json("{}", status: status) }
+        await #expect(throws: error) { try await SiteDirectory(transport: transport).site(shortName: "example") }
+        await #expect(throws: error) { try await SiteDirectory(transport: transport).allSites() }
     }
 
     @Test func malformedEntryIsASchemaError() async {

@@ -47,6 +47,7 @@ struct NewCalendarPosition {
     }
 
     var mode: NewCalendarMode = .week
+    /// Nil for now, so a calendar left open moves on with the date.
     var date: Date?
     var selection: Selection = .nextLecture
     var searchArrival: String?
@@ -85,9 +86,9 @@ struct NewCalendarView: View {
     @Binding var position: NewCalendarPosition
     @State private var scale: NewHomeScheduleScale?
     @State private var showsAgenda = false
-    /// The task picked in What's due, shown once the popover has closed: moving the calendar to its day rebuilds
+    /// What was picked in What's due, shown once the popover has closed: moving the calendar to its day rebuilds
     /// the button the popover hangs from, and a popover losing its button while it closes stays on screen.
-    @State private var agendaPick: StudyTask?
+    @State private var agendaPick: (date: Date, selection: NewCalendarPosition.Selection)?
 
     var fixedNow: Date?
 
@@ -115,7 +116,11 @@ struct NewCalendarView: View {
             .map { ScheduleWeeks.Request(weekContaining: $0, model: model, calendar: calendar) }
         let arrivedEvent = navigation.selectedCalendarEvent
         let arrival = navigation.searchArrival?.uuidString ?? navigation.searchTarget?.id
-        let weeks = requests.map { model.scheduleWeeks.week($0, on: .redesignedCalendar, including: arrivedEvent) }
+        let exams = model.ownExamDays(calendar: calendar)
+        let weeks = requests.map {
+            model.scheduleWeeks.week($0, on: .redesignedCalendar, including: arrivedEvent)
+                .adding(exams, courses: model.courses, calendar: calendar)
+        }
         let days = weeks.flatMap(\.days)
         let selectedEvent = selectedEvent(in: days, now: now)
         let tasks = model.tasks.filter { realDate($0.deadline) != nil }
@@ -199,11 +204,10 @@ struct NewCalendarView: View {
     ) -> some View {
         let controls = NewHomeSchedule.WeekControls(
             previous: { PeriodSlide.change(.schedule, reduceMotion: reduceMotion) { movePeriod(-1, now: now) } },
-            today: { PeriodSlide.change(.schedule, reduceMotion: reduceMotion) { goToToday(now) } },
+            today: { PeriodSlide.change(.schedule, reduceMotion: reduceMotion) { goToToday() } },
             next: { PeriodSlide.change(.schedule, reduceMotion: reduceMotion) { movePeriod(1, now: now) } }
         )
         let today = calendar.isDate(anchor, equalTo: now, toGranularity: position.mode.component)
-            && position.selection == .nextLecture
         let actions = NewCalendarGridActions(
             details: $position.details,
             openDay: { show(.day, on: $0) }, openWeek: { show(.week, on: $0) },
@@ -242,7 +246,7 @@ struct NewCalendarView: View {
                 )
             }
         }
-        .frame(width: max(1, width), height: height, alignment: .topLeading)
+        .frame(width: gridWidth, height: gridHeight, alignment: .topLeading)
     }
 
     private var selectedTaskID: Int? {
@@ -352,16 +356,19 @@ struct NewCalendarView: View {
         maxHeight: CGFloat? = nil
     ) -> some View {
         NewCalendarInspector(event: event, task: task, now: now, findTask: { task in
-            agendaPick = task
+            agendaPick = realDate(task.deadline).map { ($0, .task(task.id)) }
+            showsAgenda = false
+        }, findExam: { exam in
+            agendaPick = (exam.date, .event(exam.id))
             showsAgenda = false
         }, showsEventActions: showsEventActions, maxHeight: maxHeight)
     }
 
     private func showAgendaPick() {
-        guard let task = agendaPick, let date = realDate(task.deadline) else { return }
+        guard let pick = agendaPick else { return }
         agendaPick = nil
-        position.date = date
-        position.selection = .task(task.id)
+        position.date = pick.date
+        position.selection = pick.selection
         position.mode = .day
     }
 
@@ -414,7 +421,7 @@ struct NewCalendarView: View {
         position.details = nil
         let anchor = position.anchor(now: now)
         let samePeriod = calendar.isDate(anchor, equalTo: now, toGranularity: position.mode.component)
-        position.date = date ?? (samePeriod ? now : anchor)
+        position.date = date ?? (samePeriod ? nil : anchor)
         position.mode = mode
     }
 
@@ -432,10 +439,10 @@ struct NewCalendarView: View {
         show(position.mode, on: date)
     }
 
-    private func goToToday(_ now: Date) {
+    private func goToToday() {
         navigation.cancelScheduledEventOpening()
         position.details = nil
-        position.date = now
+        position.date = nil
         position.selection = .nextLecture
         position.scrollToSelection += 1
     }

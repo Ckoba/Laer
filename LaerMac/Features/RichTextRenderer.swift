@@ -18,7 +18,8 @@ struct ParsedRichText: Sendable {
             let runs: [RichRun]
             switch block {
             case .heading(_, let r), .paragraph(let r), .quote(let r): runs = r
-            case .listItem(let ordered, let number, _, let r): runs = [RichRun(text: ordered ? "\(number). " : "\u{2022} ")] + r
+            case .listItem(let ordered, let number, _, let r):
+                runs = (number.map { [RichRun(text: ordered ? "\($0). " : "\u{2022} ")] } ?? []) + r
             case .table(let rows): runs = rows.flatMap { $0.flatMap { $0.runs + [RichRun(text: " ")] } }
             case .code(let text): runs = [RichRun(text: text)]
             case .image(_, let alt): runs = alt.map { [RichRun(text: $0)] } ?? []
@@ -136,7 +137,7 @@ enum RichTextLayout {
                 style.firstLineHeadIndent = indent
                 style.headIndent = indent + markerColumn
                 style.tabStops = [NSTextTab(textAlignment: .left, location: indent + markerColumn)]
-                let marker = ordered ? "\(number)." : ["\u{2022}", "\u{25E6}", "\u{25AA}"][min(depth, 2)]
+                let marker = number.map { ordered ? "\($0)." : ["\u{2022}", "\u{25E6}", "\u{25AA}"][min(depth, 2)] } ?? ""
                 let line = NSMutableAttributedString(string: marker + "\t", attributes: [
                     .font: NSFont.monospacedDigitSystemFont(ofSize: bodySize, weight: .regular),
                     .foregroundColor: colors.muted,

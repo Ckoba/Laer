@@ -15,7 +15,7 @@ final class LaerScreenshotUITests: XCTestCase {
         for (appearance, name) in [("Light", "screenshot-light"), ("Dark", "screenshot-dark")] {
             let app = XCUIApplication()
             app.launchArguments += [
-                "-ApplePersistenceIgnoreState", "YES", "-LaerUITestReset", "YES",
+                "-ApplePersistenceIgnoreState", "YES", "-LaerUITestReset", "YES", "-LaerUseNewUI", "NO",
                 "-LaerFixtureMode", "YES", "-LaerFixtureShowcase", "YES",
                 "-LaerUITestAppearance", appearance,
                 "-viewerPagesLocked", "NO",
@@ -33,7 +33,7 @@ final class LaerScreenshotUITests: XCTestCase {
     private func walk(appearance: String) {
         let app = XCUIApplication()
         app.launchArguments += [
-            "-ApplePersistenceIgnoreState", "YES", "-LaerUITestReset", "YES",
+            "-ApplePersistenceIgnoreState", "YES", "-LaerUITestReset", "YES", "-LaerUseNewUI", "NO",
             "-LaerFixtureMode", "YES", "-LaerFixtureStress", "YES", "-LaerUITestAppearance", appearance,
             "-viewerPagesLocked", "NO",
             // The window comes back at the size the last run left it, and the dark walk ends at the
@@ -77,12 +77,14 @@ final class LaerScreenshotUITests: XCTestCase {
 
         app.typeKey("k", modifierFlags: .command)
         let field = app.textFields["Search"].firstMatch
-        if field.waitForExistence(timeout: 5) {
-            field.typeText("zzzzqqq")
-            settle()
-            shot(app, "\(appearance) 11 Palette no results")
-            field.typeKey(.escape, modifierFlags: [])
+        guard field.waitForExistence(timeout: 5) else {
+            XCTFail("Search field missing from the command palette")
+            return
         }
+        field.typeText("zzzzqqq")
+        settle()
+        shot(app, "\(appearance) 11 Palette no results")
+        field.typeKey(.escape, modifierFlags: [])
 
         click(any["sidebar.course.11"].exists ? any["sidebar.course.11"] : any["sidebar.course.12"])
         click(any["tab.Files"])

@@ -2,7 +2,7 @@ import SwiftUI
 
 struct RootView: View {
     @Environment(AppModel.self) private var model
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var signInStartedByPointer = false
     /// Home's skeleton, kept over Home after a sign-in until Home has its first read.

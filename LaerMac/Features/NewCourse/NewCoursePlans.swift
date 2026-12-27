@@ -58,6 +58,19 @@ struct NewCoursePlansLayout: Equatable {
         case beforeEntry(sectionID: String, index: Int)
     }
 
+    private struct FileHolders: Equatable {
+        let first: Int
+        var others: Set<Int> = []
+
+        mutating func add(_ planID: Int) {
+            if planID != first { others.insert(planID) }
+        }
+
+        func contains(_ planID: Int) -> Bool {
+            planID == first || others.contains(planID)
+        }
+    }
+
     /// Pinned plans, which also stay in their own topic below.
     var pinned: [NewCoursePlanEntry]
     var undated: [NewCoursePlanEntry]
@@ -69,6 +82,7 @@ struct NewCoursePlansLayout: Equatable {
     /// last opened here, else the first.
     var landingPlanID: Int?
     var isSearching: Bool
+    private var holdersByFile: [String: FileHolders]
 
     var isEmpty: Bool { pinned.isEmpty && undated.isEmpty && sections.isEmpty }
 
@@ -78,9 +92,15 @@ struct NewCoursePlansLayout: Equatable {
     /// The plan the index and the rail mark: the one holding the open file, else the one in view. A file that
     /// several plans hold marks the one in view when that is among them, else the first.
     func markedPlanID(openFile: String?, inView: Int?) -> Int? {
+        #if DEBUG
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { NewCourseRenders.note(.markedPlanLookup) }
+        }
+        #endif
         guard let openFile else { return inView }
-        let holders = entriesInOrder.filter { $0.holds(file: openFile) }.map(\.id)
-        return inView.flatMap { holders.contains($0) ? $0 : nil } ?? holders.first ?? inView
+        guard let holders = holdersByFile[openFile] else { return inView }
+        if let inView, holders.contains(inView) { return inView }
+        return holders.first
     }
 
     static func make(
@@ -108,7 +128,11 @@ struct NewCoursePlansLayout: Equatable {
             guard let date = anchor(plan) else { return false }
             let style = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
             let month = NewCourseText.fold(date.formatted(style.month(.wide)))
-            var rest = words.filter { $0.count < 3 || !month.hasPrefix($0) }
+            // A month may be typed as it is printed, "okt." in Norwegian.
+            var rest = words.filter {
+                let word = $0.trimmingCharacters(in: .punctuationCharacters)
+                return word.count < 3 || !month.hasPrefix(word)
+            }
             guard rest.count < words.count else { return false }
             let days = rest.compactMap { Int($0.trimmingCharacters(in: .punctuationCharacters)) }.filter { (1...31).contains($0) }
             if let day = days.first {
@@ -200,17 +224,40 @@ struct NewCoursePlansLayout: Equatable {
             sections.append(Section(id: group.id, topicKey: group.id, name: group.name, range: nil, entries: entries, isPast: false))
         }
 
+        let holdersByFile = Self.indexFiles(undated: undated, sections: sections)
         var layout = NewCoursePlansLayout(
             pinned: pinned, undated: undated, sections: sections,
-            now: nil, nextPlanID: nextID, landingPlanID: nil, isSearching: searching
+            now: nil, nextPlanID: nextID, landingPlanID: nil, isSearching: searching,
+            holdersByFile: holdersByFile
         )
         guard !searching else { return layout }
         layout.now = Self.nowMark(sections, standing: standing)
         // With no sections there is nothing to land on; with no plan ahead, the course is read again from its last file.
+        let firstEntryID = undated.first?.id ?? sections.first(where: { !$0.entries.isEmpty })?.entries.first?.id
         layout.landingPlanID = sections.isEmpty || PlanOrder.hasPlanAhead(plans, now: now)
             ? Self.landing(sections, nextID: nextID)
-            : Self.finishedLanding(layout.entriesInOrder, lastOpened: lastOpened)
+            : Self.finishedLanding(firstEntryID: firstEntryID, holdersByFile: holdersByFile, lastOpened: lastOpened)
         return layout
+    }
+
+    /// Maps each file id to the plans that list it, in `entriesInOrder` order (`undated` then `sections`).
+    private static func indexFiles(undated: [NewCoursePlanEntry], sections: [Section]) -> [String: FileHolders] {
+        var map: [String: FileHolders] = [:]
+        func add(_ entries: [NewCoursePlanEntry]) {
+            for entry in entries {
+                for element in entry.elements {
+                    let fileID = Resource(planElement: element, courseId: nil).id
+                    if map[fileID] == nil {
+                        map[fileID] = FileHolders(first: entry.id)
+                    } else {
+                        map[fileID]?.add(entry.id)
+                    }
+                }
+            }
+        }
+        add(undated)
+        for section in sections { add(section.entries) }
+        return map
     }
 
     /// A plan that spans days and has begun, and has not ended.
@@ -242,11 +289,13 @@ struct NewCoursePlansLayout: Equatable {
     }
 
     /// Where a finished course opens. `lastOpened` lists file ids, newest first; a file no plan holds is passed over.
-    private static func finishedLanding(_ entries: [NewCoursePlanEntry], lastOpened: [String]) -> Int? {
+    private static func finishedLanding(
+        firstEntryID: Int?, holdersByFile: [String: FileHolders], lastOpened: [String]
+    ) -> Int? {
         for file in lastOpened {
-            if let holder = entries.first(where: { $0.holds(file: file) }) { return holder.id }
+            if let holder = holdersByFile[file]?.first { return holder }
         }
-        return entries.first?.id
+        return firstEntryID
     }
 
     /// The span of a topic's plans in the plans' own date style ("Oct 27–Nov 3"), with the year
@@ -335,9 +384,4 @@ struct NewCoursePlanTime: Equatable {
 
     /// "10:15 AM–12:00 PM · Oct 27", or whichever part exists.
     var line: String { [time, date].compactMap { $0 }.joined(separator: " · ") }
-}
-
-extension NewCoursePlanEntry {
-    /// Whether the plan lists the file with this id, which is the same in every course.
-    func holds(file: String) -> Bool { elements.contains { Resource(planElement: $0, courseId: nil).id == file } }
 }

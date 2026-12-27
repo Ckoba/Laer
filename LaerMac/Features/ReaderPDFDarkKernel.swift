@@ -27,20 +27,19 @@ enum ReaderPDFDarkKernel {
         var photoCount: Int32
         var scanCount: Int32
         var spare: Int32 = 0
-        /// Up to 16 photo rectangles in analysis texels: (minX, minY, maxX, maxY).
-        var photos: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
-                     SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
-                     SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>)
-        /// Up to 4 rectangles of scanned paper, the same way.
+        /// Up to 4 rectangles of scanned paper in analysis texels: (minX, minY, maxX, maxY). The photos, of which a
+        /// page can hold any number, are their own buffer of such rectangles.
         var scans: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>)
     }
 
-    static let maxPhotos = 16
     static let maxScans = 4
 
     enum Role: UInt8 {
         case background = 0, fill = 2, dark = 3
     }
+
+    /// Added to a cell's role where a large title's letters stand.
+    static let letteringFlag: UInt8 = 8
 
     static let source = #"""
     #include <metal_stdlib>
@@ -56,7 +55,6 @@ enum ReaderPDFDarkKernel {
         int photoCount;
         int scanCount;
         int spare;
-        float4 photos[16];
         float4 scans[4];
     };
 
@@ -168,11 +166,12 @@ enum ReaderPDFDarkKernel {
 
     /// Full-coverage ink against its dark background: as far from the background as the ink was
     /// from its light background, at least 4.5:1 for anything that read as text, with its hue.
-    static float3 ink(float3 k, float3 b, float3 mappedB, constant Parameters& p, float grain) {
+    static float3 ink(float3 k, float3 b, float3 mappedB, constant Parameters& p, float grain, bool lettering) {
         float3 kl = toLab(k);
         float3 bl = toLab(b);
         float3 ml = toLab(mappedB);
         float d = kl.x < bl.x ? (bl.x - kl.x) / max(bl.x, 0.001) : (kl.x - bl.x) / max(1.0 - bl.x, 0.08);
+        if (lettering && d > SCAN_FLOOR + 0.05) grain = 0.0;  // A title is far too large to be grain.
         d = aboveGrain(clamp((d - p.noise) / (1.0 - p.noise), 0.0, 1.0), grain);
         float s = 1.0 - powr(1.0 - d, 2.2);
         // Faint specks just past the floor fade out rather than light up; ink is far past it.
@@ -183,6 +182,8 @@ enum ReaderPDFDarkKernel {
             float floorL = cbrtp(min(required, 1.0));
             L = max(L, mix(L, floorL, smoothstep(0.25, 0.4, d)));
         }
+        // A large title keeps its own brightness, as a coloured shape does.
+        if (lettering && kl.x < bl.x) L = max(L, min(kl.x, 0.80));
         // A thin stroke's core is ink blended with the band under it; its tint is the band's, not
         // the ink's, so dark ink takes back the band's share of colour.
         float2 hue = kl.x < bl.x ? kl.yz - bl.yz * (kl.x / max(bl.x, 0.001)) : kl.yz;
@@ -194,7 +195,12 @@ enum ReaderPDFDarkKernel {
     static Candidate cell(texture2d<float, access::read> map, int2 at, int2 size) {
         uint2 q = uint2(clamp(at, int2(0), size - 1));
         float4 v = map.read(q);
-        return Candidate{ v.rgb, int(round(v.a * 255.0)) };
+        return Candidate{ v.rgb, int(round(v.a * 255.0)) & 7 };
+    }
+
+    /// Whether a cell holds, or lies against, a letter of a large title.
+    static bool isLettering(texture2d<float, access::read> map, int2 at, int2 size) {
+        return (int(round(map.read(uint2(clamp(at, int2(0), size - 1))).a * 255.0)) & 8) != 0;
     }
 
     /// Each map cell's own dark colour, once per page: most pixels are exactly their cell's colour.
@@ -213,7 +219,7 @@ enum ReaderPDFDarkKernel {
             float3 d = w.rgb - v.rgb;
             uniform = dot(d, d) < 0.0004 && abs(w.a - v.a) < 0.002;
         }
-        mapped.write(float4(roleColour(v.rgb, int(round(v.a * 255.0)), p, grain), uniform ? 1.0 : 0.0), gid);
+        mapped.write(float4(roleColour(v.rgb, int(round(v.a * 255.0)) & 7, p, grain), uniform ? 1.0 : 0.0), gid);
     }
 
     kernel void darkPage(texture2d<float, access::read> source [[texture(0)]],
@@ -221,6 +227,7 @@ enum ReaderPDFDarkKernel {
                          texture2d<float, access::read> map [[texture(2)]],
                          texture2d<float, access::read> mapped [[texture(3)]],
                          constant Parameters& p [[buffer(0)]],
+                         constant float4* photos [[buffer(1)]],
                          uint2 gid [[thread_position_in_grid]]) {
         uint width = source.get_width(), height = source.get_height();
         if (gid.x >= width || gid.y >= height) return;
@@ -233,7 +240,7 @@ enum ReaderPDFDarkKernel {
                           p.matrix.y * g.x + p.matrix.w * g.y + p.offset.y);
 
         for (int i = 0; i < p.photoCount; i++) {
-            float4 r = p.photos[i];
+            float4 r = photos[i];
             if (a.x >= r.x && a.x < r.z && a.y >= r.y && a.y < r.w) {
                 target.write(float4(c * PHOTO_DIM, 1.0), gid);
                 return;
@@ -385,7 +392,7 @@ enum ReaderPDFDarkKernel {
             // as the gap between two highlighted lines.
             mappedK = background(k, p, grain);
         }
-        else mappedK = ink(k, b, mappedB, p, grain);
+        else mappedK = ink(k, b, mappedB, p, grain, isLettering(map, int2(floor(a)), p.mapSize));
         target.write(float4(mix(mappedB, mappedK, coverage), 1.0), gid);
     }
 

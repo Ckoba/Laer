@@ -112,7 +112,7 @@ struct NewCourseCalendarView: View {
             .font(NewUITokens.font(.caption))
             .foregroundStyle(tokens.muted)
             .monospacedDigit()
-            .lineLimit(1)
+            .lineLimit(2)
             .fixedSize()
             .padding(.top, Space.s2)
             VStack(alignment: .leading, spacing: Space.s2) {
@@ -178,9 +178,10 @@ struct NewCourseCalendarView: View {
         return count == 1 ? String(localized: "1 material") : String(localized: "\(count) materials")
     }
 
-    /// What the plan's own list shows: its files plus each reading row and a note that is only a web address.
+    /// What the plan's own list shows: its files plus each reading (not the teacher's headings over them) and a note that is
+    /// only a web address.
     static func materialCount(_ plan: PlanPreview, site: URL?) -> Int {
-        let readings = (plan.columns ?? []).reduce(0) { $0 + NewCourseReading.rows(in: $1, site: site).count }
+        let readings = (plan.columns ?? []).reduce(0) { $0 + NewCourseReading.rows(in: $1, site: site).count { !$0.isLabel } }
         let link = plan.planDescription.map(PlainText.tidied).flatMap(NewCourseReading.webAddress) == nil ? 0 : 1
         return (plan.elements ?? []).count + readings + link
     }

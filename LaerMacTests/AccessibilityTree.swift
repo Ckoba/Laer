@@ -49,8 +49,7 @@ enum AccessibilityTree {
     }
 
     /// The first element under `view` that satisfies `match`, found in one pass that visits each element once
-    /// and stops at the match. `elements(in:)` reaches an element once per ancestor view, which on a long
-    /// course costs seconds a call; a spec that polls for one element uses this.
+    /// and stops at the match, for a spec that polls for one element.
     static func first(in view: NSView, where match: (AnyObject) -> Bool) -> AnyObject? {
         activate()
         var seen = Set<ObjectIdentifier>()
@@ -80,7 +79,6 @@ enum AccessibilityTree {
         return texts
     }
 
-    /// An element's label. Read untyped: see `string(_:of:)`.
     static func label(of element: AnyObject) -> String? {
         string(#selector(NSAccessibilityProtocol.accessibilityLabel), of: element)
     }
@@ -120,17 +118,20 @@ final class LaerMacTestsSetup: NSObject {
             AccessibilityTree.activate()
             DisplaySettings.pinReduceMotion(false)
         }
-        StoredPreferences.clearStoredInterface()
+        StoredPreferences.startClassic()
     }
 }
 
 /// What a live run of the `.tests` app chose stays in the test container it shares with the specs. Specs build on the
-/// classic default and give a view its own defaults suite when they want the new interface, so the run clears a
-/// stored choice. (Pinning it in the argument domain would override those suites too.)
+/// classic interface and give a view its own defaults suite when they want the new one, so the run stores Classic. (Pinning it in the argument domain would override those suites too.)
 enum StoredPreferences {
-    static func clearStoredInterface() {
-        guard Bundle.main.bundleIdentifier?.hasSuffix(".tests") == true else { return }
-        UserDefaults.standard.removeObject(forKey: HomeInterface.preferenceKey)
+    /// The test app, never the real one: its id ends in `.tests`, or in `.tests-2` and so on for the extra hosts
+    /// `tools/test-shards.py` starts.
+    static var isTestApp: Bool { Bundle.main.bundleIdentifier?.contains(/\.tests(-\d)?$/) == true }
+
+    static func startClassic() {
+        guard isTestApp else { return }
+        UserDefaults.standard.set(false, forKey: HomeInterface.preferenceKey)
     }
 }
 

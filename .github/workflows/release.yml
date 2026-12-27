@@ -17,6 +17,11 @@ on:
         required: false
         default: false
         type: boolean
+      runner:
+        description: Label of the Mac that tests, builds and signs; a maintainer's own Mac when hosted ones are scarce
+        required: false
+        default: xcode-27
+        type: string
 
 permissions:
   contents: read
@@ -30,39 +35,38 @@ defaults:
     shell: bash
 
 jobs:
-  release:
-    name: Sign, notarize and publish
-    # Same Xcode major as development (27); the macos-26 image only has Xcode 26.
-    runs-on: xcode-27
-    timeout-minutes: 90
-    environment: release
+  # Reads the tag once, before any package code runs, so the commit that is tested is the one that gets signed.
+  commit:
+    name: Resolve the tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
-      contents: write      # create the release and upload assets
-      id-token: write      # Sigstore identity for the provenance attestation
-      attestations: write  # store the attestation on this repository
-    env:
-      TAG: ${{ github.event.inputs.tag || github.ref_name }}
-      PUBLISH: ${{ github.event.inputs.publish || 'false' }}
+      contents: read
+    outputs:
+      sha: ${{ steps.tag.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ github.event.inputs.tag || github.ref_name }}
           persist-credentials: false
+      - id: tag
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      - name: Check tag and version
-        run: |
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag '$TAG' is not vMAJOR.MINOR.PATCH"; exit 1; }
-          version=$(awk -F= '/^MARKETING_VERSION/{gsub(/[[:space:]]/, "", $2); print $2}' Config/Base.xcconfig)
-          build=$(awk -F= '/^CURRENT_PROJECT_VERSION/{gsub(/[[:space:]]/, "", $2); print $2}' Config/Base.xcconfig)
-          [[ "v$version" == "$TAG" ]] || { echo "::error::tag $TAG does not match MARKETING_VERSION $version"; exit 1; }
-          {
-            echo "VERSION=$version"
-            echo "DD=$RUNNER_TEMP/dd"
-            echo "OUT=$RUNNER_TEMP/release-out"
-            echo "SECRETS_DIR=$RUNNER_TEMP/release-secrets"
-          } >> "$GITHUB_ENV"
-          echo "Laer $version (build $build) from $(git rev-parse HEAD)"
-          xcodebuild -version
+  # Tests run code from the packages, so they get no signing secrets, no `release` environment and no write rights.
+  # The release job takes nothing from this one but its result.
+  tests:
+    name: Test
+    needs: commit
+    # Same Xcode major as development (27); the macos-26 image only has Xcode 26.
+    runs-on: ${{ github.event.inputs.runner || 'xcode-27' }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.commit.outputs.sha }}
+          persist-credentials: false
 
       - name: Run headless tests
         run: |
@@ -100,6 +104,40 @@ jobs:
             COMPILER_INDEX_STORE_ENABLE=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= \
             LAER_SWIFT_TREAT_WARNINGS_AS_ERRORS=YES LAER_BUNDLE_SUFFIX=.tests \
             test | xcbeautify --renderer github-actions
+
+  release:
+    name: Sign, notarize and publish
+    needs: [commit, tests]
+    runs-on: ${{ github.event.inputs.runner || 'xcode-27' }}
+    timeout-minutes: 90
+    environment: release
+    permissions:
+      contents: write      # create the release and upload assets
+      id-token: write      # Sigstore identity for the provenance attestation
+      attestations: write  # store the attestation on this repository
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      PUBLISH: ${{ github.event.inputs.publish || 'false' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.commit.outputs.sha }}
+          persist-credentials: false
+
+      - name: Check tag and version
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag '$TAG' is not vMAJOR.MINOR.PATCH"; exit 1; }
+          version=$(awk -F= '/^MARKETING_VERSION/{gsub(/[[:space:]]/, "", $2); print $2}' Config/Base.xcconfig)
+          build=$(awk -F= '/^CURRENT_PROJECT_VERSION/{gsub(/[[:space:]]/, "", $2); print $2}' Config/Base.xcconfig)
+          [[ "v$version" == "$TAG" ]] || { echo "::error::tag $TAG does not match MARKETING_VERSION $version"; exit 1; }
+          {
+            echo "VERSION=$version"
+            echo "DD=$RUNNER_TEMP/dd"
+            echo "OUT=$RUNNER_TEMP/release-out"
+            echo "SECRETS_DIR=$RUNNER_TEMP/release-secrets"
+          } >> "$GITHUB_ENV"
+          echo "Laer $version (build $build) from $(git rev-parse HEAD)"
+          xcodebuild -version
 
       # MACOS_CERTIFICATE_P12_BASE64 / MACOS_CERTIFICATE_PASSWORD: a Developer ID Application
       # certificate with its private key, exported as .p12 and base64-encoded.
@@ -339,6 +377,10 @@ jobs:
           } >> "$notes"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "${assets[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+            # The notes stay as they are: the draft's text may have been edited since.
+            if [[ "$PUBLISH" == "true" ]]; then
+              gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
+            fi
           else
             draft=(--draft)
             [[ "$PUBLISH" == "true" ]] && draft=()

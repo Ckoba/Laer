@@ -84,13 +84,14 @@ final class CollectionLoader<Record: Codable & Sendable> {
         return current
     }
 
-    func load(using model: AppModel, needsRefresh: ([Record]) -> Bool = { _ in false }) async {
+    /// `mark` names a moment, such as a write: a read with it never joins one that began before that moment.
+    func load(using model: AppModel, since mark: UUID? = nil, needsRefresh: ([Record]) -> Bool = { _ in false }) async {
         hasReadAll = false
         guard !Task.isCancelled else { return }
         let session = await restore(using: model)
         guard session.isCurrent(model) else { return }
         guard needsRefresh(records) || SnapshotFreshness.isDue(lastSuccess: state.lastSuccess, includingBoundary: true) else { return }
-        await refresh(using: model)
+        await refresh(using: model, since: mark)
     }
 
     /// Shows the saved records while nothing newer is on screen, without reading the website.
@@ -109,7 +110,7 @@ final class CollectionLoader<Record: Codable & Sendable> {
         return session
     }
 
-    func refresh(using model: AppModel) async {
+    func refresh(using model: AppModel, since mark: UUID? = nil) async {
         hasReadAll = false
         guard !Task.isCancelled else { return }
         let session = scope(to: model)
@@ -123,8 +124,11 @@ final class CollectionLoader<Record: Codable & Sendable> {
             }
         }
         do {
-            let result = try await model.fetch(collection)
+            let submit = model.submitMarks[collection.key]
+            let result = try await model.fetch(collection, since: mark ?? submit)
             guard session.isCurrent(model), requestID == request else { return }
+            // An answer was sent meanwhile, so this read is older than what the site holds now.
+            guard model.submitMarks[collection.key] == submit else { return await refresh(using: model) }
             let committed = await session.store?.commit(result, to: collection, at: Date())
             guard session.isCurrent(model), requestID == request else { return }
             lastError = nil
@@ -134,7 +138,6 @@ final class CollectionLoader<Record: Codable & Sendable> {
             records = saved.records
             state = CollectionState(saved)
             hasReadAll = committed != nil && result.isComplete
-            lastError = nil
         } catch is CancellationError {
             return
         } catch RefreshError.staleGeneration {
@@ -248,6 +251,20 @@ enum RichTextCache {
     }
 }
 
+/// The blocks a body found read already, kept so it does not go empty when the shared cache lets go of them.
+/// Not observed: nothing is redrawn for it.
+@MainActor
+private final class CachedText {
+    private var held: (key: String, blocks: [RichBlock])?
+
+    func blocks(key: String) -> [RichBlock]? {
+        if let held, held.key == key { return held.blocks }
+        guard let blocks = RichTextCache.cachedBlocks(key: key) else { return nil }
+        held = (key, blocks)
+        return blocks
+    }
+}
+
 /// A body of course text: one selectable, read-only text view, so ⌘A, a drag and Copy cover every
 /// paragraph, list and heading in it. Links open through the app's own link handling.
 struct RichTextView: View {
@@ -265,6 +282,7 @@ struct RichTextView: View {
     private var openSiteViewer: (() -> Void)?
     private var refreshSignedLink: ((String) async -> String?)?
     @State private var parsed: (key: String, blocks: [RichBlock])?
+    @State private var cached = CachedText()
     @State private var linkRefreshFailed = false
     var tone: RichTextTone = .page
     var hugsWidth = false
@@ -293,8 +311,11 @@ struct RichTextView: View {
             rendered(blocks)
         case .html(let html):
             let key = RichTextCache.key(for: html)
-            rendered((parsed?.key == key ? parsed?.blocks : RichTextCache.cachedBlocks(key: key)) ?? [])
-                .task(id: key) {
+            let read = parsed?.key == key ? parsed?.blocks : cached.blocks(key: key)
+            rendered(read ?? [])
+                // Nothing is loaded, and nothing redrawn, for a text that is read already: a list builds many of these.
+                .task(id: read == nil ? key : nil) {
+                    guard read == nil else { return }
                     let blocks = await RichTextCache.loadBlocks(html, key: key)
                     guard !Task.isCancelled else { return }
                     parsed = (key, blocks)

@@ -52,7 +52,11 @@ struct ReaderNoteSaveTests {
 
         let marks = try rig.savedMarks()
         #expect(marks.count == 1)
-        if case let .note(_, text)? = marks.first?.content { #expect(text == "Check the sample size.") }
+        guard case let .note(_, text)? = marks.first?.content else {
+            Issue.record("Expected a saved note")
+            return
+        }
+        #expect(text == "Check the sample size.")
         #expect(rig.markup.noteDraft == nil)
     }
 
@@ -79,5 +83,55 @@ struct ReaderNoteSaveTests {
         rig.markup.noteDraft?.text = "Ask about the method."
         rig.markup.select(.erase)
         #expect(try rig.savedMarks().count == 1)
+    }
+
+    /// Typing in the note box once left steps in the reader window's undo list. They outlived the box's text view, and
+    /// ⌘Z after closing and reopening the file crashed on them.
+    @Test func typingInTheNoteBoxLeavesNothingToUndoInTheWindow() async throws {
+        let rig = try await makeRig()
+        defer { finish(rig); rig.window.close() }
+        // A popover only appears beside a window that is on screen, and only a titled one lends it its undo list.
+        rig.window.styleMask = [.titled, .closable]
+        rig.window.isReleasedWhenClosed = false
+        rig.window.alphaValue = 0.02
+        rig.window.ignoresMouseEvents = true
+        rig.window.orderBack(nil)
+        let undo = try #require(rig.window.undoManager)
+        let other = UndoTarget()
+        undo.registerUndo(withTarget: other) { $0.undone += 1 }
+        try await Task.sleep(for: .milliseconds(20))
+
+        let known = Set(NSApp.windows.map(ObjectIdentifier.init))
+        rig.markup.showNote(mark: nil, on: rig.page, at: CGPoint(x: 100, y: 300))
+        var editor: NSTextView?
+        await waitUntil {
+            editor = NSApp.windows.lazy.filter { !known.contains(ObjectIdentifier($0)) }
+                .compactMap { $0.contentView.flatMap(self.textView(in:)) }.first
+            return editor != nil
+        }
+        let box = try #require(editor)
+        box.window?.makeFirstResponder(box)
+        box.insertText("A note", replacementRange: NSRange(location: NSNotFound, length: 0))
+        box.breakUndoCoalescing()
+        await waitUntil { rig.markup.noteDraft?.text == "A note" }
+        #expect(box.undoManager !== undo, "the note box types into the window's undo list")
+        #expect(box.undoManager?.canUndo == true, "typing in the note box can no longer be undone there")
+        // ⌘Z in the box undoes the typing in it, not the student's step before it.
+        box.window?.tryToPerform(#selector(LaerPDFView.undo(_:)), with: nil)
+        #expect(box.string.isEmpty && other.undone == 0)
+        box.insertText("A note", replacementRange: NSRange(location: NSNotFound, length: 0))
+        await waitUntil { rig.markup.noteDraft?.text == "A note" }
+        rig.markup.close()
+        #expect(try rig.savedMarks().count == 1)
+
+        undo.undo()
+        #expect(other.undone == 1, "the student's own last step is still the next one to undo")
+        #expect(!undo.canUndo)
+    }
+
+    private final class UndoTarget { var undone = 0 }
+
+    private func textView(in view: NSView) -> NSTextView? {
+        (view as? NSTextView) ?? view.subviews.lazy.compactMap { self.textView(in: $0) }.first
     }
 }

@@ -263,7 +263,12 @@ struct ScheduleWeek {
             return ongoingLabel(for: block, now: now) ?? time
         case .preview(let now):
             if let ongoing = ongoingLabel(for: block, now: now) { return ongoing }
-            return Calendar.current.isDateInToday(block.start) ? time : "\(dayWord.string(from: block.start)) · \(time)"
+            let calendar = Calendar.current
+            if calendar.isDate(block.start, inSameDayAs: now) { return time }
+            let day = calendar.isDateInToday(now)
+                ? dayWord.string(from: block.start)
+                : block.start.formatted(date: .complete, time: .omitted)
+            return "\(day) · \(time)"
         case .calendar:
             return time
         }

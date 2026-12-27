@@ -30,7 +30,7 @@ final class NewMenuBar: NSObject, NSMenuDelegate {
 
     private func updateStatusItem() {
         let defaults = UserDefaults.standard
-        let visible = defaults.bool(forKey: HomeInterface.preferenceKey)
+        let visible = HomeInterface.usesNewUI(in: defaults)
             && (defaults.object(forKey: LaerScenePreferences.showsMenuBarKey) as? Bool ?? true)
         if visible, statusItem == nil {
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)

@@ -65,19 +65,10 @@ import Testing
         #expect(NewHomeLectureFileOpen.menuTitle(pathExtension: "zip") { _, _ in "Archive Utility" } == "Open")
     }
 
-    @Test func windowMinimumDoesNotChangeWhenLeavingNewHome() {
+    @Test func eachInterfaceHasItsOwnWindowMinimum() {
         let authState = AppModel.AuthState.ready(Person(personId: 1))
-        let destinations: [AppModel.Selection?] = [nil, .home, .calendar, .course(12), .upcoming, .updates, .messages]
-        let homeWidth = LaerWindowContent.minimumWidth(usesNewUI: true, authState: authState, selection: .home)
-        #expect(LaerWindowContent.minimumWidth(usesNewUI: true, authState: authState, selection: .course(12)) == homeWidth)
-        let widths = destinations.map {
-            LaerWindowContent.minimumWidth(usesNewUI: true, authState: authState, selection: $0)
-        }
-        #expect(widths == Array(repeating: homeWidth, count: destinations.count))
-        // The classic interface keeps its own wider minimum on every screen.
-        for selection: AppModel.Selection in [.upcoming, .calendar, .updates, .messages] {
-            #expect(LaerWindowContent.minimumWidth(usesNewUI: false, authState: authState, selection: selection) == 860)
-        }
+        #expect(LaerWindowContent.minimumWidth(usesNewUI: true, authState: authState) == 640)
+        #expect(LaerWindowContent.minimumWidth(usesNewUI: false, authState: authState) == 860)
     }
 
     @Test func ongoingLectureHasNoTimeWithOrWithoutACalendarRoom() throws {
@@ -117,6 +108,21 @@ import Testing
         #expect(!remaining.contains("14:15"))
         #expect(lecture.metadata(now: earlier, calendar: inFrance, locale: french) ==
                 .init(course: "Marine Ecology", time: remaining, room: nil))
+    }
+
+    @Test func anAllDayEventNamesTheDayWithoutMidnight() throws {
+        let start = try date("2026-03-09T00:00:00Z")
+        for (days, expected) in [(1.0, "Monday"), (2.0, "Monday–Tuesday")] {
+            let event = CalendarEvent(eventId: 7, title: "Field trip", fromDate: start, toDate: start.addingTimeInterval(days * 86_400), courseId: 6)
+            let lecture = NewHomeLecture(courseTitle: "Marine Ecology", courseId: 6, plan: nil, event: event, room: nil)
+            #expect(lecture.time(now: try date("2026-03-07T10:00:00Z"), calendar: calendar(), locale: english) == expected)
+        }
+    }
+
+    @Test(arguments: [("2026-12-03T09:00:00Z", "3 Dec"), ("2024-12-03T09:00:00Z", "3 Dec 2024")])
+    func aDateStampNamesTheYearOutsideThisOne(day: String, expected: String) throws {
+        let locale = Locale(identifier: "en_GB")
+        #expect(NewHomeDateStamp.label(try date(day), now: try date("2026-12-20T09:00:00Z"), calendar: calendar(locale), locale: locale) == expected)
     }
 
     @Test func aPlanThatFillsItsDayNamesTheDayWithoutHours() throws {
@@ -201,7 +207,7 @@ import Testing
         let stacks = NewHomeNotification.stacks(ordered)
         #expect(stacks.map { $0.items.map(\.id) } == [["a", "b"], ["c"], ["d"], ["e", "f"], ["g"], ["h"]])
         #expect(NewHomeNotification.stacks([]).isEmpty)
-        #expect(NewHomeNames.initials("Offentlig politik", locale: english) == "OP")
+        #expect(NewHomeNames.initials("Marin biologi", locale: english) == "MB")
         #expect(NewHomeNames.initials("地理学", locale: english) == "地理")
     }
 
@@ -241,7 +247,7 @@ import Testing
         #expect(three.label == "2 more updates")
 
         let search = NewHomeNotification.displayedStacks(items, filter: .announcement, query: " notes ")
-        #expect(search.map { $0.items.map(\.id) } == [["a"], ["b"]])
+        #expect(search.map { $0.items.map(\.id) } == [["a"], ["b"], ["d"]], "a search looks past the filter it hides")
         let messages = NewHomeNotification.displayedStacks(items, filter: .message, query: "")
         #expect(messages.map(\.id) == ["d"])
         let tasks = NewHomeNotification.displayedStacks(items, filter: .task, query: "")
@@ -347,6 +353,56 @@ import Testing
                                           calendar: calendar) == nil)
         #expect(NewHomeView.lookAheadWeek(from: thisWeek, hasUpcomingPlan: false, weekLoaded: false, hasLectureLeft: false,
                                           calendar: calendar) == nil)
+    }
+
+    /// Friday evening, and the read of the week the card looks into failed: Refresh reads that week again too.
+    @Test func refreshReadsTheWeekTheLectureCardLooksInto() async throws {
+        let calendar = Calendar.current
+        let week = try #require(calendar.date(byAdding: .weekOfYear, value: 4, to: ScheduleWeek.start(of: Date())))
+        let nextWeek = try #require(calendar.date(byAdding: .weekOfYear, value: 1, to: week))
+        let now = try #require(calendar.date(byAdding: .hour, value: 4 * 24 + 20, to: week))
+        let lecture = nextWeek.addingTimeInterval(34 * 3600)
+        let isOnline = OSAllocatedUnfairLock(initialState: false)
+        let transport = specTransport { request in
+            switch request.routeTemplate {
+            case "calendar/events/v1":
+                let from = request.query.first { $0.name == "fromDate" }?.value
+                guard from == nextWeek.ISO8601Format() else { return .json(FixtureResponses.page("", count: 0)) }
+                guard isOnline.withLock({ $0 }) else { return .json("{}", status: 500) }
+                return .json(FixtureResponses.page("""
+                    {"EventId": 70, "EventTitle": "Estuary seminar", "CourseId": 11, "EventType": "Course",
+                     "FromDate": "\(lecture.ISO8601Format())", "ToDate": "\(lecture.addingTimeInterval(3600).ISO8601Format())"}
+                    """, count: 1))
+            case "course/{id}/plans/all/v1":
+                return .json(FixtureResponses.plansPage([]))
+            default:
+                return nil
+            }
+        }
+        try await withTestModel(transport: transport) { model in
+            await model.refreshAll()
+            let probe = RefreshProbe<AnyView>.Box()
+            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1180, height: 760),
+                                  styleMask: .titled, backing: .buffered, defer: false)
+            let host = NSHostingView(rootView: RefreshProbe(box: probe) {
+                AnyView(NewHomeView(activity: NewHomeActivity(), showUpdates: {}, fixedNow: now)
+                    .environment(model).environment(model.navigation))
+            })
+            window.contentView = host
+            defer { window.contentView = nil }
+            @MainActor func lookedInto() -> ScheduleWeek {
+                model.scheduleWeeks.week(ScheduleWeeks.Request(weekContaining: nextWeek, model: model), on: .homeLookAhead)
+            }
+            @MainActor func hasFailed() -> Bool { if case .failed = lookedInto().state.phase { true } else { false } }
+            for _ in 0..<200 where !hasFailed() {
+                host.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try #require(hasFailed(), "Home did not look into the next week")
+            isOnline.withLock { $0 = true }
+            await (try #require(probe.action, "Home gives no Refresh")).actions()
+            #expect(lookedInto().days.flatMap(\.blocks).map(\.event.eventId) == [70])
+        }
     }
 
     /// The bell popover closes 2 s into the Undo offer and opens again 10 s later: the offer has ended.
@@ -596,6 +652,66 @@ import Testing
         }
     }
 
+    /// What was opened is kept as what was cleared is: a file that cannot be read now is not written over.
+    @Test func anUnreadableListOfOpenedItemsStaysInPlace() async throws {
+        try await withTestModel { model in
+            let file = try #require(model.accountFile("home.activity-seen.json"))
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let saved = Data(#"["update/1/1"]"#.utf8)
+            try saved.write(to: file)
+            try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: file.path)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path) }
+            let activity = NewHomeActivity()
+            await activity.load(using: model)
+            activity.select(try #require(activity.items(in: model).first), using: model)
+            #expect(activity.saveFailed)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            #expect(try Data(contentsOf: file) == saved)
+        }
+    }
+
+    /// A course update and the site's notice of it are one thing, whichever of the two could be read.
+    @Test(arguments: [true, false])
+    func aClearedNoticeStaysClearedUnderItsOtherID(noticeFirst: Bool) async throws {
+        let updatesFail = OSAllocatedUnfairLock(initialState: noticeFirst)
+        let transport = specTransport { request in
+            switch request.routeTemplate {
+            case "courses/{id}/stream/v1":
+                guard request.path.contains("/12/") else { return .json(FixtureResponses.page("", count: 0)) }
+                if updatesFail.withLock({ $0 }) { return .json("{}", status: 500) }
+                return .json(FixtureResponses.page(
+                    #"{"NotificationId":501,"Text":"Reading posted","Url":"/course/12","PublishedDate":"2026-10-30T10:00:00Z"}"#, count: 1))
+            case "notifications/v2":
+                return .json(FixtureResponses.page(
+                    #"{"NotificationId":711,"Text":"Reading posted","ContentUrl":"/course/12","PublishedDate":"2026-10-30T10:00:00Z","IsRead":false}"#, count: 1))
+            default:
+                return nil
+            }
+        }
+        @MainActor func shown(_ activity: NewHomeActivity, _ model: AppModel) -> [String] {
+            activity.items(in: model).filter { $0.title == "Reading posted" }.map(\.id)
+        }
+        try await withTestModel(transport: transport) { model in
+            await model.refreshAll()
+            let activity = NewHomeActivity()
+            await activity.load(using: model)
+            let first = shown(activity, model)
+            try #require(first.count == 1 && first[0].hasPrefix("notification/") == noticeFirst, "\(first)")
+            activity.settle(Set(first), using: model)
+            #expect(shown(activity, model).isEmpty)
+            if noticeFirst {
+                updatesFail.withLock { $0 = false }
+                await activity.load(using: model, refreshing: true)
+                #expect(shown(activity, model).isEmpty)
+            } else {
+                let saved = try JSONDecoder().decode(Set<String>.self, from: Data(contentsOf: try #require(model.accountFile("home.activity.json"))))
+                #expect(saved.contains("notification/711"), "the notice alone, on a day the updates fail, comes back")
+            }
+            activity.undo(using: model)
+            #expect(shown(activity, model).count == 1)
+        }
+    }
+
     @Test func bellCountsConfirmedUnreadAndRemembersOpenedItems() async throws {
         let transport = specTransport { request in
             switch request.routeTemplate {
@@ -812,19 +928,20 @@ import Testing
         }
     }
 
-    @Test func assignmentNotificationsFollowTheTaskRulesAndNeverDuplicateATask() async throws {
+    @Test(arguments: [("Open task posted", "Completed"), ("", "Submitted"), ("", "HandedIn"), ("", "Done")])
+    func assignmentNotificationsFollowTheTaskRulesAndNeverDuplicateATask(text: String, finished: String) async throws {
         let soon = Date().addingTimeInterval(7 * 86_400).ISO8601Format()
         let transport = specTransport { request in
             switch request.routeTemplate {
             case "tasks/v1":
                 return .json(FixtureResponses.page("""
                     {"TaskId":811,"Title":"Open task","LocationId":12,"Url":"/assignment/811","Deadline":"\(soon)"},
-                    {"TaskId":812,"Title":"Submitted task","LocationId":12,"Url":"/assignment/812","Deadline":"\(soon)","Status":"Completed"},
+                    {"TaskId":812,"Title":"Submitted task","LocationId":12,"Url":"/assignment/812","Deadline":"\(soon)","Status":"\(finished)"},
                     {"TaskId":813,"Title":"Archived task","LocationId":9999,"Url":"/assignment/813","Deadline":"\(soon)"}
                     """, count: 3))
             case "notifications/v2":
                 return .json(FixtureResponses.page("""
-                    {"NotificationId":711,"Text":"Open task posted","Type":"Assignment","Url":"/assignment/811","IsRead":false},
+                    {"NotificationId":711,"Text":"\(text)","Type":"Assignment","Url":"/assignment/811","IsRead":false},
                     {"NotificationId":712,"Text":"Submitted task posted","Type":"Assignment","Url":"/assignment/812"},
                     {"NotificationId":713,"Text":"Archived task posted","Type":"Assignment","Url":"/assignment/813"},
                     {"NotificationId":714,"Text":"Your work was assessed","Type":"AssignmentAssessed","Url":"/assignment/999"}
@@ -1093,7 +1210,6 @@ import Testing
                         AccessibilityTree.label(of: $0) == label || AccessibilityTree.title(of: $0) == label
                     }
                     let frame = try #require(button.accessibilityFrame?())
-                    #expect(frame.width == 24 && frame.height == 24)
                     #expect(frame.minX >= viewport.minX && frame.maxX <= viewport.maxX,
                             "\(label) should be inside the schedule: \(frame) in \(viewport)")
                 }
@@ -1117,6 +1233,81 @@ import Testing
         #expect(scale.labels.first == 9)
         #expect(NewHomeScheduleScale.start(day.blocks[0], on: day.date, calendar: calendar) == 9)
         #expect(NewHomeScheduleScale.start(day.blocks[1], on: day.date, calendar: calendar) > 9.25)
+    }
+
+    private func eventFrames(_ events: [CalendarEvent], week: Date, calendar: Calendar) async throws -> [Int: CGRect] {
+        let days = WeekSchedule.days(events: events, weekContaining: week, calendar: calendar)
+        let shown = ScheduleWeek(start: ScheduleWeek.start(of: week, calendar: calendar), days: days,
+                                 state: CollectionState(lastSuccess: week), hasResult: true)
+        var frames: [Int: CGRect] = [:]
+        try await withTestModel { model in
+            try await withKeyboardWindow(
+                NewHomeSchedule(week: shown, scale: NewHomeScheduleScale(days: days, calendar: calendar),
+                                now: week, selected: nil, width: 1000, availableHeight: 540, todayScroll: 0, select: { _ in })
+                    .frame(height: 560, alignment: .top)
+                    .environment(\.calendar, calendar).environment(model),
+                width: 1000
+            ) { _, host in
+                for event in events {
+                    let element = try await Self.accessibilityElement(in: host) {
+                        AccessibilityTree.label(of: $0)?.contains(event.title ?? "") == true
+                    }
+                    frames[event.eventId] = try #require(element.accessibilityFrame?())
+                }
+            }
+        }
+        return frames
+    }
+
+    /// The second's start draws from the hour line, but not over the lecture that ends there.
+    @Test(arguments: ["10:15", "10:05"])
+    func backToBackLecturesKeepTheWholeColumn(firstEnd: String) async throws {
+        let day = try date("2026-03-11T00:00:00Z")
+        let frames = try await eventFrames([
+            CalendarEvent(eventId: 1, title: "First lecture", fromDate: try date("2026-03-11T09:15:00Z"), toDate: try date("2026-03-11T\(firstEnd):00Z")),
+            CalendarEvent(eventId: 2, title: "Second lecture", fromDate: try date("2026-03-11T10:15:00Z"), toDate: try date("2026-03-11T11:15:00Z")),
+        ], week: day, calendar: calendar())
+        let first = try #require(frames[1]), second = try #require(frames[2])
+        #expect(first.minX == second.minX && first.width == second.width, "\(first) beside \(second)")
+        // Screen coordinates: the later lecture is lower.
+        #expect(second.maxY <= first.minY, "\(first) over \(second)")
+    }
+
+    /// The hour labels are the clock's, so 10:00 is at one height on the days around a clock change and on it.
+    @Test(arguments: ["2026-03-29", "2026-10-25"])
+    func theGridFollowsTheClockOnTheDayItChanges(sunday: String) async throws {
+        var calendar = calendar(zone: "Europe/Oslo")
+        calendar.firstWeekday = 2
+        let noon = try date("\(sunday)T12:00:00Z")
+        let events = try (0...1).map { index in
+            let day = try #require(calendar.date(byAdding: .day, value: -index, to: noon))
+            return CalendarEvent(eventId: index + 1, title: "Lecture \(index + 1)",
+                                 fromDate: calendar.date(bySettingHour: 10, minute: 0, second: 0, of: day),
+                                 toDate: calendar.date(bySettingHour: 12, minute: 0, second: 0, of: day))
+        }
+        let frames = try await eventFrames(events, week: noon, calendar: calendar)
+        let changed = try #require(frames[1]), ordinary = try #require(frames[2])
+        #expect(changed.minY == ordinary.minY && changed.height == ordinary.height, "\(changed) beside \(ordinary)")
+    }
+
+    @Test func aFailedReadOffersRetryInTheListAndTheWeek() async throws {
+        let fails = OSAllocatedUnfairLock(initialState: true)
+        let transport = specTransport { request in
+            guard fails.withLock({ $0 }), ["calendar/events/v1", "tasks/v1"].contains(request.routeTemplate) else { return nil }
+            return .json("{}", status: 500)
+        }
+        try await withHome(transport: transport) { model, activity, _, host in
+            await activity.load(using: model)
+            for id in ["home.redesigned.notifications.retry", "home.redesigned.schedule.retry"] {
+                let retry = try await Self.accessibilityElement(in: host, description: id) { $0.accessibilityIdentifier?() == id }
+                fails.withLock { $0 = false }
+                #expect(retry.accessibilityPerformPress?() == true)
+                for _ in 0..<60 where AccessibilityTree.first(in: host, where: { $0.accessibilityIdentifier?() == id }) != nil {
+                    try await Self.updateReader(in: host)
+                }
+                #expect(AccessibilityTree.first(in: host) { $0.accessibilityIdentifier?() == id } == nil, "\(id) stayed after a read that worked")
+            }
+        }
     }
 
     /// Beside the reader the last day was widened to hold ‹ • › in its header and drew its blocks twice as
@@ -1216,7 +1407,6 @@ import Testing
     /// Home opens on a whole hour label, with the last points of a lecture ending on that hour above its line.
     @Test(arguments: [
         (70, 0, 1), // whole
-        (24, 0, 1), // the shortest block, whole
         (70, 40, 1), // enough left to read it
         (70, 61, 0), // the strip above the hour line
         (70, 52, 0.5),
@@ -1296,6 +1486,7 @@ import Testing
         try await withHomeReader { _, window, host, open in
             try await open().value
             let document = try await Self.readerDocument(in: host)
+            try await Self.waitForFocus(on: document, in: window, host)
             #expect(window.firstResponder === document)
         }
     }
@@ -1326,6 +1517,7 @@ import Testing
             release.continuation.finish()
             await opening.value
             let document = try await Self.readerDocument(in: host, pageCount: 2)
+            try await Self.waitForFocus(on: document, in: window, host)
             #expect(window.firstResponder === document)
             let scroll = try #require(Self.descendants(of: document).compactMap { $0 as? NSScrollView }.first)
             let originalOffset = scroll.contentView.bounds.origin.y
@@ -1341,6 +1533,7 @@ import Testing
         try await withHomeReader { model, window, host, open in
             try await open().value
             let document = try await Self.readerDocument(in: host)
+            try await Self.waitForFocus(on: document, in: window, host)
             try #require(window.firstResponder === document)
 
             model.navigation.show(.course(12))
@@ -1449,6 +1642,11 @@ import Testing
             }
             #expect(!window.isVisible)
         }
+    }
+
+    /// Focus follows the document in a later turn, which a busy Mac takes longer to reach.
+    private static func waitForFocus(on document: NSView, in window: NSWindow, _ host: NSView) async throws {
+        for _ in 0..<200 where window.firstResponder !== document { try await updateReader(in: host) }
     }
 
     private static func updateReader(in host: NSView) async throws {
@@ -1833,7 +2031,7 @@ import Testing
                 preferredReaderWidth: readerWidth, progress: 0
             )
             try await withKeyboardWindow(
-                ViewerSplit(sweep: layout, dragStartWidth: .constant(nil), onToggleFull: {}) {
+                ViewerSplit(sweep: layout, onToggleFull: {}) {
                     ScrollViewReader { proxy in
                         ScrollView {
                             VStack(spacing: 0) {

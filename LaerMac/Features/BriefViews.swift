@@ -23,7 +23,6 @@ struct BriefSummary: View {
 }
 
 /// The brief on a plan: its first section (the summary) in view, the rest folded behind "Brief".
-/// Links to readings open in the viewer.
 struct BriefBlock: View {
     let note: LectureNote
     @State private var showsRest = false
@@ -51,9 +50,8 @@ struct BriefBlock: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .environment(\.openURL, OpenURLAction { url in
-            // Links to other notes have nowhere to go now that briefs come only from this Mac.
-            if url.scheme == AppModel.noteLinkScheme { return .discarded }
-            return .systemAction
+            // A brief is written from a reading, so whoever wrote the reading can have put a link in it.
+            ReaderPDFLinkPolicy.opensExternally(url) ? .systemAction : .discarded
         })
     }
 
@@ -65,7 +63,7 @@ struct BriefBlock: View {
                     .foregroundStyle(Color.textMuted)
                     .accessibilityAddTraits(.isHeader)
             }
-            Text(BriefMarkdown.text(section.displayText(linkScheme: AppModel.noteLinkScheme)))
+            Text(BriefMarkdown.text(section.displayText(linkScheme: nil)))
                 .font(Type.body)
                 .lineSpacing(Type.bodyLineSpacing)
                 .foregroundStyle(Color.text)

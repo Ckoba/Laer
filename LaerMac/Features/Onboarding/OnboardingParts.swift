@@ -29,7 +29,7 @@ extension OnboardingGlass where S == RoundedRectangle {
 struct InterfacePicker: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
     var height: CGFloat = 28
     var radius: CGFloat = 12
     /// Off where the picker already sits in a glass capsule of its own, so it is not a capsule in a capsule.
@@ -317,7 +317,8 @@ extension View {
     @MainActor func closesAfterCheck(_ done: Bool, _ close: @escaping @MainActor @Sendable () -> Void) -> some View {
         task(id: done) {
             guard done else { return }
-            try? await Task.sleep(for: Motion.signInCheckHold)
+            do { try await Task.sleep(for: Motion.signInCheckHold) } catch { return }
+            guard !Task.isCancelled else { return }
             close()
         }
     }

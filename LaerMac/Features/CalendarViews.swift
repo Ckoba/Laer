@@ -76,7 +76,7 @@ private struct EventRow: View {
             .font(Type.t12)
             .foregroundStyle(Color.textMuted)
             .monospacedDigit()
-            .lineLimit(1)
+            .lineLimit(2)
             .fixedSize()
             VStack(alignment: .leading, spacing: Space.s2) {
                 Text(title)
@@ -123,7 +123,8 @@ enum CourseEventText {
         return StudyDates.timeRange(start, start.addingTimeInterval(3600))
     }()
 
-    /// The start and end time, the start alone, or "All day".
+    /// The start and end time, the start alone, or "All day". An event that ends on a later day names that day on a
+    /// second line, and whole days give their dates.
     static func time(_ event: CalendarEvent) -> String {
         guard let start = event.fromDate else { return "" }
         guard let end = event.toDate, end > start else {
@@ -132,6 +133,15 @@ enum CourseEventText {
         if Calendar.current.isDate(start, inSameDayAs: end),
            Calendar.current.dateComponents([.hour, .minute], from: start, to: end).hour ?? 0 >= 23 {
             return "All day"
+        }
+        let calendar = Calendar.current
+        // Midnight ends the day before it.
+        let lastDay = calendar.startOfDay(for: end) == end ? end.addingTimeInterval(-1) : end
+        if start == calendar.startOfDay(for: start), lastDay != end {
+            return calendar.isDate(start, inSameDayAs: lastDay) ? "All day" : StudyDates.weekRange(start, lastDay)
+        }
+        guard calendar.isDate(start, inSameDayAs: lastDay) else {
+            return "\(StudyDates.time(start))–\n\(end.formatted(.dateTime.day().month(.abbreviated))) \(StudyDates.time(end))"
         }
         return StudyDates.timeRange(start, end)
     }
@@ -211,7 +221,6 @@ struct PersonalCalendarView: View {
                 HStack(spacing: Space.s8) {
                     ErrorLine(message)
                     TextButton("Retry") { Task { await load(request) } }
-                        .disabled(isLoading)
                 }
                 .padding(.horizontal, Space.page)
             } else if week.state.isIncomplete {
@@ -283,9 +292,8 @@ extension View {
     }
 }
 
-private enum CalendarMode: String, CaseIterable, Identifiable {
+private enum CalendarMode: String, CaseIterable {
     case day, week
-    var id: String { rawValue }
     var label: String { self == .day ? "Day" : "Week" }
     var symbol: String { self == .day ? Symbol.calendarDay : Symbol.plan }
 }
@@ -353,12 +361,10 @@ private struct WeekGrid: View {
     private let hourHeightRange: ClosedRange<CGFloat> = 58...64
     private var headerHeight: CGFloat { showsHeader ? 32 : 0 }
     private let gutter: CGFloat = 50
-    /// No room after the last column: rules and hairlines end at its closing border.
-    private let edge: CGFloat = 0
     /// Narrower than this and a block's words break mid-word; the grid scrolls sideways instead.
     private let minColumn: CGFloat = 64
 
-    private var minimumWidth: CGFloat { gutter + edge + minColumn * CGFloat(max(days.count, 1)) }
+    private var minimumWidth: CGFloat { gutter + minColumn * CGFloat(max(days.count, 1)) }
 
     var body: some View {
         let hours = WeekSchedule.hours(for: days)
@@ -412,7 +418,6 @@ private struct WeekGrid: View {
             ForEach(days) { day in
                 DayColumn(day: day, hours: hours, hourHeight: hourHeight, usesSharedHourLabels: days.count > 1)
             }
-            Color.clear.frame(width: edge, height: 1)
         }
     }
 
@@ -430,7 +435,6 @@ private struct WeekGrid: View {
                 }
                 .frame(maxWidth: .infinity)
             }
-            Color.clear.frame(width: edge)
         }
         .accessibilityHidden(true)
     }
@@ -465,7 +469,6 @@ private struct WeekGrid: View {
                 .accessibilityIdentifier("calendar.day.\(Int(day.date.timeIntervalSince1970))")
                 .id(day.date)
             }
-            Color.clear.frame(width: edge, height: 1)
         }
     }
 
@@ -480,7 +483,7 @@ private struct WeekGrid: View {
     private func allDayLayout(width: CGFloat) -> AllDayLayout {
         let spans = ScheduleWeek.allDaySpans(in: days)
         let rows = (spans.map(\.row).max() ?? 0) + 1
-        let column = max(width - gutter - edge, 1) / CGFloat(max(days.count, 1))
+        let column = max(width - gutter, 1) / CGFloat(max(days.count, 1))
         // 30pt rows; 40pt when some title is too long for one line of its chip.
         let wraps = spans.contains { span in
             let chars = (span.block.event.title ?? "").count
@@ -511,7 +514,6 @@ private struct WeekGrid: View {
             }
             .frame(maxWidth: .infinity)
             .frame(height: laneHeight)
-            Color.clear.frame(width: edge, height: 1)
         }
         .padding(.bottom, Space.s2)
     }

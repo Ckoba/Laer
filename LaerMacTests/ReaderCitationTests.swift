@@ -49,6 +49,21 @@ struct ReaderCitationTests {
         #expect(ReaderCitation.pageIndex(for: 7, in: document) == nil)
     }
 
+    /// An excerpt keeps its printed page numbers. A number it does not hold, or holds twice, opens no page rather than
+    /// the wrong one.
+    @Test func aNumberedExcerptOpensAtItsPrintedPage() throws {
+        let pages = ["One", "Two", "Three"]
+        let excerpt = try #require(PDFDocument(data: ReaderQuoteTests.labelledPDF("0 << /S /D /St 45 >>", pages: pages)))
+        try #require((0..<3).map { excerpt.page(at: $0)?.label } == ["45", "46", "47"])
+        #expect(ReaderCitation.pageIndex(for: 46, in: excerpt) == 1)
+        #expect(ReaderCitation.pageIndex(for: 2, in: excerpt) == nil)
+
+        let repeated = try #require(PDFDocument(data: ReaderQuoteTests.labelledPDF("0 << /S /D >> 2 << /S /D /St 2 >>", pages: pages)))
+        try #require((0..<3).map { repeated.page(at: $0)?.label } == ["1", "2", "2"])
+        #expect(ReaderCitation.pageIndex(for: 1, in: repeated) == 0)
+        #expect(ReaderCitation.pageIndex(for: 2, in: repeated) == nil)
+    }
+
     @Test func attachesAnActionOnlyToTheMatchedCitationInTheRenderedSlide() async throws {
         let url = FileManager.default.temporaryDirectory.appending(component: "\(UUID()).pdf")
         try readerFindFixture(pages: 1, landscape: true,

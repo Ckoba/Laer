@@ -46,6 +46,7 @@ struct SerializedCourseRendersTrait: SuiteTrait, TestTrait, TestScoping {
             return
         }
         try await sharedCourseRenderLock.withLock {
+            await MainActor.run { NewCoursePlanPositions.drawsRest = false }
             // What the last test left open or shown is remembered, so each starts from the defaults.
             for key in ["coursePlansOverviewOpen", "coursePlansShowDescriptions"] { UserDefaults.standard.removeObject(forKey: key) }
             try await function()
@@ -85,7 +86,8 @@ extension Trait where Self == SerializedCourseRendersTrait {
         host.layoutSubtreeIfNeeded()
         await Task.yield()
         let total = NewCourseRenders.counts.reduce(0) { ignoring.contains($1.key) ? $0 : $0 + $1.value }
-        still = total == last ? still + 1 : 0
+        // Plans far from the window take a new width a moment after the others. The three passes begin once they have it.
+        still = total == last && NewCourseRenders.positions?.isCatchingUp != true ? still + 1 : 0
         if still == 3 { return }
         last = total
         try await Task.sleep(for: .milliseconds(10))
@@ -125,10 +127,22 @@ struct NewCoursePlansScrollTests {
                     try await Task.sleep(for: .milliseconds(2))
                 }
             }
+            // Without these two the list may never have seen the change, and nothing redrawn would prove nothing.
+            @MainActor func showsDateOrder() -> Bool {
+                AccessibilityTree.first(in: host) {
+                    AccessibilityTree.label(of: $0) == "Date" && $0.isAccessibilitySelected?() == true
+                } != nil
+            }
+            @MainActor func showsPins() -> Bool {
+                AccessibilityTree.first(in: host) { AccessibilityTree.label(of: $0) == "Pinned" } != nil
+            }
             // A setting redraws the list and no file row on screen.
+            try #require(!showsDateOrder() && !showsPins())
             var before = Self.plansBuilt()
             NewCourseRenders.reset()
             UserDefaults.standard.set("date", forKey: "coursePlansOverviewOrder")
+            await waitUntil { host.layoutSubtreeIfNeeded(); return showsDateOrder() }
+            try #require(showsDateOrder(), "the overview never took the new order")
             try await settle()
             Self.expectNoFileRowRedrawn(heldBefore: before)
             #expect(NewCourseRenders.counts[.openLabel, default: 0] == 0, "\(NewCourseRenders.counts)")
@@ -139,6 +153,8 @@ struct NewCoursePlansScrollTests {
             try #require(before.contains(1_040), "plan 1040 is not built: \(before.sorted())")
             NewCourseRenders.reset()
             UserDefaults.standard.set("1040", forKey: key)
+            await waitUntil { host.layoutSubtreeIfNeeded(); return showsPins() }
+            try #require(showsPins(), "the list never showed the pinned plan")
             try await settle()
             let redrawn = Set((NewCourseRenders.itemCounts[.plan] ?? [:]).keys.compactMap(Int.init)).intersection(before.intersection(Self.plansBuilt()))
             #expect(redrawn.isEmpty, "redrew \(redrawn.sorted()) of the plans held throughout")
@@ -202,6 +218,176 @@ struct NewCoursePlansScrollTests {
         await model.cleanupForTesting()
     }
 
+    /// Page Down, Page Up, Space, Home and End scroll the list, a page at a time below what covers its top.
+    @Test func theScrollKeysMoveTheListAPageAtATime() async throws {
+        try await withTestModel(transport: LongCourse.transport(allFuture: true)) { model in
+            let (_, window) = try await hostLandedPlans(model: model)
+            defer { window.contentView = nil }
+            let list = try #require(NewCourseRenders.positions?.scrollView as? NewCoursePlansScrollView), clip = list.contentView
+            @MainActor func press(_ key: KeyEquivalent, shift: Bool = false, until arrived: @MainActor () -> Bool) async throws {
+                #expect(list.scroll(with: key, shift: shift))
+                for _ in 0..<1_000 where list.isGliding { try await Task.sleep(for: .milliseconds(5)) }
+                #expect(arrived(), "\(key.character.unicodeScalars.first?.value ?? 0) left the list at \(clip.bounds.minY)")
+            }
+            let height = clip.bounds.height, end = try #require(list.documentView).frame.height - height
+            try await press(.home) { clip.bounds.minY < 0.5 }
+            try await press(.pageDown) { clip.bounds.minY > height / 2 }
+            let page = clip.bounds.minY
+            #expect(page < height, "a page skips nothing")
+            try await press(.space) { clip.bounds.minY > page + height / 2 }
+            try await press(.space, shift: true) { abs(clip.bounds.minY - page) < 1 }
+            // Twice in a row is two whole pages, though the first is still on its way.
+            #expect(list.scroll(with: .pageDown, shift: false))
+            try await press(.pageDown) { abs(clip.bounds.minY - 3 * page) < 1 }
+            try await press(.end) { abs(clip.bounds.minY - end) < 1 }
+            try await press(.pageUp) { clip.bounds.minY < end - height / 2 }
+            #expect(!list.scroll(with: "a", shift: false))
+        }
+    }
+
+    /// At each step the whole list used to be laid out again, and at each new plan an open overview scrolled to a row that
+    /// was already in view. Both took most of a scroll's frame.
+    @Test(arguments: NewCourseOverviewOrder.allCases)
+    func aScrollLeavesTheListAndAnOverviewThatShowsTheMarkAlone(order: NewCourseOverviewOrder) async throws {
+        UserDefaults.standard.set(order.rawValue, forKey: "coursePlansOverviewOrder")
+        defer { UserDefaults.standard.removeObject(forKey: "coursePlansOverviewOrder") }
+        try await withTestModel(transport: LongCourse.transport(longNotes: true)) { model in
+            let (host, window) = try await hostLandedPlans(model: model)
+            defer { window.contentView = nil }
+            let positions = try #require(NewCourseRenders.positions)
+            let clip = try #require(positions.scrollView?.contentView), start = clip.bounds.minY
+            @MainActor func scroll(from: Int, to: Int) async throws {
+                for step in from...to {
+                    clip.scroll(to: CGPoint(x: 0, y: start + CGFloat(step) * 20))
+                    host.layoutSubtreeIfNeeded()
+                    try await Task.sleep(for: .milliseconds(1))
+                    host.layoutSubtreeIfNeeded()
+                }
+            }
+            positions.liveScroll(true)
+            NewCourseRenders.reset()
+            try await scroll(from: 1, to: 60)
+            #expect(NewCourseRenders.counts[.currentMark, default: 0] >= 3, "\(NewCourseRenders.counts)")
+            #expect(NewCourseRenders.counts[.list, default: 0] == 0, "\(NewCourseRenders.counts)")
+            #expect(NewCourseRenders.counts[.overviewScroll, default: 0] == 0, "\(NewCourseRenders.counts)")
+
+            @MainActor func overview(_ view: NSView) -> NSScrollView? {
+                if let scroll = view as? NSScrollView, scroll !== positions.scrollView, scroll.frame.width < 400 { return scroll }
+                return view.subviews.lazy.compactMap(overview).first
+            }
+            // A mark that leaves the overview brings it along only once the list has come to rest, and then once.
+            let list = try #require(overview(host)), place = list.contentView.bounds.minY
+            for step in 61...250 {
+                try await scroll(from: step, to: step)
+                try #require(list.contentView.bounds.minY == place, "the overview moved at step \(step) of the scroll")
+            }
+            #expect(NewCourseRenders.counts[.overviewScroll, default: 0] == 0, "\(NewCourseRenders.counts)")
+            let mark = try #require(positions.current)
+            positions.liveScroll(false)
+            let panel = window.convertToScreen(list.convert(list.bounds, to: nil))
+            @MainActor func marked() -> CGRect? {
+                AccessibilityTree.first(in: host) { $0.accessibilityIdentifier?() == "course.overview.plan.\(mark)" }?.accessibilityFrame?()
+            }
+            await waitUntil { host.layoutSubtreeIfNeeded(); return marked().map(panel.contains) == true }
+            let row = try #require(marked(), "the overview lost plan \(mark)")
+            #expect(panel.contains(row), "plan \(mark) at \(row), outside \(panel)")
+            #expect(NewCourseRenders.counts[.overviewScroll, default: 0] == 1, "\(NewCourseRenders.counts)")
+
+            // Nor does it move while a jump glides to its plan, which it then shows.
+            let glides = try #require(positions.scrollView as? NewCoursePlansScrollView), left = list.contentView.bounds.minY
+            let target = try #require(positions.tops.min { $0.value < $1.value }?.key)
+            positions.mark(target)
+            positions.jump(to: NewCoursePlansTracker.planMarker(target), isRow: true, plan: target, glide: .default)
+            try #require(glides.isGliding)
+            while glides.isGliding {
+                #expect(list.contentView.bounds.minY == left, "the overview moved during the glide")
+                try await Task.sleep(for: .milliseconds(5))
+                host.layoutSubtreeIfNeeded()
+            }
+            @MainActor func shown() -> Bool {
+                let row = AccessibilityTree.first(in: host) { $0.accessibilityIdentifier?() == "course.overview.plan.\(target)" }
+                return (row?.accessibilityFrame?()).map(panel.contains) == true
+            }
+            await waitUntil { host.layoutSubtreeIfNeeded(); return shown() }
+            #expect(shown() && positions.current == target, "the overview does not show plan \(target)")
+            try await quietRenders(in: host)
+            try await scroll(from: 250, to: 250)
+
+            positions.liveScroll(true)
+
+            // What a scroll put off is done once it rests, and plans that grow meanwhile do not wait for that.
+            let height = try #require(positions.scrollView?.documentView).frame.height
+            positions.setDescriptions(true)
+            host.layoutSubtreeIfNeeded()
+            #expect(try #require(positions.scrollView?.documentView).frame.height > height + 1_000)
+            try await quietRenders(in: host)
+            try await scroll(from: 250, to: 252)
+            NewCourseRenders.reset()
+            positions.liveScroll(false)
+            try await quietRenders(in: host)
+            #expect(NewCourseRenders.counts[.list, default: 0] > 0, "\(NewCourseRenders.counts)")
+        }
+    }
+
+    /// The next topic's heading comes up whole, pushes the last one out and is the pinned one from then on. It used to go
+    /// under the cover below the head and be gone until it reached its place, so for a while no topic was named.
+    /// Looked at in the picture of the list: beside the course's name in a wide pane, under the controls in a narrow one.
+    @Test(arguments: [1180, 620] as [CGFloat], [false, true])
+    func aHeadingIsNeverCutWhileItTakesThePinnedPlace(width: CGFloat, isFolded: Bool) async throws {
+        try await withTestModel(transport: LongCourse.transport()) { model in
+            // The topic before it folded: its heading passes through, and is held only while the next pushes it on.
+            let folds = CoursePreference.foldedTopics.key(courseId: LongCourse.courseId, account: model.accountKey)
+            defer { UserDefaults.standard.removeObject(forKey: folds) }
+            if isFolded { UserDefaults.standard.set("t504", forKey: folds) }
+            let (host, window) = try await hostLandedPlans(model: model, width: width)
+            defer { window.contentView = nil }
+            window.appearance = NSAppearance(named: .darkAqua)
+            try await quietRenders(in: host)
+            let positions = try #require(NewCourseRenders.positions)
+            let list = try #require(positions.scrollView as? NewCoursePlansScrollView), clip = list.contentView
+            let pin = list.chrome.pinTop, height = NewCourseMetrics.topicHeaderHeight
+            #expect((width > 1000) == (list.chrome.place == .head))
+            try #require(list.isFlipped)
+            // A topic with others before and after it, both headings by their places in the list.
+            let marker = try #require(positions.headerTops.sorted { $0.value < $1.value }.dropFirst(4).first?.key)
+            let content = try #require(positions.headerTops[marker]) + clip.bounds.minY + list.chrome.inset
+
+            /// The marks of a heading whose top is this far below the list's.
+            @MainActor func ink(at top: CGFloat) throws -> Int {
+                let area = CGRect(x: 0, y: top, width: list.bounds.width - 20, height: height)
+                let picture = try #require(list.bitmapImageRepForCachingDisplay(in: area))
+                list.cacheDisplay(in: area, to: picture)
+                // Light words in the dark look, over the cover's canvas or over none: the list by itself has no ground.
+                var marks = 0
+                for y in 0..<picture.pixelsHigh { for x in 0..<picture.pixelsWide {
+                    if let color = picture.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB), color.brightnessComponent * color.alphaComponent > 0.5 { marks += 1 }
+                } }
+                return marks
+            }
+            /// Scrolls until the topic's heading would sit at `top` if nothing held it.
+            @MainActor func scroll(to top: CGFloat) async {
+                clip.scroll(to: CGPoint(x: 0, y: content - top))
+                for _ in 0..<3 { host.layoutSubtreeIfNeeded(); await Task.yield() }
+            }
+            await scroll(to: pin + 160)
+            let whole = try ink(at: pin + 160)
+            try #require(whole > 100)
+            // Down through the change, then back up through it.
+            let places = Array(stride(from: pin + 80, through: pin - 40, by: -4))
+            for top in places + places.reversed() {
+                await scroll(to: top)
+                let marks = try ink(at: max(top, pin))
+                #expect(marks > whole * 9 / 10, "\(Int(top - pin)) pt before its place, \(marks) of the heading's \(whole) marks show")
+            }
+
+            // Still on its way up over the cover, it takes the click.
+            await scroll(to: pin + NewCoursePlansChrome.push / 2)
+            let middle = CGPoint(x: list.bounds.midX, y: pin + NewCoursePlansChrome.push / 2 + height / 2)
+            let hit = try #require(list.hitTest(list.convert(middle, to: list.superview)))
+            #expect(!hit.isDescendant(of: clip), "a click on the heading reaches what the cover hides")
+        }
+    }
+
     /// The plans the lazy list holds.
     private static func plansBuilt() -> Set<Int> { Set(NewCourseRenders.positions?.tops.keys.map { $0 } ?? []) }
 
@@ -254,14 +440,14 @@ struct NewCoursePlansScrollTests {
         await model.cleanupForTesting()
     }
 
-    private func hostLandedPlans(model: AppModel, waitsForLanding: Bool = true) async throws -> (NSHostingView<some View>, NSWindow) {
+    private func hostLandedPlans(model: AppModel, width: CGFloat = 1180, waitsForLanding: Bool = true) async throws -> (NSHostingView<some View>, NSWindow) {
         await model.refreshCourses()
         let course = try #require(model.courses.first { $0.courseId == LongCourse.courseId })
         await model.loadPlans(courseId: course.courseId)
         await model.loadTopics(courseId: course.courseId)
         #expect(model.plans[course.courseId]?.count == LongCourse.topicCount * LongCourse.plansPerTopic)
         model.navigation.selectCourseTab(.plans, courseId: course.courseId)
-        let size = CGSize(width: 1180, height: 760)
+        let size = CGSize(width: width, height: 760)
         let host = NSHostingView(rootView: NewCourseView(course: course)
             .environment(model).environment(model.navigation)
             .transaction { $0.disablesAnimations = true }

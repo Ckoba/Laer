@@ -118,4 +118,24 @@ struct CalendarDetailsSpecTests {
         #expect(onHour.compact == "8–10")
         #expect(offHour.compact == "8:30")
     }
+
+    @Test func theCourseCalendarTellsWholeDaysAndEventsThatEndOnAnotherDay() throws {
+        let calendar = Calendar.current
+        func date(_ day: Int, _ hour: Int, _ minute: Int = 0) throws -> Date {
+            try #require(calendar.date(from: DateComponents(year: 2026, month: 11, day: day, hour: hour, minute: minute)))
+        }
+        func text(_ start: Date, _ end: Date) -> String {
+            CourseEventText.time(CalendarEvent(eventId: 1, fromDate: start, toDate: end))
+        }
+        #expect(text(try date(10, 0), try date(11, 0)) == "All day")
+        #expect(text(try date(10, 0), try date(10, 23, 59)) == "All day")
+        let start = try date(9, 9), end = try date(11, 17)
+        let long = text(start, end)
+        #expect(long != StudyDates.timeRange(start, end))
+        #expect(long.hasPrefix(StudyDates.time(start)))
+        #expect(long.contains(end.formatted(.dateTime.day().month(.abbreviated))))
+        #expect(long.hasSuffix(StudyDates.time(end)))
+        let evening = try date(10, 20), midnight = try date(11, 0)
+        #expect(text(evening, midnight) == StudyDates.timeRange(evening, midnight))
+    }
 }

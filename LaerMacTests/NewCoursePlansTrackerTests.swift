@@ -591,11 +591,45 @@ struct NewCoursePlansTrackerTests {
         #expect(NewCoursePlansChrome.top(natural: -5_000, distance: nil, pin: pin) == pin)
     }
 
+    /// Which topic is held under the head follows the scroll: none above the first, each while its plans pass under it, and
+    /// none once plans with no topic have pushed the last one out.
+    @Test func theTopicWhosePlansPassUnderTheHeadIsPinned() {
+        var tracker = NewCoursePlansTracker()
+        _ = tracker.layoutChanged(.init(sections: [
+            .init(id: "a", name: "A", planIDs: [1]), .init(id: "b", name: "B", planIDs: [2]), .init(id: "c", name: nil, planIDs: [3]),
+        ]))
+        _ = tracker.viewportChanged(height: 800)
+        for (id, offset) in [("a", CGFloat(100)), ("b", 1_100)] { _ = tracker.header(NewCoursePlansTracker.headerMarker(sectionID: id), offset: offset) }
+        for (id, offset) in [(1, CGFloat(140)), (2, 1_140), (3, 2_100)] { _ = tracker.plan(id, offset: offset, spaceAbove: 0) }
+        _ = tracker.settle()
+        func pinned(_ scroll: CGFloat) -> String? {
+            _ = tracker.scrolled(to: scroll)
+            return tracker.pinned(at: 10).map { "\($0.marker) \(Int($0.top))" }
+        }
+        let push = NewCoursePlansChrome.push
+        #expect(pinned(0) == nil)
+        #expect(pinned(90) == "section-a 10")
+        #expect(pinned(900) == "section-a 10")
+        #expect(pinned(1_090 - push / 2) == "section-a \(Int(10 - push / 2))", "B pushes A up")
+        #expect(pinned(1_090) == "section-b 10")
+        #expect(pinned(3_000) == nil, "nothing is held over plans with no topic")
+
+        func shown(_ scroll: CGFloat) -> [String] {
+            _ = tracker.scrolled(to: scroll)
+            return tracker.headings(at: 10, above: 60).map { "\($0.marker) \(Int($0.top))" }
+        }
+        #expect(shown(900) == ["section-a 10"])
+        #expect(shown(1_100 - 59) == ["section-a 10", "section-b 59"], "the next comes up before it pushes")
+        #expect(shown(1_090 - push / 2) == ["section-a \(Int(10 - push / 2))", "section-b \(Int(10 + push / 2))"])
+        #expect(shown(1_090) == ["section-b 10"])
+        #expect(shown(50) == ["section-a 50"], "the first comes up with nothing before it")
+    }
+
     /// Where topics pin: beside the name in the head's row when both fit, the name kept inside an open overview's
-    /// column; under the controls when they do not; under an index stacked above the list. A jump to a topic lands
+    /// column; under the controls when they do not. A jump to a topic lands
     /// its header where it pins, and to a plan clear of the pinned heading.
     @Test func topicsPinBesideTheNameWhenThereIsRoom() {
-        let wide = NewCoursePlansChrome.make(leading: 260, controlsMinX: 728, indexWidth: 0, stackedIndex: false)
+        let wide = NewCoursePlansChrome.make(leading: 260, controlsMinX: 728, indexWidth: 0)
         #expect(wide.place == .head)
         #expect(wide.titleRoom == 260 - NewCoursePlansChrome.titleGap - Space.pageEdge)
         #expect(wide.headingRoom == 728 - Space.s8 - 260)
@@ -603,31 +637,27 @@ struct NewCoursePlansTrackerTests {
         #expect(wide.headerLine == wide.pinTop - NewCourseHead.band)
         #expect(wide.inset + wide.planLine >= wide.pinTop + NewCoursePlansChrome.push)
 
-        let overview = NewCoursePlansChrome.make(leading: 264 + 56, controlsMinX: 728, indexWidth: 264, stackedIndex: false)
+        let overview = NewCoursePlansChrome.make(leading: 264 + 56, controlsMinX: 728, indexWidth: 264)
         #expect(overview.place == .head)
         #expect(overview.titleRoom == 264 - Space.s12 - Space.pageEdge)
 
-        let half = NewCoursePlansChrome.make(leading: 56, controlsMinX: 300, indexWidth: 0, stackedIndex: false)
+        let half = NewCoursePlansChrome.make(leading: 56, controlsMinX: 300, indexWidth: 0)
         #expect(half.place == .belowHead)
         #expect(half.titleRoom == nil && half.headingRoom == nil)
         #expect(half.pinTop == NewCourseHead.band)
         #expect(half.inset + half.planLine >= half.pinTop + NewCoursePlansChrome.push)
 
-        let searching = NewCoursePlansChrome.make(leading: 260, controlsMinX: 728, searchRoom: 228, indexWidth: 0, stackedIndex: false)
+        let searching = NewCoursePlansChrome.make(leading: 260, controlsMinX: 728, searchRoom: 228, indexWidth: 0)
         #expect(searching.place == .head && searching.pinTop == wide.pinTop)
         #expect(searching.headingRoom == 728 - Space.s8 - 260 - 228)
 
         // A field wider than the gap must never cover the topic, even at intermediate window widths.
-        let tight = NewCoursePlansChrome.make(leading: 320, controlsMinX: 520, searchRoom: 228, indexWidth: 264, stackedIndex: false)
+        let tight = NewCoursePlansChrome.make(leading: 320, controlsMinX: 520, searchRoom: 228, indexWidth: 264)
         #expect(tight.place == .belowHead)
         #expect(tight.titleRoom == overview.titleRoom)
 
-        let crowded = NewCoursePlansChrome.make(leading: 260, controlsMinX: 380, indexWidth: 0, stackedIndex: false)
+        let crowded = NewCoursePlansChrome.make(leading: 260, controlsMinX: 380, indexWidth: 0)
         #expect(crowded.place == .belowHead)
-
-        let stacked = NewCoursePlansChrome.make(leading: 28, controlsMinX: 300, indexWidth: 0, stackedIndex: true)
-        #expect(stacked.place == .belowIndex && stacked.inset == 0)
-        #expect(stacked.planLine >= stacked.pinTop + NewCoursePlansChrome.push)
     }
 
     /// A jump or a landing onto a topic's first plan brings its header with it, right under the head, where the
@@ -895,7 +925,10 @@ struct NewCoursePlansRowsTests {
         #expect(layout.sections.flatMap(\.entries).allSatisfy { Self.ids(folded).contains("row-plan-\($0.id)") })
         let searching = NewCoursePlansTrackerTests.layout(ShapedPlans.large, query: "example")
         let found = NewCoursePlansList.rows(searching, folded: [], cardBleed: 18)
-        if let fold = undated(found) { #expect(fold == nil, "searching shows a chevron") }
+        let searchFold = try #require(undated(found), "searching hid the Undated header")
+        #expect(searchFold == nil, "searching shows a chevron")
+        let foundIDs = Self.ids(found)
+        #expect(layout.undated.allSatisfy { foundIDs.contains("row-plan-\($0.id)") })
     }
 
     /// A folded topic that holds the now line shows the line under its header.

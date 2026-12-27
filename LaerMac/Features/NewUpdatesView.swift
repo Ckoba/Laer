@@ -6,7 +6,8 @@ struct NewUpdatesView: View {
     @Environment(\.locale) private var locale
     @Environment(\.calendar) private var calendar
     @Environment(\.timeZone) private var timeZone
-    @State private var loader = UpdatesFeedLoader()
+    /// The window's, so a visit starts with the posts the last one showed.
+    let loader: UpdatesFeedLoader
     @State private var courseID: Int?
 
     private struct Request: Equatable {
@@ -35,6 +36,8 @@ struct NewUpdatesView: View {
             if selection == nil { courseID = nil }
         }
         .refreshAction { await loader.load(using: model, refreshing: true) }
+        .onAppear { loader.pageOpened() }
+        .onDisappear { loader.pageClosed() }
         .navigationTitle("Updates")
         .accessibilityIdentifier("updates.redesigned")
     }

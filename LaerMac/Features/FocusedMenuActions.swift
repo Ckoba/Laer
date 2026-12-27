@@ -106,8 +106,8 @@ extension View {
         modifier(FocusedMenuPublisher(\.openPalette, availability: .init(), actions: run))
     }
 
-    func updateCheckAction(isActive: Bool, _ run: @escaping @MainActor () -> Void) -> some View {
-        modifier(FocusedMenuPublisher(\.checkForUpdate, isActive: isActive, availability: .init(), actions: run))
+    func updateCheckAction(_ run: @escaping @MainActor () -> Void) -> some View {
+        modifier(FocusedMenuPublisher(\.checkForUpdate, availability: .init(), actions: run))
     }
 
     func courseTabAction(isActive: Bool, _ select: @escaping @MainActor (CourseTab) -> Void) -> some View {

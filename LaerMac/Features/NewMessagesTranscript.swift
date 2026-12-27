@@ -47,14 +47,52 @@ enum NewMessagesTranscript {
         case notice(InstantMessage)
         case message(Entry)
 
+        /// The message it shows; nil for a stamp and the New line.
+        var messageID: Int64? {
+            switch self {
+            case .stamp, .newDivider: nil
+            case .notice(let message): message.id
+            case .message(let entry): entry.id
+            }
+        }
+
         var id: String {
             switch self {
             case .stamp(let date): "stamp-\(date.timeIntervalSinceReferenceDate)"
             case .newDivider: "new"
-            case .notice(let message): "notice-\(message.id)"
-            case .message(let entry): "message-\(entry.id)"
+            case .notice(let message): NewMessagesTranscript.rowID(of: message)
+            case .message(let entry): NewMessagesTranscript.rowID(of: entry.placement.message)
             }
         }
+    }
+
+    /// The identity of the row that shows `message`.
+    static func rowID(of message: InstantMessage) -> String {
+        message.isSystemMessage == true ? "notice-\(message.id)" : "message-\(message.id)"
+    }
+
+    /// How many of the newest messages have their rows built at once. Those scroll smoothest, and most conversations
+    /// are no longer than this. Coming back from far up builds them all in one go, so not many more.
+    static let builtAtOnce = 60
+
+    /// The first message whose row is built at once with all after it; the rows before it are built near the screen
+    /// only. Nil for all of them. `current` is what it was, with the messages in `before` on the page.
+    ///
+    /// A message on the page stays on its side, or loading earlier ones would build it anew under the reader. A
+    /// conversation opens with one page and does not say how long it is, so this is settled when it outgrows the limit:
+    /// at the oldest message on the page then, which is the one being read when earlier ones load.
+    static func builtFrom(_ current: Int64?, shown: [Int64], before: [Int64]) -> Int64? {
+        guard shown.count > builtAtOnce, let oldest = shown.first else { return nil }
+        if let current, current >= oldest { return current }
+        if before.count >= builtAtOnce / 2, let first = before.first, first >= oldest { return first }
+        return shown[shown.count - builtAtOnce]
+    }
+
+    /// The first of `items` that is built at once: the row of `message`, with the stamp and the New line above it.
+    static func firstBuilt(_ items: [Item], from message: Int64?) -> Int {
+        guard let message, var index = items.firstIndex(where: { ($0.messageID ?? .min) >= message }) else { return 0 }
+        while index > 0, items[index - 1].messageID == nil { index -= 1 }
+        return index
     }
 
     /// A pause this long between messages of one person starts a new run.

@@ -47,7 +47,7 @@ struct NewSignInView: View {
             guard let request = search.request else { return }
             let result: Result<Site, NewSignInSearch.LookupError>
             do {
-                result = .success(try await SiteDirectory().site(shortName: request.shortName))
+                result = .success(try await SiteDirectory.app.site(shortName: request.shortName))
             } catch APIError.notFound {
                 result = .failure(.noMatch)
             } catch {
@@ -136,6 +136,9 @@ struct SignInOverlay: View {
     /// Every row's leading column: 16 pt in, as wide as the school badge, then 10 pt to the text,
     /// so icons centre on one line and text starts on one guide (56 pt).
     private let iconColumn: CGFloat = 30
+
+    /// What a two-line notice and its gap take from the suggestions under it.
+    private static let noticeRoom: CGFloat = 80
 
     private var isLoadingDirectory: Bool {
         if case .search(.loading, _) = stage { return true }
@@ -245,7 +248,7 @@ struct SignInOverlay: View {
             .foregroundStyle(ink)
             .background {
                 ZStack {
-                    pillGlass.opacity(isAction || signedIn ? 0 : 1)
+                    OnboardingGlass(shape: Capsule()).opacity(isAction || signedIn ? 0 : 1)
                     Capsule().fill(tokens.primaryFill).opacity(isAction ? 1 : 0)
                     Capsule().fill(Color.successFill).opacity(signedIn ? 1 : 0)
                 }
@@ -254,13 +257,6 @@ struct SignInOverlay: View {
             .animation(reduceMotion ? Motion.crossfade : Motion.stage, value: step)
             .accessibilityElement(children: isAction ? .combine : .ignore)
             .accessibilityLabel(pillAccessibilityLabel(step))
-    }
-
-    private var pillGlass: some View {
-        Capsule().fill(.regularMaterial)
-            .overlay { Capsule().fill(tokens.glass) }
-            .overlay { Capsule().strokeBorder(tokens.glassHairline, lineWidth: 0.5) }
-            .shadow(color: .black.opacity(scheme == .dark ? 0.45 : 0.17), radius: 14, y: 6)
     }
 
     private func pillAccessibilityLabel(_ step: PillStep) -> Text {
@@ -331,15 +327,16 @@ struct SignInOverlay: View {
             .padding(.leading, 16)
             .padding(.trailing, 10)
             .frame(height: inputHeight)
-            .background { glass() }
+            .background { OnboardingGlass() }
 
+            let feedback = search.feedback(matches: matches, directory: directory)
+            if let feedback { feedbackPanel(feedback, fallback: matches.first) }
             if !matches.isEmpty {
-                results(matches, selected: selected, pasted: pasted, limit: resultLimit)
+                results(matches, selected: selected, pasted: pasted,
+                        limit: feedback == nil ? resultLimit : max(rowHeight, resultLimit - Self.noticeRoom))
                 if pasted, let selected {
                     primary("Sign in") { choose(selected, true) }
                 }
-            } else if let feedback = search.feedback(matches: matches, directory: directory) {
-                feedbackPanel(feedback)
             }
         }
     }
@@ -373,7 +370,7 @@ struct SignInOverlay: View {
             }
         }
         .padding(6)
-        .background { glass() }
+        .background { OnboardingGlass() }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Matching institutions")
     }
@@ -403,7 +400,7 @@ struct SignInOverlay: View {
         .padding(.trailing, 10)
         .padding(.vertical, 8)
         .frame(minHeight: inputHeight)
-        .background { glass() }
+        .background { OnboardingGlass() }
     }
 
     private func schoolIcon(_ site: Site, selected: Bool) -> some View {
@@ -435,7 +432,7 @@ struct SignInOverlay: View {
     }
 
     @ViewBuilder
-    private func feedbackPanel(_ feedback: NewSignInSearch.Feedback) -> some View {
+    private func feedbackPanel(_ feedback: NewSignInSearch.Feedback, fallback: Site?) -> some View {
         switch feedback {
         case .directoryUnavailable:
             notice(Symbol.directoryOffline) {
@@ -448,7 +445,7 @@ struct SignInOverlay: View {
             }
             if search.canLookUp {
                 quiet("Look up school") { search.startLookup() }
-                    .background { glass() }
+                    .background { OnboardingGlass() }
             }
         case .noMatch, .lookupUnavailable:
             notice(feedback == .noMatch ? Symbol.search : Symbol.error) {
@@ -459,39 +456,35 @@ struct SignInOverlay: View {
                     Text("School lookup unavailable")
                 }
                 if search.canLookUp {
-                    quiet(feedback == .noMatch ? "Look up school" : "Retry lookup") { search.startLookup() }
+                    quiet(feedback == .noMatch ? "Look up school" : "Retry lookup") { search.startLookup(fallback: fallback) }
                 }
             }
         }
     }
 
-    private func notice<Content: View>(_ symbol: String?, @ViewBuilder content: () -> Content) -> some View {
+    private func notice<Content: View>(_ symbol: String, @ViewBuilder content: () -> Content) -> some View {
         notice(symbol, content: content, action: { EmptyView() })
     }
 
     private func notice<Content: View, Action: View>(
-        _ symbol: String?, @ViewBuilder content: () -> Content, @ViewBuilder action: () -> Action
+        _ symbol: String, @ViewBuilder content: () -> Content, @ViewBuilder action: () -> Action
     ) -> some View {
-        notice(symbol, content: content, action: action) {
-            if let symbol {
-                if symbol == Symbol.error {
-                    // A solid badge with a contrasting mark: the hierarchical tint fades to a dim disc on dark glass.
-                    Image(systemName: symbol)
-                        .symbolRenderingMode(.palette)
-                        .foregroundStyle(tokens.courseOverdueMark, tokens.courseOverdue)
-                } else {
-                    Image(systemName: symbol)
-                        .symbolRenderingMode(.hierarchical)
-                        .foregroundStyle(tokens.muted)
-                }
+        notice(content: content, action: action) {
+            if symbol == Symbol.error {
+                // A solid badge with a contrasting mark: the hierarchical tint fades to a dim disc on dark glass.
+                Image(systemName: symbol)
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(tokens.courseOverdueMark, tokens.courseOverdue)
             } else {
-                signInProgress
+                Image(systemName: symbol)
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(tokens.muted)
             }
         }
     }
 
     private func notice<Content: View, Action: View, Icon: View>(
-        _ symbol: String?, @ViewBuilder content: () -> Content, @ViewBuilder action: () -> Action,
+        @ViewBuilder content: () -> Content, @ViewBuilder action: () -> Action,
         @ViewBuilder icon: () -> Icon
     ) -> some View {
         HStack(spacing: 10) {
@@ -507,7 +500,7 @@ struct SignInOverlay: View {
         .padding(.trailing, 10)
         .padding(.vertical, 8)
         .frame(minHeight: 40)
-        .background { glass() }
+        .background { OnboardingGlass() }
     }
 
     private var signInProgress: some View {
@@ -534,14 +527,6 @@ struct SignInOverlay: View {
         .foregroundStyle(tokens.primaryInk)
         .background(tokens.primaryFill, in: Capsule())
         .shadow(color: .black.opacity(0.18), radius: 8, y: 4)
-    }
-
-    private func glass() -> some View {
-        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-        return shape.fill(.regularMaterial)
-            .overlay { shape.fill(tokens.glass) }
-            .overlay { shape.strokeBorder(tokens.glassHairline, lineWidth: 0.5) }
-            .shadow(color: .black.opacity(scheme == .dark ? 0.45 : 0.17), radius: 14, y: 6)
     }
 }
 

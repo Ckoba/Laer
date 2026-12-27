@@ -149,10 +149,9 @@ struct ShortcutBinding: Hashable, Codable, Sendable {
         }
         // The character with no modifier applied, so ⇧⌘[ records "[" and not "{", and ⌥ keeps its letter.
         guard let base = event.characters(byApplyingModifiers: [])?.lowercased(),
-              base.count == 1, let scalar = base.unicodeScalars.first,
-              !CharacterSet.controlCharacters.contains(scalar),
-              !(0xF700...0xF8FF).contains(scalar.value) else { return nil }
+              base.count == 1 else { return nil }
         self.init(base, modifiers)
+        guard isValid else { return nil }
     }
 
     var named: Named? { key.count > 1 ? Named(rawValue: key) : nil }
@@ -187,11 +186,16 @@ struct ShortcutBinding: Hashable, Codable, Sendable {
         return text
     }
 
-    /// "⇧⌘[", as a menu shows it.
-    var glyphs: String { modifierGlyphs + keyGlyph }
+    /// "⇧⌘[" as a menu shows it on the keyboard in use: "⇧⌘Æ" on a Danish one.
+    @MainActor var glyphs: String {
+        let shown = MenuKeys.shared.shown(self)
+        return shown.modifierGlyphs + shown.keyGlyph
+    }
 
-    /// Spoken by VoiceOver: "Control Command 1".
-    var spokenName: String {
+    /// Spoken by VoiceOver: "Control Command 1", with the key the menu shows.
+    @MainActor var spokenName: String { MenuKeys.shared.shown(self).ownSpokenName }
+
+    private var ownSpokenName: String {
         var parts: [String] = []
         if modifiers.contains(.control) { parts.append(String(localized: "Control")) }
         if modifiers.contains(.option) { parts.append(String(localized: "Option")) }

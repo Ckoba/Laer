@@ -125,12 +125,10 @@ final class ShortcutStore {
         let previous = self.binding(for: command)
         switch resolution {
         case .keepBoth: break
-        case .replace:
-            for other in others { store(nil, for: other) }
         case .swap where swapObstacle(for: command, taking: binding) == nil:
             for other in others { store(previous, for: other) }
-        case .swap:
-            // The other command may not hold what it would be handed, so it loses the key as in Replace.
+        case .replace, .swap:
+            // In a refused swap the other command may not hold what it would be handed, so it only loses the key.
             for other in others { store(nil, for: other) }
         }
         store(binding, for: command)

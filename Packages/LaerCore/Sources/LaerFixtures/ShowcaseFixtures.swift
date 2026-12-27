@@ -81,14 +81,14 @@ enum ShowcaseFixtures {
             let slots: [(Int, Double, Double)] = [(23, 8, 9.5), (21, 9.75, 11.25), (22, 12, 13.5), (24, 13.75, 15)]
             var items: [String] = []
             for day in -3..<10 {
-                let weekday = Calendar.current.component(.weekday, from: Calendar.current.startOfDay(for: Date()).addingTimeInterval(Double(day) * 86_400))
+                let weekday = Calendar.current.component(.weekday, from: FixtureResponses.relativeDate(days: day, hours: 0))
                 if weekday == 1 || weekday == 7 { continue }
                 for (index, slot) in slots.enumerated() {
                     let course = courses[(index + day + 30) % courses.count]
                     let id = 2000 + (day + 3) * 10 + index
                     let use = index == 0 ? slot.0 : course.id
                     items.append(#"""
-                    {"EventId": \#(id), "EventTitle": "\#(title(use))", "FromDate": "\#(FixtureResponses.date(days: Double(day), hours: slot.1))", "ToDate": "\#(FixtureResponses.date(days: Double(day), hours: slot.2))",
+                    {"EventId": \#(id), "EventTitle": "\#(title(use))", "FromDate": "\#(FixtureResponses.date(days: day, hours: slot.1))", "ToDate": "\#(FixtureResponses.date(days: day, hours: slot.2))",
                      "EventType": "Course", "CourseId": \#(use), "LocationId": \#(use), "LocationTitle": "\#(title(use))"}
                     """#)
                 }
@@ -180,7 +180,7 @@ enum ShowcaseFixtures {
                 {"InstantMessageThreadId": \#(300 + index), \#(index == 2 ? #""Name": "Biology group","# : "") "SortIndex": \#(900 - index),
                  "LastReadInstantMessageId": \#(index < 2 ? 0 : 20 + index),
                  "Participants": [{"PersonId": \#(2 + index), "FullName": "\#(name)"\#(FixtureAvatarPaths.field(for: name))},{"PersonId": 1001, "FullName": "Alex Example"}],
-                 "LastMessage": {"MessageId": \#(20 + index), "Text": "\#(lines[index])", "CreatedByName": "\#(name)", "Created": "\#(FixtureResponses.date(days: Double(-index), hours: 10))"}}
+                 "LastMessage": {"MessageId": \#(20 + index), "Text": "\#(lines[index])", "CreatedByName": "\#(name)", "Created": "\#(FixtureResponses.date(days: -index, hours: 10))"}}
                 """#
             }.joined(separator: ",")
             return #"{"Threads": {"EntityArray": [\#(threads)], "Total": 5}, "HasMore": false}"#

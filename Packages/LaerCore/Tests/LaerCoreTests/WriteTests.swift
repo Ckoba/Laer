@@ -64,6 +64,28 @@ private let emptyOK = ReadResponse(status: 200, contentType: "application/json",
             "The service had a problem. Check whether it went through before trying again.")
     }
 
+    /// The server took the message, so an answer Laer can't read must not read as "not sent".
+    @Test(arguments: ["{}", "", "not json"])
+    func anAcceptedWriteWithAnUnreadableAnswerIsUnconfirmed(body: String) async throws {
+        let transport = recorder([
+            "instantmessages/v2": .json(body), "assignments/{id}/answers/v1": .json(body),
+        ])
+        let writer = ItslearningWriter(transport: transport)
+        await #expect(throws: WriteError.unconfirmed) { try await writer.sendMessage(text: "Hi", threadId: 1) }
+        await #expect(throws: WriteError.unconfirmed) { try await writer.submitAnswer(elementId: 70, text: "Hi", files: []) }
+        #expect(transport.writes.map(\.routeTemplate) == ["instantmessages/v2", "assignments/{id}/answers/v1"])
+    }
+
+    /// An attachment goes to temporary storage first. Without a readable answer the message is never sent.
+    @Test func anUnreadableUploadAnswerStopsBeforeTheMessage() async throws {
+        let transport = recorder(["instantmessages/attachment/v1": .json("{}"), "instantmessages/v2": .json(thread)])
+        let part = UploadPart(fileName: "draft.txt", contentType: "text/plain", data: Data("draft".utf8))
+        await #expect(throws: APIError.self) {
+            try await ItslearningWriter(transport: transport).sendMessage(text: "Hi", threadId: 1, attachments: [part])
+        }
+        #expect(transport.writes.map(\.routeTemplate) == ["instantmessages/attachment/v1"])
+    }
+
     @Test func loginPageAnswerIsSignedOut() async throws {
         let transport = recorder(["notifications/v2": ReadResponse(status: 200, contentType: "text/html", body: Data("<html>".utf8))])
         await #expect(throws: APIError.signedOut) {
@@ -232,7 +254,10 @@ private let emptyOK = ReadResponse(status: 200, contentType: "application/json",
         assignment.deadline = now
         #expect(ItslearningWriter.assignmentSubmissionUnavailableReason(for: assignment, now: now) == nil)
 
+        // Laer says late answers are refused only where itslearning does; the form stays closed either way.
         assignment.deadline = now.addingTimeInterval(-1)
+        #expect(ItslearningWriter.assignmentSubmissionUnavailableReason(for: assignment, now: now) == "The deadline has passed")
+        assignment.isSubmissionAfterDeadlineAllowed = false
         #expect(ItslearningWriter.assignmentSubmissionUnavailableReason(for: assignment, now: now) ==
             "The deadline has passed and late answers are not accepted")
 

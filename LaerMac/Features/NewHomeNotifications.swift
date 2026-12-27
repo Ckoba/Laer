@@ -12,6 +12,8 @@ struct NewHomeNotifications: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var focus: Focus?
+    /// The row that holds the keyboard focus itself, or has a control that does. None while the list has it.
+    @FocusState private var focusedRow: String?
     @State private var cursor: String?
     @State private var pointerListFocus = false
     /// The one row under the pointer. One value, so a row can never keep a hover fill once another has it, and a key press clears it.
@@ -21,10 +23,14 @@ struct NewHomeNotifications: View {
     @State private var keyboardDriven = false
     @State private var undoHovered = false
     @State private var rowEnds: [CGFloat] = []
+    /// Where the opened row ends.
+    @State private var openEnd: CGFloat?
     @State private var moreBelow = false
     /// Whether the cursor's row is at least partly in view. A change to the rows brings the focused row back
     /// only while it is, so a person who scrolled away is not pulled back to it.
     @State private var cursorOnScreen = true
+    /// How many rows are built. More are built as the end of them comes near, so a long list opens as fast as a short one.
+    @State private var builtRows = Self.rowBatch
     @State private var clearedBounce = 0
     /// Set by a pointer action that clears the last notification; the empty glyph consumes it.
     @State private var clearedPending = false
@@ -42,7 +48,8 @@ struct NewHomeNotifications: View {
     var closePopover: () -> Void = {}
     var items: [NewHomeNotification]? = nil
 
-    private var listFocused: Bool { focus == .list && !focusIsFromSearchField }
+    /// Search opened from the list leaves `focus` on the list, so what is typed there must be ruled out by the field itself.
+    private var listFocused: Bool { focus == .list && !focusIsFromSearchField && !activity.searchFieldIsEditing }
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
     private var rowInset: CGFloat { inPopover ? 4 : 10 }
     private var headerHeight: CGFloat { inPopover ? 52 : 46 }
@@ -54,6 +61,8 @@ struct NewHomeNotifications: View {
         let stacks = NewHomeNotification.displayedStacks(all, filter: activity.filter, query: activity.query)
         let entries = activity.visibleItems(in: stacks)
         let visibleIDs = entries.map(\.id)
+        let limit = Self.rowLimit(builtRows, cursor: cursor.flatMap(visibleIDs.firstIndex(of:)))
+        let built = Self.built(stacks, open: activity.openStacks, limit: limit)
         let initials = SidebarCourseInitials.make(for: model.courses, locale: locale)
         ScrollViewReader { scroll in
             ScrollView {
@@ -61,13 +70,21 @@ struct NewHomeNotifications: View {
                 ZStack(alignment: .top) {
                     VStack(spacing: 0) {
                         if let problem = activity.loadProblem(in: model) {
-                            Text(problem).font(NewUITokens.font(.secondary)).foregroundStyle(tokens.muted)
-                                .padding(10)
-                                .measureNotificationEnd(inPopover)
+                            VStack(spacing: Space.s6) {
+                                Text(problem).font(NewUITokens.font(.secondary)).foregroundStyle(tokens.muted)
+                                if problem != AppModel.signedOutMessage {
+                                    NewUIEmptyAction(title: "Retry", small: true) {
+                                        Task { await activity.load(using: model, refreshing: true) }
+                                    }
+                                    .accessibilityIdentifier("home.redesigned.notifications.retry")
+                                }
+                            }
+                            .padding(10)
+                            .measureNotificationEnd(inPopover)
                         }
                         if entries.isEmpty { empty(all: all).measureNotificationEnd(inPopover) }
-                        ForEach(stacks) { stack in
-                            group(stack, initials: initials, lastID: visibleIDs.last) { id in
+                        ForEach(built) { part in
+                            group(part.stack, rows: part.rows, initials: initials, lastID: visibleIDs.last) { id in
                                 cursor = id
                                 NewHomeInput.animate(nil) { scroll.scrollTo(id) }
                             }
@@ -82,12 +99,19 @@ struct NewHomeNotifications: View {
                     guard let viewport = geometry.bounds(of: .scrollView) else { return false }
                     return geometry.frame(in: .scrollView).maxY > viewport.height + 1
                 } action: { moreBelow = $0 }
+                .onGeometryChange(for: Int?.self) { [limit, hasMore = limit < entries.count] geometry in
+                    // The count is the value, so rows that did not reach far enough ask again.
+                    guard hasMore, let viewport = geometry.bounds(of: .scrollView) else { return nil }
+                    return geometry.frame(in: .scrollView).maxY - viewport.height < Self.buildAhead ? limit : nil
+                } action: { ending in
+                    if let ending { builtRows = max(builtRows, ending + Self.rowBatch) }
+                }
             }
             .contentMargins(.top, headerHeight, for: .scrollContent)
             .contentMargins(.bottom, inPopover ? 8 : 20, for: .scrollContent)
             .defaultScrollAnchor(.top)
             .scrollIndicators(inPopover ? .automatic : .never)
-            .scrollTargetBehavior(NotificationRowEndScroll(rowEnds: inPopover ? rowEnds.map { $0 + headerHeight } : [], bottomInset: 8))
+            .scrollTargetBehavior(NotificationRowEndScroll(rowEnds: inPopover ? rowEnds.map { $0 + headerHeight } : [], openEnd: openEnd.map { $0 + headerHeight }, topInset: headerHeight, bottomInset: 8))
             .mask {
                 VStack(spacing: 0) {
                     HStack(spacing: 0) {
@@ -109,8 +133,7 @@ struct NewHomeNotifications: View {
                     .padding(.top, barTop)
                     .frame(height: headerHeight, alignment: .top)
             }
-            .focusable()
-            .focusEffectDisabled()
+            .keyboardList()
             .focused($focus, equals: .list)
             .accessibilityLabel("Notifications")
             .onChange(of: activity.focusList) { focusList(fromPointer: false) }
@@ -136,6 +159,10 @@ struct NewHomeNotifications: View {
                 if !pointerListFocus { hoveredID = nil }
                 if listFocused, let id { NewHomeInput.animate(nil) { scroll.scrollTo(id) } }
             }
+            .onChange(of: activity.selectedID) { _, id in
+                // Opened by key at the end of the list, the row grows below it. A click leaves the list where it is.
+                if listFocused, !pointerListFocus, let id, id == cursor { NewHomeInput.animate(nil) { scroll.scrollTo(id) } }
+            }
             .onKeyPress(.upArrow) { withListFocus { step(entries, by: -1) } }
             .onKeyPress(.downArrow) { withListFocus { step(entries, by: 1) } }
             .onMoveCommand { direction in
@@ -150,7 +177,10 @@ struct NewHomeNotifications: View {
             .onKeyPress(.leftArrow) { withListFocus { keyboardStack(stacks, expand: false) } }
             .onKeyPress(.return) { withListFocus { activate(stacks) } }
             .onKeyPress(.space) { withListFocus { activate(stacks) } }
-            .onKeyPress(.delete) { withListFocus { keyboardSettle(stacks) } }
+            .onKeyPress(keys: [.deleteKey]) { press in
+                guard press.modifiers.isDisjoint(with: [.command, .option, .control, .shift]) else { return .ignored }
+                return withListFocus { keyboardSettle(stacks) }
+            }
             .onKeyPress(.deleteForward) { withListFocus { keyboardSettle(stacks) } }
             .onKeyPress(characters: CharacterSet(charactersIn: "z")) { press in
                 guard NewHomeInput.handlesNotificationUndo(
@@ -159,6 +189,7 @@ struct NewHomeNotifications: View {
                 undo(animate: false)
                 return .handled
             }
+            .onChange(of: limit) { _, limit in builtRows = max(builtRows, limit) }
             .onChange(of: visibleIDs, initial: true) { previous, ids in
                 let next = NewHomeActivity.cursor(cursor, afterChangingVisibleIDsFrom: previous, to: ids)
                 if NewHomeNotifications.revealsCursorAfterRowsChange(
@@ -167,6 +198,10 @@ struct NewHomeNotifications: View {
                     NewHomeInput.animate(nil) { scroll.scrollTo(next) }
                 }
                 cursor = next
+                // A row that goes while it holds the focus drops it without a word, and no key reaches the list any more.
+                if !pointerListFocus, let focusedRow, !ids.contains(focusedRow) {
+                    if let next { self.focusedRow = next } else { focus = .list }
+                }
             }
         }
         .onKeyPress(.escape) {
@@ -204,8 +239,11 @@ struct NewHomeNotifications: View {
                 Task { @MainActor in focus = .filter(activity.filter) }
             }
         }
-        .onPreferenceChange(NotificationRowEnds.self) { rowEnds = $0.sorted() }
-        .frame(height: inPopover ? Self.popoverHeight(rowEnds: rowEnds, limit: popoverHeightLimit) : nil)
+        .onPreferenceChange(NotificationRowEnds.self) { rows in
+            rowEnds = rows.map(\.end).sorted()
+            openEnd = rows.first(where: \.isOpen)?.end
+        }
+        .frame(height: inPopover ? Self.popoverHeight(rowEnds: rowEnds, openEnd: openEnd, limit: popoverHeightLimit) : nil)
         .environment(\.newHomeKeyboardFillSuppressed, activity.searchFieldIsEditing)
         .accessibilityIdentifier("home.redesigned.notifications")
     }
@@ -216,9 +254,43 @@ struct NewHomeNotifications: View {
         listFocused && next != nil && cursor == next && cursorOnScreen
     }
 
-    static func popoverHeight(rowEnds: [CGFloat], limit: CGFloat) -> CGFloat {
+    /// The panel ends on a whole row. An opened message that does not fit gets all the room there is instead, and the
+    /// rest of it scrolls: ending on the row above it would hide it.
+    static func popoverHeight(rowEnds: [CGFloat], openEnd: CGFloat? = nil, limit: CGFloat) -> CGFloat {
         let chrome: CGFloat = 52 + 8
+        if let openEnd, openEnd + chrome > limit { return limit }
         return rowEnds.last(where: { $0 + chrome <= limit }).map { ceil($0 + chrome) } ?? limit
+    }
+
+    /// More rows than the tallest list shows at once: a row is at least 56 points.
+    static let rowBatch = 30
+    /// How near the end of the built rows may come before more are built, in points.
+    private static let buildAhead: CGFloat = 800
+
+    struct BuiltStack: Identifiable {
+        let stack: NewHomeNotification.Stack
+        let rows: [NewHomeNotification]
+        var id: String { stack.id }
+    }
+
+    /// The stacks from the top with the rows each shows, `limit` rows in all.
+    static func built(_ stacks: [NewHomeNotification.Stack], open: Set<String>, limit: Int) -> [BuiltStack] {
+        var left = limit
+        var built: [BuiltStack] = []
+        for stack in stacks {
+            guard left > 0 else { break }
+            let rows = Array(stack.items.prefix(open.contains(stack.id) ? left : 1))
+            left -= rows.count
+            built.append(BuiltStack(stack: stack, rows: rows))
+        }
+        return built
+    }
+
+    /// The rows to build so the cursor's row is one of them, with rows to move on to. Worked out as the list is drawn:
+    /// a row asked for later is not there yet when the list scrolls to it, and one left out meanwhile loses its focus.
+    static func rowLimit(_ built: Int, cursor: Int?) -> Int {
+        guard let cursor, cursor + rowBatch / 2 > built else { return built }
+        return cursor + rowBatch
     }
 
     static let undoSeconds: TimeInterval = 4
@@ -239,8 +311,9 @@ struct NewHomeNotifications: View {
     private func focusList(fromPointer: Bool) {
         pointerListFocus = fromPointer
         if fromPointer { keyboardDriven = false }
+        // Asked for focus it already has, the list gives it to its first row, which takes the cursor and the scroll there.
+        if !listFocused { focus = .list }
         focusIsFromSearchField = false
-        focus = .list
     }
 
     private func toolbar(_ all: [NewHomeNotification]) -> some View {
@@ -415,7 +488,8 @@ struct NewHomeNotifications: View {
                         }
                     }
                 } else if query.isEmpty {
-                    NewUIEmptyAction(title: "Show all") { selectFilter(nil) }
+                    // Under an empty filter "Show all" read as all tasks.
+                    NewUIEmptyAction(title: "All notifications") { selectFilter(nil) }
                 }
             }
             // The bounce is counted once the glyph is on screen: the same update that
@@ -427,7 +501,7 @@ struct NewHomeNotifications: View {
     }
 
     @ViewBuilder private func group(
-        _ stack: NewHomeNotification.Stack, initials: [Course.ID: SidebarCourseInitials], lastID: String?,
+        _ stack: NewHomeNotification.Stack, rows: [NewHomeNotification], initials: [Course.ID: SidebarCourseInitials], lastID: String?,
         revealFocusedRow: @escaping (String) -> Void
     ) -> some View {
         let open = activity.openStacks.contains(stack.id)
@@ -451,7 +525,7 @@ struct NewHomeNotifications: View {
             .padding(.horizontal, 10)
             .padding(.top, 6)
         }
-        ForEach(folded ? Array(stack.items.prefix(1)) : stack.items) { item in
+        ForEach(rows) { item in
             let first = item.id == stack.items[0].id
             let selected = activity.selectedID == item.id
             NewHomeNotificationRow(
@@ -471,7 +545,8 @@ struct NewHomeNotifications: View {
                 openDestination: { openDestination(item) },
                 revealOnFocus: { revealFocusedRow(item.id) }
             )
-            .measureNotificationEnd(inPopover)
+            .measureNotificationEnd(inPopover, isOpen: selected)
+            .focused($focusedRow, equals: item.id)
             .notificationFocusTarget(item.id)
             .modifier(NotificationCursorVisibility(isCursor: cursor == item.id) { cursorOnScreen = $0 })
         }
@@ -617,21 +692,26 @@ private struct NotificationFindShortcut: ViewModifier {
 }
 
 private struct NotificationRowEnds: PreferenceKey {
-    static let defaultValue: [CGFloat] = []
+    struct Row: Equatable {
+        let end: CGFloat
+        let isOpen: Bool
+    }
 
-    static func reduce(value: inout [CGFloat], nextValue: () -> [CGFloat]) {
+    static let defaultValue: [Row] = []
+
+    static func reduce(value: inout [Row], nextValue: () -> [Row]) {
         value.append(contentsOf: nextValue())
     }
 }
 
 private extension View {
-    @ViewBuilder func measureNotificationEnd(_ enabled: Bool) -> some View {
+    @ViewBuilder func measureNotificationEnd(_ enabled: Bool, isOpen: Bool = false) -> some View {
         if enabled {
             background {
                 GeometryReader { geometry in
                     Color.clear.preference(
                         key: NotificationRowEnds.self,
-                        value: [geometry.frame(in: .named("home-notification-rows")).maxY]
+                        value: [.init(end: geometry.frame(in: .named("home-notification-rows")).maxY, isOpen: isOpen)]
                     )
                 }
             }
@@ -641,16 +721,32 @@ private extension View {
     }
 }
 
-private struct NotificationRowEndScroll: ScrollTargetBehavior {
+struct NotificationRowEndScroll: ScrollTargetBehavior {
     let rowEnds: [CGFloat]
+    let openEnd: CGFloat?
+    let topInset: CGFloat
     let bottomInset: CGFloat
 
     func updateTarget(_ target: inout ScrollTarget, context: TargetContext) {
-        guard let last = rowEnds.last else { return }
+        // A person's scroll asks for a place the size of the view. Scrolling to a row asks for the row itself, and moving
+        // that would hold the list back from the last rows.
+        guard target.rect.size == context.containerSize else { return }
+        // Rows just built are not measured yet. Held to the ends known so far, the list would stop short of them.
+        guard let last = rowEnds.last, last >= context.contentSize.height + topInset - 1 else { return }
         let bottom = target.rect.minY + context.containerSize.height - bottomInset
-        guard let end = rowEnds.min(by: { abs($0 - bottom) < abs($1 - bottom) }) else { return }
         let viewport = context.containerSize.height - bottomInset
+        guard let end = Self.end(near: bottom, rowEnds: rowEnds, openEnd: openEnd, visible: viewport - topInset) else { return }
         target.rect.origin.y = min(max(end - viewport, 0), max(last - viewport, 0))
+    }
+
+    /// The row end to rest on, or nil inside an opened message taller than the `visible` part of the list: every place
+    /// in it is one to stop at, or its middle could not be read.
+    static func end(near bottom: CGFloat, rowEnds: [CGFloat], openEnd: CGFloat?, visible: CGFloat) -> CGFloat? {
+        if let openEnd, bottom < openEnd {
+            let start = rowEnds.last { $0 < openEnd } ?? 0
+            if bottom > start, openEnd - start > visible { return nil }
+        }
+        return rowEnds.min { abs($0 - bottom) < abs($1 - bottom) }
     }
 }
 
@@ -1093,6 +1189,11 @@ private struct NotificationStackLabelStyle: LabelStyle {
                 .rotationEffect(.degrees(flipped ? 180 : 0))
         }
     }
+}
+
+extension KeyEquivalent {
+    /// What the keyboard's Delete key sends to `onKeyPress`. SwiftUI's own `.delete` is U+0008 and never matches it there.
+    static let deleteKey = KeyEquivalent("\u{7F}")
 }
 
 enum NewHomeInput {

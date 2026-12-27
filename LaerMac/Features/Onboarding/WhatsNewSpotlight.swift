@@ -7,7 +7,7 @@ import SwiftUI
 struct WhatsNewSpotlight: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
     @State private var done = false
     @State private var closing = false
     let close: @MainActor @Sendable () -> Void

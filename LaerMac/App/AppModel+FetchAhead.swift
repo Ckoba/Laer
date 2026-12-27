@@ -23,8 +23,17 @@ extension AppModel {
 
     func needsLinkLookup(_ resource: Resource) -> Bool {
         guard fetchesAhead, case .ready = authState, savedAssets[resource.id] == nil,
-              downloadStates[resource.id] == nil, let session = webSession else { return false }
+              canFetchAhead(resource.id), let session = webSession else { return false }
         return FileAcquirer.canResolveAhead(resource, in: session)
+    }
+
+    /// Nothing says the file can't be saved. One that is already on its way, failed before or opens on the website is
+    /// left alone; one whose fetch was stopped, or whose copy made room for another, is not.
+    private func canFetchAhead(_ key: String) -> Bool {
+        switch downloadStates[key] {
+        case nil, .idle: true
+        case .downloading, .failed, .websiteOnly: false
+        }
     }
 
     /// After a refresh, the next lessons' readings are saved and their Office files converted,
@@ -47,7 +56,8 @@ extension AppModel {
             .map { Resource(planElement: $0, courseId: lecture.course.courseId) }
     }
 
-    /// Saves the coming lectures' files one at a time, skipping ones that failed before.
+    /// Saves the coming lectures' files one at a time, skipping ones that failed before, that the
+    /// person deleted or whose save they stopped.
     /// Saved Office files are converted too, so they show as pages without waiting.
     private func prefetchReadings() async {
         guard let downloads else { return }
@@ -57,7 +67,8 @@ extension AppModel {
                 guard !Task.isCancelled, downloads === self.downloads, fetchesAhead else { return }
                 guard FileAcquirer.canAttempt(resource) else { continue }
                 if savedAssets[resource.id] == nil {
-                    guard hasRoomToFetchAhead, downloadStates[resource.id] == nil else { continue }
+                    guard hasRoomToFetchAhead, canFetchAhead(resource.id), !removedFiles.contains(resource.id),
+                          !stoppedFileSaves.contains(resource.id) else { continue }
                     await download(resource, isAutoPrefetched: true)
                     await enforcePrefetchQuota(store: downloads)
                 }

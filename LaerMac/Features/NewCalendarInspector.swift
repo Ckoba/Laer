@@ -18,6 +18,7 @@ struct NewCalendarInspector: View {
     let task: StudyTask?
     let now: Date
     let findTask: (StudyTask) -> Void
+    var findExam: (OwnExamDay) -> Void = { _ in }
     var showsEventActions = false
     /// A popover's limit: below it the details hug their content instead of leaving a blank foot.
     var maxHeight: CGFloat?
@@ -164,8 +165,7 @@ struct NewCalendarInspector: View {
 
     private func eventActions(_ presentation: NewCalendarEventPresentation) -> some View {
         let course = model.courses.first { $0.id == presentation.course.courseId }
-        // Calendar records have no website URL, so open the related page that itslearning supplied.
-        let website = model.absoluteURL(presentation.plan?.url) ?? model.absoluteURL(course?.url) ?? model.site?.baseURL
+        let website = EventMenuItems.website(for: presentation, course: course, model: model)
         let copyTitle = presentation.course.room == nil
             ? String(localized: "Copy time") : String(localized: "Copy time and room")
         let copyTime = {
@@ -177,17 +177,7 @@ struct NewCalendarInspector: View {
             if course == nil, website == nil {
                 NewHomeIcon(symbol: Symbol.copy, title: copyTitle, action: copyTime)
             } else {
-                moreMenu {
-                    if let course {
-                        Button { navigation.show(.course(course.id)) } label: {
-                            Label("Open course", systemImage: Symbol.forward)
-                        }
-                    }
-                    Button(action: copyTime) {
-                        Label(copyTitle, systemImage: Symbol.copy)
-                    }
-                    if let website { OpenOnWebsiteItem(url: website) }
-                }
+                moreMenu { EventMenuItems(presentation: presentation, copyTitle: copyTitle, copyTime: copyTime) }
             }
             Spacer(minLength: 0)
             if let course, presentation.canOpenPlan {
@@ -205,6 +195,33 @@ struct NewCalendarInspector: View {
                         .frame(minHeight: 28)
                 }
             }
+        }
+    }
+
+    /// The narrow details' ⋯ menu. A view of its own, so a test can read its items without opening the menu.
+    struct EventMenuItems: View {
+        @Environment(AppModel.self) private var model
+        @Environment(Navigation.self) private var navigation
+        let presentation: NewCalendarEventPresentation
+        let copyTitle: String
+        let copyTime: () -> Void
+
+        /// Calendar records have no website URL, so open the related page that itslearning supplied.
+        static func website(for presentation: NewCalendarEventPresentation, course: Course?, model: AppModel) -> URL? {
+            model.absoluteURL(presentation.plan?.url) ?? model.absoluteURL(course?.url) ?? model.site?.baseURL
+        }
+
+        var body: some View {
+            let course = model.courses.first { $0.id == presentation.course.courseId }
+            if let course {
+                Button { navigation.show(.course(course.id)) } label: {
+                    Label("Open course", systemImage: Symbol.forward)
+                }
+            }
+            Button(action: copyTime) {
+                Label(copyTitle, systemImage: Symbol.copy)
+            }
+            if let website = Self.website(for: presentation, course: course, model: model) { OpenOnWebsiteItem(url: website) }
         }
     }
 
@@ -247,10 +264,14 @@ struct NewCalendarInspector: View {
 
     @ViewBuilder private func planMaterials(_ lecture: NewHomeLecture, courseID: Int) -> some View {
         let files = lecture.fileRows(in: navigation)
-        if !files.isEmpty {
+        let readings = lecture.readings(site: model.site?.baseURL)
+        if !files.isEmpty || !readings.isEmpty {
             VStack(spacing: 0) {
+                ForEach(Array(readings.enumerated()), id: \.offset) { _, reading in
+                    NewHomeLectureReading(reading: reading)
+                }
                 ForEach(Array(files.enumerated()), id: \.offset) { index, row in
-                    if index != 0 {
+                    if index != 0 || !readings.isEmpty {
                         Rectangle().fill(tokens.hairline).frame(height: 0.5)
                             .padding(.horizontal, 10)
                     }
@@ -278,7 +299,7 @@ struct NewCalendarInspector: View {
 
     @ViewBuilder private func taskDetails(_ task: StudyTask) -> some View {
         if let date = realDate(task.deadline) {
-            let completed = StudyDates.isCompleted(task)
+            let completed = task.isFinished
             let overdue = !completed && date < now
             HStack(spacing: 5) {
                 Image(systemName: completed ? Symbol.saved : Symbol.task)
@@ -305,40 +326,84 @@ struct NewCalendarInspector: View {
     private var agenda: some View {
         let end = calendar.date(byAdding: .day, value: 14, to: now) ?? now
         let items = model.tasks.compactMap { task -> (task: StudyTask, date: Date)? in
-            guard let date = realDate(task.deadline), date < end, !StudyDates.isCompleted(task) else { return nil }
+            guard let date = realDate(task.deadline), date < end, !task.isFinished else { return nil }
             return (task, date)
         }
         let overdue = items.filter { $0.date < now }.sorted { ($0.date, $0.task.id) > ($1.date, $1.task.id) }
         let upcoming = items.filter { $0.date >= now }.sorted { ($0.date, $0.task.id) < ($1.date, $1.task.id) }
+        let today = calendar.startOfDay(for: now)
+        let exams = model.ownExamDays(calendar: calendar).filter { exam in
+            guard exam.date >= today, exam.date < end else { return false }
+            let week = ScheduleWeeks.Request(weekContaining: exam.date, model: model, calendar: calendar)
+            return !model.scheduleWeeks.week(week, on: .redesignedCalendar).holds(exam, courses: model.courses)
+        }
+        let ahead = (exams.map { (date: $0.date, item: AgendaItem.exam($0)) } + upcoming.map { ($0.date, .task($0.task)) })
+            .enumerated().sorted { ($0.element.date, $0.offset) < ($1.element.date, $1.offset) }.map(\.element)
+        let rows = overdue.map { (date: $0.date, item: AgendaItem.task($0.task)) } + ahead
         return VStack(alignment: .leading, spacing: 10) {
             heading(String(localized: "What’s due"))
-            if items.isEmpty {
-                EmptyState(state: model.tasksState, empty: "Nothing due in the next two weeks")
-            } else {
+            if !rows.isEmpty {
                 VStack(spacing: 0) {
-                    ForEach(Array((overdue + upcoming).enumerated()), id: \.element.task.id) { index, item in
+                    ForEach(Array(rows.enumerated()), id: \.element.item.id) { index, row in
                         if index != 0 {
                             Rectangle().fill(tokens.hairline).frame(height: 0.5)
                                 .padding(.horizontal, 8)
                         }
-                        agendaRow(item.task, date: item.date, overdue: item.date < now)
+                        switch row.item {
+                        case .task(let task): agendaRow(task, date: row.date, overdue: row.date < now)
+                        case .exam(let exam): agendaRow(exam)
+                        }
                     }
                 }
                 .padding(.horizontal, -8)
+            }
+            // An exam in the list says nothing about deadlines that were not read.
+            if items.isEmpty, exams.isEmpty || model.tasksState.lastSuccess == nil || model.tasksState.phase != .idle {
+                EmptyState(state: model.tasksState, empty: "Nothing due in the next two weeks")
+            }
+        }
+    }
+
+    private enum AgendaItem {
+        case task(StudyTask), exam(OwnExamDay)
+
+        var id: String {
+            switch self {
+            case .task(let task): "task/\(task.id)"
+            case .exam(let exam): "exam/\(exam.id)"
             }
         }
     }
 
     private func agendaRow(_ task: StudyTask, date: Date, overdue: Bool) -> some View {
-        NewHomeButton(radius: 6, action: { findTask(task) }) {
+        agendaRow(
+            task.title, symbol: Symbol.task,
+            color: overdue ? tokens.courseOverdue : (task.courseId.map { tokens.courseColors(for: $0).hue } ?? tokens.muted),
+            // Worded as Home's bell and the course's Updates word a deadline, overdue said and not only red.
+            detail: NewHomeNotification.dueLine(date, overdue: overdue, now: now, calendar: calendar, locale: locale),
+            overdue: overdue
+        ) { findTask(task) }
+    }
+
+    private func agendaRow(_ exam: OwnExamDay) -> some View {
+        let day = NewCalendarMonth.day(exam.date, now: now, style: format, calendar: calendar)
+        return agendaRow(
+            exam.title, symbol: Symbol.exam, color: tokens.courseColors(for: exam.courseId).hue,
+            detail: String(localized: "\(day) · Added by you")
+        ) { findExam(exam) }
+    }
+
+    private func agendaRow(
+        _ title: String, symbol: String, color: Color, detail: String, overdue: Bool = false, action: @escaping () -> Void
+    ) -> some View {
+        NewHomeButton(radius: 6, action: action) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: Symbol.task)
-                    .foregroundStyle(overdue ? tokens.courseOverdue : (task.courseId.map { tokens.courseColors(for: $0).hue } ?? tokens.muted))
+                Image(systemName: symbol)
+                    .foregroundStyle(color)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(task.title).font(NewUITokens.font(.content, .medium)).lineLimit(2)
-                    // Worded as Home's bell and the course's Updates word a deadline, overdue said and not only red.
-                    Text(NewHomeNotification.dueLine(date, overdue: overdue, now: now, calendar: calendar, locale: locale))
+                    Text(title).font(NewUITokens.font(.content, .medium)).lineLimit(2)
+                    Text(detail)
                         .font(NewUITokens.font(.secondary, overdue ? .semibold : .regular))
                         .foregroundStyle(overdue ? tokens.courseOverdue : tokens.muted)
                 }
@@ -346,7 +411,7 @@ struct NewCalendarInspector: View {
             }
             .padding(8)
         }
-        .help(task.title)
+        .help(title)
     }
 
     private func heading(_ title: String) -> some View {

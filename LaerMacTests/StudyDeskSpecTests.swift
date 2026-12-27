@@ -154,6 +154,7 @@ struct StudyDeskSpecTests {
         ])
         #expect(sets.map(\.answers?.resource.title) == [nil, nil, "June 2025 Answers.pdf", nil, "Methods Exam 2024 October AK.pdf"],
                 "a resit is a paper of its own, not the answers")
+        #expect(sets.map(\.isAnswers) == [true, false, false, false, false], "answers without their paper say so")
 
         // Read from the plan that collects them, the card lists that plan. The list keeps the others, and the paper
         // whose answers lie in another plan.

@@ -140,9 +140,8 @@ struct NewCourseFileListKeys: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .focusable()
+            .keyboardList()
             .focused($focused)
-            .focusEffectDisabled()
             .onMoveCommand(perform: move)
             .onKeyPress(.return, phases: .down) { press in
                 guard focused, press.modifiers.isEmpty, let item = items().first(where: { $0.id == cursor.current }) else { return .ignored }

@@ -63,6 +63,47 @@ struct NewMessagesLoaderTests {
         }
     }
 
+    /// Everything is on screen, so reading the newest page again leaves nothing earlier to ask for.
+    @Test func readingTheNewestPageAgainDoesNotOfferEarlierMessagesAlreadyLoaded() async throws {
+        try await withTestModel(transport: messagesTransport()) { model in
+            let loader = NewMessagesTranscriptLoader()
+            loader.show(MessageFixture.thread(7, with: ["Maja Holm"]), me: MessageFixture.me)
+            await loader.loadLatest(using: model, threadId: 7)
+            await loader.loadOlder(using: model, threadId: 7)
+            try #require(!loader.hasMore)
+            await loader.loadLatest(using: model, threadId: 7)
+            #expect(loader.placements.map(\.id) == [1, 2, 3, 4, 5])
+            #expect(!loader.hasMore)
+        }
+    }
+
+    /// More messages than one page holds came between two reads: the transcript never skips the ones between, and
+    /// Load earlier messages reaches all of them. The list's own copy may be from before them too.
+    @Test func messagesBetweenTwoNewestPagesAreNeverSkipped() async throws {
+        let newest = OSAllocatedUnfairLock(initialState: 5)
+        let transport = specTransport { request in
+            guard request.routeTemplate == "instantmessages/messagethreads/{id}/messages/v3" else { return nil }
+            let from = request.query.first { $0.name == "fromId" }?.value.flatMap { Int($0) }
+            let last = from.map { $0 - 1 } ?? newest.withLock { $0 }
+            let first = max(1, last - 2)
+            return .json(messagesPage(Array(first...max(first, last)), hasMore: first > 1))
+        }
+        try await withTestModel(transport: transport) { model in
+            let loader = NewMessagesTranscriptLoader()
+            let embedded = MessageFixture.message(5, by: 2, name: "Maja Holm", text: "Message 5")
+            loader.show(MessageFixture.thread(7, with: ["Maja Holm"], last: embedded), me: MessageFixture.me)
+            await loader.loadLatest(using: model, threadId: 7)
+            try #require(loader.placements.map(\.id) == [3, 4, 5])
+            newest.withLock { $0 = 20 }
+            await loader.loadLatest(using: model, threadId: 7)
+            #expect(loader.placements.map(\.id) == [18, 19, 20], "messages 6 to 17 are missing without a word")
+            #expect(loader.hasMore)
+            for _ in 0..<6 { await loader.loadOlder(using: model, threadId: 7) }
+            #expect(loader.placements.map(\.id) == Array(1...20))
+            #expect(!loader.hasMore)
+        }
+    }
+
     /// Only the newest page is read again after a delete.
     @Test func aDeletedMessageOnAnEarlierPageIsGoneAtOnceAndStaysGone() async throws {
         try await withTestModel(transport: messagesTransport()) { model in

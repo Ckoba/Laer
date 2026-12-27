@@ -26,6 +26,8 @@ struct ReaderPDFDarkAnalysis: Sendable {
     let photos: [CGRect]
     /// Scanned paper in map pixels, rows from the top: grain lighter than the floor is paper.
     let scans: [CGRect]
+    /// How many pairs of shapes the search for large titles compared: the work it did, for tests.
+    var letteringComparisons = 0
 
     typealias Role = ReaderPDFDarkKernel.Role
 
@@ -45,30 +47,43 @@ struct ReaderPDFDarkAnalysis: Sendable {
         return min(max(byLength, byArea), 8192 / longest)
     }
 
+    /// Stops between stages, with nil, when a page is closed, detached or replaced mid-load.
     /// - Parameters:
     ///   - pixels: RGBA8 premultiplied light render of `surface` at `scale`, opaque, rows from the top.
     ///   - images: Raster image outlines in the render's user space.
     ///   - scannedDocument: The document is a scan (`ReaderPDFScannedDocument`): a raster covering
     ///     the page is a scan, never a photo, however dense.
     ///   - portrait: The page is stored upright and portrait, as a single scanned sheet is.
-    static func analyze(pixels: UnsafeBufferPointer<UInt8>, bytesPerRow: Int, width: Int, height: Int,
-                        scale: CGFloat, origin: CGPoint, images: [CGRect], scannedDocument: Bool = false,
-                        portrait: Bool = false) -> Self {
+    static func analyzeIfActive(pixels: UnsafeBufferPointer<UInt8>, bytesPerRow: Int, width: Int, height: Int,
+                                scale: CGFloat, origin: CGPoint, images: [CGRect], scannedDocument: Bool = false,
+                                portrait: Bool = false, isCancelled: () -> Bool) -> Self? {
+        if isCancelled() { return nil }
         let work = Work(pixels: pixels, bytesPerRow: bytesPerRow, width: width, height: height, scale: Float(scale))
+        if isCancelled() { return nil }
         work.measureFlatness()
+        if isCancelled() { return nil }
         work.growRegions()
+        if isCancelled() { return nil }
+        work.findLettering()
+        if isCancelled() { return nil }
         work.bridgeInk()
+        if isCancelled() { return nil }
         work.measureThickness()
+        if isCancelled() { return nil }
         let photoRects = images.map {
             CGRect(x: ($0.minX - origin.x) * scale, y: CGFloat(height) - ($0.maxY - origin.y) * scale,
                    width: $0.width * scale, height: $0.height * scale).integral
         }
         let (photos, scans) = work.selectCandidates(imageRects: photoRects, scannedDocument: scannedDocument,
                                                     portrait: portrait)
+        if isCancelled() { return nil }
         work.measureHosting()
+        if isCancelled() { return nil }
         let map = work.assignRoles()
+        if isCancelled() { return nil }
         return Self(width: width, height: height, map: map, scale: scale, origin: origin,
-                    paper: work.paper, noise: work.noise, photos: photos, scans: scans)
+                    paper: work.paper, noise: work.noise, photos: photos, scans: scans,
+                    letteringComparisons: work.letteringComparisons)
     }
 }
 
@@ -85,6 +100,8 @@ private final class Work {
         var hosted = 0
         var photoCount = 0
         var candidate = false
+        /// A letter of a large title: ink, however large, never a background.
+        var isLettering = false
         /// Bounds in map pixels: min x, min y, max x, max y.
         var bounds = SIMD4<Int32>(Int32.max, Int32.max, Int32.min, Int32.min)
         mutating func include(_ other: SIMD4<Int32>) {
@@ -114,6 +131,7 @@ private final class Work {
     /// Scratch pixel indices for fills and breadth-first walks.
     let stack: UnsafeMutablePointer<Int>
     var regions: [Region] = []
+    var letteringComparisons = 0
     /// Each region's `candidate`, by region, for per-pixel lookups.
     var candidate: UnsafeMutablePointer<Bool>?
     var noise: Float = 0.01
@@ -310,6 +328,286 @@ private final class Work {
         }
     }
 
+    /// A letter-like region: its size, and what its outline and holes look like.
+    private struct Glyph {
+        /// Its share of its bounds, holes included: about 1 for a rectangle, 0.79 for a disc.
+        var solidity: Float
+        var holes: Int
+        /// Has one or two holes that show what lies around it, as the inside of an "o" or a "B" does.
+        var hasCounters: Bool
+        /// Drawn lighter than a light or coloured surface, such as white lettering on a coloured bar.
+        var isKnockout: Bool
+    }
+
+    /// Shapes on shelves by their top edge, each shelf sorted from the left, so that a look around one
+    /// shape meets only those near it.
+    private struct Shelves {
+        private static let depth: Float = 32
+        private var shelves: [[(x: Float, item: Int)]]
+
+        init(_ items: [(item: Int, bounds: SIMD4<Int32>)], height: Int) {
+            shelves = Array(repeating: [], count: Int(Float(height) / Self.depth) + 1)
+            for (item, bounds) in items { shelves[Int(Float(bounds.y) / Self.depth)].append((Float(bounds.x), item)) }
+            for i in shelves.indices { shelves[i].sort { $0.x < $1.x } }
+        }
+
+        /// Visits the shapes whose top left corner is in this range, and maybe a few more, until `visit` returns true.
+        func search(x: ClosedRange<Float>, y: ClosedRange<Float>, visit: (Int) -> Bool) {
+            let first = max(0, Int(y.lowerBound / Self.depth)), last = min(shelves.count - 1, Int(y.upperBound / Self.depth))
+            guard first <= last else { return }
+            for shelf in shelves[first...last] {
+                var low = 0, high = shelf.count
+                while low < high {
+                    let middle = (low + high) / 2
+                    if shelf[middle].x < x.lowerBound { low = middle + 1 } else { high = middle }
+                }
+                while low < shelf.count, shelf[low].x <= x.upperBound {
+                    if visit(shelf[low].item) { return }
+                    low += 1
+                }
+            }
+        }
+    }
+
+    /// More shapes than this are a pattern or a drawing, not a title; a sheet full of 28 pt text has about 900.
+    private static let mostLetters = 1500
+
+    /// Letters of a large title are as big and flat as a small panel, and the hole in an "o" looks
+    /// like text the panel holds. What tells them apart is the company they keep: letters stand
+    /// close together on a line, in one colour and in differing shapes, and some of them have
+    /// counters through which the page shows. Badges in a row are all alike, and a panel is a rectangle.
+    func findLettering() {
+        let least = 9 * scale, most = 260 * scale
+        func size(_ r: Int) -> (width: Float, height: Float) {
+            // The flat part of a letter ends a pixel inside its edge.
+            (Float(regions[r].bounds.z - regions[r].bounds.x + 3), Float(regions[r].bounds.w - regions[r].bounds.y + 3))
+        }
+        let sized = regions.indices.filter {
+            let (width, height) = size($0)
+            return regions[$0].count >= 12 && height >= least && height <= most && width <= height * 6
+        }
+        guard sized.count > 1, sized.count <= Self.mostLetters else { return }
+        // Only a region large enough to pass for a background can go wrong, so only those are looked into.
+        let enough = 50 * scale * scale
+        var glyphs: [Int: Glyph] = [:]
+        let state: UnsafeMutablePointer<UInt8> = Self.plane(count)
+        defer { state.deallocate() }
+        for r in sized where Float(regions[r].count) >= enough { glyphs[r] = glyph(r, state: state) }
+
+        guard glyphs.values.contains(where: { $0.hasCounters && !$0.isKnockout }) else { return }
+        let ordered = sized.sorted { regions[$0].bounds.x < regions[$1].bounds.x }
+        let shelves = Shelves(ordered.map { ($0, regions[$0].bounds) }, height: self.height)
+        /// Each line is walked once, whatever comes of it.
+        var visited: Set<Int> = []
+        /// Neither a disc nor a solid block, which only belong to a title that other letters make.
+        func isLetter(_ r: Int) -> Bool {
+            let own = glyphs[r] ?? glyph(r, state: state)
+            glyphs[r] = own
+            return !isRound(r, own) && (own.holes > 0 || own.solidity < 0.9)
+        }
+        /// The regions that stand in one line with `start`, if they are not all alike and one of them is surely a letter.
+        func word(from start: Int) -> [Int]? {
+            let lab = regions[start].lab
+            var line = [start], next = 0
+            visited.insert(start)
+            while next < line.count {
+                let own = regions[line[next]].bounds, ownHeight = size(line[next]).height
+                next += 1
+                // No letter that fits this one's height starts further away: one is at most 2.2 times as high,
+                // 6 times as wide as high, and 1.1 times its height apart.
+                shelves.search(x: Float(own.x) - 16 * ownHeight...Float(own.z) + 2.5 * ownHeight,
+                               y: Float(own.y) - 2.2 * ownHeight...Float(own.w)) { r in
+                    letteringComparisons += 1
+                    let other = regions[r].bounds
+                    guard other.y <= own.w, other.w >= own.y, !visited.contains(r) else { return false }
+                    let height = size(r).height
+                    let gap = Float(max(other.x - own.z, own.x - other.z))
+                    let overlap = Float(min(own.w, other.w) - max(own.y, other.y))
+                    guard gap < 1.1 * max(height, ownHeight), overlap > 0.35 * min(height, ownHeight),
+                          max(height, ownHeight) < 2.2 * min(height, ownHeight),
+                          simd_distance(regions[r].lab, lab) < 0.05 else { return false }
+                    // A panel or a badge beside the title is not part of it.
+                    if let glyph = glyphs[r], glyph.isKnockout || (glyph.holes > 0 && !glyph.hasCounters) { return false }
+                    visited.insert(r)
+                    line.append(r)
+                    return false
+                }
+            }
+            let (width, height) = size(start)
+            let isWord = line.contains {
+                let other = size($0)
+                return abs(other.width - width) > max(2, 0.08 * width) || abs(other.height - height) > max(2, 0.08 * height)
+            }
+            return isWord && line.contains(where: isLetter) ? line.filter { !isDisc($0, besides: line, glyphs: glyphs) } : nil
+        }
+        var titles: [Int] = []
+        for start in ordered where !visited.contains(start) {
+            guard let glyph = glyphs[start], glyph.hasCounters, !glyph.isKnockout, let line = word(from: start) else { continue }
+            for r in line { regions[r].isLettering = true }
+            titles.append(start)
+        }
+        // A line of the same title without any counter, such as "Will Tiny", keeps the title's colour.
+        for start in ordered where !visited.contains(start) {
+            guard let glyph = glyphs[start], glyph.holes == 0, glyph.solidity < 0.85, !glyph.isKnockout else { continue }
+            let height = size(start).height
+            guard titles.contains(where: {
+                simd_distance(regions[$0].lab, regions[start].lab) < 0.02
+                    && max(height, size($0).height) < 1.4 * min(height, size($0).height)
+            }), let line = word(from: start) else { continue }
+            for r in line { regions[r].isLettering = true }
+        }
+        // The dot of an "i", a full stop or a loose serif goes with the letter it stands by.
+        let letters = ordered.filter { regions[$0].isLettering }.map { (bounds: regions[$0].bounds, height: size($0).height, lab: regions[$0].lab) }
+        guard let tallest = letters.map(\.height).max() else { return }
+        let letterShelves = Shelves(letters.indices.map { ($0, letters[$0].bounds) }, height: self.height)
+        for r in regions.indices where !regions[r].isLettering {
+            let own = regions[r].bounds, (wide, tall) = size(r)
+            let largest = max(wide, tall)
+            guard largest < tallest * 0.45 else { continue }
+            let lab = regions[r].lab
+            letterShelves.search(x: Float(own.z) - 6.8 * tallest...Float(own.x) + 0.8 * tallest,
+                                 y: Float(own.w) - 1.4 * tallest...Float(own.y) + 0.4 * tallest) {
+                letteringComparisons += 1
+                let letter = letters[$0]
+                let room = Int32(letter.height * 0.4), aside = Int32(letter.height * 0.8)
+                guard own.y >= letter.bounds.y - room, own.w <= letter.bounds.w + room,
+                      own.x >= letter.bounds.x - aside, own.z <= letter.bounds.z + aside,
+                      largest < letter.height * 0.45, simd_distance(lab, letter.lab) < 0.05 else { return false }
+                regions[r].isLettering = true
+                return true
+            }
+        }
+    }
+
+    /// As wide as high, and as full as a circle.
+    private func isRound(_ r: Int, _ glyph: Glyph) -> Bool {
+        let own = regions[r].bounds
+        let width = Float(own.z - own.x), height = Float(own.w - own.y)
+        return (0.74...0.84).contains(glyph.solidity) && abs(width - height) < 0.06 * height
+    }
+
+    /// A round badge beside a title, unlike a letter "o", stands on no line of the other letters.
+    private func isDisc(_ r: Int, besides line: [Int], glyphs: [Int: Glyph]) -> Bool {
+        guard let glyph = glyphs[r], glyph.holes > 0, isRound(r, glyph) else { return false }
+        let own = regions[r].bounds
+        let slack = max(2, 0.08 * Float(own.w - own.y))
+        return !line.contains {
+            $0 != r && (abs(Float(regions[$0].bounds.w - own.w)) <= slack || abs(Float(regions[$0].bounds.y - own.y)) <= slack)
+        }
+    }
+
+    /// Looks at one region's bounds: what lies around it, and what its holes show. `state` is zero on entry and on return.
+    private func glyph(_ r: Int, state: UnsafeMutablePointer<UInt8>) -> Glyph {
+        let own = Int32(r), lab = regions[r].lab, bounds = regions[r].bounds
+        let minX = max(0, Int(bounds.x) - 4), minY = max(0, Int(bounds.y) - 4)
+        let maxX = min(width - 1, Int(bounds.z) + 4), maxY = min(height - 1, Int(bounds.w) + 4)
+        var around: [Int32: Int] = [:]
+        var y = minY
+        while y <= maxY {
+            // Counted in runs: a dictionary look-up for every pixel is slow.
+            var x = minX, run = 0, last: Int32 = -1
+            while x <= maxX {
+                let here = label[y * width + x]
+                if here != last {
+                    if last >= 0, last != own { around[last, default: 0] += run }
+                    last = here
+                    run = 0
+                }
+                run += 1
+                x += 1
+            }
+            if last >= 0, last != own { around[last, default: 0] += run }
+            y += 1
+        }
+        // Beside another letter of the title, the surface is what is not the title's colour.
+        guard let surface = around.filter({ simd_distance(regions[Int($0.key)].lab, lab) > 0.08 }).max(by: { $0.value < $1.value })
+        else { return Glyph(solidity: 1, holes: 0, hasCounters: false, isKnockout: false) }
+        let surfaceLab = regions[Int(surface.key)].lab
+
+        defer {
+            var y = minY
+            while y <= maxY { memset(state + y * width + minX, 0, maxX - minX + 1); y += 1 }
+        }
+        let half = simd_distance_squared(lab, surfaceLab) / 4
+        /// Hairlines and soft edges are too thin to be flat, but close a letter all the same.
+        func isOpen(_ i: Int) -> Bool {
+            if state[i] != 0 || label[i] == own { return false }
+            if label[i] >= 0 { return true }
+            let el = l[i] - lab.x, ea = a[i] - lab.y, eb = b[i] - lab.z
+            return el * el + ea * ea + eb * eb > half
+        }
+        /// Marks what is connected to `start` without crossing the letter.
+        func flood(_ start: Int) -> (size: Int, bounds: SIMD4<Int32>, nearest: Float) {
+            guard isOpen(start) else { return (0, .zero, 0) }
+            state[start] = 1
+            stack[0] = start
+            var top = 1, size = 0, nearest = Float.infinity
+            var left = Int.max, up = Int.max, right = Int.min, down = Int.min
+            while top > 0 {
+                top -= 1
+                let i = stack[top]
+                size += 1
+                let dl = l[i] - surfaceLab.x, da = a[i] - surfaceLab.y, db = b[i] - surfaceLab.z
+                nearest = min(nearest, dl * dl + da * da + db * db)
+                let x = i % width, y = i / width
+                left = min(left, x); right = max(right, x); up = min(up, y); down = max(down, y)
+                if x > minX, isOpen(i - 1) { state[i - 1] = 1; stack[top] = i - 1; top += 1 }
+                if x < maxX, isOpen(i + 1) { state[i + 1] = 1; stack[top] = i + 1; top += 1 }
+                if y > minY, isOpen(i - width) { state[i - width] = 1; stack[top] = i - width; top += 1 }
+                if y < maxY, isOpen(i + width) { state[i + width] = 1; stack[top] = i + width; top += 1 }
+            }
+            return (size, SIMD4(Int32(left), Int32(up), Int32(right), Int32(down)), nearest.squareRoot())
+        }
+        for x in minX...maxX { _ = flood(minY * width + x); _ = flood(maxY * width + x) }
+        for y in minY...maxY { _ = flood(y * width + minX); _ = flood(y * width + maxX) }
+        // How much of its own box the letter fills, holes included. The flat part ends a pixel inside the edge.
+        let across = Float(bounds.z - bounds.x + 3), tall = Float(bounds.w - bounds.y + 3)
+        var filled = 0, box = 0
+        y = max(0, Int(bounds.y) - 1)
+        while y <= min(height - 1, Int(bounds.w) + 1) {
+            var i = y * width + max(0, Int(bounds.x) - 1)
+            let end = y * width + min(width - 1, Int(bounds.z) + 1)
+            while i <= end {
+                if state[i] == 0 { filled += 1 }
+                box += 1
+                i += 1
+            }
+            y += 1
+        }
+        let solidity = Float(filled) / Float(box)
+
+        var holes: [SIMD4<Int32>] = [], pieces: [SIMD4<Int32>] = []
+        var seesThrough = true
+        y = Int(bounds.y)
+        while y <= Int(bounds.w) {
+            var i = y * width + Int(bounds.x)
+            let end = y * width + Int(bounds.z)
+            while i <= end {
+                if isOpen(i) {
+                    let isPiece = label[i] >= 0 && simd_distance(regions[Int(label[i])].lab, lab) < 0.05
+                    let part = flood(i)
+                    if isPiece {
+                        pieces.append(part.bounds)
+                    } else if part.size >= 6 {
+                        holes.append(part.bounds)
+                        if part.nearest > 0.12 { seesThrough = false }
+                    }
+                }
+                i += 1
+            }
+            y += 1
+        }
+        // The inside of a "0" on a badge, in the badge's colour.
+        for hole in holes where pieces.contains(where: {
+            $0.x > hole.x && $0.y > hole.y && $0.z < hole.z && $0.w < hole.w
+        }) { seesThrough = false }
+        // Text stands well inside a pill or badge; a letter's counter reaches near its top or its foot.
+        let margin = min(holes.map(\.y).min().map { $0 - bounds.y } ?? 0, holes.map(\.w).max().map { bounds.w - $0 } ?? 0)
+        let isShaped = solidity < 0.98 && Float(margin) < 0.3 * tall && across < 1.6 * tall && tall < 5 * across
+        return Glyph(solidity: solidity, holes: holes.count, hasCounters: (1...2).contains(holes.count) && seesThrough && isShaped,
+                     isKnockout: lab.x > surfaceLab.x && surfaceLab.x >= 0.45)
+    }
+
     /// Text inside a coloured band (a highlight, a tinted table row) cuts its flat colour into
     /// pieces too small to count as a background. Pieces of one light colour are joined across the
     /// darker ink between them, up to 5 pt away, and the joined band is measured with its ink.
@@ -325,7 +623,7 @@ private final class Work {
         let paperLab = paperGuess >= 0 ? regions[paperGuess].lab : SIMD3<Float>(1, 0, 0)
         let similar = 0.03 + 2 * noise
         let eligible = regions.map { region in
-            region.count >= 2 && region.lab.x >= 0.6 && simd_distance(region.lab, paperLab) > similar
+            region.count >= 2 && !region.isLettering && region.lab.x >= 0.6 && simd_distance(region.lab, paperLab) > similar
         }
         guard eligible.contains(true) else { return }
         let lightness = regions.map(\.lab.x)
@@ -502,7 +800,8 @@ private final class Work {
             let thick = regions[r].thickness / scale
             // Dark areas must be clearly larger than any bold glyph to keep their colour. Light
             // areas must be larger than the inside of a big white letter.
-            regions[r].candidate = regions[r].lab.x < 0.45 ? area >= 1200 && thick >= 7 : area >= 150 && thick >= 2.2
+            regions[r].candidate = !regions[r].isLettering
+                && (regions[r].lab.x < 0.45 ? area >= 1200 && thick >= 7 : area >= 150 && thick >= 2.2)
             candidate[r] = regions[r].candidate
         }
         // A raster image that is mostly one flat light tone (paper) is a scan, screenshot or chart.
@@ -573,7 +872,7 @@ private final class Work {
                 candidate[r] = false
             }
         }
-        return (Array(photos.prefix(ReaderPDFDarkKernel.maxPhotos)), scans)
+        return (photos, scans)
     }
 
     /// The region's most common lightness and its average colour there. A gradient or a shadow
@@ -701,6 +1000,55 @@ private final class Work {
                 if ends { regions[Int(owner)].hosted += size }
             }
         }
+        measureHeadingText()
+    }
+
+    /// Text in a grey table heading may touch the rule under it, and so run on out of the band.
+    /// Within the band's own box it still ends, where a gridline goes from one side to another.
+    private func measureHeadingText() {
+        guard let candidate else { return }
+        for r in regions.indices where candidate[r] && regions[r].hosted < 12 {
+            let band = regions[r].lab
+            guard band.x > 0.8, (band.y * band.y + band.z * band.z).squareRoot() < 0.03 else { continue }
+            let box = regions[r].bounds
+            let minX = Int(box.x), minY = Int(box.y), maxX = Int(box.z), maxY = Int(box.w)
+            // A row of a table, not the sky in a drawing.
+            guard maxX - minX >= 3 * (maxY - minY), Float(maxY - minY) <= 40 * scale,
+                  regions[r].closedCount * 10 >= (maxX - minX + 1) * (maxY - minY + 1) * 9 else { continue }
+            var seen = Set<Int>()
+            var held = 0
+            var y = minY
+            while y <= maxY {
+                var x = minX
+                while x <= maxX {
+                    let start = y * width + x
+                    x += 1
+                    guard closed[start] == Int32(r), label[start] != Int32(r), l[start] < band.x - 0.15,
+                          seen.insert(start).inserted else { continue }
+                    var size = 0
+                    var left = false, right = false, above = false, below = false
+                    stack[0] = start
+                    var top = 1
+                    while top > 0 {
+                        top -= 1
+                        let i = stack[top]
+                        size += 1
+                        let px = i % width, py = i / width
+                        if px == minX { left = true }
+                        if px == maxX { right = true }
+                        if py == minY { above = true }
+                        if py == maxY { below = true }
+                        for (n, isInside) in [(i - 1, px > minX), (i + 1, px < maxX), (i - width, py > minY), (i + width, py < maxY)]
+                        where isInside && closed[n] == Int32(r) && label[n] != Int32(r) && l[n] < band.x - 0.15 {
+                            if seen.insert(n).inserted { stack[top] = n; top += 1 }
+                        }
+                    }
+                    if [left, right, above, below].count(where: { $0 }) < 2 { held += size }
+                }
+                y += 1
+            }
+            regions[r].hosted += held
+        }
     }
 
     /// The mean colour of each pixel's 3x3 neighbourhood, and whether all of it is on the page and in one region.
@@ -750,6 +1098,59 @@ private final class Work {
         return (mean, inside)
     }
 
+    /// Regions too small to be a background that lie against a coloured shape and show the page
+    /// behind it, such as the bay of a "C": not ink on the shape, which holds none.
+    private func paperInsideFills(backgrounds: [Int]) -> [Bool] {
+        var result = [Bool](repeating: false, count: regions.count)
+        guard let candidate, regions.contains(where: { $0.candidate && $0.role == .fill }) else { return result }
+        var isPaper = result
+        for r in regions.indices where !regions[r].candidate && !regions[r].isLettering && regions[r].count >= 4 {
+            let c = regions[r].lab
+            isPaper[r] = backgrounds.contains {
+                simd_distance(regions[$0].lab, c) < 0.04 && regions[$0].contains(regions[r].bounds)
+            }
+        }
+        guard isPaper.contains(true) else { return result }
+        /// Beside a panel that holds content, the same colour may be that panel's lettering.
+        var besidePanel = result
+        let reach = 4
+        var i = -1
+        while i + 1 < count {
+            i += 1
+            guard label[i] >= 0, isPaper[Int(label[i])] else { continue }
+            let own = Int(label[i]), x = i % width, y = i / width
+            for (n, inside) in [(i - reach, x >= reach), (i + reach, x + reach < width),
+                                (i - reach * width, y >= reach), (i + reach * width, y + reach < height)] where inside {
+                let other = label[n]
+                guard other >= 0, candidate[Int(other)] else { continue }
+                if regions[Int(other)].role == .fill { result[own] = true }
+                else if simd_distance(regions[Int(other)].lab, regions[own].lab) >= 0.04 { besidePanel[own] = true }
+            }
+        }
+        for r in result.indices where besidePanel[r] { result[r] = false }
+        return result
+    }
+
+    /// Tells the kernel which cells hold a title's letters, with room for their soft edges and thin strokes.
+    private func markLettering(in map: UnsafeMutablePointer<UInt8>) {
+        for region in regions where region.isLettering {
+            let bounds = region.bounds
+            // Serifs run out beyond the flat part of a stem, further on a larger letter.
+            let reach = max(3, Int(bounds.w - bounds.y) / 8)
+            let minX = max(0, Int(bounds.x) - reach), maxX = min(width - 1, Int(bounds.z) + reach)
+            let maxY = min(height - 1, Int(bounds.w) + reach)
+            var y = max(0, Int(bounds.y) - reach)
+            while y <= maxY {
+                var x = minX
+                while x <= maxX {
+                    map[(y * width + x) * 4 + 3] |= ReaderPDFDarkKernel.letteringFlag
+                    x += 1
+                }
+                y += 1
+            }
+        }
+    }
+
     /// The map's background for every pixel: a candidate's own local colour, or the colour of the
     /// nearest candidate pixel (breadth first).
     func assignRoles() -> [UInt8] {
@@ -791,6 +1192,7 @@ private final class Work {
                 simd_distance(regions[$0].lab, c) < 0.04 && regions[$0].contains(regions[r].bounds)
             }) { regions[r].role = .background }
         }
+        let openings = paperInsideFills(backgrounds: backgrounds)
         let roles = regions.map(\.role.rawValue)
 
         let map: UnsafeMutablePointer<UInt8> = Self.plane(count * 4, byte: 255)
@@ -809,7 +1211,7 @@ private final class Work {
             while i < count {
                 defer { i += 1 }
                 let own = label[i]
-                guard own >= 0, candidate[Int(own)] else { continue }
+                guard own >= 0, candidate[Int(own)] || openings[Int(own)] else { continue }
                 // Local colour: the mean of the same region's pixels around it.
                 if inside[i] {
                     map[i * 4] = mean[i * 3]
@@ -944,6 +1346,7 @@ private final class Work {
                 tail += 1
             }
         }
+        markLettering(in: map)
         return Array(UnsafeBufferPointer(start: map, count: count * 4))
     }
 }

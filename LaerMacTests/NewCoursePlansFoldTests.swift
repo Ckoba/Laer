@@ -61,6 +61,92 @@ struct NewCoursePlansFoldTests {
         await model.cleanupForTesting()
     }
 
+    /// What is drawn follows what is laid out, for a click, which animates, as for a key: the next topic stands right under
+    /// a folded one, nothing lies over anything else once it is open again, and a plan's opened description moves the
+    /// plans below it. The places the list worked out were right all along; the views stayed where they had been.
+    @Test(arguments: [false, true]) func whatIsDrawnFollowsAFoldAndAnOpenedDescription(animated: Bool) async throws {
+        NewCourseMotion.forcePointerForTesting = animated
+        defer { NewCourseMotion.forcePointerForTesting = false }
+        try await withTestModel(transport: LongCourse.transport(allFuture: true, longNotes: true)) { model in
+            let key = CoursePreference.foldedTopics.key(courseId: LongCourse.courseId, account: model.accountKey)
+            UserDefaults.standard.removeObject(forKey: key)
+            defer { UserDefaults.standard.removeObject(forKey: key) }
+            let (host, window, _) = try await hostLanded(model)
+            defer { window.contentView = nil }
+            let positions = try #require(NewCourseRenders.positions)
+            let marker = try #require(positions.headerTops.min { $0.value < $1.value }?.key)
+            let topic = try #require(positions.tracker.outline.sections.first { NewCoursePlansTracker.headerMarker(sectionID: $0.id) == marker })
+            try expectDrawnInPlace(positions, "before")
+            let open = try firstHeadingPicture(positions)
+            for folded in [true, false, true, false] {
+                positions.heading(marker).act("t501")
+                try await waitForFold(of: Set(topic.planIDs), folded: folded, in: host)
+                if folded {
+                    // A plan on its way out fades as it was drawn, and is let go after.
+                    try await settle(host, steps: 1)
+                    if positions.motion.isPlaying { #expect(topic.planIDs.contains(where: positions.isDrawn), "the plans went before they had faded") }
+                }
+                try await waitForMotion(positions, host)
+                if folded { #expect(!topic.planIDs.contains(where: positions.isDrawn), "a folded topic's plans are still kept drawn") }
+                try expectDrawnInPlace(positions, folded ? "folded" : "unfolded")
+                #expect(try (firstHeadingPicture(positions) == open) != folded, "the chevron did not turn")
+            }
+            let next = try #require(topic.planIDs.dropFirst().first)
+            let before = try #require(positions.tops[next])
+            let toggle = try #require(AccessibilityTree.first(in: host) {
+                $0.accessibilityIdentifier?() == "course.description.\(topic.planIDs[0])"
+            }, "no description to open")
+            #expect(toggle.accessibilityPerformPress?() == true)
+            for _ in 0..<200 where positions.tops[next] == before { try await settle(host, steps: 1) }
+            try #require(positions.tops[next] != before, "the description never opened")
+            try await waitForMotion(positions, host)
+            try expectDrawnInPlace(positions, "with a description open")
+        }
+    }
+
+    /// Until no animation plays in the list, and it draws no more.
+    private func waitForMotion(_ positions: NewCoursePlanPositions, _ host: NSView) async throws {
+        for _ in 0..<100 where positions.motion.isPlaying { try await settle(host, steps: 1) }
+        #expect(!positions.motion.isPlaying, "the list's animation never ended")
+        try await settle(host)
+    }
+
+    private func views<V: NSView>(_ view: NSView, _: V.Type) -> [V] {
+        ((view as? V).map { [$0] } ?? []) + view.subviews.flatMap { views($0, V.self) }
+    }
+
+    /// Every heading and every plan near the window has its view where the list has its place.
+    private func expectDrawnInPlace(_ positions: NewCoursePlanPositions, _ when: String) throws {
+        let document = try #require(positions.scrollView?.documentView)
+        func top(_ view: NSView) -> CGFloat { document.convert(view.bounds, from: view).minY }
+        // The list's own places start below the head's band.
+        func isOff(_ drawn: CGFloat, _ place: CGFloat, _ bleed: CGFloat) -> Bool { abs(drawn + bleed - place - NewCourseHead.band) > 1 }
+        let plans = views(document, NewCoursePlanHostView.self).compactMap { view in view.drawnBlock.map { ($0, top(view)) } }
+        #expect(!plans.isEmpty, "no plan is drawn \(when)")
+        for (block, drawn) in plans {
+            let place = try #require(positions.tracker.planMarkerOffsets[block.entry.id], "plan \(block.entry.id) is drawn \(when) and not in the list")
+            #expect(!isOff(drawn, place, block.bleed), "\(when), plan \(block.entry.id) is drawn at \(drawn), its place is \(place)")
+        }
+        let headings = views(document, NewCoursePlansOwnRowView.self).map(top).sorted()
+        let places = positions.tracker.headerOffsets.values.sorted()
+        #expect(headings.count == places.count)
+        for (drawn, place) in zip(headings, places) {
+            #expect(!isOff(drawn, place, NewCoursePlansOwnRowView.bleed), "\(when), a heading is drawn at \(drawn), its place is \(place)")
+        }
+    }
+
+    private func firstHeadingPicture(_ positions: NewCoursePlanPositions) throws -> Data {
+        let document = try #require(positions.scrollView?.documentView)
+        let view = try #require(views(document, NewCoursePlansOwnRowView.self).min {
+            document.convert($0.bounds, from: $0).minY < document.convert($1.bounds, from: $1).minY
+        })
+        // Only the chevron: folded, the heading also says what it holds.
+        let chevron = CGRect(x: 0, y: 0, width: NewCoursePlansOwnRowView.sideReach, height: view.bounds.height)
+        let picture = try #require(view.bitmapImageRepForCachingDisplay(in: chevron))
+        view.cacheDisplay(in: chevron, to: picture)
+        return try #require(picture.tiffRepresentation)
+    }
+
     /// Scrolled deep into a topic, its heading pinned at the top, folding it from that heading keeps the header
     /// where it is pinned as its plans fold away, rather than leaving the list wherever the
     /// next topic happens to land. The last topic too, where too little would be left below to scroll there:

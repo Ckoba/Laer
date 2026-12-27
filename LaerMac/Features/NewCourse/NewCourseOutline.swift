@@ -61,11 +61,12 @@ enum NewCourseOutline {
             return (filter == .all && matchesName, false)
         }
 
-        func append(_ items: [Resource], depth: Int, atRoot: Bool, seen: Set<String>, path: String) {
+        /// `all` lists everything: inside a folder the search found by its own name alone, once it is opened.
+        func append(_ items: [Resource], depth: Int, atRoot: Bool, seen: Set<String>, path: String, all: Bool = false) {
             var used: [String: Int] = [:]
             let kept = atRoot && !showsHidden ? items.filter { !hidden.contains($0.id) } : items
             for item in sort.ordered(kept, descending: descending, saved: saved) {
-                let (shows, force) = match(item, seen: seen)
+                let (shows, force) = all ? (true, false) : match(item, seen: seen)
                 guard shows else { continue }
                 let isHidden = atRoot && hidden.contains(item.id)
                 // A stable identity: where the row sits, and which of two identical rows it is.
@@ -87,7 +88,8 @@ enum NewCourseOutline {
                     if kids.isEmpty {
                         rows.append(.init(id: "\(rowID)#empty", resource: nil, depth: depth + 1, kind: .empty))
                     } else {
-                        append(kids, depth: depth + 1, atRoot: false, seen: seen.union([item.id]), path: rowID)
+                        append(kids, depth: depth + 1, atRoot: false, seen: seen.union([item.id]), path: rowID,
+                               all: filtering && !force)
                     }
                 } else {
                     rows.append(.init(id: rowID, resource: item, depth: depth, kind: .file, isHiddenByPerson: isHidden))

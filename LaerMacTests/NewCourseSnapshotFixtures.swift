@@ -84,9 +84,8 @@ enum NewCourseSnapshotFixtures {
             111: [item(1111, "Krugman and Obstfeld ch 8.pdf"), item(1112, "Inequality reading pack.pdf")],
             112: [item(1121, "Acemoglu and Robinson ch 1.pdf"), item(1122, "Solow model notes.pdf")],
             113: [item(1131, "Evans 1995 Embedded autonomy ch 3.pdf"), item(1132, "Wade 1990 Governing the market ch 1.pdf"),
-                  item(1133, "Hall and Soskice 2001 introduction.pdf"), item(1134, "Esping-Andersen 1990 ch 1.pdf"), item(1135, "Olson 1965 excerpt.pdf")],
+                  item(1133, "Hall and Soskice 2001 introduction.pdf"), item(1134, "Harbourne 1990 ch 1.pdf"), item(1135, "Olson 1965 excerpt.pdf")],
             103: (1...6).map { item(1030 + $0, "Exercise sheet \($0).pdf") },
-            104: [],
             106: [item(1061, "Group work upload.pdf")],
             107: [item(1071, "Course description")],
         ]
@@ -116,7 +115,6 @@ enum NewCourseSnapshotFixtures {
     static func transport(_ content: Content = .full, longWords: Bool = false) -> RecordingTransport {
         specTransport { request in
             if content == .offline, request.routeTemplate != "courses/v4" { throw URLError(.notConnectedToInternet) }
-            // Updates fail their first read while tasks and everything else load.
             if content == .updatesOffline, request.routeTemplate == "courses/{id}/bulletins/v1" {
                 throw URLError(.notConnectedToInternet)
             }

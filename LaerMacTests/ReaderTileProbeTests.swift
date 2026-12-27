@@ -154,7 +154,6 @@ struct ReaderTileProbeTests {
         view.maxScaleFactor = 6
         try await Task.sleep(for: .seconds(1))
         try await body(view, window)
-        ReaderPDFDarkRenderer.setVisible([:])
     }
 }
 

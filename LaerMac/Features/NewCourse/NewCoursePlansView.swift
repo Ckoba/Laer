@@ -15,24 +15,30 @@ import SwiftUI
     @ObservationIgnored private(set) var headerLine = landingLine
 
     /// The lines moved: a jump still being aimed (as a cold open's, before the head was measured) aims at the new one.
-    func setLines(plan: CGFloat, header: CGFloat) {
+    func setLines(plan: CGFloat, header: CGFloat, inset: CGFloat = 0, topReach: CGFloat = 0) {
         planLine = plan
         headerLine = header
+        self.inset = inset
+        self.topReach = topReach
+        updatePinned()
         if jumpFollowsLines, tracker.moveJumpLine(plan: plan, header: header) { schedule() }
     }
 
     /// The current jump aims at the default lines, not a place of its own (Back returning to where the list was).
     @ObservationIgnored private var jumpFollowsLines = false
-    /// Each pinning heading's distance to the next section, which only that heading reads.
-    @ObservationIgnored private var stickySlots: [String: NewCourseStickySlot] = [:]
+    /// The animations of the list itself, as a fold's.
+    @ObservationIgnored let motion = NewCoursePlansMotion()
+    @ObservationIgnored let pinned = NewCoursePinnedTopic()
+    /// The content's top line below the scroller's top.
+    @ObservationIgnored private var inset: CGFloat = 0
+    /// Where the layer over the list's top begins to draw a heading on its way up, below the content's top line.
+    @ObservationIgnored private var topReach: CGFloat = 0
 
-    func stickySlot(for marker: String) -> NewCourseStickySlot {
-        if let slot = stickySlots[marker] { return slot }
-        let slot = NewCourseStickySlot()
-        slot.distance = tracker.pushDistances[marker]
-        stickySlots[marker] = slot
-        return slot
+    private func updatePinned() {
+        let places = tracker.headings(at: headerLine, above: topReach).map { NewCoursePinnedTopic.Place(marker: $0.marker, top: $0.top + inset) }
+        if pinned.places != places { pinned.places = places }
     }
+
     /// Performs a scroll the tracker asks for: at once, or gliding with `animation` and calling `done` when it ends.
     @ObservationIgnored var perform: (NewCoursePlansTracker.Scroll, _ animation: Animation?, _ done: @escaping () -> Void) -> Void
         = { _, _, done in done() }
@@ -41,6 +47,9 @@ import SwiftUI
     /// Counts glides, so only the latest one's end lets the jump re-aim: an earlier glide ending mid-way through
     /// a later one must not cut it short.
     @ObservationIgnored private var glideCount = 0
+    /// Where a jump's target sits in the content, once the list has said.
+    func offset(ofTarget target: String) -> CGFloat? { tracker.offset(ofTarget: target) }
+
     /// The list's scroller, to tell whether it is scrolled to an end.
     @ObservationIgnored weak var scrollView: NSScrollView?
     @ObservationIgnored private var isScheduled = false
@@ -60,40 +69,222 @@ import SwiftUI
     @ObservationIgnored private var active = Set<Int>()
 
     /// Where the list was when a search took it over.
-    @ObservationIgnored private var beforeSearch: PlansPlace?
+    @ObservationIgnored private var beforeSearch: (marker: String, top: CGFloat)?
 
-    func takePlaceBeforeSearch() -> PlansPlace? {
+    func takePlaceBeforeSearch() -> (marker: String, top: CGFloat)? {
         defer { beforeSearch = nil }
         return beforeSearch
     }
 
     @ObservationIgnored private var showDescriptions: Bool
-    @ObservationIgnored private var lastReading: (id: Int, top: CGFloat)?
+    @ObservationIgnored private var lastReading: (id: Int, top: CGFloat, offset: CGFloat)?
     @ObservationIgnored private var reflowAnchor: (id: Int, top: CGFloat)?
 
     init(showDescriptions: Bool = false) {
         self.showDescriptions = showDescriptions
+        motion.ended = { [weak self] in self?.schedule() }
     }
 
     /// Keep the same lecture at the same distance from the reading line when lines rewrap or
     /// the descriptions above it change height. A gesture or explicit jump always takes priority.
     func keepReadingPlace() {
         guard tracker.jump == nil, !tracker.awaitsLanding, !tracker.outline.isSearching else { return }
-        reflowAnchor = lastReading
+        reflowAnchor = readingNow
     }
 
-    private(set) var isResizing = false
+    /// The plan in view and where it stands. The list may have scrolled since its last pass said so, by a step or by many
+    /// plans: then it is the plan in view now, unless the rows have moved too and do not all say where they are yet.
+    private var readingNow: (id: Int, top: CGFloat)? {
+        guard let lastReading else { return nil }
+        if !tracker.geometryChanged, lastReading.offset != tracker.scrollOffset, let id = tracker.planInView(), let top = top(of: id) {
+            return (id, top)
+        }
+        return (lastReading.id, lastReading.top + lastReading.offset - tracker.scrollOffset)
+    }
+
+    // MARK: Width
+
+    /// The width the list's rows have now. Only the few rows that always fill the list read it: a plan and a topic's heading
+    /// have their own (`NewCoursePlanSlot`, `NewCourseHeadingSlot`), so a step of a resize lays out those near the window and
+    /// leaves the rest of the list as it is.
+    private(set) var room = NewCoursePlansRoom()
+    @ObservationIgnored private var latest = NewCoursePlansRoom()
+    @ObservationIgnored private var headings: [String: NewCourseHeadingSlot] = [:]
+
+    func heading(_ marker: String) -> NewCourseHeadingSlot {
+        if let slot = headings[marker] { return slot }
+        let slot = NewCourseHeadingSlot(room: latest.heading)
+        // One that comes into a list on screen is there at once.
+        slot.nearby = !active.isEmpty
+        headings[marker] = slot
+        return slot
+    }
+
+    /// The divider beside the list, the window's edge, the sidebar or the overview gives the list another width. The rows
+    /// near the window take it at once, the others when it has stopped changing.
+    /// - Parameter redrawsRows: The width takes the list over to another arrangement, which redraws every plan that is drawn.
+    func resize(to room: NewCoursePlansRoom, redrawsRows: Bool) {
+        guard room != latest else { return }
+        let old = latest
+        latest = room
+        // Until the list has landed every row counts, for where it lands.
+        let isLanded = !active.isEmpty
+        if !isLanded || redrawsRows || !isPinnedGroupAway { self.room = room }
+        if room.text != old.text {
+            let near = isLanded ? tracker.plans(within: tracker.height / 4) : []
+            if isLanded { holdPlace() }
+            if isLanded, redrawsRows { letGoOfDistantPlans() }
+            var wraps = false
+            for (id, slot) in slots {
+                let isFar = isLanded && tracker.planOffsets[id] != nil && !near.contains(id)
+                if isLanded, !isFar, !redrawsRows, slot.follow(room.text) { continue }
+                slot.resize(to: room.text, keepsHeight: isFar)
+                wraps = wraps || (!isFar && tracker.planOffsets[id] != nil)
+            }
+            // A plan that takes another height moves those below it, now and not when all has come to rest.
+            if isLanded, wraps { (scrollView as? NewCoursePlansScrollView)?.hasNews() }
+        }
+        if room.heading != old.heading {
+            for (marker, slot) in headings {
+                slot.next = room.heading
+                if !isLanded || redrawsRows { slot.takeRow() } else if isNear(marker) { slot.take() }
+            }
+        }
+        if isLanded { isChangingWidth = true; findHeightsWhenStill() }
+    }
+
+    /// The pinned plans at the list's top are out of sight, and take the width when it has stopped changing.
+    private var isPinnedGroupAway: Bool { belowPinned.map { $0 > 0 && $0 < tracker.scrollOffset - tracker.height / 4 } ?? false }
+
+    /// Where the plan in view was before the width began to change. Every step goes back to it: from step to step, each
+    /// rounded to the screen's pixels, the list crept away.
+    @ObservationIgnored private var placeHeld: (id: Int, top: CGFloat)?
+
+    private func holdPlace() {
+        guard tracker.jump == nil, !tracker.awaitsLanding, !tracker.outline.isSearching else { return }
+        // A scroll that goes on meanwhile takes the place along.
+        if isScrolling { placeHeld = nil } else if placeHeld == nil { placeHeld = readingNow }
+        reflowAnchor = placeHeld ?? readingNow
+    }
+
+    /// The window's edge or the divider beside the list is held.
+    @ObservationIgnored private(set) var isResizing = false
+    /// The list's width changed a moment ago.
+    @ObservationIgnored private(set) var isChangingWidth = false
+    /// Its plans stay as drawn while it only moves them.
+    var holdsStill: Bool { isScrolling || isResizing || isChangingWidth }
+    /// Whether rows still have to take the list's width.
+    var isCatchingUp: Bool {
+        isChangingWidth || slots.values.contains(where: \.rowWaits) || headings.values.contains(where: \.rowWaits)
+    }
+    /// How long a width must hold to be the one the list keeps: longer than between two steps of the sidebar's slide.
+    @ObservationIgnored var widthPause: Duration = .milliseconds(100)
 
     func liveResize(_ resizing: Bool) {
         guard isResizing != resizing else { return }
-        // On release the distant rows remeasure too, moving the content above the reading line.
-        if !resizing { keepReadingPlace() }
         isResizing = resizing
+        if resizing {
+            heights?.cancel()
+            rest?.cancel()
+        } else {
+            findHeights()
+        }
+    }
+
+    func isOnScreen(_ shown: Bool) {
+        if !shown {
+            heights?.cancel()
+            rest?.cancel()
+        } else if isCatchingUp {
+            findHeightsWhenStill()
+        }
+    }
+
+    private func findHeightsWhenStill() {
+        rest?.cancel()
+        heights?.cancel()
+        guard !isResizing else { return }
+        heights = Task { [weak self, widthPause] in
+            try? await Task.sleep(for: widthPause)
+            guard !Task.isCancelled else { return }
+            self?.findHeights()
+        }
+    }
+
+    @ObservationIgnored private var heights: Task<Void, Never>?
+    /// How long the plans' heights may take of one turn of the run loop.
+    private static let heightsTurn: Duration = .milliseconds(4)
+
+    /// After a resize, gives the distant plans the width and height they went without: all at once, that held the main
+    /// thread for as long as a step of the drag had. The heights are worked out between the frames and change in one layout. A
+    /// plan that has to be laid out for its height, or is still drawn, follows by itself, the nearest first, while the list
+    /// is still.
+    private func findHeights() {
+        heights?.cancel()
+        isChangingWidth = false
+        if !isScrolling { catchUp() }
+        heights = Task { [weak self] in
+            var prepared: [Int] = [], rest: [Int] = []
+            var began = ContinuousClock.now
+            for id in self?.plansKeepingHeight() ?? [] {
+                guard let self, !Task.isCancelled else { return }
+                letGoIfDistant(id)
+                if slot(for: id).isAhead { prepared.append(id) } else if active.contains(id) || slot(for: id).hasView || !slot(for: id).prepareHeight() { rest.append(id) } else { prepared.append(id) }
+                guard ContinuousClock.now - began > Self.heightsTurn else { continue }
+                try? await Task.sleep(for: .milliseconds(1))
+                began = .now
+            }
+            while !Task.isCancelled && self?.tracker.isGliding == true { try? await Task.sleep(for: .milliseconds(20)) }
+            guard !Task.isCancelled else { return }
+            self?.headings.values.forEach { $0.takeRow() }
+            if let self, self.room != latest { self.room = latest }
+            self?.takeHeights(prepared)
+            for id in rest {
+                repeat { try? await Task.sleep(for: .milliseconds(self?.isScrolling == true ? 100 : 8)) }
+                    while !Task.isCancelled && (self?.isScrolling == true || self?.tracker.isGliding == true)
+                guard let self, !Task.isCancelled else { return }
+                takeHeights([id])
+            }
+            guard !Task.isCancelled, let self else { return }
+            // Also for the pass that the last heights still have ahead of them.
+            if placeHeld != nil { reflowAnchor = placeHeld }
+            placeHeld = nil
+            // With every height as it was no row has moved, and the place would wait for the next scroll.
+            schedule()
+            drawRestWhenStill()
+        }
+    }
+
+    /// The nearest first.
+    private func plansKeepingHeight() -> [Int] {
+        let middle = tracker.scrollOffset + tracker.height / 2
+        // A plan folded away has no row. It finds its height when it comes back.
+        for (id, slot) in slots where tracker.planOffsets[id] == nil { slot.takeWidth() }
+        return tracker.planOffsets.filter { slots[$0.key]?.rowWaits == true }
+            .sorted { abs($0.value - middle) < abs($1.value - middle) }.map(\.key)
+    }
+
+    /// Gives these plans the heights they take at the list's width now. The list moves in the same turn, so nothing on
+    /// screen does: a scroll in between would otherwise be taken back, or the plans above would push the page away.
+    private func takeHeights(_ ids: [Int]) {
+        let ids = ids.filter { slots[$0]?.rowWaits == true }
+        guard !ids.isEmpty else { return }
+        let anchor = tracker.jump == nil ? placeHeld ?? current.flatMap { id in top(of: id).map { (id: id, top: $0) } } : nil
+        for id in ids { slot(for: id).takeWidth() }
+        guard let scrollView = scrollView as? NewCoursePlansScrollView else { return }
+        scrollView.layOutChange()
+        guard let anchor else { return }
+        guard let now = top(of: anchor.id), abs(now - anchor.top) > 0.01 else { return }
+        let clip = scrollView.contentView
+        let end = max((scrollView.documentView?.frame.height ?? 0) - clip.bounds.height, 0)
+        keepPlace(scrollView, at: min(max(clip.bounds.minY + now - anchor.top, 0), end))
     }
 
     func setDescriptions(_ shown: Bool) {
         guard shown != showDescriptions else { return }
+        defer { (scrollView as? NewCoursePlansScrollView)?.hasNews() }
         keepReadingPlace()
+        letGoOfDistantPlans()
         showDescriptions = shown
         for slot in slots.values { slot.showsDescription = shown }
     }
@@ -103,22 +294,134 @@ import SwiftUI
 
     func slot(for id: Int) -> NewCoursePlanSlot {
         if let slot = slots[id] { return slot }
-        let slot = NewCoursePlanSlot()
+        let slot = NewCoursePlanSlot(width: latest.text)
         slot.showsDescription = showDescriptions
         slots[id] = slot
         return slot
     }
 
+    /// The plans on screen, or about to be, are drawn at once; those up to a window further on one at a time between the
+    /// frames. Drawing one costs a good part of a frame, so once the list has been still a moment the rest are drawn
+    /// too, and the next scroll finds them ready.
     private func updateWindow() {
         guard tracker.height > 0, !tracker.awaitsLanding else { return }
         // Measure all rows without interactive controls through the initial landing jump,
         // then attach controls only to the rows around where the list came to rest.
-        if tracker.jump != nil && active.isEmpty { return }
-        let nearby = tracker.nearbyPlans
-        guard nearby != active else { return }
-        for id in active.subtracting(nearby) { slots[id]?.nearby = false }
-        for id in nearby.subtracting(active) { slots[id]?.nearby = true }
-        active = nearby
+        // Not a pass later: until its rows are filled in, the list is blank.
+        if active.isEmpty, !tracker.isAtJump { return }
+        for id in tracker.plans(within: tracker.height / 4) {
+            if !active.contains(id) { draw(id, true) } else if slot(for: id).keepsHeight { followNow(id) }
+        }
+        drawHeadings()
+        drawAhead()
+        drawRestWhenStill()
+    }
+
+    private func draw(_ id: Int, _ drawn: Bool) {
+        if drawn {
+            active.insert(id)
+            followNow(id)
+        } else { active.remove(id) }
+        slot(for: id).nearby = drawn
+    }
+
+    /// A plan near the window has the list's width, whether it was drawn ahead of a scroll or only now.
+    private func followNow(_ id: Int) {
+        if isResizing || isChangingWidth { takeWidth(id) } else { takeHeights([id]) }
+    }
+
+    private func isNear(_ heading: String, within reach: CGFloat? = nil) -> Bool {
+        let reach = reach ?? tracker.height / 4
+        let near = -reach ... tracker.height + reach
+        return tracker.headerOffsets[heading].map { near.contains($0 - tracker.scrollOffset) } ?? true
+    }
+
+    /// The headings up to a window away. Far cheaper than plans, they need no turn each.
+    private func drawHeadings() {
+        for (marker, slot) in headings where !slot.nearby || slot.next != nil {
+            if !slot.nearby, isNear(marker, within: tracker.height) { slot.nearby = true }
+            if slot.next != nil, isNear(marker) { slot.take() }
+        }
+    }
+
+    /// A plan comes near the window as it changes. The next pass keeps the plan in view in its place.
+    private func takeWidth(_ id: Int) {
+        guard slot(for: id).keepsHeight else { return }
+        holdPlace()
+        slot(for: id).takeWidth()
+        (scrollView as? NewCoursePlansScrollView)?.hasNews()
+    }
+
+    @ObservationIgnored private var isDrawingAhead = false
+
+    private func drawAhead() {
+        guard !isDrawingAhead, next(within: tracker.height) != nil else { return }
+        isDrawingAhead = true
+        // A turn of the run loop each, which lets a frame and the scroll's own events in between.
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.isDrawingAhead = false
+                if let next = self.next(within: self.tracker.height) { self.draw(next, true) }
+                self.drawAhead()
+            }
+        }
+    }
+
+    /// The nearest plan within `reach` of the window that is not drawn yet.
+    private func next(within reach: CGFloat) -> Int? {
+        let middle = tracker.scrollOffset + tracker.height / 2
+        return tracker.plans(within: reach).subtracting(active)
+            .min { abs((tracker.planOffsets[$0] ?? 0) - middle) < abs((tracker.planOffsets[$1] ?? 0) - middle) }
+    }
+
+    #if DEBUG
+    /// Off in the specs, which look at a list at rest; on for one that asks.
+    static var drawsRest = true
+    #else
+    private static let drawsRest = true
+    #endif
+    /// The most plans kept drawn, a semester's: each takes 1 to 2 MB.
+    private static let mostDrawn = 80
+    @ObservationIgnored private var rest: Task<Void, Never>?
+
+    private func drawRestWhenStill() {
+        rest?.cancel()
+        // The end of a scroll asks again.
+        guard !isScrolling, Self.drawsRest,
+              active.count < min(tracker.planOffsets.count, Self.mostDrawn) || headings.values.contains(where: { !$0.nearby }) else { return }
+        rest = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            while !Task.isCancelled, let self, !holdsStill, headings.values.contains(where: { !$0.nearby }) {
+                headings.values.lazy.filter { !$0.nearby }.prefix(4).forEach { $0.nearby = true }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            while !Task.isCancelled {
+                guard let self, !self.holdsStill, self.active.count < Self.mostDrawn,
+                      let next = self.next(within: .greatestFiniteMagnitude) else { return }
+                self.draw(next, true)
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+        }
+    }
+
+    /// The plans are about to wrap again, or grow: only those near the window do so while someone looks on.
+    func letGoOfDistantPlans() {
+        rest?.cancel()
+        let near = tracker.plans(within: tracker.height)
+        for id in active.subtracting(near) { draw(id, false) }
+    }
+
+    /// A plan searched or folded away is drawn anew when it comes back, in its turn: kept as drawn, a whole course came back
+    /// in one layout, which held the window (27 Dec 2026). One folded away by a click stays until it has faded.
+    private func letGoOfAbsentPlans() {
+        guard !motion.isPlaying else { return }
+        for id in active where tracker.planOffsets[id] == nil { draw(id, false) }
+    }
+
+    private func letGoIfDistant(_ id: Int) {
+        guard active.contains(id), !tracker.plans(within: tracker.height).contains(id) else { return }
+        draw(id, false)
     }
 
     var current: Int?
@@ -164,7 +467,22 @@ import SwiftUI
     private func scrolling(_ on: Bool) {
         guard isScrolling != on else { return }
         isScrolling = on
-        if on { releaseText() } else if let lastHeld, lastHeld.isOn { holdText(lastHeld) }
+        if on {
+            rest?.cancel()
+            letGoOfPlace()
+            releaseText()
+        } else {
+            drawRestWhenStill()
+            if !holdsStill { catchUp() }
+            if let lastHeld, lastHeld.isOn { holdText(lastHeld) }
+        }
+    }
+
+    /// Draws what changed in the list while it was held still.
+    private func catchUp() {
+        slots.values.forEach { $0.catchUp() }
+        headings.values.forEach { $0.catchUp() }
+        (scrollView as? NewCoursePlansScrollView)?.catchUp()
     }
 
     /// A wheel or trackpad step over the list: scrolling until the wheel rests a moment, or a live scroll ends.
@@ -210,8 +528,24 @@ import SwiftUI
         if tracker.header(marker, offset: offset) { schedule() }
     }
 
+    /// The list is moved so that what is on screen stays, not by the person.
+    @ObservationIgnored private var isKeepingPlace = false
+
+    private func keepPlace(_ scrollView: NSScrollView, at y: CGFloat) {
+        isKeepingPlace = true
+        defer { isKeepingPlace = false }
+        let clip = scrollView.contentView
+        clip.scroll(to: CGPoint(x: clip.bounds.minX, y: y))
+        scrollView.reflectScrolledClipView(clip)
+    }
+
     func scrolled(to offset: CGFloat) {
+        // A step of a scroll between a change of width and the pass that puts the list back in its place moves the place.
+        if isScrolling, !isKeepingPlace, let anchor = reflowAnchor {
+            reflowAnchor = (anchor.id, anchor.top + tracker.scrollOffset - offset)
+        }
         if tracker.scrolled(to: offset) { schedule() }
+        updatePinned()
         trimEndRoom()
     }
 
@@ -222,26 +556,31 @@ import SwiftUI
     /// Where the list's own content ends, before the room.
     @ObservationIgnored private var contentEnd: CGFloat = 0
 
+    /// A fold is on its way: over the plans still there, the room for it looks like more than the list needs.
+    @ObservationIgnored private var awaitsFold = false
+
     /// Room for a whole window below anything, before a fold that may leave the list too short.
     func keepRoomBelow() {
         endRoom = max(endRoom, tracker.height)
+        awaitsFold = true
     }
 
     func listEnds(at offset: CGFloat) {
         contentEnd = offset
+        awaitsFold = false
         trimEndRoom()
     }
 
     private func trimEndRoom() {
-        guard endRoom > 0 else { return }
+        guard endRoom > 0, !awaitsFold else { return }
         let needed = max(tracker.scrollOffset + tracker.height - contentEnd, 0)
         if needed < endRoom - 0.5 { endRoom = needed < 0.5 ? 0 : needed }
     }
 
     func layoutChanged(_ outline: NewCoursePlansTracker.Outline) {
-        if outline.isSearching, let place = tracker.place { beforeSearch = place }
+        if outline.isSearching, let place = tracker.placeForSearch { beforeSearch = place }
         if tracker.layoutChanged(outline) {
-            reflowAnchor = nil
+            letGoOfPlace()
             if !outline.isSearching {
                 let ids = Set(outline.undated + outline.sections.flatMap(\.planIDs))
                 slots = slots.filter { ids.contains($0.key) }
@@ -256,9 +595,19 @@ import SwiftUI
     }
 
     func personScrolled() {
-        reflowAnchor = nil
+        awaitsFold = false
+        (scrollView as? NewCoursePlansScrollView)?.stopGliding()
+        letGoOfPlace()
         glide = nil
         tracker.personScrolled()
+    }
+
+    /// The plan being read waits to be put back where it was, once the rows have moved.
+    var keepsPlace: Bool { reflowAnchor != nil || placeHeld != nil }
+
+    private func letGoOfPlace() {
+        reflowAnchor = nil
+        placeHeld = nil
     }
 
     func endJump() {
@@ -276,10 +625,13 @@ import SwiftUI
     func pinnedGroupEnds(at offset: CGFloat) {
         defer { belowPinned = offset }
         guard let old = belowPinned, offset != old, let scrollView else { return }
-        let clip = scrollView.contentView
-        let y = max(clip.bounds.minY + offset - old, 0)
-        clip.scroll(to: CGPoint(x: clip.bounds.minX, y: y))
-        scrollView.reflectScrolledClipView(clip)
+        keepPlace(scrollView, at: max(scrollView.contentView.bounds.minY + offset - old, 0))
+    }
+
+    /// What a search finds starts at its first match, wherever the list was.
+    func showFirstMatch() {
+        personScrolled()
+        if let scrollView { keepPlace(scrollView, at: 0) }
     }
 
     func shouldLand() -> Bool { tracker.shouldLand() }
@@ -292,9 +644,13 @@ import SwiftUI
     /// `glide`: the jump's first scroll glides there (a pointer click, owner 8 Dec 2026); any correction after it cuts.
     func jump(to marker: String, line: CGFloat? = nil, isRow: Bool, plan: Int? = nil, glide: Animation? = nil) {
         jumpFollowsLines = line == nil
+        placeHeld = nil
         let line = line ?? (marker.hasPrefix("plan-") ? planLine : headerLine)
         self.glide = glide
-        if let scroll = tracker.startJump(marker: marker, line: line, isRow: isRow, plan: plan) { run(scroll) }
+        if let scroll = tracker.startJump(marker: marker, line: line, isRow: isRow, plan: plan) {
+            run(scroll)
+            if active.isEmpty { updateWindow() }
+        }
         // Look again once the list has moved, or at once when it had nothing to move: the jump ends there.
         if tracker.jump != nil { schedule() }
     }
@@ -320,6 +676,9 @@ import SwiftUI
         #endif
         var edges = NewCoursePlansTracker.Edges()
         if let scrollView, let document = scrollView.documentView {
+            // On a busy Mac this can run before the rows a refresh changed are laid out, and the place kept through it
+            // would be used up on where they were.
+            if reflowAnchor != nil, tracker.jump == nil { (scrollView as? NewCoursePlansScrollView)?.layOutNews() }
             if let anchor = reflowAnchor, tracker.jump == nil, let offset = tracker.planOffsets[anchor.id] {
                 let clip = scrollView.contentView
                 // On a busy Mac the rows can say where they are now before the scroll view has grown to hold them, and
@@ -328,8 +687,7 @@ import SwiftUI
                     (scrollView.window?.contentView ?? scrollView.superview)?.layoutSubtreeIfNeeded()
                 }
                 let y = max(0, min(offset - anchor.top, document.frame.height - clip.bounds.height))
-                clip.scroll(to: CGPoint(x: clip.bounds.minX, y: y))
-                scrollView.reflectScrolledClipView(clip)
+                keepPlace(scrollView, at: y)
                 tracker.scrolled(to: clip.bounds.minY)
             }
             reflowAnchor = nil
@@ -338,18 +696,17 @@ import SwiftUI
             edges.atEnd = bounds.maxY >= document.frame.height - 0.5
         }
         NewCourseRenders.note(.settle)
-        let layoutChanged = tracker.geometryChanged
         let (changed, scroll) = tracker.settle(edges: edges)
-        if layoutChanged {
-            for (marker, slot) in stickySlots where slot.distance != tracker.pushDistances[marker] {
-                slot.distance = tracker.pushDistances[marker]
-            }
-        }
+        updatePinned()
+        letGoOfAbsentPlans()
         updateWindow()
         if let changed { publish(changed) }
-        if let current, let top = top(of: current) { lastReading = (current, top) }
+        if let current, let top = top(of: current) { lastReading = (current, top, tracker.scrollOffset) }
         else { lastReading = nil }
-        if let scroll { run(scroll) }
+        if let scroll {
+            run(scroll)
+            if active.isEmpty { updateWindow() }
+        }
     }
 
     /// The jump's first scroll glides when it asked to, with no re-aiming until it ends; every other scroll cuts.
@@ -401,6 +758,7 @@ private struct NewCoursePlansScrollWatch: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             stop()
+            positions?.isOnScreen(window != nil)
             guard let window, let scroll = enclosingScrollView else { return }
             positions?.scrollView = scroll
             let center = NotificationCenter.default
@@ -410,6 +768,11 @@ private struct NewCoursePlansScrollWatch: NSViewRepresentable {
             observers.append(center.addObserver(forName: NSWindow.didEndLiveResizeNotification, object: window, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.positions?.liveResize(false) }
             })
+            for (name, resizes) in [(Notification.Name.readerResizeWillStart, true), (.readerResizeDidEnd, false)] {
+                observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.positions?.liveResize(resizes) }
+                })
+            }
             observers.append(center.addObserver(forName: NSScrollView.willStartLiveScrollNotification, object: scroll, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
@@ -426,33 +789,31 @@ private struct NewCoursePlansScrollWatch: NSViewRepresentable {
                 }
             })
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .keyDown]) { [weak self] event in
-                let taken = MainActor.assumeIsolated { self?.handle(event) ?? false }
-                return taken ? nil : event
+                MainActor.assumeIsolated { self?.handle(event) }
+                return event
             }
         }
 
-        /// True when the list took the event, so it goes no further.
-        private func handle(_ event: NSEvent) -> Bool {
-            guard let window, event.window === window, let scroll = enclosingScrollView else { return false }
-            guard positions?.pendingJump != nil || event.type == .scrollWheel else { return false }
+        private func handle(_ event: NSEvent) {
+            guard let window, event.window === window, let scroll = enclosingScrollView else { return }
+            guard positions?.pendingJump != nil || event.type == .scrollWheel else { return }
             switch event.type {
             case .scrollWheel:
                 let point = scroll.convert(event.locationInWindow, from: nil)
-                guard scroll.bounds.contains(point) else { return false }
-                // Hit-testing the window costs a walk of every row, too much for each wheel step; a wheel over a
-                // panel floating above the list only keeps the list's rows from the pointer a moment longer.
+                guard scroll.bounds.contains(point) else { return }
+                // Another scroller can be in front, as another tab of the course, and its wheel is not the list's. Hit-testing
+                // the window costs a walk of every row, too much for each wheel step, so it is asked only while a jump or a
+                // place would be lost; otherwise such a wheel only keeps the list's rows from the pointer a moment longer.
+                if positions?.pendingJump != nil || positions?.keepsPlace == true,
+                   let hit = window.contentView?.hitTest(window.contentView?.convert(event.locationInWindow, from: nil) ?? .zero),
+                   let other = hit.enclosingScrollView, other !== scroll { return }
                 positions?.wheelTurned()
-                guard positions?.pendingJump != nil else { return false }
-                // Not when the wheel is over another scroller floating above the list, as the overview panel.
-                if let hit = window.contentView?.hitTest(window.contentView?.convert(event.locationInWindow, from: nil) ?? .zero),
-                   let other = hit.enclosingScrollView, other !== scroll { return false }
-                positions?.personScrolled()
+                if positions?.pendingJump != nil { positions?.personScrolled() }
             case .keyDown where Self.scrollKeys.contains(event.keyCode):
                 positions?.personScrolled()
             default:
                 break
             }
-            return false
         }
 
         /// Also ends a live scroll this list never heard the end of, as when it leaves the screen mid-scroll.
@@ -474,16 +835,6 @@ private struct NewCourseEndRoom: View {
 
     var body: some View {
         Color.clear.frame(height: positions.endRoom).accessibilityHidden(true)
-    }
-}
-
-/// Lets the list's rows take the pointer only while the person is not scrolling it. Only this reads the
-/// scrolling state, so it changing twice a scroll redraws nothing else.
-private struct NewCourseStillWhileScrolling: ViewModifier {
-    let positions: NewCoursePlanPositions
-
-    func body(content: Content) -> some View {
-        content.allowsHitTesting(!positions.isScrolling)
     }
 }
 
@@ -581,21 +932,17 @@ struct NewCoursePlansList: View {
     let query: String
     let paneWidth: CGFloat
     let paneHeight: CGFloat
-    private var hasIndex: Bool { overviewOpen && !plans.isEmpty && (NewCourseText.words(query).isEmpty || hasSearchIndex) }
+    private var hasIndex: Bool { overviewOpen && fitsOverview && !plans.isEmpty && (NewCourseText.words(query).isEmpty || hasSearchIndex) }
     @State private var hasSearchIndex = false
-    /// Leave room for the narrow plan column beside the index, including its hanging topic chevron.
-    private var stacked: Bool { paneWidth < NewCourseOverview.panelWidth + NewCourseMetrics.half - 2 * NewCourseMetrics.railClearance }
-    private var indexWidth: CGFloat { hasIndex && !stacked ? NewCourseOverview.panelWidth : 0 }
-    private var indexHeight: CGFloat {
-        guard hasIndex, stacked else { return 0 }
-        let rows: CGFloat = paneHeight >= NewCourseMetrics.half ? 3 : 2
-        return NewCourseOverview.toolbarHeight + rows * NewCourseOverview.stackedRowHeight(order: order)
-    }
+    /// Room for the overview beside a narrow plan column, including its hanging topic chevron. Without it there is no
+    /// overview at all, only the tick rail (owner, 23 Dec 2026).
+    private var fitsOverview: Bool { paneWidth >= NewCourseOverview.panelWidth + NewCourseMetrics.half - 2 * NewCourseMetrics.railClearance }
+    private var indexWidth: CGFloat { hasIndex ? NewCourseOverview.panelWidth : 0 }
     private var order: NewCourseOverviewOrder { .effective(stored: overviewOrder, plans: plans) }
     private var width: CGFloat { paneWidth - indexWidth }
-    /// The list's height below the head's lower edge, its content's top line, and any index stacked above it.
-    /// The scroller itself reaches the canvas's top (see `NewCoursePlansChrome`), unless an index is stacked above.
-    private var height: CGFloat { max(paneHeight - NewCourseHead.band - indexHeight, 0) }
+    /// The list's height below the head's lower edge, its content's top line. The scroller itself reaches the canvas's
+    /// top (see `NewCoursePlansChrome`).
+    private var height: CGFloat { max(paneHeight - NewCourseHead.band, 0) }
     let todayRequests: Int
     let headLayout: NewCourseHeadLayout?
     let endSearch: () -> Void
@@ -639,7 +986,7 @@ struct NewCoursePlansList: View {
     private var showsSpine: Bool { width >= NewCourseMetrics.wide }
     private var column: NewCoursePlansColumn {
         NewCoursePlansColumn(
-            showsSpine: showsSpine, width: width, stackedIndex: hasIndex && stacked,
+            showsSpine: showsSpine, width: width,
             railless: !NewCourseText.words(query).isEmpty && !hasSearchIndex
         )
     }
@@ -685,96 +1032,130 @@ struct NewCoursePlansList: View {
     // MARK: Content
 
     private func content(_ layout: NewCoursePlansLayout) -> some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                list(layout, proxy: proxy)
-            }
-            .modifier(NewCourseFileListKeys(
-                cursor: cursor, label: "Plans", items: { Self.files(rows(layout), courseId: course.courseId).map(\.item) },
-                start: { firstFile(in: $0, layout: layout) },
-                approach: { item in
-                    // Once the person has scrolled far away, the row's plan comes back first, as in Finder.
-                    guard let planID = item.planID, !positions.isDrawn(planID) else { return }
-                    jump(to: planID, layout: layout, proxy: proxy)
-                },
-                open: { item, openURL in
-                    guard let row = Self.files(rows(layout), courseId: course.courseId).first(where: { $0.item == item }) else { return }
-                    cursor.opened = item.id
-                    row.file.open(courseId: course.courseId, plan: row.plan, navigation: navigation, openURL: openURL)
-                }
-            ))
-            // Only the scroll indicator stays clear of the head.
-            .contentMargins(.top, chrome.inset, for: .scrollIndicators)
-            .coordinateSpace(name: Self.scrollSpace)
-            .onChange(of: height, initial: true) {
-                positions.viewportChanged(height: height)
-                bind(proxy)
-            }
-            .onChange(of: chrome(layout), initial: true) { _, chrome in
-                positions.setLines(plan: chrome.planLine, header: chrome.headerLine)
-                cursor.topInset = chrome.coveredTop
-                bind(proxy)
-                if headLayout?.titleRoom != chrome.titleRoom { headLayout?.titleRoom = chrome.titleRoom }
-            }
-            .onDisappear { headLayout?.titleRoom = nil }
-            .onChange(of: outline(layout), initial: true) { _, outline in positions.layoutChanged(outline) }
-            .onChange(of: layout.landingPlanID, initial: true) { _, _ in
-                bind(proxy)
-                positions.layoutChanged(outline(layout))
-                guard positions.shouldLand() else { return }
-                navigation.showsPlans(positions, courseId: course.courseId)
-                // Back returns to where the person was, ahead of the plan they first opened there.
-                if let place = navigation.takeReturningPlans(courseId: course.courseId), isRow(place.planID, in: layout) {
-                    positions.jump(to: NewCoursePlansTracker.planMarker(place.planID), line: place.top, isRow: true)
-                    return
-                }
-                // A plan opened from elsewhere before this list existed is where it lands.
-                if let planID = navigation.openedPlanId(in: course.courseId), layout.section(containing: planID) != nil
-                    || layout.undated.contains(where: { $0.id == planID }) {
-                    jump(to: planID, layout: layout, proxy: proxy)
-                } else {
-                    land(layout, proxy: proxy)
-                }
-            }
-            .onChange(of: layout.isSearching && layout.entriesInOrder.count > 5, initial: true) { _, many in
-                hasSearchIndex = many
-            }
-            .onChange(of: layout.isSearching) { _, searching in
-                positions.layoutChanged(outline(layout))
-                if searching {
-                    cursor.opened = nil
-                } else {
-                    leaveSearch(layout, proxy: proxy)
-                }
-            }
-            .onChange(of: column.textWidth) { positions.keepReadingPlace() }
-            // A refresh, or the reading lists of a course read for the first time, can make the plans above taller.
-            .onChange(of: plans) { positions.keepReadingPlace() }
-            .onChange(of: showDescriptions) { _, shown in
-                positions.setDescriptions(shown)
-            }
-            .onChange(of: todayRequests) { land(layout, proxy: proxy, glide: pointerGlide) }
-            .background(NewCoursePlanRequestWatch(courseId: course.courseId) { jump(to: $0, layout: layout, proxy: proxy) })
-            .padding(.leading, indexWidth)
-            // Only an index stacked above keeps the list below it: the index is a panel of its own across the pane.
-            .padding(.top, chrome(layout).place == .belowIndex ? NewCourseHead.band + indexHeight : 0)
-            .overlay(alignment: .topLeading) {
-                if !layout.isEmpty && (!layout.isSearching || hasSearchIndex) {
-                    NewCourseOverview(
-                        courseId: course.courseId, layout: layout, positions: positions,
-                        hue: tokens.courseColors(for: course.courseId), isOpen: $overviewOpen,
-                        order: Binding(get: { order },
-                                       set: { overviewOrder = $0.rawValue }),
-                        availableHeight: hasIndex ? (stacked ? indexHeight : max(paneHeight - NewCourseHead.band, 0))
-                            : max(height - Space.s24, 120),
-                        stacked: stacked,
-                        select: { jump(to: $0, layout: layout, proxy: proxy, glide: pointerGlide) }
-                    )
-                    .frame(width: hasIndex ? (stacked ? paneWidth : indexWidth) : nil)
-                    .padding(.top, NewCourseHead.band)
-                }
+        NewCoursePlansScroller(
+            positions: positions, chrome: chrome, room: room(chrome), key: listKey(layout), centred: showsSpine && !layout.isEmpty
+        ) {
+            list(layout)
+        } top: {
+            NewCoursePlansTopLayer(pinned: positions.pinned, chrome: chrome, tokens: tokens) {
+                pinnedHeading($0, in: layout, chrome: self.chrome(layout))
             }
         }
+        .modifier(NewCourseFileListKeys(
+            cursor: cursor, label: "Plans", items: { Self.files(rows(layout), courseId: course.courseId).map(\.item) },
+            start: { firstFile(in: $0, layout: layout) },
+            approach: { item in
+                // Once the person has scrolled far away, the row's plan comes back first, as in Finder.
+                guard let planID = item.planID, !positions.isDrawn(planID) else { return }
+                jump(to: planID, layout: layout)
+            },
+            open: { item, openURL in
+                guard let row = Self.files(rows(layout), courseId: course.courseId).first(where: { $0.item == item }) else { return }
+                cursor.opened = item.id
+                row.file.open(courseId: course.courseId, plan: row.plan, navigation: navigation, openURL: openURL)
+            }
+        ))
+        .onKeyPress(keys: [.pageDown, .pageUp, .space, .home, .end], phases: [.down, .repeat]) { press in
+            guard press.modifiers.isDisjoint(with: [.command, .option, .control]),
+                  let scroll = positions.scrollView as? NewCoursePlansScrollView else { return .ignored }
+            return scroll.scroll(with: press.key, shift: press.modifiers.contains(.shift)) ? .handled : .ignored
+        }
+        .onChange(of: height, initial: true) {
+            positions.viewportChanged(height: height)
+        }
+        .onChange(of: chrome(layout), initial: true) { _, chrome in
+            positions.setLines(plan: chrome.planLine, header: chrome.headerLine, inset: chrome.inset, topReach: chrome.headingReach - chrome.inset)
+            cursor.topInset = chrome.coveredTop
+            if headLayout?.titleRoom != chrome.titleRoom { headLayout?.titleRoom = chrome.titleRoom }
+        }
+        .onDisappear { headLayout?.titleRoom = nil }
+        .onChange(of: outline(layout), initial: true) { _, outline in positions.layoutChanged(outline) }
+        .onChange(of: layout.landingPlanID, initial: true) { _, _ in
+            positions.layoutChanged(outline(layout))
+            guard positions.shouldLand() else { return }
+            navigation.showsPlans(positions, courseId: course.courseId)
+            // Back returns to where the person was, ahead of the plan they first opened there.
+            if let place = navigation.takeReturningPlans(courseId: course.courseId), isRow(place.planID, in: layout) {
+                positions.jump(to: NewCoursePlansTracker.planMarker(place.planID), line: place.top, isRow: true)
+                return
+            }
+            // A plan opened from elsewhere before this list existed is where it lands.
+            if let planID = navigation.openedPlanId(in: course.courseId), layout.section(containing: planID) != nil
+                || layout.undated.contains(where: { $0.id == planID }) {
+                jump(to: planID, layout: layout)
+            } else {
+                land(layout)
+            }
+        }
+        .onChange(of: layout.isSearching && layout.entriesInOrder.count > 5, initial: true) { _, many in
+            hasSearchIndex = many
+        }
+        .onChange(of: layout.isSearching) { _, searching in
+            positions.layoutChanged(outline(layout))
+            if searching {
+                cursor.opened = nil
+            } else {
+                leaveSearch(layout)
+            }
+        }
+        // Each new search, not each new layout: a refresh leaves the person where they are in the results.
+        .onChange(of: NewCourseText.words(query)) {
+            guard layout.isSearching else { return }
+            // Takes note of where the list was first.
+            positions.layoutChanged(outline(layout))
+            positions.showFirstMatch()
+        }
+        // A refresh, or the reading lists of a course read for the first time, can make the plans above taller.
+        .onChange(of: plans) { positions.keepReadingPlace() }
+        .onChange(of: showDescriptions) { _, shown in
+            positions.setDescriptions(shown)
+        }
+        .onChange(of: todayRequests) { land(layout, glide: pointerGlide) }
+        .background(NewCoursePlanRequestWatch(courseId: course.courseId) { jump(to: $0, layout: layout) })
+        .padding(.leading, indexWidth)
+        .overlay(alignment: .topLeading) {
+            if !layout.isEmpty && (!layout.isSearching || hasSearchIndex) {
+                overview(layout)
+                .frame(width: hasIndex ? indexWidth : nil)
+                .padding(.top, NewCourseHead.band)
+            }
+        }
+    }
+
+    /// All the overview is built from. Its width is its own, so while the list's changes it is not looked at.
+    private struct OverviewKey: Equatable {
+        var layout: NewCoursePlansLayout
+        var tokens: NewUITokens
+        var isOpen: Bool?
+        var order: NewCourseOverviewOrder
+        var height: CGFloat
+        /// What a click on a plan in it goes by.
+        var folded: String
+        var reducesMotion: Bool
+    }
+
+    /// Left as it is for as long as its key is the same. SwiftUI holds the view: kept by the list, it would keep the list.
+    private struct KeptOverview: View, Equatable {
+        nonisolated let key: OverviewKey
+        let overview: NewCourseOverview
+
+        nonisolated static func == (one: Self, other: Self) -> Bool { one.key == other.key }
+
+        var body: some View { overview }
+    }
+
+    private func overview(_ layout: NewCoursePlansLayout) -> some View {
+        let height = hasIndex ? height : max(height - Space.s24, 120)
+        let key = OverviewKey(layout: layout, tokens: tokens, isOpen: fitsOverview ? overviewOpen : nil, order: order, height: height,
+                              folded: collapsedStored, reducesMotion: reduceMotion)
+        return KeptOverview(key: key, overview: NewCourseOverview(
+            courseId: course.courseId, layout: layout, positions: positions,
+            hue: tokens.courseColors(for: course.courseId), isOpen: fitsOverview ? $overviewOpen : nil,
+            order: Binding(get: { order },
+                           set: { overviewOrder = $0.rawValue }),
+            availableHeight: height,
+            select: { jump(to: $0, layout: layout, glide: pointerGlide) }
+        )).equatable()
     }
 
     #if DEBUG
@@ -785,7 +1166,6 @@ struct NewCoursePlansList: View {
     #endif
 
     static let overviewOpenKey = "coursePlansOverviewOpen"
-    nonisolated static let scrollSpace = "course-plans-scroll"
     /// The list's own content: rows report where they sit in it, which changes only when the layout does.
     nonisolated static let contentSpace = "course-plans-content"
 
@@ -806,10 +1186,27 @@ struct NewCoursePlansList: View {
 
     /// How the list's top meets the head, and where its topics pin.
     private var chrome: NewCoursePlansChrome {
-        NewCoursePlansChrome.make(leading: topicLeading, controlsMinX: headLayout?.controlsMinX,
-                                  searchRoom: headLayout?.searchRoom ?? 0, indexWidth: indexWidth,
-                                  stackedIndex: hasIndex && stacked)
+        NewCoursePlansChrome.make(leading: topicLeading, controlsMinX: headLayout?.controlsRoom.map { paneWidth - $0 },
+                                  searchRoom: headLayout?.searchRoom ?? 0, indexWidth: indexWidth)
     }
+
+    /// The widths the list's rows have now.
+    private func room(_ chrome: NewCoursePlansChrome) -> NewCoursePlansRoom {
+        NewCoursePlansRoom(list: width, text: column.textWidth, heading: .init(column: column, line: chrome.headingRoom))
+    }
+
+    /// All that the list's content depends on. Its width is not in it: that goes to the rows (`NewCoursePlansRoom`), and the
+    /// rest of the list is not even looked at when only the width changes.
+    private func listKey(_ layout: NewCoursePlansLayout) -> NewCoursePlansListKey {
+        NewCoursePlansListKey(
+            layout: layout, course: course, state: state, query: query, folded: collapsedStored, foldAnimation: foldAnimation,
+            tokens: tokens, inset: chrome.inset, showsSpine: showsSpine, leading: column.leading,
+            bleed: NewCourseMetrics.cardBleed(for: width), fileLines: fileLines, reducesMotion: reduceMotion,
+            hasReadPlans: layout.isEmpty && hasReadPlans
+        )
+    }
+
+    private var fileLines: Int { width < NewCourseOverview.panelWidth ? 4 : 2 }
 
     /// With no heading that pins (no named topic and nothing undated), the name has nothing to make room for.
     private func chrome(_ layout: NewCoursePlansLayout) -> NewCoursePlansChrome {
@@ -820,56 +1217,38 @@ struct NewCoursePlansList: View {
         return chrome
     }
 
-    /// Scrolls the position logic asks for go through this list's proxy, anchored for its height. A line is
-    /// below the content's top line, which is `inset` below the scroller's own top.
-    private func bind(_ proxy: ScrollViewProxy) {
-        positions.perform = { [height, inset = chrome.inset] scroll, animation, done in
-            let anchor = UnitPoint(x: 0, y: (inset + scroll.line) / max(height + inset, 1))
-            if let animation {
-                withAnimation(animation) { proxy.scrollTo(scroll.target, anchor: anchor) }
-                // An animated scroll's completion comes at once, before the list has moved: the glide ends when
-                // the list reports its marker on its line, or at the latest once the glide's time is up.
-                DispatchQueue.main.asyncAfter(deadline: .now() + Motion.revealSeconds) { done() }
-            } else {
-                NewHomeInput.animate(nil) { proxy.scrollTo(scroll.target, anchor: anchor) }
-                done()
-            }
-        }
-    }
-
     /// A jump made by a pointer click glides there (owner, 8 Dec 2026); the keyboard and Reduce Motion cut.
     private var pointerGlide: Animation? {
         NewHomeInput.pointerAnimation(Motion.reveal, pointer: NewHomeInput.isPointer, reduceMotion: reduceMotion)
     }
 
-    private func land(_ layout: NewCoursePlansLayout, proxy: ScrollViewProxy, glide: Animation? = nil) {
+    private func land(_ layout: NewCoursePlansLayout, glide: Animation? = nil) {
         guard let id = layout.landingPlanID else { return }
         // The list opens on the plan before the next one, but the next is the one the course is at.
         let mark = layout.nextPlanID ?? id
         positions.mark(mark)
-        reveal(id, layout: layout, proxy: proxy, holding: mark, glide: glide)
+        reveal(id, layout: layout, holding: mark, glide: glide)
     }
 
     /// A cleared search leaves the list where it was, or at the plan whose file was opened from the results.
-    private func leaveSearch(_ layout: NewCoursePlansLayout, proxy: ScrollViewProxy) {
+    private func leaveSearch(_ layout: NewCoursePlansLayout) {
         let place = positions.takePlaceBeforeSearch()
         if let plan = cursor.opened.flatMap({ Int($0.prefix { $0 != "/" }) }) {
-            jump(to: plan, layout: layout, proxy: proxy)
-        } else if let place, isRow(place.planID, in: layout) {
-            bind(proxy)
-            positions.jump(to: NewCoursePlansTracker.planMarker(place.planID), line: place.top, isRow: true)
+            jump(to: plan, layout: layout)
+        } else if let place {
+            positions.jump(to: place.marker, line: place.top, isRow: outline(layout).holds(place.marker))
         }
     }
 
-    private func jump(to planID: Int, layout: NewCoursePlansLayout, proxy: ScrollViewProxy, glide: Animation? = nil) {
+    private func jump(to planID: Int, layout: NewCoursePlansLayout, glide: Animation? = nil) {
         positions.mark(planID)
-        reveal(planID, layout: layout, proxy: proxy, holding: planID, glide: glide)
+        reveal(planID, layout: layout, holding: planID, glide: glide)
     }
 
     /// Scrolls to a plan. A folded topic that holds it opens first, and the scroll waits for its plans to be laid out.
     /// `holding`: the plan that stays the one in view while it stands where the scroll leaves it.
     private func reveal(
-        _ planID: Int, layout: NewCoursePlansLayout, proxy: ScrollViewProxy, holding: Int?, glide: Animation? = nil
+        _ planID: Int, layout: NewCoursePlansLayout, holding: Int?, glide: Animation? = nil
     ) {
         if let key = Self.foldKey(of: planID, in: layout), folded(layout).contains(key) {
             foldAnimation = nil
@@ -879,29 +1258,23 @@ struct NewCoursePlansList: View {
             Task { @MainActor in
                 await Task.yield()
                 await Task.yield()
-                scroll(toPlan: planID, layout: layout, proxy: proxy, holding: holding, glide: glide)
+                scroll(toPlan: planID, layout: layout, holding: holding, glide: glide)
             }
         } else {
-            scroll(toPlan: planID, layout: layout, proxy: proxy, holding: holding, glide: glide)
+            scroll(toPlan: planID, layout: layout, holding: holding, glide: glide)
         }
     }
 
     /// A plan's start goes right under the head. The first plan of a topic brings its header with it.
-    private func scroll(toPlan id: Int, layout: NewCoursePlansLayout, proxy: ScrollViewProxy, holding: Int?, glide: Animation?) {
+    private func scroll(toPlan id: Int, layout: NewCoursePlansLayout, holding: Int?, glide: Animation?) {
         let marker = NewCoursePlanPositions.landing(on: id, in: layout)
         // A laid-out row is reached by its marker, which lands exactly; one not laid out yet only by its row.
-        aim(at: marker, isRow: isRow(id, in: layout), plan: holding, proxy: proxy, glide: glide)
+        positions.jump(to: marker, isRow: isRow(id, in: layout), plan: holding, glide: glide)
     }
 
     /// Whether the list holds the plan as a row: it is there, and not in a folded topic.
     private func isRow(_ id: Int, in layout: NewCoursePlansLayout) -> Bool {
         Self.foldKey(of: id, in: layout).map { !folded(layout).contains($0) } ?? (layout.section(containing: id) != nil)
-    }
-
-    /// Scrolls so a marker sits at the landing line, below the scroller's top edge.
-    private func aim(at marker: String, isRow: Bool, plan: Int? = nil, proxy: ScrollViewProxy, glide: Animation? = nil) {
-        bind(proxy)
-        positions.jump(to: marker, isRow: isRow, plan: plan, glide: glide)
     }
 
     private func toggleFold(_ foldKey: String, marker: String?) {
@@ -924,7 +1297,7 @@ struct NewCoursePlansList: View {
         collapsedStored = NewCourseCollapsedTopics.toggling(foldKey, in: collapsedStored)
     }
 
-    private func list(_ layout: NewCoursePlansLayout, proxy: ScrollViewProxy) -> some View {
+    private func list(_ layout: NewCoursePlansLayout) -> some View {
         let _ = NewCourseRenders.track(positions)
         let chrome = chrome(layout)
         // Keep the markers and measured heights in document coordinates, even when a plan's
@@ -933,32 +1306,24 @@ struct NewCoursePlansList: View {
         // The content starts below the head's band: what the list reads is measured from there.
         return VStack(alignment: .leading, spacing: 0) {
             Color.clear.frame(height: chrome.inset).accessibilityHidden(true)
-            listRows(layout, proxy: proxy, chrome: chrome)
+            listRows(layout)
         }
     }
 
-    private func listRows(_ layout: NewCoursePlansLayout, proxy: ScrollViewProxy, chrome: NewCoursePlansChrome) -> some View {
+    /// Each row has its width from its slot or `positions.room`, and none from the list.
+    private func listRows(_ layout: NewCoursePlansLayout) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            Color.clear.frame(height: 0)
-                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.scrollSpace)).minY } action: { [inset = chrome.inset] top in
-                    positions.scrolled(to: inset - top)
-                }
-                .overlay(alignment: .top) {
-                    // Under an index stacked above, the scroller starts below the head: only the gap above the
-                    // pinned heading is left to cover.
-                    NewCourseHeadCover(tokens: tokens, height: chrome.place == .belowIndex ? chrome.pinTop : chrome.inset,
-                                       space: Self.scrollSpace)
-                }
-                // Over the plans, under the pinned heading, which shares the head's row where there is room.
-                .zIndex(0.5)
             ForEach(rows(layout)) { row in
                 Group {
                     switch row {
                     case .empty:
                         // Under the head's fade, as the other tabs' top margin puts theirs.
-                        emptyState(state: state).padding(.top, NewCourseHead.fade)
+                        NewCoursePlansWideRow(positions: positions, fillsList: true) { width in
+                            // Centred across the list tabs' full-width column, so "No results" sits mid-pane as in Resources.
+                            emptyState(state: state).padding(.top, NewCourseHead.fade).newCourseListColumn(width: width)
+                        }
                     case .pinned:
-                        pinnedGroup(layout, proxy: proxy)
+                        NewCoursePlansWideRow(positions: positions) { _ in pinnedGroup(layout) }
                     case .belowPinned:
                         // Where the rows below the pinned group start: it moves only as the group comes and goes.
                         Color.clear.frame(height: 0)
@@ -966,18 +1331,35 @@ struct NewCoursePlansList: View {
                                 positions.pinnedGroupEnds(at: $0)
                             }
                     case .heading(_, let title, let range, let past, let topSpace, let fold, let marker, let contents):
-                        heading(title, range: range, past: past, topSpace: topSpace, fold: fold, marker: marker,
-                                contents: contents, chrome: chrome)
-                    case .now(_, let spaceAbove):
-                        nowLine(spaceAbove: spaceAbove)
+                        let slot = positions.heading(marker ?? row.id)
+                        VStack(alignment: .leading, spacing: 0) {
+                            if let marker { scrollMarker(marker) }
+                            NewCoursePlansOwnRow(
+                                slot: slot, positions: positions, height: NewCourseMetrics.topicHeaderHeight,
+                                key: .init(tokens: tokens, title: title, range: range, past: past, isOpen: fold?.isOpen,
+                                           foldKey: fold?.foldKey, contents: contents),
+                                act: { toggleFold($0, marker: marker) }
+                            ) { [weak slot] room in
+                                heading(title, range: range, past: past, fold: fold, contents: contents, room: room) {
+                                    slot?.act($0)
+                                }
+                            }
+                        }
+                        .padding(.top, topSpace)
+                        .modifier(HeaderTop(marker: marker, topSpace: topSpace) { marker, top in
+                            positions.header(marker, offset: top)
+                        })
+                    case .now(let id, let spaceAbove):
+                        NewCoursePlansOwnRow(
+                            slot: positions.heading(id), positions: positions, height: Self.nowHeight, key: .init(tokens: tokens)
+                        ) { _ in nowLine }
+                        .padding(.top, spaceAbove)
                     case .plan(let entry, let spaceAbove):
                         plan(entry, spaceAbove: spaceAbove)
                             .transition(.opacity)
                     }
                 }
-                .modifier(row.isEmptyState ? column.forState : column)
-                // A pinned heading passes over the plans scrolling under it.
-                .zIndex(row.isHeading ? 1 : 0)
+                .padding(.leading, row.isEmptyState ? 0 : column.leading)
             }
             Color.clear.frame(height: 80)
                 .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.contentSpace)).maxY } action: {
@@ -987,7 +1369,7 @@ struct NewCoursePlansList: View {
         }
         .coordinateSpace(name: Self.contentSpace)
         .background(NewCoursePlansScrollWatch(positions: positions))
-        .modifier(NewCourseStillWhileScrolling(positions: positions))
+        .reportsMotion(to: positions.motion)
         .animation(foldAnimation, value: collapsedStored)
     }
 
@@ -1007,8 +1389,9 @@ struct NewCoursePlansList: View {
             if case .empty = self { true } else { false }
         }
 
-        var isHeading: Bool {
-            if case .heading = self { true } else { false }
+        /// The scroll marker of a heading that pins.
+        var marker: String? {
+            if case .heading(_, _, _, _, _, _, let marker, _) = self { marker } else { nil }
         }
 
         var id: String {
@@ -1126,11 +1509,13 @@ struct NewCoursePlansList: View {
         return entry.phase == .next ? 20 + cardBleed : 20
     }
 
+    private var hasReadPlans: Bool { model.plans[course.courseId]?.contains { $0.columns != nil } == true }
+
     @ViewBuilder private func emptyState(state: CollectionState) -> some View {
         let text = query.trimmingCharacters(in: .whitespaces)
         // Only a list that was read, or a saved one shown offline, can have no results; before that, its load
         // (or its failure) shows instead, as in Resources. Plans whose reading lists are unread are not that yet.
-        let isRead = model.plans[course.courseId]?.contains { $0.columns != nil } == true
+        let isRead = hasReadPlans
         if !text.isEmpty, state.lastSuccess != nil || isRead {
             NewCourseTabState(icon: Symbol.search, content: .message("No results for “\(text)”"))
         } else {
@@ -1145,39 +1530,34 @@ struct NewCoursePlansList: View {
 
     /// A heading. A topic's carries a leading chevron hung in the margin, so the title keeps the plans' edge,
     /// and folding it hides its plans but not its name or date span.
-    /// A heading with a marker pins (see `NewCoursePlansChrome`): it is the one heading of its section, in the list
-    /// and pinned alike, so it fits the room it pins into before it moves and never changes on pinning.
+    /// A heading with a marker pins (see `NewCoursePlansChrome`): `pinnedHeading` takes its place, so it fits the room it
+    /// pins into before it gets there and nothing changes as it does.
     @ViewBuilder
     private func heading(
-        _ title: String, range: String?, past: Bool, topSpace: CGFloat, fold: (isOpen: Bool, foldKey: String)? = nil,
-        marker: String? = nil, contents: NewCourseTopicContents? = nil, chrome: NewCoursePlansChrome? = nil
+        _ title: String, range: String?, past: Bool, fold: (isOpen: Bool, foldKey: String)? = nil,
+        contents: NewCourseTopicContents? = nil, room: NewCoursePlansRoom.Heading, toggle: @escaping (String) -> Void = { _ in }
     ) -> some View {
-        let room = marker == nil ? nil : chrome?.headingRoom
-        let textWidth = [showsSpine ? nil : column.textWidth, room].compactMap { $0 }.min()
-        VStack(alignment: .leading, spacing: 0) {
-            Color.clear.frame(height: topSpace)
-            if let marker { scrollMarker(marker) }
-            let heading = NewCourseTopicHeading(tokens: tokens, title: title, range: range, past: past, fold: fold,
-                                                toggle: { toggleFold($0, marker: marker) },
-                                                textWidth: textWidth, contents: contents)
-            if let marker, let chrome {
-                heading
+        NewCourseTopicHeading(tokens: tokens, title: title, range: range, past: past, fold: fold, toggle: toggle,
+                              textWidth: room.title, contents: contents)
+            .frame(maxWidth: room.line ?? .infinity, alignment: .leading)
+    }
+
+    /// The heading of a topic, held under the head over its plans.
+    @ViewBuilder private func pinnedHeading(_ marker: String, in layout: NewCoursePlansLayout, chrome: NewCoursePlansChrome) -> some View {
+        ForEach(rows(layout).filter { $0.marker == marker }) { row in
+            if case .heading(_, let title, let range, let past, _, let fold, _, let contents) = row {
+                heading(title, range: range, past: past, fold: fold, contents: contents,
+                        room: .init(column: column, line: chrome.headingRoom)) { toggleFold($0, marker: marker) }
                     // Across the whole line it may take, so a plan's longer lines never show beside its words.
-                    .frame(maxWidth: room ?? .infinity, alignment: .leading)
+                    .frame(maxWidth: chrome.headingRoom ?? .infinity, alignment: .leading)
                     .background(alignment: .leading) {
                         NewCourseTitleBacking(tokens: tokens)
                             .padding(.leading, fold == nil ? 0 : -NewCourseTopicHeading.chevronWidth)
                             .padding(.top, -chrome.backingAbove)
                     }
-                    .modifier(NewCourseStickyHeading(slot: positions.stickySlot(for: marker), pin: chrome.pinTop,
-                                                     reach: chrome.backingAbove, space: Self.scrollSpace))
-            } else {
-                heading
+                    .modifier(column)
             }
         }
-        .modifier(HeaderTop(marker: marker, topSpace: topSpace) { marker, top in
-            positions.header(marker, offset: top)
-        })
     }
 
     /// Follows where a topic header's scroll marker sits in the content while the list holds the header.
@@ -1205,13 +1585,14 @@ struct NewCoursePlansList: View {
         Color.clear.frame(height: 0).id(id)
     }
 
-    private func nowLine(spaceAbove: CGFloat) -> some View {
+    private static let nowHeight: CGFloat = 7
+
+    private var nowLine: some View {
         HStack(spacing: 0) {
             Circle().fill(tokens.now).frame(width: 7, height: 7)
             Rectangle().fill(tokens.now).frame(height: 1)
         }
-        .frame(height: 7)
-        .padding(.top, spaceAbove)
+        .frame(height: Self.nowHeight)
         .accessibilityElement()
         .accessibilityLabel("Now")
     }
@@ -1221,13 +1602,12 @@ struct NewCoursePlansList: View {
         return VStack(alignment: .leading, spacing: 0) {
             scrollMarker(NewCoursePlansTracker.planMarker(entry.id))
             NewCourseMeasuredPlan(
-                slot: slot, width: column.textWidth,
+                slot: slot,
                 block: NewCoursePlanBlock(
                     entry: entry, course: course,
                     showsSpine: showsSpine, bleed: NewCourseMetrics.cardBleed(for: width),
                     positions: positions, slot: slot,
-                    fileLines: width < NewCourseOverview.panelWidth ? 4 : 2,
-                    textWidth: showsSpine ? nil : column.textWidth, cursor: cursor,
+                    fileLines: fileLines, cursor: cursor,
                     showInCourse: NewCourseText.words(query).isEmpty ? nil : {
                         cursor.opened = "\(entry.id)/"
                         endSearch()
@@ -1252,14 +1632,14 @@ struct NewCoursePlansList: View {
         return layout.sections.first { !isFolded($0, in: folded) && !$0.entries.isEmpty }?.entries.first?.id
     }
 
-    private func pinnedGroup(_ layout: NewCoursePlansLayout, proxy: ScrollViewProxy) -> some View {
+    private func pinnedGroup(_ layout: NewCoursePlansLayout) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            heading(String(localized: "Pinned"), range: nil, past: false, topSpace: 0)
+            heading(String(localized: "Pinned"), range: nil, past: false, room: positions.room.heading)
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(layout.pinned) { entry in
                     NewCoursePinnedRow(
                         entry: entry, courseId: course.courseId,
-                        go: { jump(to: entry.id, layout: layout, proxy: proxy, glide: pointerGlide) },
+                        go: { jump(to: entry.id, layout: layout, glide: pointerGlide) },
                         unpin: { pinnedStored = NewCoursePins.toggling(entry.id, in: pinnedStored) },
                         rowID: "pinned-\(entry.id)", focusedRow: $focusedRow
                     )
@@ -1292,9 +1672,67 @@ struct NewCoursePlanBlock: View {
 
     var body: some View { Interactive(block: self) }
 
+    var isTitleStrong: Bool { !entry.title.isEmpty && !entry.isCancelled }
+    var titleButtons: Int { showInCourse == nil ? 2 : 3 }
+    /// A narrow column takes the pin tight against the title, and steps the title down just far enough that
+    /// its longest word stays whole beside the buttons' place. Their room is kept when they are hidden, so
+    /// the title never moves when the pointer arrives.
+    var titleGap: CGFloat { isNarrow ? 0 : Space.s4 }
+    var isNarrow: Bool { textWidth.map { $0 < NewCoursePlanType.narrow } ?? false }
+
+    var titleSize: CGFloat {
+        let role: NewCoursePlanType.Role = entry.phase == .next ? .next : .plan
+        guard let textWidth else { return NewCoursePlanType.steps(role)[0] }
+        return NewCoursePlanType.size(
+            role, title: entry.displayTitle, weight: isTitleStrong ? .semibold : .medium,
+            room: textWidth - (Size.controlSmall + titleGap) * CGFloat(titleButtons)
+        )
+    }
+
+    /// The room of the title's buttons in a plan that is only measured.
+    struct ButtonRoom: View {
+        let count: Int
+        let gap: CGFloat
+
+        var body: some View {
+            Image(systemName: Symbol.planPin)
+                .font(.system(size: GlyphSize.row))
+                .hidden()
+                .frame(width: Size.controlSmall * CGFloat(count) + gap * CGFloat(count - 1), height: Size.controlSmall)
+        }
+    }
+
     /// The same layout and height without buttons, focus responders, hover tracking, menus or accessibility nodes,
     /// for measuring an offscreen plan.
-    var measuringOnly: some View { Content(block: self, hover: nil).accessibilityHidden(true) }
+    var measuringOnly: some View { Measuring(block: self, shape: shape).equatable().accessibilityHidden(true) }
+
+    /// What the list decides about a plan's drawing.
+    struct Shape: Equatable {
+        var entry: NewCoursePlanEntry
+        var courseId: Int
+        var showsSpine: Bool
+        var bleed: CGFloat
+        var fileLines: Int
+        /// All that the width decides besides where the lines break.
+        var titleSize: CGFloat
+        var isNarrow: Bool
+        var isResult: Bool
+    }
+
+    var shape: Shape {
+        Shape(entry: entry, courseId: course.courseId, showsSpine: showsSpine, bleed: bleed, fileLines: fileLines,
+              titleSize: titleSize, isNarrow: isNarrow, isResult: showInCourse != nil)
+    }
+
+    /// The list redraws a few times while a course opens; a plan that is still the same is not measured again.
+    private struct Measuring: View, Equatable {
+        let block: NewCoursePlanBlock
+        nonisolated let shape: Shape
+
+        nonisolated static func == (one: Self, other: Self) -> Bool { one.shape == other.shape }
+
+        var body: some View { Content(block: block, hover: nil) }
+    }
 
     private struct Interactive: View {
         /// Written on hover and read only by the pin, so the pointer passing over a plan redraws the pin alone.
@@ -1328,7 +1766,6 @@ struct NewCoursePlanBlock: View {
         private var bleed: CGFloat { block.bleed }
         private var slot: NewCoursePlanSlot? { block.slot }
         private var fileLines: Int { block.fileLines }
-        private var textWidth: CGFloat? { block.textWidth }
         private var cursor: NewCourseListCursor? { block.cursor }
         private var showInCourse: (() -> Void)? { block.showInCourse }
 
@@ -1345,22 +1782,10 @@ struct NewCoursePlanBlock: View {
             isNext ? tokens.courseCardMuted : isPast ? tokens.coursePastMuted : tokens.muted
         }
 
-        private var titleWeight: Font.Weight { entry.title.isEmpty || entry.isCancelled ? .medium : .semibold }
-
-        /// A narrow column takes the pin tight against the title, and steps the title down just far enough that
-        /// its longest word stays whole beside the buttons' place. Their room is kept when they are hidden, so
-        /// the title never moves when the pointer arrives.
-        private var titleGap: CGFloat { isNarrow ? 0 : Space.s4 }
-        private var isNarrow: Bool { textWidth.map { $0 < NewCoursePlanType.narrow } ?? false }
-
-        private var titleSize: CGFloat {
-            let role: NewCoursePlanType.Role = isNext ? .next : .plan
-            guard let textWidth else { return NewCoursePlanType.steps(role)[0] }
-            return NewCoursePlanType.size(
-                role, title: entry.displayTitle, weight: titleWeight == .semibold ? .semibold : .medium,
-                room: textWidth - (Size.controlSmall + titleGap) * (showInCourse == nil ? 2 : 3)
-            )
-        }
+        private var titleWeight: Font.Weight { block.isTitleStrong ? .semibold : .medium }
+        private var titleGap: CGFloat { block.titleGap }
+        private var titleSize: CGFloat { block.titleSize }
+        private var isNarrow: Bool { block.isNarrow }
 
         var body: some View {
             let _ = NewCourseRenders.note(hover == nil ? .planMeasure : .plan, item: String(entry.id))
@@ -1390,14 +1815,7 @@ struct NewCoursePlanBlock: View {
                             ink: tokens.courseColors(for: course.courseId).hue, muted: tokens.muted, hover: hover
                         )
                     } else {
-                        let count = showInCourse == nil ? 2 : 3
-                        Image(systemName: Symbol.planPin)
-                            .font(.system(size: GlyphSize.row))
-                            .hidden()
-                            .frame(
-                                width: Size.controlSmall * CGFloat(count) + titleGap * CGFloat(count - 1),
-                                height: Size.controlSmall
-                            )
+                        ButtonRoom(count: block.titleButtons, gap: titleGap)
                     }
                 }
                 if !time.line.isEmpty {
@@ -1669,7 +2087,7 @@ private struct NewCoursePlanTitleButton: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var isOver = false
-    @FocusState private var focused: Bool
+    @State private var focused = false
 
     var body: some View {
         let _ = NewCourseRenders.note(.pin, item: String(planID))
@@ -1681,11 +2099,11 @@ private struct NewCoursePlanTitleButton: View {
                 .foregroundStyle(ink)
                 .frame(width: Size.controlSmall, height: Size.controlSmall)
                 .background { Circle().fill(focused ? tokens.focus : isOver ? tokens.hover : .clear) }
+                .background { KeyboardFocusWatch(isFocused: $focused) }
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
-        .focused($focused)
         .highlightOnHover { isOver = $0 }
         .opacity(staysShown || hover.isOn || focused || voiceOver ? 1 : 0)
         .accessibilityLabel(label)
@@ -1752,46 +2170,290 @@ private struct NewCoursePinnedRow: View {
     }
 }
 
+/// The widths of the list's rows at one width of the list.
+struct NewCoursePlansRoom: Equatable {
+    struct Heading: Equatable {
+        /// The row's width.
+        var row: CGFloat = 0
+        /// The width the title should fit; nil for its full size.
+        var title: CGFloat?
+        /// The widest the heading's line may be; nil for the row's.
+        var line: CGFloat?
+        /// The centred column has room beside it for a scroll bar; the others give up theirs to it.
+        var isCentred = false
+    }
+
+    var list: CGFloat = 0
+    /// The width of the plans' text.
+    var text: CGFloat = 0
+    var heading = Heading()
+}
+
+extension NewCoursePlansRoom.Heading {
+    init(column: NewCoursePlansColumn, line: CGFloat?) {
+        row = column.textWidth
+        isCentred = column.showsSpine
+        // In the centred column a line that ends beyond it is no limit, however wide the list.
+        self.line = column.showsSpine ? line.flatMap { $0 < row ? $0 : nil } : line
+        title = [column.showsSpine ? nil : row, self.line].compactMap { $0 }.min()
+    }
+}
+
+/// The width of a row that is drawn in a view of its own: a topic's heading or the line at now. While the list's width
+/// changes, those near the window are drawn at the new one, and their rows take it when it has stopped changing.
+@MainActor @Observable final class NewCourseHeadingSlot {
+    /// The width of the row in the list.
+    private(set) var row: CGFloat
+    /// The same, read without being watched; see `NewCoursePlanSlot`.
+    @ObservationIgnored private var takenRow: CGFloat
+    /// What it is drawn at.
+    @ObservationIgnored private(set) var room: NewCoursePlansRoom.Heading
+    @ObservationIgnored var next: NewCoursePlansRoom.Heading?
+    var rowWaits: Bool { next != nil || takenRow != room.row }
+    /// Whether it is drawn, rather than only its height kept.
+    @ObservationIgnored var nearby = false { didSet { if nearby != oldValue { update() } } }
+    /// What a click on it does, as the list has it now. The view holds it: here it would keep the list from going.
+    func act(_ key: String) { views.allObjects.last?.act(key) }
+    @ObservationIgnored fileprivate let views = NSHashTable<NewCoursePlansOwnRowView>.weakObjects()
+
+    init(room: NewCoursePlansRoom.Heading) { (self.room, row, takenRow) = (room, room.row, room.row) }
+
+    func take() {
+        guard let next else { return }
+        self.next = nil
+        guard next != room else { return }
+        room = next
+        update()
+    }
+
+    func takeRow() {
+        take()
+        if takenRow != room.row { (row, takenRow) = (room.row, room.row) }
+    }
+
+    private func update() { views.allObjects.forEach { $0.update() } }
+    func catchUp() { views.allObjects.forEach { $0.catchUp() } }
+}
+
+/// A row whose height is known, drawn in a view of its own as a plan is, so that another width is nothing to the list.
+private struct NewCoursePlansOwnRow<Content: View>: View {
+    @Environment(\.plansScrollerInset) private var scrollerInset
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    let slot: NewCourseHeadingSlot
+    let positions: NewCoursePlanPositions
+    let height: CGFloat
+    let key: NewCoursePlansOwnRowView.Key
+    var act: (String) -> Void = { _ in }
+    let content: (NewCoursePlansRoom.Heading) -> Content
+
+    var body: some View {
+        let inset = slot.room.isCentred ? 0 : scrollerInset
+        Color.clear
+            .frame(width: max(slot.row - inset, 0), height: height)
+            .accessibilityHidden(true)
+            .overlay {
+                Host(slot: slot, positions: positions, key: key, inset: inset, staysDrawn: voiceOver, act: act) { AnyView(content($0)) }
+                    .padding(.horizontal, -NewCoursePlansOwnRowView.sideReach)
+                    .padding(.vertical, -NewCoursePlansOwnRowView.bleed)
+            }
+    }
+
+    private struct Host: NSViewRepresentable {
+        let slot: NewCourseHeadingSlot
+        let positions: NewCoursePlanPositions
+        let key: NewCoursePlansOwnRowView.Key
+        let inset: CGFloat
+        let staysDrawn: Bool
+        let act: (String) -> Void
+        let content: (NewCoursePlansRoom.Heading) -> AnyView
+
+        func makeNSView(context: Context) -> NewCoursePlansOwnRowView { NewCoursePlansOwnRowView() }
+
+        func updateNSView(_ view: NewCoursePlansOwnRowView, context: Context) {
+            view.act = act
+            slot.views.add(view)
+            withTransaction(context.transaction) {
+                view.show(content, key: key, inset: inset, staysDrawn: staysDrawn, slot: slot, positions: positions, in: context.environment)
+            }
+        }
+
+        func sizeThatFits(_ proposal: ProposedViewSize, nsView: NewCoursePlansOwnRowView, context: Context) -> CGSize? {
+            proposal.replacingUnspecifiedDimensions()
+        }
+    }
+}
+
+final class NewCoursePlansOwnRowView: NSView {
+    /// How far a heading draws past its row: its chevron hangs in the margin, its hover fill goes round it.
+    static let sideReach = NewCourseTopicHeading.chevronWidth + Space.s8
+    static let bleed = Space.s8
+
+    struct Key: Equatable {
+        var tokens: NewUITokens
+        var title = ""
+        var range: String?
+        var past = false
+        var isOpen: Bool?
+        var foldKey: String?
+        var contents: NewCourseTopicContents?
+    }
+
+    fileprivate struct Root: View {
+        let content: AnyView
+        let environment: EnvironmentValues
+        let motion: NewCoursePlansMotion
+        @Environment(\.accessibilityEnabled) private var isAccessible
+
+        var body: some View {
+            content
+                .padding(.horizontal, NewCoursePlansOwnRowView.sideReach)
+                .padding(.vertical, NewCoursePlansOwnRowView.bleed)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .environment(\.accessibilityEnabled, isAccessible)
+                .environment(\.self, environment)
+                .reportsMotion(to: motion)
+        }
+    }
+
+    /// Stands as it is while the list scrolls, as a plan does.
+    fileprivate final class Host: NewCoursePlansHostingView<Root> {
+        weak var positions: NewCoursePlanPositions?
+        var hasNews = true
+        private var drawnSize: CGSize?
+        private(set) var isBehind = false
+
+        override func layout() {
+            if !hasNews, drawnSize == bounds.size, positions?.holdsStill == true, motion?.isPlaying != true {
+                isBehind = true
+                return
+            }
+            (hasNews, isBehind, drawnSize) = (false, false, bounds.size)
+            super.layout()
+        }
+    }
+
+    private struct Drawn: Equatable {
+        var key: Key
+        var room: NewCoursePlansRoom.Heading
+        var surroundings: NewCoursePlansSurroundingsKey
+    }
+
+    fileprivate var act: (String) -> Void = { _ in }
+    private weak var slot: NewCourseHeadingSlot?
+    private weak var positions: NewCoursePlanPositions?
+    private var content: ((NewCoursePlansRoom.Heading) -> AnyView)?
+    private var key: Key?
+    private var environment = EnvironmentValues()
+    private var surroundings: NewCoursePlansSurroundingsKey?
+    private var inset: CGFloat = 0
+    private var staysDrawn = false
+    private var drawn: Drawn?
+    private let motion = NewCoursePlansMotion()
+    private var host: Host?
+
+    override var isFlipped: Bool { true }
+
+    override func setFrameSize(_ size: NSSize) {
+        super.setFrameSize(size)
+        placeHost()
+    }
+
+    fileprivate func catchUp() { if let host, host.isBehind { host.needsLayout = true } }
+
+    fileprivate func show(
+        _ content: @escaping (NewCoursePlansRoom.Heading) -> AnyView, key: Key, inset: CGFloat, staysDrawn: Bool,
+        slot: NewCourseHeadingSlot, positions: NewCoursePlanPositions, in environment: EnvironmentValues
+    ) {
+        (self.content, self.key, self.inset, self.staysDrawn) = (content, key, inset, staysDrawn)
+        (self.slot, self.positions, self.environment, surroundings) = (slot, positions, environment, .init(environment))
+        update()
+    }
+
+    fileprivate func update() {
+        guard let slot, let content, let key, let surroundings, host != nil || staysDrawn || slot.nearby else { return }
+        let now = Drawn(key: key, room: slot.room, surroundings: surroundings)
+        if now != drawn {
+            drawn = now
+            let root = Root(content: content(slot.room), environment: environment, motion: motion)
+            if let host {
+                host.hasNews = true
+                host.rootView = root
+            } else {
+                let host = Host(rootView: root)
+                host.positions = positions
+                host.motion = motion
+                host.sizingOptions = []
+                host.safeAreaRegions = []
+                self.host = host
+                placeHost()
+                addSubview(host)
+            }
+        }
+        placeHost()
+    }
+
+    /// As wide as the list has room for now, which its row may not know yet.
+    private func placeHost() {
+        guard let host, let slot else { return }
+        let frame = CGRect(x: 0, y: 0, width: max(slot.room.row - inset, 0) + 2 * Self.sideReach, height: bounds.height)
+        if host.frame != frame { host.frame = frame }
+    }
+}
+
+/// A row that always has the list's width, or its plans'.
+private struct NewCoursePlansWideRow<Content: View>: View {
+    @Environment(\.plansScrollerInset) private var scrollerInset
+    let positions: NewCoursePlanPositions
+    var fillsList = false
+    @ViewBuilder let content: (_ width: CGFloat) -> Content
+
+    var body: some View {
+        let room = positions.room
+        let width = max((fillsList ? room.list : room.text) - (room.heading.isCentred && !fillsList ? 0 : scrollerInset), 0)
+        content(width).frame(width: width, alignment: .leading)
+    }
+}
+
+struct NewCoursePlansListKey: Equatable {
+    var layout: NewCoursePlansLayout
+    var course: Course
+    var state: CollectionState
+    var query: String
+    var folded: String
+    var foldAnimation: Animation?
+    var tokens: NewUITokens
+    var inset: CGFloat
+    var showsSpine: Bool
+    var leading: CGFloat
+    var bleed: CGFloat
+    var fileLines: Int
+    var reducesMotion: Bool
+    /// Looked at only with nothing to list.
+    var hasReadPlans: Bool
+}
+
 /// The plans' column: centred at full width, where the dates hang in a margin spine, and elsewhere clear of
 /// the rail at the pane's leading edge. Every row of the list shares it.
 struct NewCoursePlansColumn: ViewModifier {
     let showsSpine: Bool
     let width: CGFloat
-    var stackedIndex = false
     /// Searching with no overview rail: no rail and no topic chevrons to keep clear of.
     var railless = false
-    // When the index moves above the list its tick rail is gone. Give that space back to the
-    // text, keeping room for the hanging disclosure and the card on both sides.
-    private var leading: CGFloat {
-        if showsSpine { return 0 }
-        return stackedIndex ? NewCourseTopicHeading.chevronWidth + Space.s4
-            : NewCourseMetrics.plansLeading(for: width, railless: railless)
+    var leading: CGFloat {
+        showsSpine ? 0 : NewCourseMetrics.plansLeading(for: width, railless: railless)
     }
 
     private var trailing: CGFloat {
-        if showsSpine { return 0 }
-        return stackedIndex ? leading : NewCourseMetrics.plansTrailing(for: width)
+        showsSpine ? 0 : NewCourseMetrics.plansTrailing(for: width)
     }
 
-    var textWidth: CGFloat { showsSpine ? NewCourseMetrics.planColumn : width - leading - trailing }
+    /// In whole points: each plan is drawn in a view of its own, which AppKit puts on whole pixels. Measured a hair narrower
+    /// than it is drawn, a plan kept room for a line it did not need.
+    var textWidth: CGFloat { showsSpine ? NewCourseMetrics.planColumn : (width - leading - trailing).rounded() }
     /// Where the text starts across the list: in the centred column at full width, else after the leading inset.
     var textLeading: CGFloat { showsSpine ? max(width - NewCourseMetrics.planColumn, 0) / 2 : leading }
 
-    /// The empty or failed state takes the column every course tab centres its state in, not the plans' own.
-    var isState = false
-
-    var forState: NewCoursePlansColumn { NewCoursePlansColumn(showsSpine: showsSpine, width: width, isState: true) }
-
-    @ViewBuilder func body(content: Content) -> some View {
-        if isState {
-            // Centred across the list tabs' full-width column, so "No results" sits mid-pane as in Resources.
-            content.newCourseListColumn(width: width)
-        } else {
-            plansColumn(content)
-        }
-    }
-
-    private func plansColumn(_ content: Content) -> some View {
+    func body(content: Content) -> some View {
         content
             .frame(maxWidth: showsSpine ? NewCourseMetrics.planColumn : .infinity, alignment: .leading)
             .padding(.leading, leading)
@@ -1888,6 +2550,7 @@ struct NewCourseTopicHeading: View {
     }
 
     var body: some View {
+        let _ = NewCourseRenders.note(.heading, item: title)
         let size = size
         if let fold {
             // The hover fill reaches a little past the chevron and the date span, so it never touches the text.

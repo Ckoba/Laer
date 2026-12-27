@@ -163,7 +163,7 @@ public enum BriefChunker {
         // Each reading gets one chunk; the remaining slots go by length, largest remainder first.
         let spare = limit - perReading.count
         let extraTotal = perReading.reduce(0) { $0 + $1.count - 1 }
-        var shares = perReading.map { extraTotal == 0 ? 0.0 : Double(($0.count - 1) * spare) / Double(extraTotal) }
+        var shares = perReading.map { Double(($0.count - 1) * spare) / Double(extraTotal) }
         var counts = shares.map { Int($0) }
         var left = spare - counts.reduce(0, +)
         while left > 0 {
@@ -254,11 +254,6 @@ public enum BriefMerger {
             concepts: concepts(digests.map(\.concepts))
         )
     }
-}
-
-extension LectureNote {
-    /// True for a brief made on this Mac rather than read from the notes folder.
-    public var isGenerated: Bool { path.hasPrefix("laer-generated/") }
 }
 
 /// A brief generated on this Mac for one lecture plan, kept in Laer's own storage.

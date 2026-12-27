@@ -116,6 +116,13 @@ struct WebsiteInMenuTests {
             let shown = try await Self.controls(in: inspector, expectsMenu: true)
             #expect(!shown.buttons.contains { $0.localizedCaseInsensitiveContains("website") }, "\(shown)")
             #expect(shown.menus == ["More event actions"], "\(shown)")
+
+            guard #available(macOS 14.4, *) else { return }
+            let menu = NSHostingMenu(rootView: NewCalendarInspector.EventMenuItems(
+                presentation: NewCalendarEventPresentation(made.block, model: model), copyTitle: "Copy time", copyTime: {}
+            ).environment(model).environment(model.navigation))
+            menu.update()
+            #expect(menu.items.map(\.title) == ["Open course", "Copy time", Self.websiteLabel])
         }
     }
 }

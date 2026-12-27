@@ -5,9 +5,6 @@ import LaerCore
 /// Memory stays bounded: the network task pauses while too many bytes wait to be written, and a
 /// transfer that still outruns the buffer fails rather than silently losing bytes.
 final class PDFPreviewTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    /// Bytes waiting for the file write before the network task pauses, and when it resumes.
-    private static let pauseAbove = 8 * 1024 * 1024
-    private static let resumeBelow = 2 * 1024 * 1024
     /// Far more chunks than can arrive between a pause request and the task actually pausing.
     static let bufferedEvents = 4096
 
@@ -24,9 +21,7 @@ final class PDFPreviewTransfer: NSObject, URLSessionDataDelegate, @unchecked Sen
 
     private let output: AsyncThrowingStream<Event, Error>.Continuation
     private let redirect: @Sendable (URLRequest) -> URLRequest?
-    private let lock = NSLock()
-    private var pendingBytes = 0
-    private var paused = false
+    private let backlog = TransferBacklog()
 
     private init(output: AsyncThrowingStream<Event, Error>.Continuation, redirect: @escaping @Sendable (URLRequest) -> URLRequest?) {
         self.output = output
@@ -45,35 +40,18 @@ final class PDFPreviewTransfer: NSObject, URLSessionDataDelegate, @unchecked Sen
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        let shouldPause: Bool = lock.withLock {
-            pendingBytes += data.count
-            guard !paused, pendingBytes > Self.pauseAbove else { return false }
-            paused = true
-            return true
-        }
-        if shouldPause { dataTask.suspend() }
+        backlog.received(data.count) { dataTask.suspend() }
         if case .dropped = output.yield(.bytes(data)) {
             dataTask.cancel()
             output.finish(throwing: URLError(.dataLengthExceedsMaximum))
         }
     }
 
-    /// The reader wrote a chunk to disk; resumes the network task once the backlog is small again.
-    private func consumed(_ count: Int, task: URLSessionDataTask) {
-        let shouldResume: Bool = lock.withLock {
-            pendingBytes -= count
-            guard paused, pendingBytes < Self.resumeBelow else { return false }
-            paused = false
-            return true
-        }
-        if shouldResume { task.resume() }
-    }
-
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         output.finish(throwing: error)
     }
 
-    static func fetch(_ request: URLRequest, using session: URLSession,
+    static func fetch(_ request: URLRequest, using session: URLSession, into folder: URL = FileManager.default.temporaryDirectory,
                       redirect: @escaping @Sendable (URLRequest) -> URLRequest?,
                       onPage: @MainActor @Sendable (Data) -> Void) async throws -> FileAcquirer.Staged? {
         try Task.checkCancellation()
@@ -87,8 +65,8 @@ final class PDFPreviewTransfer: NSObject, URLSessionDataDelegate, @unchecked Sen
         task.delegate = receiver
         defer { task.cancel() }
 
-        let staged = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-        guard FileManager.default.createFile(atPath: staged.path(), contents: nil) else { throw CocoaError(.fileWriteUnknown) }
+        let staged = folder.appending(path: UUID().uuidString)
+        guard FileManager.default.createFile(atPath: staged.path(percentEncoded: false), contents: nil) else { throw CocoaError(.fileWriteUnknown) }
         var keepFile = false
         defer { if !keepFile { try? FileManager.default.removeItem(at: staged) } }
         let file = try FileHandle(forWritingTo: staged)
@@ -107,7 +85,7 @@ final class PDFPreviewTransfer: NSObject, URLSessionDataDelegate, @unchecked Sen
                     if http.expectedContentLength >= 2_000_000 { preview = .header }
                 case .bytes(let bytes):
                     try file.write(contentsOf: bytes)
-                    receiver.consumed(bytes.count, task: task)
+                    receiver.backlog.written(bytes.count) { task.resume() }
                     let limit: Int
                     switch preview {
                     case .header: limit = 4096
@@ -140,5 +118,34 @@ final class PDFPreviewTransfer: NSObject, URLSessionDataDelegate, @unchecked Sen
         guard (try? DownloadStore.validate(fileAt: staged, contentType: contentType)) != nil else { return nil }
         keepFile = true
         return FileAcquirer.Staged(file: staged, suggestedName: response.suggestedFilename, contentType: contentType)
+    }
+}
+
+/// The bytes that arrived and still wait for the file write. The network task pauses while there are too many.
+/// It is paused and resumed under the lock: a resume that overtook its pause would leave the task suspended for good.
+final class TransferBacklog: @unchecked Sendable {
+    static let pauseAbove = 8 * 1024 * 1024
+    static let resumeBelow = 2 * 1024 * 1024
+
+    private let lock = NSLock()
+    private var pendingBytes = 0
+    private var paused = false
+
+    func received(_ count: Int, suspend: () -> Void) {
+        lock.withLock {
+            pendingBytes += count
+            guard !paused, pendingBytes > Self.pauseAbove else { return }
+            paused = true
+            suspend()
+        }
+    }
+
+    func written(_ count: Int, resume: () -> Void) {
+        lock.withLock {
+            pendingBytes -= count
+            guard paused, pendingBytes < Self.resumeBelow else { return }
+            paused = false
+            resume()
+        }
     }
 }

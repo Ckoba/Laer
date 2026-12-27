@@ -9,7 +9,7 @@ struct KeyboardShortcutsPane: View {
     private static let scrollSpace = "shortcutList"
 
     @Environment(\.colorScheme) private var scheme
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
     @State private var monitor = ShortcutKeyMonitor()
     @State private var editor: ShortcutEditor
     @State private var scrollEdges = NewPaletteScrollEdges.Visibility()
@@ -199,10 +199,8 @@ private struct ShortcutRow: View {
         .accessibilityElement(children: .contain)
     }
 
-    /// The line under the name: what a clash is with, or what recording waits for.
+    /// The line under the name: what a clash is with.
     private var note: Text? {
-        // Listening says so under the name; the keycap alone would be a small thing to read.
-        if isRecording, editor.isListening, editor.feedback == nil { return nil }
         guard !isRecording, !clashes.isEmpty else { return nil }
         let names = clashes.map { $0.qualifiedTitle(redesigned: redesigned) }.formatted(.list(type: .and))
         return Text("\(Image(systemName: Symbol.warning)) \(String(localized: "Also used by \(names)"))")

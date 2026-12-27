@@ -61,6 +61,16 @@
 		A10000010000000000000002 /* LaerMacTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = LaerMacTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		B7D1E0C2A94F4E6F8C3A5D10 /* Exceptions for "LaerQuickLookService" folder in "LaerMacTests" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				PreviewStaging.swift,
+			);
+			target = A10000010000000000000003 /* LaerMacTests */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
+
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		7522D2268D75546740FE2612 /* LaerMacUITests */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
@@ -92,6 +102,9 @@
 		};
 		FECDA7E6BB29AA2D5648BB70 /* LaerQuickLookService */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				B7D1E0C2A94F4E6F8C3A5D10 /* Exceptions for "LaerQuickLookService" folder in "LaerMacTests" target */,
+			);
 			explicitFileTypes = {
 			};
 			explicitFolders = (
@@ -483,12 +496,14 @@
 				COMBINE_HIDPI_IMAGES = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "Config/Laer-Info.plist";
-				INFOPLIST_KEY_CFBundleDisplayName = Laer;
+				INFOPLIST_KEY_CFBundleDisplayName = "$(LAER_APP_NAME)";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.education";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
+				PRODUCT_MODULE_NAME = Laer;
+				PRODUCT_NAME = "$(LAER_APP_NAME)";
 				SDKROOT = macosx;
 			};
 			name = Debug;
@@ -501,12 +516,14 @@
 				COMBINE_HIDPI_IMAGES = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "Config/Laer-Info.plist";
-				INFOPLIST_KEY_CFBundleDisplayName = Laer;
+				INFOPLIST_KEY_CFBundleDisplayName = "$(LAER_APP_NAME)";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.education";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
+				PRODUCT_MODULE_NAME = Laer;
+				PRODUCT_NAME = "$(LAER_APP_NAME)";
 				SDKROOT = macosx;
 			};
 			name = Release;
@@ -719,7 +736,7 @@
 			repositoryURL = "https://github.com/sparkle-project/Sparkle";
 			requirement = {
 				kind = upToNextMajorVersion;
-				minimumVersion = 2.6.0;
+				minimumVersion = 2.11.0;
 			};
 		};
 		A1C0DE5A1E0000000000F008 /* XCRemoteSwiftPackageReference "swift-snapshot-testing" */ = {

@@ -25,6 +25,7 @@ final class HomeContent {
             ParityGate.messages ? model.unreadThreadCount ?? threads.records.filter(\.hasUnread).count : 0
         }
         var messagesState: CollectionState { HomeContent.displayState(threads.state, hasLoaded: hasLoaded) }
+        var updatesState: CollectionState { HomeContent.displayState(model.recentUpdatesState, hasLoaded: hasLoaded) }
         var exams: ExamPlanState { model.examPlan }
 
         var secondaryLectures: [UpcomingLecture] {
@@ -43,7 +44,7 @@ final class HomeContent {
             return (Array(shown.prefix(mid)), Array(shown.dropFirst(mid)))
         }
 
-        var isLoadingExam: Bool { exams.phase == .loading && exams.fileURL == nil }
+        var isLoadingExam: Bool { exams.isMatching || exams.phase == .loading && exams.fileURL == nil }
 
         var examFailure: String? {
             if case .failed(let message) = exams.phase { message } else { nil }

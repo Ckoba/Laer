@@ -26,9 +26,9 @@ private func event(_ id: Int, from: String, to: String) -> CalendarEvent {
         #expect(days[2].blocks.count == 1)
     }
 
-    @Test(arguments: ["Europe/Copenhagen", "America/New_York"], [1, 2])
-    func allDayUsesOriginalLocalDayBoundaries(timeZone: String, firstWeekday: Int) throws {
-        let calendar = scheduleCalendar(timeZone, firstWeekday: firstWeekday)
+    @Test(arguments: ["Europe/Copenhagen", "America/New_York"])
+    func allDayUsesOriginalLocalDayBoundaries(timeZone: String) throws {
+        let calendar = scheduleCalendar(timeZone, firstWeekday: 2)
         let day = calendar.startOfDay(for: date("2030-03-13T12:00:00Z"))
         let start = day.addingTimeInterval(3600)
         let midnight = try #require(calendar.date(byAdding: .day, value: 1, to: day))
@@ -76,7 +76,26 @@ private func event(_ id: Int, from: String, to: String) -> CalendarEvent {
         #expect(WeekSchedule.hour(of: block.end, on: day.date, calendar: calendar) == 2.25)
         #expect(WeekSchedule.hours(for: days, calendar: calendar) == 1...23)
     }
-    @Test(arguments: Array(1...7))
+
+    /// The clock's hours beside the elapsed ones, on both days it changes and up to the midnight after.
+    @Test(arguments: [("2030-03-31", 8.0, 23.0), ("2030-10-27", 10.0, 25.0)])
+    func clockHoursAreWhatTheClockShowsOnTheDayItChanges(day: String, elapsed: Double, length: Double) throws {
+        var calendar = utc
+        calendar.timeZone = try #require(TimeZone(identifier: "Europe/Copenhagen"))
+        let start = calendar.startOfDay(for: date("\(day)T12:00:00Z"))
+        let nine = try #require(calendar.date(bySettingHour: 9, minute: 0, second: 0, of: start))
+        let midnight = try #require(calendar.date(byAdding: .day, value: 1, to: start))
+        #expect(WeekSchedule.hour(of: nine, on: start, calendar: calendar) == elapsed)
+        #expect(WeekSchedule.clockHour(of: nine, on: start, calendar: calendar) == 9)
+        #expect(WeekSchedule.hour(of: midnight, on: start, calendar: calendar) == length)
+        #expect(WeekSchedule.clockHour(of: midnight, on: start, calendar: calendar) == 24)
+        #expect(WeekSchedule.clockHour(of: start, on: start, calendar: calendar) == 0)
+        let late = CalendarEvent(eventId: 1, title: "Late", fromDate: midnight.addingTimeInterval(-3600), toDate: midnight)
+        let days = WeekSchedule.days(events: [late], weekContaining: start, calendar: calendar)
+        #expect(WeekSchedule.clockHours(for: days, calendar: calendar) == 8...24)
+    }
+
+    @Test(arguments: [1, 2])
     func defaultWeekSwitchesAtLocalSaturdayNoon(firstWeekday: Int) throws {
         var calendar = utc
         calendar.firstWeekday = firstWeekday

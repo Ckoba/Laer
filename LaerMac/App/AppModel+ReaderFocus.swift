@@ -17,6 +17,7 @@ extension AppModel {
     func setReaderFocused(_ focused: Bool, slides: Bool = false) {
         guard readerIsFocused != focused, !focused || canFocusReader else { return }
         if focused, slides { readerFocusSlideCount += 1 }
+        readerFocusSlides = focused && slides
         readerIsFocused = focused
     }
 

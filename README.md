@@ -21,8 +21,6 @@
 
 Home starts with your next lecture: when it is, which room, what the teacher wrote and the files you need. Your week is below it, and new messages, posts and deadlines are on the right.
 
-<sub>This page shows Laer's new look. Pick <strong>New</strong> the first time you sign in, or turn on <strong>Use new UI</strong> in Settings later.</sub>
-
 ## Read next to your plans
 
 <p align="center">

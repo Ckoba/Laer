@@ -51,12 +51,16 @@ struct NewCourseMaterialLabel: View {
     var downloading = false
     var isPast = false
 
+    private static let iconWidth: CGFloat = 18
+    /// What a row takes from its name's width: the icon and the row's own insets.
+    static let aroundName = Space.rowInset + iconWidth + Space.s8 + Space.rowInset
+
     var body: some View {
         HStack(alignment: .top, spacing: Space.s8) {
             Image(systemName: symbol)
                 .font(.system(size: GlyphSize.row))
                 .foregroundStyle(tint)
-                .frame(width: 18, height: 20)
+                .frame(width: Self.iconWidth, height: 20)
                 .accessibilityHidden(true)
             name
             if downloading {
@@ -112,6 +116,9 @@ struct NewCourseFileRow: View {
     /// The row's place in a list the arrow keys move through.
     var keys: (cursor: NewCourseListCursor, id: String)?
 
+    /// Builds the save control only once the row is hovered. Off where the keyboard or VoiceOver must find it from the start.
+    var deferControls = false
+
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
     private var resource: Resource {
         var resource = file.resource
@@ -129,11 +136,10 @@ struct NewCourseFileRow: View {
     }
 
     /// The name without its extension, when the extension says what kind of file it is.
-    private static func title(of file: NewCourseFile, _ resource: Resource, isSaved: Bool) -> String {
+    static func title(of file: NewCourseFile, _ resource: Resource, isSaved: Bool) -> String {
         if file.web != nil { return resource.title }
-        let base = (resource.title as NSString).deletingPathExtension
         let hasKnownExtension = FileOpen.Classification(resource).showsFileActions || isSaved
-        return hasKnownExtension ? (base.nonEmpty ?? resource.title) : resource.title
+        return hasKnownExtension ? NewMaterialFileRow.displayName(resource.title) : resource.title
     }
 
     /// The row's icon, name and markers: the same for a row that is only measured, so both come out the same height.
@@ -154,6 +160,22 @@ struct NewCourseFileRow: View {
             downloading: model.downloadStates[resource.id] == .downloading && model.fileSaves[resource.id] == nil,
             isPast: isPast
         )
+    }
+
+    /// What in a file's state takes room from its name, and so can wrap it. Read without looking at the disk.
+    struct Room: Equatable {
+        var isSaved: Bool
+        var isSaving: Bool
+        var isDownloading: Bool
+        var isWebsiteOnly: Bool
+
+        @MainActor init(_ id: String, model: AppModel) {
+            let download = model.downloadStates[id]
+            isSaved = model.savedAssets[id] != nil
+            isSaving = model.fileSaves[id] != nil
+            isDownloading = download == .downloading
+            isWebsiteOnly = download == .websiteOnly
+        }
     }
 
     /// Non-interactive copy with the exact same wrapping and height, used when measuring offscreen plans
@@ -197,7 +219,8 @@ struct NewCourseFileRow: View {
         HStack(spacing: 0) {
             openButton(local: local)
             if file.web == nil, file.element?.isResource != false {
-                NewFileSaveActionsOnHover(resource: resource, hover: hover.flag, isSaved: local != nil)
+                NewFileSaveActionsOnHover(resource: resource, hover: hover.flag, isSaved: local != nil,
+                                          deferControls: deferControls)
             }
         }
         .onHover { over in
@@ -212,6 +235,8 @@ struct NewCourseFileRow: View {
             if let keys {
                 keys.cursor.move(to: keys.id, reveals: false)
                 keys.cursor.opened = keys.id
+                // Return on a web link closes no file, so what it asked for would wait for this one.
+                keys.cursor.returnsFocus = false
             }
             file.open(courseId: courseId, plan: plan, navigation: navigation, openURL: openURL)
         }) {
@@ -221,11 +246,16 @@ struct NewCourseFileRow: View {
             )
         }
         .help(resource.title)
-        .contextMenu { actions(local: local) }
+        .contextMenu { FileMenuContent { actions(local: local) } }
         .accessibilityIdentifier("course.file.\(resource.id)")
     }
 
     // MARK: Menu
+
+    private struct FileMenuContent<Content: View>: View {
+        @ViewBuilder let content: () -> Content
+        var body: some View { content() }
+    }
 
     @ViewBuilder private func actions(local: URL?) -> some View {
         let ext = local?.pathExtension ?? (canFetchFile ? (resource.title as NSString).pathExtension : "")
@@ -314,11 +344,27 @@ private struct NewCourseFileURLButton<Label: View>: View {
 /// A row's save control, shown on hover. It alone reads the row's hover.
 private struct NewFileSaveActionsOnHover: View {
     let resource: Resource
+    @Environment(AppModel.self) private var model
+    @State private var reached = false
     let hover: NewHoverFlag
     let isSaved: Bool
+    let deferControls: Bool
+
+    private var hasFailure: Bool {
+        if case .failed = model.downloadStates[resource.id] { return true }
+        return false
+    }
 
     var body: some View {
-        NewFileSaveActions(resource: resource, showsHoverActions: hover.isOn, isSaved: isSaved, drawsOnHover: true)
+        if deferControls && !reached && !hover.isOn && model.fileSaves[resource.id] == nil && !hasFailure {
+            if NewFileSaveActions.isOffered(for: resource, isSaved: isSaved, model: model) {
+                Color.clear.frame(width: NewFileSaveActions.width, height: Size.controlSmall)
+            }
+        } else {
+            // Keep the control once mounted so leaving the row cannot dismiss a confirmation.
+            NewFileSaveActions(resource: resource, showsHoverActions: hover.isOn, isSaved: isSaved, drawsOnHover: true)
+                .onAppear { reached = true }
+        }
     }
 }
 

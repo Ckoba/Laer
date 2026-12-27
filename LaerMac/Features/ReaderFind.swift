@@ -15,13 +15,31 @@ final class ReaderFind {
     private(set) var currentIndex: Int?
     /// The page Find starts from: the first match on it or after it is the first one shown.
     @ObservationIgnored private var origin = 0
+    /// The page Find last brought up, also while the next search has found nothing yet; nil until it has shown a match.
+    var shownPage: Int? { currentPage ?? lastShownPage }
+    @ObservationIgnored private var lastShownPage: Int?
     private(set) var matchingPages: Set<Int> = []
-    /// The matches the page view draws. It trails `matches` while a search runs, so a common letter in
-    /// a long PDF does not rebuild every page's highlights once per match.
+    /// Matches PDFKit has reported that are not in `matches` yet. A letter in a long PDF has over a hundred thousand,
+    /// so they join in batches.
+    @ObservationIgnored private(set) var arrived: [PDFSelection] = []
+    @ObservationIgnored private(set) var batchTask: Task<Void, Never>?
+    /// Waits between batches. Tests pass their own, to decide when the next batch comes.
+    private let pause: @MainActor (Duration) async -> Void
+    /// The page the last match was on. Matches come in page order, so one lookup serves all of a page's matches.
+    @ObservationIgnored private var lastPage: (page: PDFPage, index: Int?)?
+    /// How many times a batch asked the document for a page's number, so tests can check it is not once per match.
+    @ObservationIgnored private(set) var pageLookups = 0
+    /// The matches the page view draws. It trails `matches` while a search runs, because the page view sorts the whole
+    /// list by page each time.
     private(set) var highlighted: [PDFSelection] = []
     /// How many times `highlighted` changed, so tests can check it trails `matches`.
     @ObservationIgnored private(set) var highlightPublications = 0
-    @ObservationIgnored private var highlightTask: Task<Void, Never>?
+    /// The wait before the next batch, and how many batches the highlights sit out. That number doubles each time, so
+    /// a long search does not send its growing list over and over.
+    private static let batchInterval = Duration.milliseconds(100)
+    private static let longestHighlightWait = 10
+    @ObservationIgnored private var highlightWait = 1
+    @ObservationIgnored private var batchesUntilHighlights = 0
 
     @ObservationIgnored private var pendingSearch: Task<Void, Never>?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
@@ -29,9 +47,16 @@ final class ReaderFind {
     /// Bumped whenever a search is cancelled or replaced; notifications from an earlier search carry an older value.
     @ObservationIgnored private(set) var generation = 0
 
+    init(pause: @escaping @MainActor (Duration) async -> Void = { try? await Task.sleep(for: $0) }) {
+        self.pause = pause
+    }
+
     var isSearching: Bool { phase == .searching }
 
     var currentMatch: PDFSelection? { currentIndex.map { matches[$0] } }
+
+    /// The search has ended and the word is nowhere.
+    var foundNothing: Bool { isOpen && phase == .finished && matches.isEmpty }
 
     var countText: String? {
         guard isOpen else { return nil }
@@ -42,6 +67,7 @@ final class ReaderFind {
     func open(in document: PDFDocument?, from page: Int = 0) {
         guard !isOpen else { return }
         isOpen = true
+        lastShownPage = nil
         // The query was already typed, so there is nothing to coalesce.
         search(query, in: document, from: page, debounce: false)
     }
@@ -55,7 +81,8 @@ final class ReaderFind {
     /// where the search began, so "ti" does not move the start for "tide".
     func search(_ query: String, in document: PDFDocument?, from page: Int = 0, debounce: Bool = true) {
         self.query = query
-        if currentPage != page { origin = page }
+        lastShownPage = shownPage
+        if lastShownPage != page { origin = page }
         clearResults()
         guard isOpen, !query.isEmpty, let document else { return }
         phase = .searching
@@ -70,17 +97,24 @@ final class ReaderFind {
     }
 
     func step(_ direction: Direction) {
+        takeArrived()
         guard let currentIndex else { return }
         let offset = direction == .next ? 1 : -1
-        self.currentIndex = (currentIndex + offset + matches.count) % matches.count
+        let next = (currentIndex + offset + matches.count) % matches.count
+        self.currentIndex = next
         origin = currentPage ?? origin
+        if next >= highlighted.count { publishHighlights() }
     }
 
     /// The page the current match starts on.
     var currentPage: Int? { currentMatch.flatMap(Self.firstPage) }
 
     private static func firstPage(of match: PDFSelection) -> Int? {
-        guard let page = match.pages.first, let document = page.document else { return nil }
+        match.pages.first.flatMap(index)
+    }
+
+    private static func index(of page: PDFPage) -> Int? {
+        guard let document = page.document else { return nil }
         let index = document.index(for: page)
         return index < document.pageCount ? index : nil
     }
@@ -105,28 +139,53 @@ final class ReaderFind {
         document.beginFindString(query, withOptions: .caseInsensitive)
     }
 
-    /// Matches join the list as PDFKit reports them, so the count and highlight update while the search runs.
+    /// The first match shows at once. Later ones join the list in batches, so the count still grows while the search runs.
     func receiveMatch(_ selection: PDFSelection, generation: Int) {
         guard generation == self.generation, phase == .searching else { return }
-        matches.append(selection)
-        if currentIndex == nil, (Self.firstPage(of: selection) ?? 0) >= origin { currentIndex = matches.count - 1 }
-        for page in selection.pages {
-            guard let document = page.document else { continue }
-            let index = document.index(for: page)
-            if index < document.pageCount, !matchingPages.contains(index) { matchingPages.insert(index) }
+        arrived.append(selection)
+        guard batchTask == nil else { return }
+        takeBatch()
+        batchTask = Task { [weak self, pause] in
+            while true {
+                await pause(Self.batchInterval)
+                guard !Task.isCancelled, let self else { return }
+                takeBatch()
+            }
         }
-        scheduleHighlights()
     }
 
-    private func scheduleHighlights() {
-        guard highlightTask == nil else { return }
+    private func takeBatch() {
+        takeArrived()
+        guard highlighted.count != matches.count else { return }
+        batchesUntilHighlights -= 1
+        // The page view marks only the matches it has been given, so the current one never waits.
+        guard batchesUntilHighlights <= 0 || (currentIndex ?? 0) >= highlighted.count else { return }
         publishHighlights()
-        highlightTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(150))
-            guard !Task.isCancelled, let self else { return }
-            highlightTask = nil
-            if highlighted.count != matches.count { scheduleHighlights() }
+        batchesUntilHighlights = highlightWait
+        highlightWait = min(highlightWait * 2, Self.longestHighlightWait)
+    }
+
+    private func takeArrived() {
+        guard !arrived.isEmpty else { return }
+        var pages = matchingPages
+        var first = currentIndex
+        for (offset, match) in arrived.enumerated() {
+            let indexes = match.pages.map(pageIndex)
+            if first == nil, (indexes.first.flatMap { $0 } ?? 0) >= origin { first = matches.count + offset }
+            for case let index? in indexes { pages.insert(index) }
         }
+        matches.append(contentsOf: arrived)
+        arrived = []
+        if pages.count != matchingPages.count { matchingPages = pages }
+        if first != currentIndex { currentIndex = first }
+    }
+
+    private func pageIndex(_ page: PDFPage) -> Int? {
+        if let lastPage, lastPage.page === page { return lastPage.index }
+        pageLookups += 1
+        let index = Self.index(of: page)
+        lastPage = (page, index)
+        return index
     }
 
     private func publishHighlights() {
@@ -140,8 +199,6 @@ final class ReaderFind {
         matches = []
         matchingPages = []
         currentIndex = nil
-        highlightTask?.cancel()
-        highlightTask = nil
         highlighted = []
     }
 
@@ -149,18 +206,28 @@ final class ReaderFind {
         guard generation == self.generation, phase == .searching else { return }
         searchingDocument = nil
         removeObservers()
+        takeArrived()
+        stopBatches()
         phase = .finished
         // Nothing from the starting page on, so the search goes round to the top.
         if currentIndex == nil, !matches.isEmpty { currentIndex = 0 }
-        highlightTask?.cancel()
-        highlightTask = nil
         publishHighlights()
+    }
+
+    private func stopBatches() {
+        batchTask?.cancel()
+        batchTask = nil
+        arrived = []
+        lastPage = nil
+        highlightWait = 1
+        batchesUntilHighlights = 0
     }
 
     private func cancelSearch() {
         generation += 1
         pendingSearch?.cancel()
         pendingSearch = nil
+        stopBatches()
         removeObservers()
         searchingDocument?.cancelFindString()
         searchingDocument = nil

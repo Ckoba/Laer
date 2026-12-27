@@ -9,7 +9,7 @@ import Security
 // and must reach the Quick Look daemon, which the app sandbox forbids (the reason this helper
 // exists). Instead its reach is narrowed here: only Laer may connect (when signed with a team),
 // paths are canonicalised and confined to the scratch folder, only Office extensions are
-// accepted, and `qlmanage -x` always renders in the system's own sandboxed Quick Look daemon
+// accepted, Quick Look works on a copy in a folder of the helper's own (`PreviewStaging`), and `qlmanage -x` always renders in the system's own sandboxed Quick Look daemon
 // rather than loading generators into an unsandboxed process.
 
 /// Where the app's scratch folders may live, already canonicalised.
@@ -100,21 +100,22 @@ final class Service: NSObject, QuickLookPreviewing, @unchecked Sendable {
     func preparePreview(reply: @escaping () -> Void) { reply() }
 
     func writePreview(sourcePath: String, outputPath: String, reply: @escaping (Bool) -> Void) {
-        guard let paths = PathRules.validate(source: sourcePath, output: outputPath, roots: ScratchRoots.all) else {
+        guard let paths = PathRules.validate(source: sourcePath, output: outputPath, roots: ScratchRoots.all),
+              let staging = PreviewStaging(source: paths.source, output: paths.output) else {
             reply(false)
             return
         }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/qlmanage")
         // `-x` renders in the Quick Look daemon. Both paths are absolute, so neither reads as an option.
-        process.arguments = ["-x", "-p", "-o", paths.output, paths.source]
+        process.arguments = ["-x", "-p", "-o", staging.output, staging.source]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         let once = ReplyOnce(reply)
         process.terminationHandler = { [weak self] finished in
             self?.clear(finished)
-            once.send(finished.terminationReason == .exit && finished.terminationStatus == 0)
+            once.send(finished.terminationReason == .exit && finished.terminationStatus == 0 && staging.deliver())
         }
         let started: Bool = lock.withLock {
             guard !cancelled, self.process == nil else { return false }

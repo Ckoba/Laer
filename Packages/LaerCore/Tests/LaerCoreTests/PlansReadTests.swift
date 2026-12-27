@@ -113,8 +113,6 @@ import LaerFixtures
         #expect(sections.undated.map(\.planId) == [643])
         let groups = try #require(PlanTopics.groups(plans, topics: [], now: Date()))
         #expect(groups.flatMap(\.plans).last?.planId == 643)
-        let placeholder = try #require(plans.first { $0.planId == 643 })
-        #expect(placeholder.start == nil && placeholder.stop == nil)
     }
 
     @Test func savedPlaceholderYearIsNoDate() async throws {

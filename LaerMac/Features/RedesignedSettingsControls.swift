@@ -108,6 +108,25 @@ struct SettingsRule: View {
     }
 }
 
+/// A push button. A destructive one has a red label, never a red fill (ui-redesign.md "Look").
+struct SettingsTextButton: View {
+    @Environment(\.colorScheme) private var scheme
+    let title: LocalizedStringKey
+    var destructive = false
+    let action: () -> Void
+
+    var body: some View {
+        let colors = SettingsColors(scheme: scheme)
+        SettingsButton(fill: colors.button, edge: colors.edge, action: action) {
+            Text(title)
+                .font(.system(size: TypeScale.control, weight: .medium))
+                .foregroundStyle(destructive ? colors.ui.courseOverdue : colors.ui.text)
+                .padding(.horizontal, Space.s12)
+                .frame(height: SettingsMetrics.buttonHeight)
+        }
+    }
+}
+
 /// When a control shares focus with its group, the group supplies the highlighted member.
 struct SettingsButton<Label: View>: View {
     @Environment(\.colorScheme) private var scheme

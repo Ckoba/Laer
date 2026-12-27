@@ -150,10 +150,6 @@ enum NewSearchPalette {
         return date.formatted(style)
     }
 
-    static func monogram(_ title: String, locale: Locale = .current) -> String {
-        NewHomeNames.initials(title, locale: locale)
-    }
-
     /// Tab glyphs; the All tab is a grid, the rest are the app's own symbols for the kind.
     static func tabSymbol(_ kind: SearchKind?) -> String {
         guard let kind else { return "square.grid.2x2" }
@@ -216,7 +212,7 @@ struct NewPaletteField: View {
                 .onKeyPress(.upArrow) { onMove(-1); return .handled }
                 .onKeyPress(.escape) { onEscape(); return .handled }
                 // Backspace in an empty field removes the course token, as in Mail and Finder.
-                .onKeyPress(.delete) {
+                .onKeyPress(keys: [.deleteKey], phases: .down) { _ in
                     guard text.isEmpty, scope != nil else { return .ignored }
                     onClearScope()
                     return .handled
@@ -232,7 +228,7 @@ struct NewPaletteField: View {
     private func token(_ scope: (id: Int, name: String), tokens: NewUITokens) -> some View {
         let colors = tokens.courseColors(for: scope.id)
         return HStack(spacing: 6) {
-            Text(NewSearchPalette.monogram(scope.name, locale: locale))
+            Text(NewHomeNames.initials(scope.name, locale: locale))
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(tokens.courseInk)
                 .frame(width: 19, height: 19)
@@ -243,7 +239,7 @@ struct NewPaletteField: View {
                 .foregroundStyle(tokens.text)
                 .lineLimit(1)
             NewHomeButton(radius: Radius.small, action: onClearScope) {
-                Image(systemName: "xmark")
+                Image(systemName: Symbol.close)
                     .font(.system(size: 9, weight: .bold))
                     .foregroundStyle(tokens.muted)
                     .frame(width: 24, height: 24)
@@ -569,7 +565,7 @@ struct NewPaletteEmpty: View {
                     if let action { primary(action.title, action.run) }
                     if let tryOnline {
                         NewHomeButton(shaped: true, radius: 15, action: tryOnline) {
-                            Label("Try online", systemImage: "globe")
+                            Label("Try online", systemImage: Symbol.searchOnline)
                                 .font(.system(size: TypeScale.control, weight: .semibold))
                                 .foregroundStyle(tokens.text)
                                 .padding(.horizontal, Space.s12)

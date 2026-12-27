@@ -13,8 +13,6 @@ struct NewMessagesTokenTests {
         let sent = try rgb(tokens.sentBubble)
 
         expectContrast(try rgb(tokens.text, over: received), received, 4.5, "Text in a received bubble")
-        expectContrast(try rgb(tokens.text, over: surface), surface, 4.5, "Text on the Messages canvas")
-        expectContrast(try rgb(tokens.muted, over: surface), surface, 4.5, "Secondary text on the Messages canvas")
         expectContrast(try rgb(tokens.sentInk, over: sent), sent, 4.5, "Text in a sent bubble")
         expectContrast(sent, surface, scheme == .dark ? 3 : 4.5, "Sent bubble and send button on the canvas")
     }

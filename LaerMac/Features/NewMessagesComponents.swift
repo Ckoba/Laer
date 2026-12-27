@@ -31,6 +31,12 @@ extension NewUITokens {
     }
 }
 
+extension EnvironmentValues {
+    /// The Messages page is as narrow as beside a document at half screen, where its text gets the room that margins and
+    /// message buttons have elsewhere.
+    @Entry var messagesAreNarrow = false
+}
+
 extension View {
     /// A floating control: Liquid Glass where the system has it, else a material, edged with a 0.5 hairline
     /// like the palette and the plan overview. No backing under the glass (ui-redesign.md "Look").
@@ -72,11 +78,12 @@ struct NewMessagesBackButton: View {
 /// deleting the conversation.
 struct NewMessagesDiscardButton: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.messagesAreNarrow) private var narrow
     let action: () -> Void
 
     var body: some View {
         NewHomeButton(radius: Radius.m, action: action) {
-            Text("Discard draft")
+            Text(narrow ? "Discard" : "Discard draft")
                 .font(NewUITokens.font(.secondary, .medium))
                 .foregroundStyle(NewUITokens(scheme: scheme).muted)
                 .lineLimit(1)
@@ -84,6 +91,7 @@ struct NewMessagesDiscardButton: View {
                 .padding(.horizontal, Space.s8)
                 .frame(height: Size.control)
         }
+        .accessibilityLabel("Discard draft")
     }
 }
 

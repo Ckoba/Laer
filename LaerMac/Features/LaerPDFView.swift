@@ -22,15 +22,34 @@ final class LaerPDFView: PDFView {
 
     /// Whether the pages draw dark. PDFKit still renders and tiles them; each tile is remapped as it is drawn.
     private(set) var usesDarkPages = false
+    /// Whether background dark rendering and preview work is stopped, as it is while the view is out of its window.
+    private(set) var isWorkCancelled = false
+
+    /// Where the view waits while its tab is hidden, if it may.
+    weak var shelf: HiddenPDFShelf?
+    /// Whether the view waits there now: in the window, so PDFKit keeps the drawn pages, but not on screen.
+    private(set) var isShelved = false {
+        didSet { (document as? LaerPDFDocument)?.pageStyle.isHidden = isShelved }
+    }
+    /// Whether the view is in a window, in its tab.
+    var isInTab: Bool { window != nil && !isShelved }
 
     /// Shows a document with the current page appearance. (`document` itself is not overridden:
     /// PDFKit reads it from its page analysis threads.)
     func show(_ document: PDFDocument) {
         if self.document !== document {
-            ReaderPDFDarkRenderer.discardTiles()
-            ReaderPDFDarkRenderer.setVisible([:])
+            if let previous = self.document as? LaerPDFDocument {
+                previous.pageStyle.cancelWork()
+                ReaderPDFDarkRenderer.discardTiles(for: previous)
+            }
+            zoomPreviewsStorage?.cancel()
         }
-        (document as? LaerPDFDocument)?.pageStyle.isDark = usesDarkPages
+        isWorkCancelled = false
+        if let darkDocument = document as? LaerPDFDocument {
+            darkDocument.pageStyle.resumeWork()
+            darkDocument.pageStyle.isHidden = isShelved
+            darkDocument.pageStyle.isDark = usesDarkPages
+        }
         self.document = document
         observePages()
         zoomPreviews.watchPages()
@@ -48,15 +67,17 @@ final class LaerPDFView: PDFView {
         let scheme: ColorScheme = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .dark : .light
         let dark = pageAppearance.usesDarkPages(in: scheme)
         guard dark != usesDarkPages else { return }
+        // A hidden tab would come back in its old look for a moment. Out of the window, PDFKit forgets the drawn pages.
+        if isShelved { removeFromSuperview() }
         usesDarkPages = dark
         (document as? LaerPDFDocument)?.pageStyle.isDark = dark
-        ReaderPDFDarkRenderer.prepare()
-        prepareNearbyPages()
+        if dark { ReaderPDFDarkRenderer.prepare() }
+        if !isWorkCancelled { prepareNearbyPages() }
         setPaperAtSource()
         redrawPages()
         if !dark { stopWatchingPaper() }
         blendSelections(clearPaperContents: true)
-        if dark { watchPaper() }
+        if dark, !isWorkCancelled { watchPaper() }
         layoutOverlays()
         onPageAppearanceChange?()
     }
@@ -363,6 +384,7 @@ final class LaerPDFView: PDFView {
                     self?.pagesMoved()
                     self?.isPinching = false
                     self?.scrollBar?.pinchEnded()
+                    self?.zoomPreviews.update()
                 }
             })
         }
@@ -385,15 +407,23 @@ final class LaerPDFView: PDFView {
         if tracksOverlayScroll { layoutOverlays() }
     }
 
-    private lazy var zoomPreviews = ReaderZoomPreviews(view: self)
+    private var zoomPreviewsStorage: ReaderZoomPreviews?
+    var zoomPreviews: ReaderZoomPreviews {
+        if let existing = zoomPreviewsStorage { return existing }
+        let created = ReaderZoomPreviews(view: self)
+        zoomPreviewsStorage = created
+        return created
+    }
 
     /// Tells the dark renderer what is on screen, so it can render a zoom's or scroll's tiles
     /// together rather than one at a time.
     private func publishVisibleRects() {
+        guard !isWorkCancelled, !isShelved else { return }
         // After the pages, so the zoom it gives is taken for theirs.
         defer { zoomPreviews.update() }
+        guard let tiles = (document as? LaerPDFDocument)?.pageStyle.tiles else { return }
         guard usesDarkPages else {
-            ReaderPDFDarkRenderer.setVisible([:])
+            ReaderPDFDarkRenderer.setVisible([:], in: tiles)
             return
         }
         // Page views that scroll in have PDFKit's own selection blend.
@@ -403,16 +433,18 @@ final class LaerPDFView: PDFView {
             guard let darkPage = page as? LaerPDFPage else { continue }
             rects[darkPage.tileToken] = convert(bounds, to: page).applying(page.transform(for: displayBox))
         }
-        ReaderPDFDarkRenderer.setVisible(rects)
+        ReaderPDFDarkRenderer.setVisible(rects, in: tiles)
     }
 
     /// Builds dark page maps for the pages around the current one before they scroll into view.
     private func prepareNearbyPages() {
+        guard !isWorkCancelled, !isShelved else { return }
         publishVisibleRects()
         guard usesDarkPages, let document, let current = currentPage else { return }
         if let darkDocument = document as? LaerPDFDocument {
             let style = darkDocument.pageStyle
-            darkDocument.scanDecision.prepare { [weak style] in style?.isDark == true }
+            let generation = style.workGeneration
+            darkDocument.scanDecision.prepare { [weak style] in style?.isPreparing(generation: generation) == true }
         }
         let index = document.index(for: current)
         for offset in [0, 1, -1, 2, 3] {
@@ -460,7 +492,7 @@ final class LaerPDFView: PDFView {
     /// blank frame) and keeps their 1-pixel overlaps. Asking the layers to display again instead
     /// leaves a light seam at every tile edge, so that is only the fallback if PDFKit changes.
     private func redrawPages() {
-        ReaderPDFDarkRenderer.discardTiles()
+        if let document = document as? LaerPDFDocument { ReaderPDFDarkRenderer.discardPreparedTiles(for: document) }
         let retile = NSSelectorFromString("forceTileUpdate")
         for page in documentView?.subviews ?? [] {
             if page.responds(to: retile) {
@@ -542,6 +574,8 @@ final class LaerPDFView: PDFView {
     var onRotate: ((PDFPage?, Bool, Bool) -> Void)?
     var onReset: (() -> Void)?
     var onAttach: (() -> Void)?
+    var onWillDetach: (() -> Void)?
+    var onFirstLayoutInWindow: (() -> Void)?
     var onWidthChange: ((CGFloat) -> Void)?
 
     static func holdingKeys(in window: NSWindow?) -> LaerPDFView? {
@@ -572,6 +606,17 @@ final class LaerPDFView: PDFView {
         didSet { if topContentInset != oldValue { applyContentInsets() } }
     }
 
+    /// How far the Find bar reaches down this view; 0 while Find is closed.
+    var findBarBottom: CGFloat = 0 {
+        didSet { if findBarBottom == 0 { findRoom = 0 } }
+    }
+
+    /// Extra room above the first page while the match shown is at its top. It stays until another match needs less or
+    /// Find closes, so the page does not move at every letter typed.
+    private var findRoom: CGFloat = 0 {
+        didSet { if findRoom != oldValue { applyContentInsets() } }
+    }
+
     /// The top inset for a zoom, when it depends on the zoom (focus mode); nil keeps `topContentInset` as it is.
     var topInsetAtScale: (@MainActor (CGFloat) -> CGFloat)?
 
@@ -583,10 +628,10 @@ final class LaerPDFView: PDFView {
     private var scrollMonitor: Any?
 
     private func watchFingers() {
-        if window != nil, let documentScrollView { ReaderPinch.prepare(documentScrollView) }
+        if isInTab, let documentScrollView { ReaderPinch.prepare(documentScrollView) }
         if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor) }
         scrollMonitor = nil
-        guard window != nil else { return }
+        guard isInTab else { return }
         scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
             MainActor.assumeIsolated {
                 guard let self, let window = self.window, event.window === window else { return }
@@ -663,6 +708,11 @@ final class LaerPDFView: PDFView {
         didSet { if bottomContentInset != oldValue { applyContentInsets() } }
     }
 
+    /// How far this view reaches below the reader while the sidebar closes. The document still ends at the reader's edge.
+    var hiddenBottomHeight: CGFloat = 0 {
+        didSet { if hiddenBottomHeight != oldValue { applyContentInsets() } }
+    }
+
     /// The strip along the top where focus mode's title fades the pages (`PDFTitleFadeView`); 0 shows none.
     var titleFadeHeight: CGFloat = 0 {
         didSet { if titleFadeHeight != oldValue { updateTitleFade() } }
@@ -726,7 +776,7 @@ final class LaerPDFView: PDFView {
     func applyContentInsets() {
         guard let scroll = documentScrollView else { return }
         scroll.automaticallyAdjustsContentInsets = false
-        let insets = NSEdgeInsets(top: topContentInset, left: 0, bottom: bottomContentInset, right: 0)
+        let insets = NSEdgeInsets(top: topContentInset + findRoom, left: 0, bottom: bottomContentInset + hiddenBottomHeight, right: 0)
         let current = scroll.contentInsets
         if current.top != insets.top || current.left != 0 || current.bottom != insets.bottom || current.right != 0 {
             // A first page resting under the old inset follows the new one, instead of staying where it was.
@@ -764,6 +814,29 @@ final class LaerPDFView: PDFView {
         origin.y += documentView.isFlipped ? -delta : delta
         clip.scroll(to: origin)
         documentScrollView?.reflectScrolledClipView(clip)
+    }
+
+    /// The page and the spot on it just below the floating controls. Unlike a scroll offset it means the same place
+    /// at another width, zoom or page margin.
+    var topPlace: (page: PDFPage, point: CGPoint)? {
+        let top = CGPoint(x: bounds.midX, y: isFlipped ? topContentInset : bounds.height - topContentInset)
+        return page(for: top, nearest: true).map { ($0, convert(top, to: $0)) }
+    }
+
+    /// Scrolls so `point` is the `topPlace`, as far as the pages can go, with the clip view at `x` if given.
+    func scroll(to point: CGPoint, on page: PDFPage, x: CGFloat?) {
+        let spot = convert(point, from: page)
+        scrollPages(down: topContentInset - (isFlipped ? spot.y : bounds.height - spot.y))
+        guard let scroll = documentScrollView else { return }
+        let clip = scroll.contentView
+        var wanted = clip.bounds
+        if let x { wanted.origin.x = x }
+        let origin = clip.constrainBoundsRect(wanted).origin
+        if origin != clip.bounds.origin {
+            clip.scroll(to: origin)
+            scroll.reflectScrolledClipView(clip)
+        }
+        restFirstPage()
     }
 
     /// PDFKit measures the top inset in unscaled points when it scrolls a page to the top, so a zoomed page
@@ -805,15 +878,57 @@ final class LaerPDFView: PDFView {
         updatePageOverlays()
     }
 
-    func showCurrentFindMatch(_ match: PDFSelection?) {
-        guard currentFindMatch !== match else { return }
+    func showCurrentFindMatch(_ match: PDFSelection?, again: Bool = false) {
+        guard again || currentFindMatch !== match else { return }
         currentFindMatch = match
-        if let match { go(to: match) }
+        if let match {
+            go(to: match)
+            clearFindBar(of: match)
+        }
         layoutFindMarks()
+    }
+
+    /// PDFKit puts a match right under the top inset, where the Find bar floats. Moves it to just below the bar.
+    private func clearFindBar(of match: PDFSelection) {
+        guard findBarBottom > 0, let page = match.pages.first else { return }
+        func shortfall() -> CGFloat {
+            let rect = convert(match.bounds(for: page), from: page)
+            return findBarBottom + Space.s8 - (isFlipped ? rect.minY : bounds.height - rect.maxY)
+        }
+        // A match at the top of the first page can only get there with more room above the page.
+        let distance = shortfall() + (firstPageDistanceFromTop ?? -.infinity)
+        findRoom = shortfall() > 0.5 ? max(0, distance - restDistance(inset: topContentInset)) : 0
+        let left = shortfall()
+        if left > 0.5 { scrollPages(down: left) }
+    }
+
+    /// Whether some of page number `index` (from 0) is in view.
+    func isShowing(page index: Int) -> Bool {
+        guard let document else { return false }
+        return pagesInView.contains { document.index(for: $0) == index }
+    }
+
+    /// Where the pages are, for `returnFromFind`.
+    var findStart: FindStart? {
+        topPlace.map { FindStart(page: $0.page, point: $0.point, x: documentScrollView?.contentView.bounds.minX) }
+    }
+
+    struct FindStart {
+        let page: PDFPage, point: CGPoint, x: CGFloat?
+    }
+
+    /// Goes back to where a search began, once its word is nowhere.
+    func returnFromFind(to start: FindStart) {
+        guard start.page.document === document else { return }
+        findRoom = 0
+        // Without continuous scrolling only the page or spread shown can scroll.
+        go(to: start.page)
+        scroll(to: start.point, on: start.page, x: start.x)
     }
 
     override func layout() {
         super.layout()
+        if isInTab, bounds.width > 0 { onFirstLayoutInWindow?() }
         zoomPreviews.watchPages()
         layoutTitleFade()
         readerMarkup?.layoutMarks()
@@ -848,7 +963,7 @@ final class LaerPDFView: PDFView {
         findMarks.frame = bounds
         currentFindMark.frame = bounds
 
-        let pages = visiblePages
+        let pages = pagesInView
         visibleFindRects = visibleFindRects.filter { pages.contains($0.key) }
         var passive: [CGRect] = []
         var current: [CGRect] = []
@@ -865,6 +980,40 @@ final class LaerPDFView: PDFView {
         let blend: PDFFindMarkOverlay.Blend = usesDarkPages ? .markOnDarkPage : .multiply
         findMarks.show(passive, blend: blend)
         currentFindMark.show(current, blend: blend)
+    }
+
+    /// The pages in view by where they are now. Right after a jump PDFKit's `visiblePages` still lists the pages it left,
+    /// and with nothing moving afterwards the match kept no mark.
+    private var pagesInView: [PDFPage] {
+        guard let document, let middle = page(for: CGPoint(x: bounds.midX, y: bounds.midY), nearest: true) else { return visiblePages }
+        func inView(_ page: PDFPage) -> Bool {
+            bounds.intersects(page.bounds(for: displayBox).applying(transform(from: page)))
+        }
+        let index = document.index(for: middle)
+        let sideBySide = displayMode == .twoUp || displayMode == .twoUpContinuous
+        guard displayMode == .singlePageContinuous || displayMode == .twoUpContinuous else {
+            // Only one page or spread is shown, and PDFKit gives the others the same place.
+            guard sideBySide else { return [middle] }
+            // As a book, the first page stands alone.
+            let first = displaysAsBook ? (index + 1) / 2 * 2 - 1 : index / 2 * 2
+            return [first, first + 1].filter { 0..<document.pageCount ~= $0 }.compactMap { document.page(at: $0) }
+        }
+        var pages = [middle]
+        for step in [-1, 1] {
+            var next = index + step
+            // Zoomed in on one column, the page beside it is out of view while the next spread is not.
+            var missed = 0
+            while missed < (sideBySide ? 2 : 1), next >= 0, next < document.pageCount, let page = document.page(at: next) {
+                if inView(page) {
+                    pages.append(page)
+                    missed = 0
+                } else {
+                    missed += 1
+                }
+                next += step
+            }
+        }
+        return pages
     }
 
     /// From the page's points to this view's. PDFKit works this out again for every rectangle it converts, which adds up
@@ -886,23 +1035,104 @@ final class LaerPDFView: PDFView {
         }
     }
 
-    isolated deinit {
+    private func cancelActiveWork() {
+        isWorkCancelled = true
         stopWatchingPaper()
+        zoomPreviewsStorage?.cancel()
+        if let darkDocument = document as? LaerPDFDocument {
+            darkDocument.pageStyle.cancelWork()
+            ReaderPDFDarkRenderer.discardTiles(for: darkDocument)
+        }
+    }
+
+    private func resumeActiveWork() {
+        let wasCancelled = isWorkCancelled
+        isWorkCancelled = false
+        if let darkDocument = document as? LaerPDFDocument {
+            darkDocument.pageStyle.resumeWork()
+            darkDocument.pageStyle.isDark = usesDarkPages
+        }
+        guard wasCancelled, document != nil else { return }
+        observePages()
+        zoomPreviews.watchPages()
+        setPaperAtSource()
+        if usesDarkPages { redrawPages() }
+    }
+
+    isolated deinit {
+        cancelActiveWork()
         if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor) }
         pageObservers.forEach(NotificationCenter.default.removeObserver)
-        ReaderPDFDarkRenderer.discardTiles()
-        ReaderPDFDarkRenderer.setVisible([:])
+        titleFadeObservers.forEach(NotificationCenter.default.removeObserver)
+    }
+
+    func tearDown() {
+        cancelActiveWork()
+        if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor) }
+        scrollMonitor = nil
+        pageObservers.forEach(NotificationCenter.default.removeObserver)
+        pageObservers = []
+        titleFadeHeight = 0
+        showFindMatches([])
+        showCurrentFindMatch(nil)
+        readerMarkup = nil
+        readerCitationLinks = nil
+        onWillDetach = nil
+        onAttach = nil
+        onFirstLayoutInWindow = nil
+        onRotate = nil
+        onReset = nil
+        onWidthChange = nil
+        onPageAppearanceChange = nil
+        hasCustomRotation = nil
+        zoomPreviewsStorage?.clear()
+        document = nil
+        shelf = nil
+        if isShelved { removeFromSuperview() }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil, isInTab { onWillDetach?() }
+        super.viewWillMove(toWindow: newWindow)
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if window == nil { isShelved = false }
+        placeChanged()
+    }
+
+    private func placeChanged() {
         watchFingers()
-        if window != nil {
+        if isInTab {
+            resumeActiveWork()
             watchPaper()
+            if document != nil { prepareNearbyPages() }
             onAttach?()
-        } else {
-            stopWatchingPaper()
+        } else if window == nil {
+            cancelActiveWork()
         }
+    }
+
+    /// Hides the view with its tab. The tiles PDFKit is drawing are finished; nothing new is started, and page maps still
+    /// queued are dropped.
+    func hide(on shelf: HiddenPDFShelf) {
+        onWillDetach?()
+        let heldKeys = holdsKeys
+        isShelved = true
+        zoomPreviewsStorage?.cancel()
+        if let document = document as? LaerPDFDocument { ReaderPDFDarkRenderer.discardTiles(for: document) }
+        shelf.addSubview(self)
+        if heldKeys { window?.makeFirstResponder(nil) }
+        placeChanged()
+    }
+
+    /// Brings the view back with its tab. It is laid out again even at the same size, which puts its place back.
+    func show(in container: NSView) {
+        isShelved = false
+        container.addSubview(self)
+        needsLayout = true
+        placeChanged()
     }
 
     /// PDFKit shows the pointing hand over any picture, and a scanned page is one picture. Only a link or a
@@ -913,11 +1143,44 @@ final class LaerPDFView: PDFView {
 
     override func mouseDown(with event: NSEvent) {
         if readerMarkup?.handleClick(at: convert(event.locationInWindow, from: nil)) == true { return }
+        let marks = readerMarkup?.marksDrags == true && !event.modifierFlags.contains(.control)
+        // Only what this press selects is marked, not what was selected before it.
+        if marks { clearSelection() }
         super.mouseDown(with: event)
+        // PDFKit follows the drag to its end in here.
+        if marks { readerMarkup?.highlightSelection() }
+    }
+
+    /// The author can turn copying off in a PDF. PDFKit then does nothing on ⌘C and leaves Copy out of its menu.
+    private var refusesCopying: Bool {
+        document.map { !$0.isLocked && !$0.allowsCopying } ?? false
+    }
+
+    /// Says why ⌘C did nothing.
+    lazy var explainRefusedCopy: () -> Void = { [weak self] in
+        guard let window = self?.window else { return }
+        let alert = NSAlert()
+        alert.messageText = String(localized: "This PDF doesn’t allow copying")
+        alert.informativeText = String(localized: "Its author turned copying off.")
+        alert.beginSheetModal(for: window)
+    }
+
+    override func copy(_ sender: Any?) {
+        if refusesCopying { explainRefusedCopy() } else { super.copy(sender) }
+    }
+
+    /// Edit > Undo and ⌘Z while the page has the keyboard: the last highlight or note, as the toolbar's arrow.
+    @objc func undo(_ sender: Any?) { readerMarkup?.undo() }
+
+    /// With no mark to take back, Undo is the window's as before, and the menu shows that.
+    override func responds(to selector: Selector!) -> Bool {
+        if selector == #selector(undo(_:)) { return readerMarkup?.canUndo == true }
+        return super.responds(to: selector)
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = super.menu(for: event) ?? NSMenu()
+        putCopyFirst(in: menu)
         if let note = readerMarkup?.noteAction(at: convert(event.locationInWindow, from: nil)) {
             menu.addItem(.separator())
             menu.addItem(MenuAction(note).menuItem(String(localized: "Add or Edit Note")))
@@ -941,6 +1204,39 @@ final class LaerPDFView: PDFView {
         return menu
     }
 
+    /// PDFKit's menu puts Copy in the middle of some twenty items, most of them about zoom and page layout. Copy goes
+    /// first and those go into a submenu.
+    private func putCopyFirst(in menu: NSMenu) {
+        let copying = #selector(NSText.copy(_:))
+        let refused = refusesCopying
+        var groups = menu.items.split(whereSeparator: \.isSeparatorItem).map { $0.filter { $0.action != copying } }
+        menu.removeAllItems()
+        let copy = MenuAction(isEnabled: { [weak self] in
+            !refused && self?.currentSelection?.string?.isEmpty == false
+        }) { [weak self] in self?.copy(nil) }
+        groups.insert([copy.menuItem(refused ? String(localized: "This PDF Doesn’t Allow Copying")
+                                             : String(localized: "Copy"))], at: 0)
+
+        func group(with action: Selector) -> Int? { groups.firstIndex { $0.contains { $0.action == action } } }
+        if let first = group(with: #selector(PDFView.zoomIn(_:))),
+           let last = group(with: #selector(PDFView.goToNextPage(_:))) ?? group(with: #selector(PDFView.goToPreviousPage(_:))),
+           first <= last {
+            let view = NSMenuItem(title: String(localized: "Page View"), action: nil, keyEquivalent: "")
+            let submenu = NSMenu(title: view.title)
+            Self.fill(submenu, with: Array(groups[first...last]))
+            view.submenu = submenu
+            groups.replaceSubrange(first...last, with: [[view]])
+        }
+        Self.fill(menu, with: groups)
+    }
+
+    private static func fill(_ menu: NSMenu, with groups: [[NSMenuItem]]) {
+        for group in groups where !group.isEmpty {
+            if menu.numberOfItems > 0 { menu.addItem(.separator()) }
+            group.forEach { menu.addItem($0) }
+        }
+    }
+
     private final class MenuAction: NSObject, NSMenuItemValidation {
         let isEnabled: () -> Bool
         let run: () -> Void
@@ -960,6 +1256,30 @@ final class LaerPDFView: PDFView {
         @objc private func invoke(_ sender: NSMenuItem) { run() }
 
         func validateMenuItem(_ menuItem: NSMenuItem) -> Bool { isEnabled() }
+    }
+}
+
+/// Holds the PDF views of hidden tabs. PDFKit forgets a page's drawn tiles when its view leaves the window, and the page
+/// came back empty for a quarter to half a second. Here the views stay in the window, hidden, and keep their size however
+/// the reader is dragged, so they cost nothing until their tab returns.
+final class HiddenPDFShelf: NSView {
+    /// Hidden tabs whose drawn pages are kept, those shown last: roughly 50 to 130 MB each in dark, in a
+    /// large window. Others are drawn again when they return.
+    static let limit = 4
+
+    init() {
+        super.init(frame: .zero)
+        isHidden = true
+        autoresizesSubviews = false
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    /// Takes the view of a tab being hidden. One whose tab has closed, or whose window is going, is left alone.
+    func take(_ view: LaerPDFView) {
+        guard window != nil, view.window === window, view.shelf === self else { return }
+        view.hide(on: self)
+        for forgotten in subviews.dropLast(Self.limit) { forgotten.removeFromSuperview() }
     }
 }
 

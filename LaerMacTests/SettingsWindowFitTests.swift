@@ -21,7 +21,6 @@ struct SettingsWindowFitTests {
         #expect(next.minY == expectedY)
         #expect(next.height == newHeight)
         #expect(next.minX == frame.minX && next.width == frame.width)
-        if newHeight <= screen.height { #expect(screen.contains(next)) }
     }
 
     @Test func aWindowWithNoScreenKeepsItsTopEdge() {

@@ -41,8 +41,17 @@ public struct ReadRequest: Sendable, Hashable {
         } else {
             components.path = path
         }
-        if !query.isEmpty { components.queryItems = query }
+        components.setRequestQuery(query)
         return components.string ?? path
+    }
+}
+
+extension URLComponents {
+    /// `queryItems` leaves "+" bare, which servers read as a space.
+    mutating func setRequestQuery(_ items: [URLQueryItem]) {
+        guard !items.isEmpty else { return }
+        queryItems = items
+        percentEncodedQuery = percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
     }
 }
 
@@ -64,6 +73,18 @@ public struct ReadResponse: Sendable {
         self.finalURL = finalURL
         self.redirectLocation = redirectLocation
         self.body = body
+    }
+}
+
+extension ReadResponse {
+    /// Seconds to wait from a `Retry-After` header, which holds either seconds or an HTTP date.
+    public static func retryAfter(header: String, now: Date = Date()) -> TimeInterval? {
+        if let seconds = TimeInterval(header) { return seconds }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        return formatter.date(from: header).map { max(0, $0.timeIntervalSince(now)) }
     }
 }
 

@@ -108,10 +108,13 @@ import Testing
     }
 
     @Test func marksStackAsTheyAreDrawn() {
-        // Ticks 2 pt tall 4 pt apart and a 6 pt gap, inside the column's inset.
         let marks: [NewCourseRailMark] = [.tick(planID: 1, isPast: false), .gap, .tick(planID: 2, isPast: false)]
-        #expect(G.centers(of: marks) == [G.inset + 1, G.inset + 2 + 4 + 3, G.inset + 2 + 4 + 6 + 4 + 1])
-        #expect(G.contentHeight(of: marks) == G.inset * 2 + 2 + 6 + 2 + 4 * 2)
+        #expect(G.centers(of: marks) == [
+            G.inset + G.tickHeight / 2,
+            G.inset + G.tickHeight + G.spacing + G.gapHeight / 2,
+            G.inset + G.tickHeight + G.spacing + G.gapHeight + G.spacing + G.tickHeight / 2,
+        ])
+        #expect(G.contentHeight(of: marks) == G.inset * 2 + G.tickHeight * 2 + G.gapHeight + G.spacing * 2)
         #expect(G.center(of: 2, marks: marks) == G.centers(of: marks)[2])
         #expect(G.center(of: 9, marks: marks) == nil)
     }

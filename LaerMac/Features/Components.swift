@@ -33,10 +33,9 @@ struct FreshnessLine: View {
         if hasContent {
             HStack(spacing: Space.s6) {
                 switch state.phase {
-                case .loading:
-                    Spinner()
+                case .loading: EmptyView()
                 case .failed(let message):
-                    ErrorLine(state.lastSuccess == nil ? message : "\(message) Showing the saved copy.")
+                    ErrorLine("\(message) Showing the saved copy.")
                 case .idle:
                     if state.isIncomplete {
                         Text("Partial list").font(Type.t11).foregroundStyle(Color.textMuted)
@@ -355,7 +354,8 @@ enum StudyDates {
         case .ended:
             return String(localized: "Ended")
         case .range(let start, let stop):
-            return weekRange(start, stop, now: now)
+            let local = NewCoursePlanZones(school: timeZone).plan(plan)
+            return weekRange(local.start ?? start, local.stop ?? stop, now: now)
         case .ongoing:
             return String(localized: "Now")
         case .starts(let start):
@@ -400,30 +400,9 @@ enum StudyDates {
         [course?.nonEmpty, statusText(status)].compactMap { $0 }.joined(separator: " · ").nonEmpty
     }
 
-    private enum TaskStatus {
-        case done, inProgress, submitted
-
-        init?(_ raw: String?) {
-            switch raw?.lowercased() {
-            case "completed", "done": self = .done
-            case "inprogress", "started": self = .inProgress
-            case "submitted", "handedin": self = .submitted
-            default: return nil
-            }
-        }
-    }
-
-    /// True when the task has a confirmed completed or submitted status.
-    static func isCompleted(_ task: StudyTask) -> Bool {
-        switch TaskStatus(task.status) {
-        case .done, .submitted: true
-        case .inProgress, nil: false
-        }
-    }
-
     /// A task's status in words. The normal state, not started, shows nothing.
     static func statusText(_ status: String?) -> String? {
-        switch TaskStatus(status) {
+        switch StudyTask.Progress(status) {
         case .done: "Done"
         case .inProgress: "In progress"
         case .submitted: "Submitted"

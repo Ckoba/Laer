@@ -38,7 +38,9 @@ enum MessageFixture {
     }
 
     /// Parsing a message's text is asynchronous; the specs wait until a preview can read it.
-    static func warm(_ threads: [MessageThread]) async {
+    /// Returns the texts as a search reads them.
+    @discardableResult
+    static func warm(_ threads: [MessageThread]) async -> [String: String] {
         for thread in threads {
             for message in [thread.lastMessage].compactMap({ $0 }) + (thread.recentMessages?.items ?? []) {
                 guard let html = message.text else { continue }
@@ -46,6 +48,9 @@ enum MessageFixture {
             }
         }
         for _ in 0..<5 { await Task.yield() }
+        let texts = NewMessagesSearchTexts()
+        await texts.read(threads)
+        return texts.plain
     }
 
     static func thread(
@@ -67,6 +72,11 @@ struct NewMessagesTextTests {
     private typealias Fixture = MessageFixture
     private let me = MessageFixture.me
     private let locale = MessageFixture.british
+
+    @Test(arguments: [("Week 3.1", "Week 3.1"), ("Report v1.2", "Report v1.2"), ("A/B notes.pdf", "A/B notes"), ("Outline.pdf", "Outline")])
+    func anAttachmentLosesOnlyItsFileExtension(name: String, shown: String) {
+        #expect(NewMessagesText.attachmentTitle(name) == shown)
+    }
 
     @Test func aNamedGroupIsTitledByItsName() {
         let thread = Fixture.thread(name: "Seminar group 3", with: ["Maja Holm", "Jonas Lind"])
@@ -172,22 +182,53 @@ struct NewMessagesTextTests {
             Fixture.thread(1, name: "Seminar group 3", with: ["Maja Holm", "Jonas Lind"], last: second, recent: [first, second]),
             Fixture.thread(2, with: ["Lars Vinter"], last: Fixture.message(20, by: 2, text: "Office hours moved.")),
         ]
-        await Fixture.warm(threads)
-        let byText = NewMessagesText.visible(threads, query: "reading", unreadOnly: false, keeping: nil, me: me, locale: locale)
+        let texts = await Fixture.warm(threads)
+        let byText = NewMessagesText.visible(threads, query: "reading", in: texts, unreadOnly: false, keeping: nil, me: me, locale: locale)
         #expect(byText.map(\.threadId) == [1])
-        #expect(NewMessagesText.preview(threads[0], me: me, matching: "reading") == "Maja H: The reading list is in the folder.")
+        #expect(NewMessagesText.preview(threads[0], me: me, matching: "reading", in: texts) == "Maja H: The reading list is in the folder.")
         let byTitle = NewMessagesText.visible(threads, query: "  lars ", unreadOnly: false, keeping: nil, me: me, locale: locale)
         #expect(byTitle.map(\.threadId) == [2])
         #expect(NewMessagesText.visible(threads, query: "", unreadOnly: false, keeping: nil, me: me, locale: locale).count == 2)
-        #expect(NewMessagesText.visible(threads, query: "zebra", unreadOnly: false, keeping: nil, me: me, locale: locale).isEmpty)
+        #expect(NewMessagesText.visible(threads, query: "zebra", in: texts, unreadOnly: false, keeping: nil, me: me, locale: locale).isEmpty)
+    }
+
+    /// A named group shows its writers in the list, so a search for one of them must not say there is nothing.
+    @Test func searchFindsThePeopleInAGroupButNotOneself() {
+        let left = Fixture.message(10, by: 9, name: "Emil Tang", text: "Same here")
+        let threads = [
+            Fixture.thread(1, name: "Reading circle", with: ["Maja Holm", "Jonas Lind"], last: left),
+            Fixture.thread(2, name: "Lab partners", with: ["Sara Ek", "Ida Berg"], last: Fixture.message(20, by: 1, name: "Alex Rowe", text: "On my way")),
+        ]
+        func found(_ query: String) -> [Int] {
+            NewMessagesText.visible(threads, query: query, unreadOnly: false, keeping: nil, me: me, locale: locale).map(\.threadId)
+        }
+        #expect(found("jonas") == [1])
+        #expect(found("emil") == [1], "the last writer has left the group")
+        #expect(found("ida") == [2])
+        #expect(found("alex rowe").isEmpty)
+    }
+
+    /// More texts than the cache the rows draw from holds. Searching that cache read the dropped ones again on every
+    /// pass, without end, and found nothing.
+    @Test func aSearchFindsEveryMessageHoweverManyAreLoaded() async {
+        let threads = (1...700).map {
+            Fixture.thread($0, with: ["Lars Vinter"], last: Fixture.message($0, by: 2, text: "Tide table \($0) settles"))
+        }
+        let texts = NewMessagesSearchTexts()
+        await texts.read(threads)
+        let found = NewMessagesText.visible(threads, query: "settles", in: texts.plain, unreadOnly: false, keeping: nil, me: me, locale: locale)
+        #expect(found.count == threads.count)
+        // What is no longer loaded is not kept.
+        await texts.read([threads[0]])
+        #expect(texts.plain.count == 1)
     }
 
     @Test(arguments: ["andre", "soren", "Søren", "aero"]) func searchFindsAnAccentedNameTypedPlain(query: String) async {
         let thread = Fixture.thread(1, with: ["André Lind", "Søren Kær", "Aase Lie"], last: Fixture.message(10, by: 2, text: "See the résumé for Ærø."))
-        await Fixture.warm([thread])
-        #expect(NewMessagesText.visible([thread], query: query, unreadOnly: false, keeping: nil, me: me, locale: locale).count == 1)
+        let texts = await Fixture.warm([thread])
+        #expect(NewMessagesText.visible([thread], query: query, in: texts, unreadOnly: false, keeping: nil, me: me, locale: locale).count == 1)
         for word in ["resume", "aero"] {
-            #expect(NewMessagesText.preview(thread, me: me, matching: word)?.contains("résumé for Ærø") == true)
+            #expect(NewMessagesText.preview(thread, me: me, matching: word, in: texts)?.contains("résumé for Ærø") == true)
         }
     }
 

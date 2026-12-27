@@ -7,8 +7,11 @@ import LaerFixtures
 /// bodies. Expectations follow the process zone, so run the suite under several `TZ` values:
 /// `for tz in UTC America/Los_Angeles Europe/Oslo Pacific/Chatham; do TZ=$tz swift test --filter RouteDateRuleTests; done`
 @Suite struct RouteDateRuleTests {
-    /// The profile's zone: no daylight saving and a quarter-hour offset, so it never matches a test zone by accident.
-    static let profileZone = TimeZone(identifier: "Asia/Kathmandu")!
+    /// The profile's zone: no daylight saving and a quarter-hour offset, which few Macs share. A Mac that does gets another.
+    static let profileZone: TimeZone = {
+        let nepal = TimeZone(identifier: "Asia/Kathmandu")!
+        return TimeZone.current.secondsFromGMT() == nepal.secondsFromGMT() ? TimeZone(identifier: "Australia/Eucla")! : nepal
+    }()
 
     // MARK: How a route is given the profile zone
 

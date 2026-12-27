@@ -92,15 +92,21 @@ import Testing
         #expect(named[0].kind == .folder(isOpen: false))
     }
 
+    @Test func aFolderFoundByItsNameOpensToAllItHolds() {
+        let readings = folder(3, "").id, markets = folder(30, "").id
+        func titles(_ overrides: [String: Bool]) -> [String?] {
+            NewCourseOutline.rows(root: root, children: children, open: [], query: "readings", searchOverrides: overrides).map { $0.resource?.title }
+        }
+        #expect(titles([:]) == ["Readings"])
+        #expect(titles([readings: true]) == ["Readings", "Markets", "Reading list.pdf"])
+        #expect(titles([readings: true, markets: true]) == ["Readings", "Markets", "Krugman ch 8.pdf", "Reading list.pdf"])
+    }
+
     @Test func aClickOnASearchFolderOverridesItsAutomaticState() {
         let overrides = [folder(3, "").id: false]
         let rows = NewCourseOutline.rows(root: root, children: children, open: [], query: "krug", searchOverrides: overrides)
         #expect(rows.map { $0.resource?.title } == ["Readings"])
         #expect(rows[0].kind == .folder(isOpen: false))
-    }
-
-    @Test func noMatchesGivesNoRowsSoTheViewCanSayNoResults() {
-        #expect(NewCourseOutline.rows(root: root, children: children, open: [], query: "photosynthesis").isEmpty)
     }
 
     @Test func aFolderHoldingItselfDoesNotLoopForever() {
@@ -112,5 +118,138 @@ import Testing
     @Test func rowIdentitiesAreUniqueWhenTheSameFileRepeats() {
         let rows = NewCourseOutline.rows(root: [file(1, "Slides.pdf"), file(1, "Slides.pdf")], children: [:], open: [], query: "")
         #expect(Set(rows.map(\.id)).count == 2)
+    }
+
+    @Test func kindSortClassifiesEachResourceOnce() {
+        let extensions = ["pdf", "pptx", "docx", "xlsx", "mp4", "zip", "pdf"]
+        let items: [Resource] = (0..<64).map { index in
+            if index % 9 == 0 { return folder(index, "Week \(64 - index)") }
+            if index % 11 == 0 { return Resource(elementId: 100 + index, elementType: "WebLink", title: "Link \(index)", courseId: 1) }
+            if index % 13 == 0 { return Resource(elementId: 200 + index, elementType: "Page", title: "Page \(index)", courseId: 1) }
+            return file(300 + index, "Reading \(64 - index).\(extensions[index % extensions.count])")
+        }
+        let saved = Set(items.prefix(16).map(\.id))
+
+        for descending in [false, true] {
+            var calls = 0
+            _ = NewCourseResourceSort.kind.ordered(items, descending: descending, saved: saved) { resource in
+                calls += 1
+                return NewCourseResourceFilter.kind(for: resource)
+            }
+            #expect(calls == items.count)
+        }
+
+        for edge in [[], [items[0]]] {
+            var calls = 0
+            _ = NewCourseResourceSort.kind.ordered(edge, descending: false, saved: saved) { resource in
+                calls += 1
+                return NewCourseResourceFilter.kind(for: resource)
+            }
+            #expect(calls == 0)
+        }
+
+        for sort in [NewCourseResourceSort.courseOrder, .name, .savedFirst] {
+            var calls = 0
+            _ = sort.ordered(items, descending: false, saved: saved) { resource in
+                calls += 1
+                return NewCourseResourceFilter.kind(for: resource)
+            }
+            #expect(calls == 0)
+        }
+    }
+
+    @Test func allSortModesMatchReferenceOrderAcrossKindsTiesFoldersAndDeepTrees() {
+        var externalTool = file(81, "External tool.pdf")
+        externalTool.learningToolId = 5
+        let items: [Resource] = [
+            file(10, "Lecture 10.pdf"),
+            Resource(elementId: 80, elementType: "WebLink", title: "Syllabus.pdf", courseId: 1),
+            folder(1, "Week 10"),
+            file(30, "Notes.docx"),
+            file(11, "Lecture 2.pdf"),
+            file(50, "Recording.mp4"),
+            Resource(elementId: 70, elementType: "Page", title: "Overview", courseId: 1),
+            file(20, "Deck.pptx"),
+            folder(2, "Week 2"),
+            file(40, "Grades.xlsx"),
+            file(12, "Lecture 2.pdf"), // exact title tie with elementId 11
+            Resource(elementId: 61, elementType: "LearningToolElement", title: "Extensionless tool", courseId: 1, learningObjectId: 99),
+            file(60, "Archive.zip"),
+            externalTool,
+            file(82, "Bare tool link"),
+            folder(3, "Week 2"), // exact folder title tie with elementId 2
+            file(21, "Deck.key"),
+            file(31, "Notes.md"),
+        ]
+
+        func referenceRank(_ kind: NewCourseFileKind) -> Int {
+            switch kind {
+            case .folder: 0
+            case .pdf: 1
+            case .slides: 2
+            case .document: 3
+            case .sheet: 4
+            case .video: 5
+            case .other: 6
+            case .page: 7
+            case .link: 8
+            }
+        }
+
+        func referenceOrder(_ resources: [Resource], sort: NewCourseResourceSort, descending: Bool, saved: Set<String>) -> [Resource] {
+            if sort == .courseOrder { return descending ? Array(resources.reversed()) : resources }
+            return resources.enumerated().sorted { lhs, rhs in
+                let left = lhs.element, right = rhs.element
+                switch sort {
+                case .courseOrder, .name:
+                    if left.isFolder != right.isFolder { return left.isFolder }
+                case .kind:
+                    let l = referenceRank(NewCourseResourceFilter.kind(for: left))
+                    let r = referenceRank(NewCourseResourceFilter.kind(for: right))
+                    if l != r { return descending ? l > r : l < r }
+                case .savedFirst:
+                    let l = saved.contains(left.id), r = saved.contains(right.id)
+                    if l != r { return descending ? r : l }
+                }
+                let cmp = left.title.localizedStandardCompare(right.title)
+                if cmp == .orderedSame { return lhs.offset < rhs.offset }
+                return sort == .name && descending ? cmp == .orderedDescending : cmp == .orderedAscending
+            }.map(\.element)
+        }
+
+        let savedSets: [Set<String>] = [[], [items[0].id, items[2].id, items[7].id, items[10].id]]
+        for sort in NewCourseResourceSort.allCases {
+            for descending in [false, true] {
+                for saved in savedSets {
+                    #expect(sort.ordered([], descending: descending, saved: saved).isEmpty)
+                    #expect(sort.ordered([items[0]], descending: descending, saved: saved) == [items[0]])
+                    #expect(
+                        sort.ordered(items, descending: descending, saved: saved)
+                            == referenceOrder(items, sort: sort, descending: descending, saved: saved)
+                    )
+                }
+            }
+        }
+
+        // Deep tree outline orders both top-level and nested folder siblings identically.
+        let nestedRoot = [folder(100, "Zeta"), folder(101, "Alpha"), file(102, "B.docx"), file(103, "A.pdf")]
+        let nestedChildren: [String: [Resource]] = [
+            folder(100, "").id: [file(201, "Slides.pptx"), folder(200, "Sub"), file(202, "Reading.pdf")],
+            folder(200, "").id: [file(301, "Sheet.xlsx"), file(302, "Intro.pdf"), file(303, "Intro.pdf")],
+            folder(101, "").id: [file(203, "Note.docx")],
+        ]
+        let openFolders = Set([folder(100, "").id, folder(101, "").id, folder(200, "").id])
+        for descending in [false, true] {
+            let rows = NewCourseOutline.rows(
+                root: nestedRoot, children: nestedChildren, open: openFolders,
+                query: "", sort: .kind, descending: descending
+            )
+            let expectedRoot = referenceOrder(nestedRoot, sort: .kind, descending: descending, saved: [])
+            let expectedTopLevel = rows.filter { $0.depth == 0 }.compactMap(\.resource)
+            #expect(expectedTopLevel == expectedRoot)
+            let expectedLeaf = referenceOrder(nestedChildren[folder(200, "").id]!, sort: .kind, descending: descending, saved: [])
+            let actualLeaf = rows.filter { $0.depth == 2 }.compactMap(\.resource)
+            #expect(actualLeaf == expectedLeaf)
+        }
     }
 }

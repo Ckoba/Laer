@@ -18,6 +18,13 @@ struct SearchReturnState {
     var onlineSummary: OnlineSearchSummary?
     var expandedDocuments: Set<String>
     var onlineOverride: Bool? = nil
+
+    mutating func forgetRecognizedText() {
+        if localHits.contains(where: { $0.id == selectedID && $0.document?.recognizedText == true }) {
+            selectedID = nil
+        }
+        localHits.removeAll { $0.document?.recognizedText == true }
+    }
 }
 
 /// Where someone is inside a course's Materials: the folders they opened and the page they read.
@@ -108,11 +115,18 @@ final class Navigation {
     private var courseTabs: [Int: CourseTab] = [:]
     var expandedCourses: Set<Int> = []
     private var folders: [Int: FolderPlace] = [:]
+    /// The folders left open in each course's Resources, by the folder's id, until Laer quits or the account changes.
+    /// Opening one is no step in the history.
+    var openResourceFolders: [Int: Set<String>] = [:]
+    /// The last `FolderPlace.opening` each course's Resources has shown, so coming back leaves a folder closed since closed.
+    @ObservationIgnored var shownFolderOpenings: [Int: UUID] = [:]
     /// The assignment or page open in Assignments or Course Updates.
     private(set) var openTask: StudyTask?
     private(set) var selectedThread: Int?
     /// The classic window's reply text.
     var replyDrafts: [Int: String] = [:]
+    /// The classic window's new message, kept as its replies are until it is sent or closed.
+    private(set) var classicNewMessage = NewMessageDraft()
     private(set) var redesignedReplyDrafts: [Int: String] = [:]
     private(set) var replyDraftSaveFailed = false
     @ObservationIgnored private var replyDraftsURL: URL?
@@ -129,6 +143,16 @@ final class Navigation {
         return compose
     }
 
+    /// The classic window's reply files and sends, which last as long as its reply text.
+    @ObservationIgnored private var classicReplyComposes: [Int: NewMessagesCompose] = [:]
+
+    func classicReplyCompose(for threadId: Int) -> NewMessagesCompose {
+        if let compose = classicReplyComposes[threadId] { return compose }
+        let compose = NewMessagesCompose()
+        classicReplyComposes[threadId] = compose
+        return compose
+    }
+
     /// The new message being written, kept wherever the person goes meanwhile, as a reply is. Only sending it or
     /// discarding it empties it. Its people and text are saved with the reply drafts; its files last the session.
     private(set) var newMessage = NewMessageDraft()
@@ -138,9 +162,12 @@ final class Navigation {
     }
     /// Messages shows the new message in the conversation's place.
     private(set) var isWritingNewMessage = false
+    /// Goes up each time a new message is asked for, also while one is open.
+    private(set) var newMessageRequests = 0
     private(set) var newMessageSaveFailed = false
 
     func writeNewMessage() {
+        newMessageRequests += 1
         selectThread(nil)
         isWritingNewMessage = true
     }
@@ -411,8 +438,17 @@ final class Navigation {
     /// Drops search results that came from recognized text once that text is removed, so going back to search
     /// can't reopen them.
     func forgetRecognizedText() {
-        searchReturn?.localHits.removeAll { $0.document?.recognizedText == true }
-        if searchTarget?.document?.recognizedText == true { clearSearchTarget() }
+        func purge(_ entry: inout HistoryEntry) {
+            entry.search?.forgetRecognizedText()
+            if entry.place.searchTarget?.document?.recognizedText == true { entry.place.searchTarget = nil }
+        }
+        if var entry = current {
+            purge(&entry)
+            current = entry
+        }
+        history.update(purge)
+        paletteRestore?.forgetRecognizedText()
+        if searchTarget?.document?.recognizedText == true { searchTarget = nil }
     }
 
     func tabBinding(for courseId: Int) -> Binding<CourseTab> {
@@ -458,16 +494,6 @@ final class Navigation {
         )
     }
 
-    /// Kept for the palette, which clears it when the results it saved stop existing: forgets every saved search.
-    private var searchReturn: SearchReturnState? {
-        get { current?.search }
-        set {
-            guard newValue == nil else { return }
-            current?.search = nil
-            history.update { $0.search = nil }
-        }
-    }
-
     // MARK: Recording
 
     /// Nothing from another account stays open or reachable with Back.
@@ -480,6 +506,8 @@ final class Navigation {
         selection = .home
         courseTabs = [:]
         expandedCourses = []
+        openResourceFolders = [:]
+        shownFolderOpenings = [:]
         resetWindow()
     }
 
@@ -489,6 +517,8 @@ final class Navigation {
         selectedThread = nil
         isWritingNewMessage = false
         replyDrafts = [:]
+        classicReplyComposes = [:]
+        classicNewMessage = NewMessageDraft()
         searchTarget = nil
         openedPlan = nil
         searchArrival = nil
@@ -500,7 +530,10 @@ final class Navigation {
         reset()
     }
 
-    func viewerDidChange() { record() }
+    func viewerDidChange(at now: Date = .now) { record(at: now) }
+
+    /// The tabs brought back at launch belong to the place it starts on.
+    func tabsRestored() { settle {} }
 
     /// A jump inside the open file (a contents row, Go to Page, Find) is a move too: Back returns to the page it left.
     /// Page history holds the open tab's pages, not those of a reading beside it.
@@ -513,14 +546,14 @@ final class Navigation {
         history.push(leaving)
     }
 
-    private func record() {
+    private func record(at now: Date = .now) {
         guard let model else { return }
         let place = place(model)
         guard var leaving = current else {
             reset()
             return
         }
-        guard place != leaving.place, Date() >= settlesUntil, !isResultFile(place, after: leaving.place) else {
+        guard place != leaving.place, now >= settlesUntil, !isResultFile(place, after: leaving.place, at: now) else {
             current?.place = place
             return
         }
@@ -550,12 +583,11 @@ final class Navigation {
         openedPlan = nil
         searchArrival = UUID()
         isArrivingFromSearch = true
+        resultFileUntil = .distantPast
         change()
         isArrivingFromSearch = false
         if let model { current = HistoryEntry(place: place(model), expandedCourses: expandedCourses) }
-        // The result's file opens a moment later; that belongs to this entry, not a new one.
         settlesUntil = Date().addingTimeInterval(1.5)
-        resultFileUntil = Date().addingTimeInterval(10)
     }
 
     /// Opens a course on its Plans tab, showing the list rather than a plan opened earlier.
@@ -688,6 +720,7 @@ final class Navigation {
         var opening: Task<Void, Never>?
         arrive(at: hit, from: search) {
             if hit.document != nil {
+                resultFileUntil = Date().addingTimeInterval(10)
                 model.openSearchDocument(hit)
                 return
             }
@@ -740,14 +773,21 @@ final class Navigation {
     }
 
     func openNotification(_ notification: ParityNotification) -> URL? {
-        openUpdateLinks([notification.url, notification.contentUrl], courseId: nil)
+        // "… added Slides.pptx in …" links to the course alone. Its Updates list only posts, its Resources the file.
+        let addedFile = notification.text.map(PlainText.from).map(Self.namesFile) == true
+        return openUpdateLinks([notification.url, notification.contentUrl], courseId: nil, tab: addedFile ? .materials : .updates)
     }
 
     func openUpdate(_ update: CourseUpdate, courseId: Int) {
         _ = openUpdateLinks([update.url, update.contentUrl], courseId: courseId)
     }
 
-    private func openUpdateLinks(_ links: [String?], courseId: Int?) -> URL? {
+    static func namesFile(_ text: String) -> Bool {
+        text.range(of: #"\S\.(pdf|pptx?|ppsx?|docx?|xlsx?|csv|zip|png|jpe?g|mp4|mp3|key|pages|numbers|odt|odp|ods|rtf|txt)\b"#,
+                   options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    private func openUpdateLinks(_ links: [String?], courseId: Int?, tab: CourseTab = .updates) -> URL? {
         guard let model else { return nil }
         let urls = links.compactMap(model.absoluteURL)
         let course = courseId ?? urls.lazy.compactMap { url -> Int? in
@@ -758,9 +798,9 @@ final class Navigation {
             return value.flatMap(Int.init)
         }.first { id in model.courses.contains { $0.courseId == id } }
         for url in urls where Self.namesItem(url) {
-            if openSiteLink(url, courseId: course, courseTab: .updates) { return nil }
+            if openSiteLink(url, courseId: course, courseTab: tab) { return nil }
         }
-        if let course, visitCourse(course, tab: .updates) { return nil }
+        if let course, visitCourse(course, tab: tab) { return nil }
         return urls.first
     }
 
@@ -865,6 +905,7 @@ final class Navigation {
             let session = CollectionSession(model)
             let origin = place(model)
             let arrival = isArrivingFromSearch ? searchArrival : nil
+            if arrival != nil { resultFileUntil = Date().addingTimeInterval(10) }
             return Task {
                 let outcome = await model.open(resource, planReadings: planReadings)
                 guard outcome == .websiteOnly, session.isCurrent(model), place(model) == origin else { return }
@@ -963,11 +1004,9 @@ final class Navigation {
     }
 
     @discardableResult
-    func openSiteLink(_ url: URL, courseId: Int? = nil) -> Bool {
-        openSiteLink(url, courseId: courseId, courseTab: .plans)
-    }
-
-    private func openSiteLink(_ url: URL, courseId: Int?, courseTab: CourseTab, includeResource: Bool = true) -> Bool {
+    func openSiteLink(
+        _ url: URL, courseId: Int? = nil, courseTab: CourseTab = .plans, includeResource: Bool = true
+    ) -> Bool {
         guard let model, let origin = model.site?.baseURL, ItslearningHosts.sameOrigin(url, origin),
               let link = URLComponents(url: url, resolvingAgainstBaseURL: true) else { return false }
 
@@ -1040,7 +1079,7 @@ final class Navigation {
     }
 
     private func linkedResource(_ id: Int, type: String?, courseId: Int, model: AppModel) -> Resource? {
-        let prefix = AppModel.folderKeyPrefix(courseId: courseId)
+        let prefix = SnapshotCollection.folderKeyPrefix(courseId: courseId)
         let matches = model.resources.lazy.filter { $0.key.hasPrefix(prefix) }.flatMap(\.value).filter {
             $0.elementId == id && (type == nil || $0.elementType.lowercased() == type)
         }
@@ -1096,8 +1135,8 @@ final class Navigation {
         return paletteKind
     }
 
-    private func isResultFile(_ place: Place, after previous: Place) -> Bool {
-        guard Date() < resultFileUntil, place.file != nil else { return false }
+    private func isResultFile(_ place: Place, after previous: Place, at now: Date) -> Bool {
+        guard now < resultFileUntil, place.file != nil else { return false }
         var same = place
         same.file = previous.file
         guard same == previous else { return false }
@@ -1164,6 +1203,7 @@ final class Navigation {
         openedPlan = place.plan
         expandedCourses = entry.expandedCourses
         if var file = place.file {
+            var isGone = false
             // A replacement may have been saved after the tab was closed.
             if let saved = model.savedAssets[file.id], let url = model.downloads?.fileURLIfPresent(for: saved) {
                 if url != file.fileURL {
@@ -1178,10 +1218,14 @@ final class Navigation {
                 file = loaded
                 file.startPage = page ?? loaded.startPage
                 file.searchMatch = searchMatch
+            } else if file.fileURL == nil, let openingID = file.openingID, !model.isOpeningFile(openingID) {
+                // The download ended with no file after its tab was closed, so nothing would ever fill this one in.
+                if let tab = model.viewerTabs.first(where: { $0.id == file.id }) { file = tab } else { isGone = true }
             }
             // The tab may already have been asked for this page once, before moving on from it.
             if file.startPage != nil, file.id == model.viewerItem?.id { file.pageRequest = UUID() }
-            if let url = file.fileURL, !FileManager.default.fileExists(atPath: url.path) {
+            if let url = file.fileURL, !FileManager.default.fileExists(atPath: url.path) { isGone = true }
+            if isGone {
                 model.viewerItem = nil
                 model.viewerIsFull = false
             } else {
@@ -1586,6 +1630,7 @@ struct UpdateRailButton: View {
         return switch updater.phase {
         case .available(let version): "Update to Laer \(version)"
         case .failed: "Update failed"
+        case .idle, .checking: "App update"
         default: "Updating Laer"
         }
     }
@@ -1638,12 +1683,16 @@ struct UpdateProgressView: View {
                 } else {
                     TextButton("Try again", role: .primary) { updater.update() }
                 }
-            case .idle where usesNewUI:
+            case .idle:
                 HStack(alignment: .center, spacing: Space.s8) {
                     Text("Laer \(LaunchHistory.appVersion)")
-                        .font(NewUITokens.font(.secondary))
-                        .foregroundStyle(tokens.muted)
-                    action("Check again", primary: false) { updater.checkNow() }
+                        .font(usesNewUI ? NewUITokens.font(.secondary) : Type.t12)
+                        .foregroundStyle(usesNewUI ? tokens.muted : Color.textMuted)
+                    if usesNewUI {
+                        action("Check again", primary: false) { updater.checkNow() }
+                    } else {
+                        TextButton("Check again") { updater.checkNow() }
+                    }
                 }
                 .padding(.top, Space.s4)
             default:
@@ -1780,6 +1829,11 @@ struct ArchiveList: View {
                 .padding(.top, Space.s4)
                 .padding(.bottom, Space.s6)
                 .accessibilityAddTraits(.isHeader)
+            if case .failed(let message) = action.phase {
+                ErrorLine(message)
+                    .padding(.horizontal, Space.s8)
+                    .padding(.bottom, Space.s6)
+            }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: Space.s2) {
                     ForEach(model.archivedCourses) { course in
@@ -1803,7 +1857,7 @@ struct ArchiveList: View {
                         .overlay(alignment: .trailing) {
                             if ParityGate.writes {
                                 IconButton(Symbol.star, label: "Make active") {
-                                    Task { _ = await action.run { await model.toggleActive(course) } }
+                                    Task { _ = await action.run { try await model.toggleActive(course) } }
                                 }
                                 .disabled(action.isRunning)
                                 .padding(.trailing, Space.s4)
@@ -1812,7 +1866,7 @@ struct ArchiveList: View {
                         .contextMenu {
                             if ParityGate.writes {
                                 ActiveMenuItem(courseId: course.courseId, action: action) {
-                                    _ = await action.run { await model.toggleActive(course) }
+                                    _ = await action.run { try await model.toggleActive(course) }
                                 }
                             }
                         }

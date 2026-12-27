@@ -1,6 +1,7 @@
 import Foundation
 import LaerCore
 import LaerFixtures
+import os
 import Testing
 @testable import Laer
 
@@ -16,7 +17,87 @@ struct HostedFilesTests {
 
     init() { StubNetwork.reset() }
 
+    /// The disk write drains the backlog just as the network task is told to pause. Resuming first would leave the
+    /// task suspended for good.
+    @Test func aDownloadIsNeverResumedBeforeItsPauseTakesEffect() async {
+        let backlog = TransferBacklog()
+        let calls = OSAllocatedUnfairLock(initialState: [String]())
+        let drained = DispatchSemaphore(value: 0)
+        let size = TransferBacklog.pauseAbove + 1
+        backlog.received(size) {
+            Thread.detachNewThread {
+                backlog.written(size) { calls.withLock { $0.append("resume") } }
+                drained.signal()
+            }
+            Thread.sleep(forTimeInterval: 0.2)
+            calls.withLock { $0.append("suspend") }
+        }
+        await withCheckedContinuation { continuation in
+            Thread.detachNewThread {
+                drained.wait()
+                continuation.resume()
+            }
+        }
+        #expect(calls.withLock { $0 } == ["suspend", "resume"])
+    }
+
+    /// A home folder can sit on a disk whose name has a space or a letter outside ASCII.
+    @Test func aPDFArrivesInAFolderWhosePathNeedsEscaping() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(component: "Mine æ filer \(UUID())", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let address = "https://files.example.com/reading.pdf"
+        StubNetwork.route(address, .file(Self.pdf, type: "application/pdf"))
+        let staged = try #require(try await PDFPreviewTransfer.fetch(
+            URLRequest(url: URL(string: address)!), using: StubNetwork.network.downloads, into: folder,
+            redirect: { $0 }, onPage: { _ in }))
+        #expect(try Data(contentsOf: staged.file) == Self.pdf)
+    }
+
     // MARK: Message attachments and page files
+
+    @Test func pageAttachmentsWithDifferentQueriesOpenTheirOwnSavedBytes() async throws {
+        let files = try JSONDecoder().decode([ContentFile].self, from: Data("""
+        [
+            {"name":"First.txt","url":"https://example.itslearning.com/file/download.aspx?attachment=synthetic-first"},
+            {"name":"Second.txt","url":"https://example.itslearning.com/file/download.aspx?attachment=synthetic-second"}
+        ]
+        """.utf8))
+        let first = Data("First attachment".utf8)
+        let second = Data("Second attachment".utf8)
+        StubNetwork.route(try #require(files[0].url), .file(first, type: "text/plain"))
+        StubNetwork.route(try #require(files[1].url), .file(second, type: "text/plain"))
+        let transport = FixtureTransport()
+        let person = try await ItslearningClient(transport: transport).person()
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let model = AppModel(site: FixtureTransport.site, transport: transport, storageRoot: root,
+                             hostedNetwork: StubNetwork.network, courseFileFetch: FixtureFiles.fetch,
+                             restoreInjectedSession: {})
+        await model.startIsolatedSession(person: person)
+        do {
+            await model.openContentFile(files[0], blockId: 7)
+            let firstURL = try #require(model.viewerItem?.fileURL)
+            #expect(try Data(contentsOf: firstURL) == first)
+
+            await model.openContentFile(files[1], blockId: 7)
+            let secondURL = try #require(model.viewerItem?.fileURL)
+            #expect(try Data(contentsOf: secondURL) == second)
+            #expect(firstURL != secondURL)
+            #expect(model.viewerTabs.count == 2)
+            for tab in model.viewerTabs {
+                #expect(!tab.id.contains("attachment="))
+                #expect(!tab.id.contains("synthetic-"))
+            }
+
+            await model.openContentFile(files[0], blockId: 7)
+            #expect(model.viewerItem?.fileURL == firstURL)
+            #expect(StubNetwork.requests.count == 2)
+        } catch {
+            await model.cleanupForTesting()
+            throw error
+        }
+        await model.cleanupForTesting()
+    }
 
     @Test func attachmentOnTheResourceHostArrivesWithOnlyItsOwnCookies() async throws {
         StubNetwork.route("https://resource.itslearning.com/file/7", .file(Self.pdf, type: "application/pdf"))
@@ -26,6 +107,7 @@ struct HostedFilesTests {
         #expect(try Data(contentsOf: staged.file) == Self.pdf)
         #expect(staged.contentType == "application/pdf")
         #expect(StubNetwork.requests.map(\.url.host) == ["resource.itslearning.com"])
+        #expect(FixtureCookies.names(in: StubNetwork.requests.first?.cookie) == ["resource"])
         #expect(StubNetwork.requests.first?.authorization == nil)
     }
 

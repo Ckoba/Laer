@@ -5,11 +5,22 @@ import LaerFixtures
 import os
 import SwiftUI
 import Testing
+import UniformTypeIdentifiers
 @testable import Laer
 
 @Suite(.serialized)
 @MainActor
 struct AppModelSpecTests {
+    @Test func turningBriefsOffAllowsFreshAttemptsWhenEnabledAgain() async {
+        let briefs = LectureBriefs()
+        let enabled = briefs.isEnabled
+        defer { briefs.isEnabled = enabled }
+        briefs.attempted.insert("7|source")
+        await briefs.setEnabled(false)
+        await briefs.setEnabled(true)
+        #expect(!briefs.attempted.contains("7|source"))
+    }
+
     @Test func cancelledBrowserSignInIgnoresALateSuccess() async throws {
         try await withTestModel { model in
             await model.signOut()
@@ -309,7 +320,7 @@ struct AppModelSpecTests {
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { discardTestDefaults(defaults, suite: suite) }
         let keys = [
-            "recentFiles-1", CoursePreference.foldedTopics.key(courseId: 7, account: nil), CoursePreference.pinnedPlans.key(courseId: 7, account: nil),
+            "recentFiles-1", "studyLinks", CoursePreference.foldedTopics.key(courseId: 7, account: nil), CoursePreference.pinnedPlans.key(courseId: 7, account: nil),
             CoursePreference.donePlans.key(courseId: 7, account: "1-2"), CoursePreference.hiddenResources.key(courseId: 7, account: nil),
         ]
         for key in keys { defaults.set("Example topic", forKey: key) }
@@ -533,12 +544,38 @@ struct AppModelSpecTests {
             #expect(model.archivedCourses.map(\.courseId) == [11, 13])
 
             let active = try #require(model.courses.first { $0.courseId == 12 })
-            await model.toggleActive(active)
+            try await model.toggleActive(active)
 
             #expect(model.starredIds.isEmpty)
             #expect(model.archivedCourses.isEmpty)
             #expect(model.activeCourses.map(\.courseId) == [11, 12, 13])
             #expect(transport.writes.all.contains { $0.routeTemplate == "courses/{id}/toggleFavorite/v1" })
+        }
+    }
+
+    /// Also after a restart, and a new course takes the hue the active ones use least.
+    @Test func aCourseKeepsItsColourWhateverIsStarred() async throws {
+        let list = OSAllocatedUnfairLock(initialState: [11, 12, 13])
+        let transport = RecordingTransport(writes: ["courses/{id}/toggleFavorite/v1": .json("{}")], reads: specTransport { request in
+            guard request.routeTemplate == "courses/v4" else { return nil }
+            let ids = list.withLock { $0 }
+            return .json(FixtureResponses.page(ids.map { #"{"CourseId":\#($0),"Title":"Course \#($0)"}"# }.joined(separator: ","), count: ids.count))
+        })
+        try await withTestModel(transport: transport) { model in
+            await model.refreshCourses()
+            await model.refreshStarred()
+            let first = model.courseColorSlots
+            #expect(first == [12: 0, 11: 1, 13: 2], "a first run numbers the active courses first")
+            for id in [11, 13, 12, 11] {
+                try await model.toggleActive(try #require(model.courses.first { $0.courseId == id }))
+                #expect(model.courseColorSlots == first)
+            }
+            list.withLock { $0 = [9, 11, 12, 13] }
+            model.starredIds = [9, 12]
+            await model.refreshCourses()
+            #expect(model.courseColorSlots == first.merging([9: 1]) { old, _ in old })
+            let url = try #require(model.accountFile("course-colors.json"))
+            #expect(try JSONDecoder().decode([Int: Int].self, from: Data(contentsOf: url)) == model.courseColorSlots)
         }
     }
 
@@ -987,6 +1024,40 @@ struct AppModelSpecTests {
         }
     }
 
+    /// Found once saved, and once after updating from a version that did not read these files. A hit opens at its slide.
+    @Test(arguments: [("docx", nil), ("pptx", 1)] as [(String, Int?)])
+    func aWordInsideASavedOfficeFileIsFoundAndOpensThere(format: String, page: Int?) async throws {
+        let bytes = format == "docx" ? OfficeFileFixture.docx(["Opening", "The zanzibar example"])
+            : OfficeFileFixture.pptx([.init("Opening"), .init("Left out", isHidden: true), .init("The zanzibar example")])
+        try await withTestModel(fileFetcher: { _, _ in
+            let staged = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            try bytes.write(to: staged)
+            return .init(file: staged, suggestedName: "Example.\(format)", contentType: UTType(filenameExtension: format)?.preferredMIMEType)
+        }) { model in
+            @MainActor func hits() async -> [SearchHit] {
+                await model.search("zanzibar", scope: .course(11), kinds: [], fileExtension: nil)
+            }
+            await model.waitForSearchReadyForTesting()
+            let resource = Resource(elementId: 702, elementType: "LearningToolElement", title: "Example.\(format)", courseId: 11)
+            await model.download(resource)
+            await model.waitForDocumentSearchForTesting()
+            #expect(await hits().map { $0.document?.page } == [page])
+
+            // As an earlier version left it: the file saved, and nothing about it in the index.
+            let index = try #require(model.searchIndex)
+            try await index.removeDocument(resourceKey: resource.id)
+            try #require(await hits().isEmpty)
+            await model.loadSearchIndex()
+            await model.waitForDocumentSearchForTesting()
+            let hit = try #require(await hits().first)
+            #expect(try await index.documentKeysNeedingIndex(Array(model.savedAssets.values), includeOCR: false).isEmpty, "it is read again at every launch")
+
+            model.openSearchDocument(hit)
+            await waitUntil { model.viewerItem != nil }
+            #expect(model.viewerItem?.id == resource.id && model.viewerItem?.startPage == page)
+        }
+    }
+
     @Test func searchIndexesCoursesPlansSavedPDFPagesAndMergesOnlineHits() async throws {
         try await withTestModel { model in
             await model.waitForSearchReadyForTesting()
@@ -1083,7 +1154,160 @@ struct AppModelSpecTests {
         }
     }
 
-    @Test func onboardingOnlyEnablesNewInterfaceWhenChosen() async throws {
+    @Test func choosingTheSameSearchResultAgainAsksForItsPageAgain() async throws {
+        try await withTestModel { model in
+            await model.waitForSearchReadyForTesting()
+            await model.loadFolder(courseId: 11, folderId: nil)
+            let folder = model.resources[AppModel.folderKey(courseId: 11, folderId: nil)] ?? []
+            await model.download(try #require(folder.first { $0.title == "Syllabus.pdf" }))
+            await model.waitForDocumentSearchForTesting()
+            let hits = await model.search("silted up", scope: .everywhere, kinds: [.material], fileExtension: nil)
+            let hit = try #require(hits.first { $0.document?.page != nil })
+
+            model.openSearchDocument(hit)
+            await waitUntil { model.viewerItem != nil }
+            let first = try #require(model.viewerItem)
+            #expect(first.startPage == hit.document?.page)
+            model.openSearchDocument(hit)
+            await waitUntil(timeout: .seconds(2)) { model.viewerItem?.pageRequest != first.pageRequest }
+            #expect(model.viewerItem?.pageRequest != first.pageRequest)
+            #expect(model.viewerItem?.startPage == first.startPage)
+        }
+    }
+
+    /// Only a file that failed before, or one the person deleted, is left alone.
+    @Test func aReadingWhoseFetchAheadWasStoppedIsFetchedNextTime() async throws {
+        let defaults = UserDefaults.standard
+        let original = defaults.object(forKey: AppModel.fetchesAheadKey)
+        defer {
+            if let original { defaults.set(original, forKey: AppModel.fetchesAheadKey) }
+            else { defaults.removeObject(forKey: AppModel.fetchesAheadKey) }
+        }
+        defaults.set(true, forKey: AppModel.fetchesAheadKey)
+        let start = Date().addingTimeInterval(3600)
+        let plan = FixturePlans.plan(id: 1, title: "Next lecture", start: start, stop: start.addingTimeInterval(3600),
+                                     courseId: 11, resources: [(702, "Reading.pdf")])
+        let transport = specTransport { request in
+            request.routeTemplate == "course/{id}/plans/all/v1" && request.path.contains("/11/")
+                ? .json(FixtureResponses.plansPage([plan])) : nil
+        }
+        var attempts = 0
+        let fetcher: FileOpen.Fetch = { resource, _ in
+            attempts += 1
+            if attempts == 1 { throw CancellationError() }
+            return try FixtureFiles.stage(resource, chosenPDF: nil)
+        }
+        try await withTestModel(transport: transport, fileFetcher: fetcher) { model in
+            await model.refreshCourses()
+            model.starredIds = [11]
+            await model.loadPlans(courseId: 11)
+            await model.saveUpcomingReadings()
+            #expect(attempts == 1)
+            let file = Resource(elementId: 702, elementType: "LearningToolElement", title: "Reading.pdf", courseId: 11)
+            #expect(model.savedAssets[file.id] == nil)
+
+            await model.saveUpcomingReadings()
+            #expect(attempts == 2)
+            #expect(model.savedAssets[file.id]?.isAutoPrefetched == true)
+
+            await model.removeSavedFile(file)
+            await model.saveUpcomingReadings()
+            #expect(attempts == 2, "a file the person deleted is not fetched again")
+            #expect(model.savedAssets[file.id] == nil)
+        }
+    }
+
+    /// Until the person asks for the file again.
+    @Test func aSaveThePersonStoppedIsNotFetchedAhead() async throws {
+        let defaults = UserDefaults.standard
+        let original = defaults.object(forKey: AppModel.fetchesAheadKey)
+        defer {
+            if let original { defaults.set(original, forKey: AppModel.fetchesAheadKey) }
+            else { defaults.removeObject(forKey: AppModel.fetchesAheadKey) }
+        }
+        defaults.set(true, forKey: AppModel.fetchesAheadKey)
+        let start = Date().addingTimeInterval(3600)
+        let plan = FixturePlans.plan(id: 1, title: "Next lecture", start: start, stop: start.addingTimeInterval(3600),
+                                     courseId: 11, resources: [(702, "Reading.pdf")])
+        let transport = specTransport { request in
+            request.routeTemplate == "course/{id}/plans/all/v1" && request.path.contains("/11/")
+                ? .json(FixtureResponses.plansPage([plan])) : nil
+        }
+        var attempts = 0
+        let fetcher: FileOpen.Fetch = { resource, _ in
+            attempts += 1
+            if attempts <= 2 { try await Task.sleep(for: .seconds(30)) }
+            return try FixtureFiles.stage(resource, chosenPDF: nil)
+        }
+        try await withTestModel(transport: transport, fileFetcher: fetcher) { model in
+            await model.refreshCourses()
+            model.starredIds = [11]
+            await model.loadPlans(courseId: 11)
+            let file = Resource(elementId: 702, elementType: "LearningToolElement", title: "Reading.pdf", courseId: 11)
+            model.startFileSave(file)
+            await waitUntil { attempts == 1 }
+            model.stopFileSave(file)
+            await waitUntil { model.downloadStates[file.id] == .idle && model.fileSaves[file.id] == nil }
+            try #require(model.downloadStates[file.id] == .idle)
+
+            // The third attempt is the first that would succeed, so a wrong fetch ahead is stopped here.
+            let ahead = Task { await model.saveUpcomingReadings() }
+            await waitUntil(timeout: .milliseconds(300)) { attempts > 1 }
+            #expect(attempts == 1, "the save the person stopped came back")
+            ahead.cancel()
+            await ahead.value
+            try #require(attempts == 1)
+
+            // Opening it asks for it again. Leaving before it arrives is no reason to stop fetching it ahead.
+            let opened = Task { await model.download(file) }
+            await waitUntil { attempts == 2 }
+            opened.cancel()
+            await opened.value
+            await waitUntil { model.downloadStates[file.id] == .idle }
+            await model.saveUpcomingReadings()
+            #expect(attempts == 3)
+            #expect(model.savedAssets[file.id]?.isAutoPrefetched == true)
+        }
+    }
+
+    @Test func aProfileChangedOnTheSiteIsKeptForTheNextLaunch() async throws {
+        let suite = "LaerTests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        try await withTestModel { model in
+            guard case .ready(var person) = model.authState else { throw TestFailure.notReady }
+            model.personDefaults = defaults
+            person.timeZoneId = "Example zone"
+            await model.installVerifiedIdentityForTesting(person)
+            #expect(model.authState == .ready(person))
+            #expect(AppModel.cachedPerson(defaults) == person)
+        }
+    }
+
+    /// An expired token is renewed before the one attempt, never after it.
+    @Test func aWriteWithAnExpiredTokenRenewsItFirst() async throws {
+        let transport = FixtureTransport()
+        try await withTestModel(transport: transport) { model in
+            let writesAtRenewal = OSAllocatedUnfairLock(initialState: [Int]())
+            model.useOAuthForTesting(Self.tokens, recovery: SessionRecovery {
+                writesAtRenewal.withLock { $0.append(transport.writes.all.count) }
+            })
+            let sent = try await model.write { try await $0.sendMessage(text: "Hello", threadId: 300, attachments: []) }
+            #expect(sent.threadId == 300)
+            #expect(writesAtRenewal.withLock { $0 } == [0])
+            #expect(transport.writes.all.map(\.routeTemplate) == ["instantmessages/v2"])
+
+            model.useOAuthForTesting(Self.freshTokens, recovery: SessionRecovery {
+                writesAtRenewal.withLock { $0.append(-1) }
+            })
+            _ = try await model.write { try await $0.sendMessage(text: "Again", threadId: 300, attachments: []) }
+            #expect(writesAtRenewal.withLock { $0 } == [0], "a token that still works is not renewed")
+            #expect(transport.writes.all.count == 2)
+        }
+    }
+
+    /// The welcome never writes an interface nobody picked, so a later default can still reach them.
+    @Test func onboardingStoresAnInterfaceOnlyWhenChosen() async throws {
         let defaults = UserDefaults.standard
         let keys = [HomeInterface.preferenceKey, AppModel.optionalFeaturesAskedKey, AppModel.fetchesAheadKey]
         let previous = keys.map { defaults.object(forKey: $0) }
@@ -1093,13 +1317,10 @@ struct AppModelSpecTests {
         }
 
         try await withTestModel { model in
-            #expect(!defaults.bool(forKey: HomeInterface.preferenceKey))
             await model.dismissOptionalFeaturesPrompt(fetchAhead: false, lectureBriefs: false, tryNewUI: false)
-            #expect(!defaults.bool(forKey: HomeInterface.preferenceKey))
+            #expect(defaults.object(forKey: HomeInterface.preferenceKey) == nil)
             await model.dismissOptionalFeaturesPrompt(fetchAhead: false, lectureBriefs: false, tryNewUI: true)
-            #expect(defaults.bool(forKey: HomeInterface.preferenceKey))
-            await model.dismissOptionalFeaturesPrompt(fetchAhead: false, lectureBriefs: false, tryNewUI: false)
-            #expect(defaults.bool(forKey: HomeInterface.preferenceKey))
+            #expect(defaults.object(forKey: HomeInterface.preferenceKey) as? Bool == true)
         }
     }
 }

@@ -170,7 +170,7 @@ extension View {
 /// solid-glass hairline under Reduce Transparency, drawn on the edge as before, so it looks as it did.
 private struct ReaderGlassSurface: ViewModifier {
     @Environment(\.colorScheme) private var scheme
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
 
     func body(content: Content) -> some View {
         content

@@ -12,9 +12,28 @@ enum ViewerFiles {
     }
 
     /// Saved files have opaque names on disk. Anything leaving the app gets its real name. The copy is the app's
-    /// to hand out (Open, Share, Show in Finder), so it stays until the session ends.
+    /// to hand out (Open, Share, Show in Finder), so it stays until the session ends. Another app may have saved
+    /// edits into it: a copy that no longer matches the file is left alone, and the next one goes in a folder beside it.
     static func namedCopy(of source: URL, title: String) -> URL? {
-        copy(of: source, title: title, in: root)
+        let key = key(for: source)
+        var number = 1
+        while true {
+            let folderName = number == 1 ? key : "\(key)-\(number)"
+            let named = place(of: source, title: title, in: root, folderName: folderName)
+            guard FileManager.default.fileExists(atPath: named.path) else {
+                return copy(of: source, title: title, in: root, folderName: folderName)
+            }
+            if isUnchanged(named, from: source) { return named }
+            number += 1
+        }
+    }
+
+    /// A fresh copy keeps the file's size and date, so only one that was touched is read through.
+    private static func isUnchanged(_ copy: URL, from source: URL) -> Bool {
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey]
+        if let a = try? copy.resourceValues(forKeys: keys), let b = try? source.resourceValues(forKeys: keys),
+           a.fileSize == b.fileSize, a.contentModificationDate == b.contentModificationDate { return true }
+        return FileManager.default.contentsEqual(atPath: copy.path, andPath: source.path)
     }
 
     /// The copy a focus-mode title's proxy icon drags. It is the title's alone, kept apart from the copies handed
@@ -68,17 +87,21 @@ enum ViewerFiles {
         SHA256.hash(data: Data(source.standardizedFileURL.path.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
+    /// A title without its file extension, for a name that gets the file's own after it. An extension too long to be
+    /// told from words ("Budget.numbers") goes when it is the file's.
+    static func baseName(_ title: String, of file: URL?) -> String {
+        let name = title as NSString
+        guard let file, !file.pathExtension.isEmpty,
+              name.pathExtension.caseInsensitiveCompare(file.pathExtension) == .orderedSame,
+              !name.deletingPathExtension.isEmpty else { return NewMaterialFileRow.displayName(title) }
+        return name.deletingPathExtension
+    }
+
     /// Each document gets its own folder, named for a hash of where it is saved (not for the account, course or
     /// file), so two files with one name never replace each other's copy.
-    private static func copy(of source: URL, title: String, in root: URL, folderName: String? = nil) -> URL? {
-        let folder = root.appending(path: folderName ?? key(for: source), directoryHint: .isDirectory)
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let base = (title as NSString).deletingPathExtension
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
-        // File systems cap names at 255 bytes, and course titles can run long.
-        let short = String(base.prefix(120))
-        let named = folder.appending(path: "\(short.isEmpty ? "File" : short).\(source.pathExtension)")
+    private static func copy(of source: URL, title: String, in root: URL, folderName: String) -> URL? {
+        let named = place(of: source, title: title, in: root, folderName: folderName)
+        try? FileManager.default.createDirectory(at: named.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? FileManager.default.removeItem(at: named)
         do {
             try FileManager.default.copyItem(at: source, to: named)
@@ -86,5 +109,21 @@ enum ViewerFiles {
         } catch {
             return nil
         }
+    }
+
+    /// Where a copy with this title goes.
+    private static func place(of source: URL, title: String, in root: URL, folderName: String) -> URL {
+        let folder = root.appending(path: folderName, directoryHint: .isDirectory)
+        let base = baseName(title, of: source)
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+        // A single visible character can occupy several UTF-16 units on disk.
+        var short = ""
+        let limit = 255 - 1 - source.pathExtension.utf16.count
+        for character in base.prefix(120) {
+            guard short.utf16.count + character.utf16.count <= limit else { break }
+            short.append(character)
+        }
+        return folder.appending(path: "\(short.isEmpty ? "File" : short).\(source.pathExtension)")
     }
 }

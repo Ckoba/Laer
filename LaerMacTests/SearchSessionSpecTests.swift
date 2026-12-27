@@ -243,7 +243,8 @@ struct SearchSessionSpecTests {
         #expect(line(hit("m1", .material, detail: "Course one / Week 1")) == "Week 1")
         #expect(line(hit("m2", .material, detail: "Course one")) == nil)
         #expect(line(hit("p1", .plan)) == nil)
-        #expect(search.scopedCourse == 11)
+        #expect(line(hit("e1", .event, title: "Lab", detail: "Course oneway")) == "Course oneway")
+        #expect(line(hit("e2", .event, title: "Lab", detail: "Course one · Hall")) == "Hall")
     }
 
     @Test func anUpdateShowsItsAuthorCourseAndDate() async throws {
@@ -277,6 +278,27 @@ struct SearchSessionSpecTests {
     }
 
     // MARK: Searching
+
+    @Test func queryEnteredBeforeTheSavedIndexLoadsRunsAgainWhenReady() async throws {
+        try await withCoursesLoaded { model in
+            await model.waitForSearchReadyForTesting()
+            // Simulate startup with the same courses and tasks already saved in SQLite.
+            model.searchIndex = nil
+            let search = SearchSession(pauses: Self.noPauses)
+            search.text = "Course two"
+            let revision = model.searchRevision
+            let request = search.localRequest(revision: revision)
+            _ = await search.runLocal(model)
+            try #require(search.localHits.isEmpty)
+
+            await model.loadSearchIndex()
+            #expect(model.searchRevision == revision + 1)
+            if search.localRequest(revision: model.searchRevision) != request {
+                _ = await search.runLocal(model)
+            }
+            #expect(!search.localHits.isEmpty)
+        }
+    }
 
     @Test func anEmptyQueryShowsNothingAndAsksForText() async throws {
         try await withCoursesLoaded { model in
@@ -423,6 +445,33 @@ struct SearchSessionSpecTests {
         }
     }
 
+    /// Archived courses are searched only if the person asks for it in Settings, so without that they are not still to come:
+    /// not when the crawl ends, and not at the next launch, whatever an earlier version saved about it.
+    @Test func theNotFullyIndexedLineGoesOnceIndexingIsDone() async throws {
+        let key = "LaerIndexArchivedCourses", defaults = UserDefaults.standard, original = defaults.object(forKey: key)
+        defer { if let original { defaults.set(original, forKey: key) } else { defaults.removeObject(forKey: key) } }
+        defaults.set(false, forKey: key)
+        let line = "Some courses aren't fully indexed yet"
+        try await withTestModel { model in
+            await model.waitForSearchReadyForTesting()
+            await model.refreshCourses()
+            model.starredIds = [12]
+            let search = SearchSession()
+            search.text = "example"
+            model.searchCoverageIncomplete = true
+            #expect(search.statusLines(model, recognizesScans: false).contains(line))
+            await model.changeSearchCoverage()
+            try #require(model.searchIndexedAt != nil && !model.archivedCourses.isEmpty)
+            #expect(!search.statusLines(model, recognizesScans: false).contains(line))
+
+            struct Coverage: Codable, Sendable { var hasPendingWork: Bool }
+            try await model.snapshots?.save([Coverage(hasPendingWork: false)], collection: "search-coverage",
+                                            coverage: .incomplete, checkpoint: nil, at: Date())
+            await model.loadSearchIndex()
+            #expect(!search.statusLines(model, recognizesScans: false).contains(line))
+        }
+    }
+
     @Test func onlineResultsMergeWithLocalOnesWithoutDuplicates() async throws {
         try await withCoursesLoaded { model in
             await model.waitForSearchReadyForTesting()
@@ -486,7 +535,43 @@ struct SearchSessionSpecTests {
         }
     }
 
+    /// The index still holds a file's old text for a moment after a new copy is saved. That text is left out, and
+    /// must not use up the page.
+    @Test func textOfAnOlderCopyDoesNotHideTheNextPage() async throws {
+        try await withCoursesLoaded { model in
+            await model.waitForSearchReadyForTesting()
+            let index = try #require(model.searchIndex)
+            let old = try JSONDecoder().decode(LocalAsset.self, from: Data(#"""
+                {"id": "LearningToolElement-9001", "relativePath": "old.xlsx", "displayName": "A.xlsx", "byteCount": 1, "downloadedAt": 0}
+                """#.utf8))
+            try await index.replaceDocument(asset: old, resource: nil, pages: [DocumentSearchPage(index: 0, text: "Old text")])
+            try await index.update(group: "older-copy-spec", hits: ["B.xlsx", "C.xlsx"].map {
+                SearchHit(id: "material-\($0)", kind: .material, title: $0, courseId: 11)
+            }, complete: true)
+            let search = SearchSession(restoring: SearchReturnState(
+                text: "", scope: .everywhere, kind: .material, fileType: "xlsx", selectedID: nil, visibleCount: 1,
+                localHits: [], onlineHits: [], onlineSummary: nil, expandedDocuments: []), pauses: Self.noPauses)
+            _ = await search.runLocal(model)
+            #expect(search.localHits.map(\.title) == ["B.xlsx", "C.xlsx"])
+            #expect(search.paging == .more)
+        }
+    }
+
     // MARK: History (decision 0018)
+
+    /// Leaving while courses are still being asked keeps what had arrived; Back asks again, or the rest is never searched.
+    @Test func backAsksAgainWhenTheOnlineSearchHadNotFinished() async throws {
+        try await withCoursesLoaded { model in
+            await model.waitForSearchReadyForTesting()
+            let restored = SearchSession(restoring: SearchReturnState(
+                text: "Syllabus", scope: .everywhere, kind: nil, fileType: nil, selectedID: nil, visibleCount: 60, localHits: [],
+                onlineHits: [hit("material-11-first", .material)], onlineSummary: nil, expandedDocuments: []), pauses: Self.noPauses)
+            #expect(restored.onlineHits.map(\.id) == ["material-11-first"])
+            await restored.runOnline(model, enabled: true)
+            #expect(restored.onlineSummary?.searched == model.courses.count)
+            #expect(restored.onlineHits.contains { $0.id == "material-11-learningtoolelement-799" })
+        }
+    }
 
     @Test func backFromAResultRestoresTheSameQueryFiltersResultsAndRow() async throws {
         try await withCoursesLoaded { model in

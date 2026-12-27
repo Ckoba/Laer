@@ -1,7 +1,5 @@
 import SwiftUI
 
-// One primitive per control.
-
 // MARK: - Spinner
 
 /// Native mini progress indicator. Shows only after 180ms so fast loads never flash it.

@@ -53,7 +53,8 @@ import LaerFixtures
         let body = #"{"ElementId":1,"Deadline":"2030-01-15T14:00:00","Files":[]}"#
         let client = ItslearningClient(transport: RecordingTransport(routes: ["assignments/{id}/v1": body]))
         let result = try await SnapshotCollection.assignment(elementId: 1).read(client)
-        let expected = try #require(APIDate.parse("2030-01-15T14:00:00", zonelessIn: .current))
+        let expected = try #require(Calendar(identifier: .gregorian).date(
+            from: DateComponents(timeZone: .current, year: 2030, month: 1, day: 15, hour: 14)))
         #expect(result.items.first?.deadline == expected)
     }
 

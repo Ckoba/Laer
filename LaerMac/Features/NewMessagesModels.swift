@@ -159,6 +159,9 @@ final class NewMessagesTranscriptLoader {
 
     private var embedded: [InstantMessage] = []
     private var history: [Int64: InstantMessage] = [:]
+    /// The messages read without a gap, from the oldest to the newest. While there are earlier ones to load, nothing
+    /// from before them shows: what lies between is not known.
+    private var unbroken: ClosedRange<Int64>?
     private var me: Int?
     private var threadId: Int?
     /// Reads can end in another order than they began, and one begun before a star or a delete still carries the
@@ -169,7 +172,18 @@ final class NewMessagesTranscriptLoader {
     /// Messages the person starred or deleted here. The list's own copy has no such number, so it never replaces these.
     private var changedHere: Set<Int64> = []
 
+    @ObservationIgnored private var works: [Int64: NewMessageWork] = [:]
+    /// The first of the messages whose rows are all built at once; nil while that is every message.
+    @ObservationIgnored private(set) var builtFrom: Int64?
+
     static let pageSize = 30
+
+    func work(for id: Int64) -> NewMessageWork {
+        if let work = works[id] { return work }
+        let work = NewMessageWork()
+        works[id] = work
+        return work
+    }
 
     /// The newest message a read of this conversation has brought, so what the list alone knows of stays unread.
     var newestRead: Int64? { history.keys.max() }
@@ -179,8 +193,12 @@ final class NewMessagesTranscriptLoader {
         if threadId != thread.threadId {
             threadId = thread.threadId
             history = [:]
+            unbroken = nil
             readNumbers = [:]
             changedHere = []
+            works = [:]
+            builtFrom = nil
+            placements = []
             hasMore = false
             state = CollectionState()
             olderError = nil
@@ -201,15 +219,20 @@ final class NewMessagesTranscriptLoader {
         state.phase = .loading
         switch await fetchPage(using: model, threadId: id, before: nil) {
         case .success(let list):
-            for message in list.messages { history[message.id] = message }
-            hasMore = list.hasMore
+            join(list)
             state = CollectionState(phase: .idle, lastSuccess: Date())
-            if let animation {
-                let updated = MessagePlacement.transcript(embedded: embedded, history: history, me: me)
+            if animation != nil {
+                let updated = shown
                 let newest = updated.last
                 let receivedOwnMessage = newest?.isMine == true && newest?.id != placements.last?.id
-                if receivedOwnMessage { willAnimateNewest() }
-                NewHomeInput.animate(receivedOwnMessage ? animation : nil) { placements = updated }
+                if receivedOwnMessage {
+                    willAnimateNewest()
+                    // The message takes its room at once; its row and the scroll to it have the motion. With room that
+                    // grows, the scroll ends where the end was before, and the message stays behind the reply field.
+                    place(updated)
+                } else {
+                    NewHomeInput.animate(nil) { place(updated) }
+                }
             } else {
                 rebuild()
             }
@@ -218,6 +241,31 @@ final class NewMessagesTranscriptLoader {
         case nil:
             if threadId == id, state.phase == .loading { state.phase = .idle }
         }
+    }
+
+    /// Adds the newest page. It says whether there are earlier messages only where it reaches further back than what
+    /// has been read; where it does not reach that far, the older pages are to be loaded again from here.
+    private func join(_ page: MessageList) {
+        let ids = page.messages.map(\.id)
+        guard let first = ids.min(), let last = ids.max() else {
+            if unbroken == nil { hasMore = page.hasMore }
+            return
+        }
+        if let read = unbroken {
+            // A slow answer from before the messages read since.
+            guard last >= read.lowerBound else { return }
+            if page.hasMore, first > read.upperBound {
+                unbroken = first...last
+                hasMore = true
+            } else {
+                hasMore = page.hasMore && (first <= read.lowerBound || hasMore)
+                unbroken = min(first, read.lowerBound)...max(last, read.upperBound)
+            }
+        } else {
+            unbroken = first...last
+            hasMore = page.hasMore
+        }
+        for message in page.messages { history[message.id] = message }
     }
 
     /// A message the person just starred or deleted. It may be on an earlier page, which is not read again for it.
@@ -230,15 +278,19 @@ final class NewMessagesTranscriptLoader {
     }
 
     func loadOlder(using model: AppModel, threadId id: Int) async {
-        guard !Task.isCancelled, hasMore, !isLoadingOlder, let cursor = placements.first?.id else { return }
+        guard !Task.isCancelled, hasMore, !isLoadingOlder, let cursor = unbroken?.lowerBound ?? placements.first?.id else { return }
         isLoadingOlder = true
         olderError = nil
         defer { if threadId == id { isLoadingOlder = false } }
         switch await fetchPage(using: model, threadId: id, before: cursor) {
         case .success(let list):
+            // The newest page may meanwhile have left a gap above this one.
+            let read = unbroken ?? cursor...cursor
+            guard read.lowerBound <= cursor else { return }
             let page = list.messages.filter { $0.id < cursor }
             for message in page { history[message.id] = message }
             hasMore = list.hasMore && !page.isEmpty
+            unbroken = min(read.lowerBound, page.map(\.id).min() ?? cursor)...read.upperBound
             rebuild()
         case .failure(let error):
             olderError = model.message(for: error)
@@ -258,6 +310,11 @@ final class NewMessagesTranscriptLoader {
             var list = try await model.fetch(key: "messages-\(id)-\(UUID())") {
                 try await $0.messages(threadId: id, before: before, pageSize: size)
             }
+            // Rows are built as they scroll into view. With their text read beforehand they have their full height
+            // at once, and what is being read stays where it is.
+            for text in list.messages.compactMap(\.text) {
+                _ = await RichTextCache.loadBlocks(text, key: RichTextCache.key(for: text))
+            }
             guard !Task.isCancelled, threadId == id else { return nil }
             for (index, message) in list.messages.enumerated() {
                 if read >= readNumbers[message.id, default: 0] {
@@ -275,7 +332,15 @@ final class NewMessagesTranscriptLoader {
         }
     }
 
-    private func rebuild() {
-        placements = MessagePlacement.transcript(embedded: embedded, history: history, me: me)
+    private func rebuild() { place(shown) }
+
+    private func place(_ updated: [MessagePlacement]) {
+        builtFrom = NewMessagesTranscript.builtFrom(builtFrom, shown: updated.map(\.id), before: placements.map(\.id))
+        placements = updated
+    }
+
+    private var shown: [MessagePlacement] {
+        let first = hasMore ? unbroken?.lowerBound ?? .min : .min
+        return MessagePlacement.transcript(embedded: embedded.filter { $0.id >= first }, history: history.filter { $0.key >= first }, me: me)
     }
 }

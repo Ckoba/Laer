@@ -59,8 +59,8 @@ struct ReaderQuoteTests {
                 "\(pasteboard.string(forType: .string) ?? "")")
     }
 
-    /// Two pages whose labels are "iii" and "iv", written by hand because PDFKit cannot set labels.
-    private static func labelledPDF() -> Data {
+    /// Pages with labels of their own, "iii" and "iv" unless given, written by hand because PDFKit cannot set labels.
+    static func labelledPDF(_ labels: String = "0 << /S /r /St 3 >>", pages: [String] = ["Alpha page", "Beta page"]) -> Data {
         func page(contents: Int) -> String {
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 540 760] /Contents \(contents) 0 R /Resources << /Font << /F1 3 0 R >> >> >>"
         }
@@ -68,13 +68,12 @@ struct ReaderQuoteTests {
             let body = "BT /F1 18 Tf 40 700 Td (\(text)) Tj ET"
             return "<< /Length \(body.utf8.count) >>\nstream\n\(body)\nendstream"
         }
+        let kids = pages.indices.map { "\(4 + 2 * $0) 0 R" }.joined(separator: " ")
         let objects = [
-            "<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [0 << /S /r /St 3 >>] >> >>",
-            "<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>",
-            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-            page(contents: 5), stream("Alpha page"),
-            page(contents: 7), stream("Beta page")
-        ]
+            "<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [\(labels)] >> >>",
+            "<< /Type /Pages /Kids [\(kids)] /Count \(pages.count) >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+        ] + pages.enumerated().flatMap { [page(contents: 5 + 2 * $0.offset), stream($0.element)] }
         var out = "%PDF-1.4\n"
         var offsets: [Int] = []
         for (index, body) in objects.enumerated() {

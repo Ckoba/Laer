@@ -13,6 +13,18 @@ import Testing
     nonisolated static let standardFullScreen = CGSize(width: 1440, height: 900)
     nonisolated static let pro16FullScreen = CGSize(width: 1728, height: 1117)
 
+    /// Midday on a Wednesday in a week inside one month, so the day the tests run on changes nothing.
+    nonisolated static let ordinaryDay = Calendar(identifier: .gregorian)
+        .date(from: DateComponents(year: 2026, month: 3, day: 11, hour: 12))!
+    /// The week of New Year's Eve, whose "Dec – Jan 2027" label takes a row of its own.
+    nonisolated static let newYearWeek = Calendar(identifier: .gregorian)
+        .date(from: DateComponents(year: 2026, month: 12, day: 30, hour: 12))!
+    /// Not where weeks start on a Thursday or Friday, or years elsewhere.
+    nonisolated static let weekCrossesNewYear: Bool = {
+        guard let week = Calendar.current.dateInterval(of: .weekOfYear, for: newYearWeek) else { return false }
+        return !Calendar.current.isDate(week.start, equalTo: week.end.addingTimeInterval(-1), toGranularity: .year)
+    }()
+
     private func scrollViews(in view: NSView) -> [NSScrollView] {
         ((view as? NSScrollView).map { [$0] } ?? []) + view.subviews.flatMap { scrollViews(in: $0) }
     }
@@ -20,10 +32,24 @@ import Testing
     @Test(arguments: [airFullScreen, standardFullScreen, pro16FullScreen])
     func wholeTeachingDayFitsInFullScreenWithoutScrolling(size: CGSize) async throws {
         try await withHome(size: size) { host in
-            let overflowing = scrollViews(in: host).filter {
-                ($0.documentView?.frame.height ?? 0) > $0.contentView.bounds.height + 0.5
-            }.map { "\($0.contentView.bounds.height) of \($0.documentView?.frame.height ?? 0)" }
+            let overflowing = overflowingScrolls(in: host)
             #expect(overflowing.isEmpty, "Home scrolls vertically at \(Int(size.width))×\(Int(size.height)) (viewport of content): \(overflowing)")
+        }
+    }
+
+    private func overflowingScrolls(in host: NSView) -> [String] {
+        scrollViews(in: host).filter {
+            ($0.documentView?.frame.height ?? 0) > $0.contentView.bounds.height + 0.5
+        }.map { "\($0.contentView.bounds.height) of \($0.documentView?.frame.height ?? 0)" }
+    }
+
+    /// Around New Year the label's own row takes 24 pt that Home does not count, so at 1440×900 the day scrolls.
+    @Test(.enabled(if: weekCrossesNewYear)) func wholeTeachingDayFitsInTheNewYearWeek() async throws {
+        try await withHome(size: Self.standardFullScreen, now: Self.newYearWeek) { host in
+            let overflowing = overflowingScrolls(in: host)
+            withKnownIssue("The month label's own row is missing from Home's height") {
+                #expect(overflowing.isEmpty, "Home scrolls vertically: \(overflowing)")
+            }
         }
     }
 
@@ -84,17 +110,19 @@ import Testing
         #expect(split == NewHomeColumnHeights.Split(card: card, schedule: schedule))
     }
 
-    private func withHome(size: CGSize, _ body: (NSView) throws -> Void) async throws {
+    private func withHome(size: CGSize, now: Date = ordinaryDay, _ body: (NSView) throws -> Void) async throws {
         let suite = "NewHomeFit-\(UUID().uuidString)"
         let preferences = try #require(UserDefaults(suiteName: suite))
         defer { discardTestDefaults(preferences, suite: suite) }
         preferences.set(true, forKey: HomeInterface.preferenceKey)
-        try await withTestModel(transport: TeachingDayTransport(weekends: true)) { model in
+        try await withTestModel(transport: TeachingDayTransport(weekends: true, now: now)) { model in
             await model.refreshAll()
             model.navigation.show(.home)
-            let host = NSHostingView(rootView: MainView()
+            let host = NSHostingView(rootView: MainView(fixedNow: now)
                 .environment(model).environment(model.navigation).environment(Updater())
                 .defaultAppStorage(preferences)
+                // How wide a month label is, and so whether it needs its own row, follows the language.
+                .environment(\.locale, Locale(identifier: "en_US"))
                 .frame(width: size.width, height: size.height))
             let window = NSWindow(contentRect: CGRect(origin: .zero, size: size),
                                   styleMask: .borderless, backing: .buffered, defer: true)

@@ -5,7 +5,7 @@ import Security
 
 /// Stores OAuth tokens in the Keychain. Nothing else keeps them.
 struct TokenVault {
-    private static let service = "app.laer.Laer.oauth"
+    static var service: String { LiveCopy.keychainService("app.laer.Laer.oauth") }
 
     let site: Site
 

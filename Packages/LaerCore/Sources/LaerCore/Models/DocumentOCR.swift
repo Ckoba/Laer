@@ -135,18 +135,36 @@ public enum DocumentOCR {
                                       bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
         context.setFillColor(gray: 1, alpha: 1)
         context.fill(canvas)
-        context.concatenate(page.getDrawingTransform(.cropBox, rect: canvas, rotate: 0, preserveAspectRatio: true))
+        // The drawing transform turns the page upright but never enlarges it, so the scale is applied here.
+        context.scaleBy(x: canvas.width / width, y: canvas.height / height)
+        context.concatenate(page.getDrawingTransform(.cropBox, rect: CGRect(x: 0, y: 0, width: width, height: height),
+                                                     rotate: 0, preserveAspectRatio: true))
         context.drawPDFPage(page)
         return context.makeImage()
+    }
+
+    /// The person's Mac languages the recognizer knows, in their order. Vision reads the first one's script best.
+    static func recognitionLanguages(preferred: [String], supported: [String]) -> [String] {
+        func parts(_ identifier: String) -> Locale.Language.Components {
+            .init(language: .init(identifier: Locale.Language(identifier: identifier).maximalIdentifier))
+        }
+        var languages: [String] = []
+        for language in preferred {
+            let wanted = parts(language)
+            let match = supported.first { $0 == language } ?? supported.first {
+                let known = parts($0)
+                return known.languageCode == wanted.languageCode && known.script == wanted.script
+            }
+            if let match, !languages.contains(match) { languages.append(match) }
+        }
+        return languages
     }
 
     private static func recognizeText(_ image: CGImage) throws -> String {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         let supported = (try? request.supportedRecognitionLanguages()) ?? []
-        let languages = ["da-DK", "en-US"].compactMap { preferred in
-            supported.contains(preferred) ? preferred : supported.first { $0.split(separator: "-").first == preferred.prefix(2) }
-        }
+        let languages = recognitionLanguages(preferred: Locale.preferredLanguages, supported: supported)
         if !languages.isEmpty { request.recognitionLanguages = languages }
         request.usesLanguageCorrection = true
         try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])

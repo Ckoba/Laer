@@ -29,7 +29,7 @@ struct SiteMaterialViewer: View {
             if problem == .signInRequired {
                 VStack(alignment: .leading, spacing: Space.s8) {
                     EmptyLine("Sign in again to view this item.")
-                    TextButton("Sign in", role: .primary) { model.retrySignInPage() }
+                    TextButton("Sign in", role: .primary) { model.beginSignIn() }
                 }
             } else if problem == .failed {
                 VStack(alignment: .leading, spacing: Space.s8) {

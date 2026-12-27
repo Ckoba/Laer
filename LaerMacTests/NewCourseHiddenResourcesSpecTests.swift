@@ -8,11 +8,6 @@ import Testing
 @MainActor @Suite struct NewCourseHiddenResourcesSpecTests {
     private let courseId = NewCourseSnapshotFixtures.courseId
 
-    private func defaults() throws -> (store: UserDefaults, suite: String) {
-        let made = try makeTestDefaults("LaerSpec")
-        return (made.defaults, made.suite)
-    }
-
     private func titles(_ model: AppModel, hidden: Set<String> = [], reveal: Bool = false, query: String = "") -> [String?] {
         let root = model.resources[AppModel.folderKey(courseId: courseId, folderId: nil)] ?? []
         return NewCourseOutline.rows(
@@ -49,7 +44,7 @@ import Testing
     }
 
     @Test func hidingSurvivesReload() throws {
-        let (store, suite) = try defaults()
+        let (store, suite) = try makeTestDefaults("LaerSpec")
         defer { discardTestDefaults(store, suite: suite) }
         let key = CoursePreference.hiddenResources.key(courseId: 31, account: nil)
         store.set(NewCourseHiddenResources.hiding("Folder-106", in: store.string(forKey: key) ?? ""), forKey: key)
@@ -61,7 +56,7 @@ import Testing
     }
 
     @Test func showingAnItemAgainRestoresIt() async throws {
-        let (store, suite) = try defaults()
+        let (store, suite) = try makeTestDefaults("LaerSpec")
         defer { discardTestDefaults(store, suite: suite) }
         let key = CoursePreference.hiddenResources.key(courseId: courseId, account: nil)
         store.set(NewCourseHiddenResources.hiding("Folder-106", in: ""), forKey: key)

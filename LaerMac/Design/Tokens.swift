@@ -1,31 +1,32 @@
 import AppKit
 import SwiftUI
 
-// The only place in the app that holds colour, size, type and motion values.
+// Plain numbers here and in `NewUITokens` are computed (`static var x: CGFloat { 8 }`), not stored: with a stored one, a new
+// value recompiles every file that uses a token, about 90 of them, and with a computed one only this file.
 
 enum Space {
-    static let s2: CGFloat = 2
-    static let s4: CGFloat = 4
-    static let s6: CGFloat = 6
-    static let s8: CGFloat = 8
-    static let s12: CGFloat = 12
-    static let s16: CGFloat = 16
-    static let s24: CGFloat = 24
-    static let s32: CGFloat = 32
-    static let s48: CGFloat = 48
+    static var s2: CGFloat { 2 }
+    static var s4: CGFloat { 4 }
+    static var s6: CGFloat { 6 }
+    static var s8: CGFloat { 8 }
+    static var s12: CGFloat { 12 }
+    static var s16: CGFloat { 16 }
+    static var s24: CGFloat { 24 }
+    static var s32: CGFloat { 32 }
+    static var s48: CGFloat { 48 }
     /// Row text from the edge of its fill (the redesigned interface's lists and sidebar).
-    static let rowInset: CGFloat = s8
+    static var rowInset: CGFloat { s8 }
     /// The inner padding of a popover, card or panel.
-    static let cardPad: CGFloat = s12
+    static var cardPad: CGFloat { s12 }
     /// Between sections of one page.
-    static let section: CGFloat = s16
+    static var section: CGFloat { s16 }
     /// Between larger blocks of one page.
-    static let block: CGFloat = s24
+    static var block: CGFloat { s24 }
     /// A redesigned page's edge, a little tighter than the classic `page` (owner, 10 Dec 2026: "zoomed
     /// out a little"). Home keeps its own inset for the 13-inch fit.
-    static let pageEdge: CGFloat = 20
+    static var pageEdge: CGFloat { 20 }
     /// The one inset between a screen's edge and its title, cards and row text.
-    static let page: CGFloat = 24
+    static var page: CGFloat { 24 }
 }
 
 /// Circles use `Circle()`, never a radius; a bar whose ends are half its height uses `Capsule()`.
@@ -33,79 +34,77 @@ enum Space {
 /// `popover` 12, `card` 20. `s`, `l` and `panel` belong to the classic interface.
 enum Radius {
     /// Chips and tiny fills.
-    static let chip: CGFloat = 4
+    static var chip: CGFloat { 4 }
     /// Small controls and hover fills inside rows, the sidebar's course badge.
-    static let small: CGFloat = 6
+    static var small: CGFloat { 6 }
     /// Rows, buttons and fields: the default.
-    static let m: CGFloat = 8
+    static var m: CGFloat { 8 }
     /// Popovers, inner panels, the inspector.
-    static let popover: CGFloat = 12
+    static var popover: CGFloat { 12 }
     /// A screen's one raised card.
-    static let card: CGFloat = 20
-    static let s: CGFloat = 5
-    static let l: CGFloat = 14
+    static var card: CGFloat { 20 }
+    static var s: CGFloat { 5 }
+    static var l: CGFloat { 14 }
     /// The inner container and the palette.
-    static let panel: CGFloat = 16
+    static var panel: CGFloat { 16 }
 }
 
 enum Size {
-    static let control: CGFloat = 28
-    static let controlSmall: CGFloat = 24
+    static var control: CGFloat { 28 }
+    static var controlSmall: CGFloat { 24 }
     /// A floating glass bar (Home's notification filter, Messages' search): the one taller control.
-    static let controlGlass: CGFloat = 34
+    static var controlGlass: CGFloat { 34 }
     /// A dense list row in the redesigned interface (files, resources, pinned plans).
-    static let listRowCompact: CGFloat = 28
-    static let icon: CGFloat = 16
-    static let iconSmall: CGFloat = 12
-    static let readingColumn: CGFloat = 720
-    /// Pages fill their pane with `contentInset` on both sides, so there is no column cap.
-    static let contentMax: CGFloat = .infinity
+    static var listRowCompact: CGFloat { 28 }
+    static var icon: CGFloat { 16 }
+    static var iconSmall: CGFloat { 12 }
+    static var readingColumn: CGFloat { 720 }
     /// The measure of running prose only (rich-text bodies, plan descriptions, updates, messages,
     /// text areas), leading-aligned with `.readingWidth()`. Titles, tabs and rows fill the page.
-    static let readingMax: CGFloat = 760
+    static var readingMax: CGFloat { 760 }
     /// The one inset between a screen's edge and its title, cards and row text.
-    static let contentInset: CGFloat = Space.page
-    static let firstWindowButtonCenter: CGFloat = 20
-    static let topBar: CGFloat = 44
+    static var contentInset: CGFloat { Space.page }
+    static var firstWindowButtonCenter: CGFloat { 20 }
+    static var topBar: CGFloat { 44 }
     /// The source list's default width; the person can drag it between `sidebarMin` and `sidebarMax`.
-    static let sidebar: CGFloat = 220
-    static let sidebarMin: CGFloat = 180
-    static let sidebarMax: CGFloat = 280
-    static let sidebarIconSlot: CGFloat = 24
+    static var sidebar: CGFloat { 220 }
+    static var sidebarMin: CGFloat { 180 }
+    static var sidebarMax: CGFloat { 280 }
+    static var sidebarIconSlot: CGFloat { 24 }
     /// A course's tab row in the source list: a smaller icon slot than its course's badge.
-    static let sidebarChildIconSlot: CGFloat = 20
+    static var sidebarChildIconSlot: CGFloat { 20 }
     /// How far a course's tab rows sit in from the course's own row (owner, 10 Dec 2026: less indented,
     /// with a tree guide; the native source-list step).
-    static let sidebarChildIndent: CGFloat = 16
+    static var sidebarChildIndent: CGFloat { 16 }
     /// The height of a source-list row's fill; rows are `Space.s4` apart.
-    static let sidebarRow: CGFloat = 28
+    static var sidebarRow: CGFloat { 28 }
     /// The height of a course's tab row; tab rows touch.
-    static let sidebarChildRow: CGFloat = 28
-    static let sidebarSymbol: CGFloat = 17
-    static let courseMonogram: CGFloat = 22
+    static var sidebarChildRow: CGFloat { 28 }
+    static var sidebarSymbol: CGFloat { 17 }
+    static var courseMonogram: CGFloat { 22 }
     /// A list row's minimum height (`ListRow`).
-    static let listRow: CGFloat = 44
+    static var listRow: CGFloat { 44 }
     /// The one height of a page title's row, so every page's title sits on the same baseline.
-    static let pageHeader: CGFloat = 32
+    static var pageHeader: CGFloat { 32 }
     /// The frame's inset round the content card: the strip along the window's right and bottom
     /// edges, equal to the sidebar's row inset on the left.
-    static let frameEdge: CGFloat = 8
-    static let palette: CGFloat = 560
+    static var frameEdge: CGFloat { 8 }
+    static var palette: CGFloat { 560 }
 }
 
 enum ReaderChrome {
-    static let trailingInset: CGFloat = 14
-    static let actionHeight: CGFloat = 36
-    static let actionTarget: CGFloat = 26
-    static let findTop: CGFloat = 48
+    static var trailingInset: CGFloat { 14 }
+    static var actionHeight: CGFloat { 36 }
+    static var actionTarget: CGFloat { 26 }
+    static var findTop: CGFloat { 48 }
     /// The row the floating actions occupy at the top of the reader. The document fills the reader
     /// under it, and keeps this much clear at rest.
-    static let chromeHeight: CGFloat = 44
-    static let findHeight: CGFloat = 38
-    static let findWidth: CGFloat = 316
-    static let countWidth: CGFloat = 76
-    static let separatorHeight: CGFloat = 14
-    static let separatorWidth: CGFloat = 0.5
+    static var chromeHeight: CGFloat { 44 }
+    static var findHeight: CGFloat { 38 }
+    static var findWidth: CGFloat { 316 }
+    static var countWidth: CGFloat { 76 }
+    static var separatorHeight: CGFloat { 14 }
+    static var separatorWidth: CGFloat { 0.5 }
     @MainActor static let queryFont = NSFont.systemFont(ofSize: 13, weight: .medium)
 }
 
@@ -114,39 +113,39 @@ enum ReaderChrome {
 /// Content stays 14 and 12, titles 26; nothing is smaller than 11.
 enum TypeScale {
     /// A page or card's hero title: lecture, Updates, material, inspector, next plan.
-    static let display: CGFloat = 26
+    static var display: CGFloat { 26 }
     /// A topic header.
-    static let heading: CGFloat = 20
+    static var heading: CGFloat { 20 }
     /// A plan title, conversation header, popover or sheet title.
-    static let subheading: CGFloat = 16
+    static var subheading: CGFloat { 16 }
     /// Content: rows, descriptions, messages.
-    static let body: CGFloat = 14
+    static var body: CGFloat { 14 }
     /// Sidebar rows, buttons, tabs, menu items, field text.
-    static let control: CGFloat = 13
+    static var control: CGFloat { 13 }
     /// Times, dates, counts, secondary lines.
-    static let caption: CGFloat = 12
+    static var caption: CGFloat { 12 }
     /// Badge and avatar initials, unread digits.
-    static let micro: CGFloat = 11
+    static var micro: CGFloat { 11 }
     /// Three-letter initials when two courses share their first letters; smaller so every letter fits the badge.
-    static let badgeCollision: CGFloat = 9.5
+    static var badgeCollision: CGFloat { 9.5 }
 }
 
 /// SF Symbol sizes, kept apart from text sizes so the two stop mixing.
 enum GlyphSize {
     /// An inline marker beside caption text, a disclosure chevron.
-    static let micro: CGFloat = 11
+    static var micro: CGFloat { 11 }
     /// A glyph in a control or button.
-    static let control: CGFloat = 13
+    static var control: CGFloat { 13 }
     /// A source-list row's glyph.
-    static let sidebar: CGFloat = 14
+    static var sidebar: CGFloat { 14 }
     /// A list row's leading icon.
-    static let row: CGFloat = 15
+    static var row: CGFloat { 15 }
     /// An empty state's glyph.
-    static let hero: CGFloat = 18
+    static var hero: CGFloat { 18 }
 }
 
 /// Interface text is 500, titles (15 and 17) 600, course text 400 (`body`).
-/// `t11`, `t12` and `t13` sit on `TypeScale`; `t15`, `t17`, `title`, `group` and `groupCount` are the
+/// `t11`, `t12` and `t13` sit on `TypeScale`; `t15`, `title`, `group` and `groupCount` are the
 /// classic interface's only, and the redesigned one uses `subheading` or `display` instead.
 enum Type {
     static let courseMonogram: Font = .system(size: TypeScale.micro, weight: .semibold)
@@ -165,7 +164,6 @@ enum Type {
     /// Course text and messages: what people read rather than scan.
     static let body: Font = .system(size: 13)
     static let t15: Font = .system(size: 15, weight: .semibold)
-    static let t17: Font = .system(size: 17, weight: .semibold)
     /// A screen's own title (Home's date, Upcoming, a course name).
     static let title: Font = .system(size: 22, weight: .bold)
     /// Small uppercase-free group labels over sections, in the source list and on screens.
@@ -173,10 +171,9 @@ enum Type {
     /// A list group's or page section's header, and the count after it (same size, regular).
     static let group: Font = .system(size: 15, weight: .semibold)
     static let groupCount: Font = .system(size: 15)
-    static let mono12: Font = .system(size: 12, design: .monospaced)
 
     /// Extra spacing that brings 13pt text to a 1.45 line height.
-    static let bodyLineSpacing: CGFloat = 3
+    static var bodyLineSpacing: CGFloat { 3 }
 }
 
 extension Color {
@@ -276,7 +273,7 @@ enum Motion {
     static let base: Animation = .timingCurve(0.2, 0, 0, 1, duration: 0.18)
     static let sidebarCollapse: Animation = .smooth(duration: 0.25)
     static let sidebarExpand: Animation = .smooth(duration: 0.32)
-    static let slow: Animation = .timingCurve(0.2, 0, 0, 1, duration: 0.32)
+    static let readerExpansion: Animation = .smooth(duration: 0.5)
     /// Strong ease-out for a clicked disclosure: a chevron turns and what it shows settles in one beat.
     static let disclosure: Animation = .timingCurve(0.23, 1, 0.32, 1, duration: 0.15)
     /// The same curve for the sign-in field moving between its stages.
@@ -293,8 +290,6 @@ enum Motion {
     static let searchReveal: Animation = .timingCurve(0.2, 0, 0, 1, duration: 0.3).delay(0.25)
     /// A small control appearing beside a field, with a hint of settle.
     static let pop: Animation = .spring(duration: 0.2, bounce: 0.1)
-    /// One spinner turn, in seconds. Linear; nothing else uses it.
-    static let loopDuration: Double = 0.8
     /// How long a spinner waits before it shows.
     static let spinnerDelay: Duration = .milliseconds(180)
     /// How long the sign-in check stays before Home takes over: one beat to read it.

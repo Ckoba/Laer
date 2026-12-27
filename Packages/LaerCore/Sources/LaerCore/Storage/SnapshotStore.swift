@@ -53,12 +53,23 @@ public actor SnapshotStore {
         return opened
     }
 
+    private func searchMarkers(courseIds: [Int]) -> [URL] {
+        [fileURL(for: "search-coverage")] + courseIds.map { fileURL(for: "search-folders-\($0)") }
+    }
+
+    /// A new index cannot resume a previous index's folder walks, even unfinished ones.
+    public func clearSearchMarkers(courseIds: [Int]) throws {
+        guard indexCleanup == nil, !isRetired else { throw SearchDatabaseError.unavailable }
+        for url in searchMarkers(courseIds: courseIds) where FileManager.default.fileExists(atPath: url.path) {
+            try FileManager.default.removeItem(at: url)
+        }
+    }
+
     /// Clears the derived search index and its crawl markers. Source snapshots remain readable.
     public func removeSearchIndex(courseIds: [Int]) async throws {
         guard indexCleanup == nil, !isRetired else { throw SearchDatabaseError.unavailable }
         let databaseFiles = ["search.sqlite", "search.sqlite-journal", "search.sqlite-wal", "search.sqlite-shm"]
-        let paths = databaseFiles.map { directory.appendingPathComponent($0) } + [fileURL(for: "search-coverage")]
-            + courseIds.map { fileURL(for: "search-folders-\($0)") }
+        let paths = databaseFiles.map { directory.appendingPathComponent($0) } + searchMarkers(courseIds: courseIds)
         try await closeIndexAndRemove(paths)
     }
 

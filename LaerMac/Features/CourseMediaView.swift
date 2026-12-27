@@ -70,10 +70,11 @@ struct CourseMediaView: View {
                 if let url = await resolve(source) { available.append(url) }
                 guard account.isCurrent(model) else { return nil }
             }
-            guard let file = await PlayableMedia.acquire(sources: available, kind: kind, using: model) else { return nil }
+            guard let files = model.hostedFiles(),
+                  let file = await PlayableMedia.acquire(sources: available, kind: kind, with: files) else { return nil }
             return .local(file, kind)
         case .provider(let source):
-            guard let url = await resolve(source), CourseMedia.providerAllows(url) else { return nil }
+            guard !LiveCopy.isOn, let url = await resolve(source), CourseMedia.providerAllows(url) else { return nil }
             return .provider(url)
         case .unavailable:
             return nil
@@ -169,12 +170,6 @@ final class PlayableMedia {
     init(url: URL) { self.url = url }
 
     deinit { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-
-    @MainActor
-    static func acquire(sources: [URL], kind: CourseMedia.Kind, using model: AppModel) async -> PlayableMedia? {
-        guard let files = model.hostedFiles() else { return nil }
-        return await acquire(sources: sources, kind: kind, with: files)
-    }
 
     /// The first source that arrives as a playable file of `kind`, staged in its own folder.
     @MainActor

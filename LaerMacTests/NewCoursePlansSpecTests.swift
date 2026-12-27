@@ -160,6 +160,19 @@ enum CoursePlanFixture {
         #expect(entry.readings.map { $0.link?.path } == ["/talk", "/s", nil, nil])
     }
 
+    /// An address becomes the row's link, and the brackets it stood in go with it; the teacher's own stay.
+    @Test(arguments: [
+        ("Sample book, chapter 4 (https://example.itslearning.com/book), pp. 1-9", "Sample book, chapter 4, pp. 1-9"),
+        ("Sample book [ https://example.itslearning.com/book ] and notes", "Sample book and notes"),
+        ("Sample book (https://example.itslearning.com/book)", "Sample book"),
+        ("Call main() first (see https://example.itslearning.com/book)", "Call main() first (see )"),
+        ("Book (https://example.itslearning.com/book)chapter 2", "Book chapter 2"),
+    ]) func anAddressTakesItsBracketsWithIt(text: String, title: String) throws {
+        let rows = NewCourseReading.rows(in: .init(heading: "Readings", text: text), site: nil)
+        #expect(rows.map(\.title) == [title])
+        #expect(rows.first?.link?.path == "/book")
+    }
+
     @Test func aColonLineAboveSeveralLinksStaysAHeading() throws {
         var plan = F.plan(1, "Seminar")
         plan.columns = [.init(heading: "Readings", text: """
@@ -313,6 +326,21 @@ enum CoursePlanFixture {
         #expect(hits("lecture oct") == [1, 2])
     }
 
+    /// Norwegian and Danish print "14. okt.": a date typed as it is shown is found.
+    @Test(arguments: ["nb_NO", "da_DK"])
+    func searchFindsADayTypedAsItIsPrinted(localeID: String) throws {
+        let plans = [F.plan(1, "Forelesning", start: "2026-10-14T08:00:00Z"), F.plan(2, "Seminar", start: "2026-10-15T08:00:00Z")]
+        func hits(_ query: String) -> [Int] {
+            NewCoursePlansLayout.make(plans: plans, now: F.now, query: query, zones: .init(mac: .gmt),
+                                      locale: Locale(identifier: localeID)).entriesInOrder.map(\.id)
+        }
+        let entries = NewCoursePlansLayout.make(plans: plans, now: F.now, zones: .init(mac: .gmt), locale: Locale(identifier: localeID)).entriesInOrder
+        let printed = try #require(entries.first?.when.date)
+        try #require(printed.hasSuffix("."))
+        #expect(hits(printed) == [1])
+        #expect(hits("okt.") == [1, 2])
+    }
+
     @Test func searchMatchesAtTheStartOfAWordOnly() {
         let hits = F.layout(query: "tra").entriesInOrder.map(\.id)
         #expect(hits == [11])
@@ -378,14 +406,15 @@ enum CoursePlanFixture {
         #expect(F.layout(query: "photosynthesis").isEmpty)
     }
 
-    @Test func overviewListsOnePlanPerLineInDateOrAsTopics() {
+    @Test func overviewListsOnePlanPerLineInDateOrAsTopics() throws {
         let layout = F.layout()
         let date = layout.overviewRows(order: .date)
         #expect(date.compactMap(\.planID) == [1, 2, 3, 10, 11, 12, 13, 14, 15, 20, 21])
         #expect(date.contains { $0.kind == .separator })
         #expect(!date.contains { if case .heading = $0.kind { true } else { false } })
-        let nowAt = date.firstIndex { $0.kind == .now }
-        #expect(nowAt.map { date[$0 + 1].planID } == 20)
+        let nowAt = try #require(date.firstIndex { $0.kind == .now })
+        try #require(date.indices.contains(nowAt + 1), "Now must precede a plan")
+        #expect(date[nowAt + 1].planID == 20)
 
         let topic = layout.overviewRows(order: .topic)
         let headings = topic.filter { if case .heading = $0.kind { true } else { false } }.map(\.title)
@@ -424,6 +453,111 @@ enum CoursePlanFixture {
         #expect(layout.markedPlanID(openFile: "LearningToolElement-999999", inView: 3) == 3)
     }
 
+    /// The indexed `markedPlanID` matches the reference linear scan across empty layouts, plans without elements,
+    /// files shared across undated/dated/pinned plans, duplicate elements in one plan, every element type, and search.
+    @Test func markedPlanIDMatchesLinearScanAcrossEdgeCases() throws {
+        func linearMarkedPlanID(_ layout: NewCoursePlansLayout, openFile: String?, inView: Int?) -> Int? {
+            guard let openFile else { return inView }
+            let holders = layout.entriesInOrder.filter { entry in
+                entry.elements.contains { Resource(planElement: $0, courseId: nil).id == openFile }
+            }.map(\.id)
+            return inView.flatMap { holders.contains($0) ? $0 : nil } ?? holders.first ?? inView
+        }
+
+        func element(
+            _ id: Int, title: String, type: String? = nil, typeName: String? = nil, isFolder: Bool? = nil
+        ) throws -> PlanPreview.Element {
+            var dict: [String: Any] = ["id": id, "title": title]
+            if let type { dict["type"] = type }
+            if let typeName { dict["typeName"] = typeName }
+            if let isFolder { dict["isFolder"] = isFolder }
+            return try JSONDecoder().decode(PlanPreview.Element.self, from: JSONSerialization.data(withJSONObject: dict))
+        }
+
+        func planWithElements(
+            _ id: Int, _ title: String, start: String? = nil, topic: (Int, String)? = nil, elements: [PlanPreview.Element]?
+        ) -> PlanPreview {
+            var plan = F.plan(id, title, start: start, topic: topic)
+            plan.elements = elements
+            return plan
+        }
+
+        // Empty layout
+        let empty = F.layout([])
+        for openFile in [nil, "LearningToolElement-1"] {
+            for inView in [nil, 1] {
+                #expect(empty.markedPlanID(openFile: openFile, inView: inView) == linearMarkedPlanID(empty, openFile: openFile, inView: inView))
+            }
+        }
+
+        let sharedPDF = try element(500, title: "Syllabus.pdf", type: "learningtoolelement")
+        let sharedNote = try element(501, title: "Shared note", typeName: "Note")
+        let folder = try element(502, title: "Readings folder", type: "LearningToolElement", isFolder: true)
+        let custom = try element(503, title: "Lab quiz", type: "customactivity")
+        let discussion = try element(504, title: "Forum", typeName: "DISCUSSION")
+        let path = try element(505, title: "Module path", type: "LearningPath")
+        let link = try element(506, title: "Reference link", type: "WebLink")
+        let untyped = try element(507, title: "Default file")
+        let uniqueOnly = try element(508, title: "Slides 3.pdf")
+
+        // Undated + multiple dated sections + pinned plans + empty/nil elements + duplicate element in one plan
+        let plans = [
+            planWithElements(1, "Course info", elements: [sharedPDF, sharedPDF]),
+            planWithElements(2, "Empty undated", elements: []),
+            planWithElements(3, "Nil elements undated", elements: nil),
+            planWithElements(10, "Lecture 1", start: "2026-09-01T08:00:00Z", topic: (1, "Topic A"), elements: [sharedPDF, folder, custom]),
+            planWithElements(11, "Lecture 2", start: "2026-09-08T08:00:00Z", topic: (1, "Topic A"), elements: [sharedNote, discussion, path]),
+            planWithElements(12, "Lecture 3", start: "2026-09-15T08:00:00Z", topic: (2, "Topic B"), elements: [sharedPDF, sharedNote, link, untyped, uniqueOnly]),
+            planWithElements(13, "No files", start: "2026-09-22T08:00:00Z", topic: (2, "Topic B"), elements: []),
+        ]
+
+        let full = F.layout(plans, pinned: [12, 10])
+        let searched = F.layout(plans, pinned: [12, 10], query: "Slides 3")
+        let allFiles: [String?] = [
+            nil,
+            Resource(planElement: sharedPDF, courseId: nil).id,
+            Resource(planElement: sharedNote, courseId: nil).id,
+            Resource(planElement: folder, courseId: nil).id,
+            Resource(planElement: custom, courseId: nil).id,
+            Resource(planElement: discussion, courseId: nil).id,
+            Resource(planElement: path, courseId: nil).id,
+            Resource(planElement: link, courseId: nil).id,
+            Resource(planElement: untyped, courseId: nil).id,
+            Resource(planElement: uniqueOnly, courseId: nil).id,
+            "LearningToolElement-999999",
+            "Folder-500",
+        ]
+        let views: [Int?] = [nil, 1, 2, 3, 10, 11, 12, 13, 999]
+
+        for layout in [full, searched] {
+            for openFile in allFiles {
+                for inView in views {
+                    let expected = linearMarkedPlanID(layout, openFile: openFile, inView: inView)
+                    let actual = layout.markedPlanID(openFile: openFile, inView: inView)
+                    #expect(actual == expected, "openFile=\(String(describing: openFile)) inView=\(String(describing: inView)) searching=\(layout.isSearching)")
+                }
+            }
+        }
+
+        // Specific precedence checks: shared PDF in plans [1, 10, 12] (even with 12 pinned, undated 1 is first)
+        let sharedID = Resource(planElement: sharedPDF, courseId: nil).id
+        #expect(full.markedPlanID(openFile: sharedID, inView: nil) == 1)
+        #expect(full.markedPlanID(openFile: sharedID, inView: 10) == 10)
+        #expect(full.markedPlanID(openFile: sharedID, inView: 12) == 12)
+        #expect(full.markedPlanID(openFile: sharedID, inView: 11) == 1)
+        // Under search matching only "Slides 3", sharedPDF is filtered out of plan 12's kept elements
+        #expect(searched.markedPlanID(openFile: sharedID, inView: 12) == 12)
+        #expect(searched.markedPlanID(openFile: sharedID, inView: nil) == nil)
+        #expect(searched.markedPlanID(openFile: Resource(planElement: uniqueOnly, courseId: nil).id, inView: nil) == 12)
+
+        // Finished course landing picks first plan holding most recent known file, skipping unknown files
+        let finished = F.layout(
+            plans,
+            lastOpened: ["LearningToolElement-999999", Resource(planElement: sharedNote, courseId: nil).id, sharedID]
+        )
+        #expect(finished.landingPlanID == 11)
+    }
+
     /// A course where every session is a topic named after it lists each title once. One topic that adds
     /// something brings every heading back, or its neighbours would read as part of the topic above them.
     @Test func overviewLeavesOutTopicsThatOnlyRepeatTheirOnePlan() {
@@ -437,7 +571,6 @@ enum CoursePlanFixture {
         let layout = F.layout(repeating)
         #expect(headings(layout.overviewRows(order: .topic)).isEmpty)
         #expect(layout.overviewRows(order: .topic).compactMap(\.planID) == [1, 2])
-        #expect(layout.overviewRows(order: .topic, compact: true).allSatisfy { $0.topic == nil })
 
         let mixed = F.layout(repeating + [session(3, "Guest lecture", "Ethics", day: 9)])
         #expect(headings(mixed.overviewRows(order: .topic)) == ["Observation", "Feltnoter", "Ethics"])

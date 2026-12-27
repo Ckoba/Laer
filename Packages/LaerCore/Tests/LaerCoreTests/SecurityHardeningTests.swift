@@ -313,6 +313,46 @@ private final class LookupCookieProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
+/// Answers 429 with the Retry-After value in the request's query.
+private final class ThrottlingProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let items = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems
+        let response = HTTPURLResponse(url: request.url!, statusCode: 429, httpVersion: "HTTP/1.1",
+                                       headerFields: ["Retry-After": items?.first?.value ?? ""])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+@Suite struct RetryAfterTests {
+    /// HTTP allows seconds or a date.
+    @Test func secondsAndDatesAreRead() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ThrottlingProtocol.self]
+        let transport = BearerTransport(
+            baseURL: URL(string: "https://example.itslearning.com")!,
+            box: TokenBox(tokens: OAuthTokens(accessToken: "fixture", refreshToken: "fixture", expiresAt: .distantFuture)),
+            configuration: configuration)
+        func wait(_ header: String) async throws -> TimeInterval? {
+            try await transport.send(ReadRequest(path: "/a", query: [URLQueryItem(name: "after", value: header)], routeTemplate: "a")).retryAfter
+        }
+        #expect(try await wait("30") == 30)
+        #expect(try await wait("soon") == nil)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "GMT")
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        let later = try #require(try await wait(formatter.string(from: Date().addingTimeInterval(600))))
+        #expect((540...600).contains(later))
+        #expect(try await wait("Sat, 03 Jan 2026 12:00:00 GMT") == 0)
+    }
+}
+
 @Suite struct SSOTicketPrivacyTests {
     @Test func bearerTransportNeverCachesASignedLink() async throws {
         let host = URL(string: "https://example.itslearning.com")!

@@ -39,15 +39,15 @@ extension AppModel {
     func search(_ text: String, scope: SearchScope, kinds: Set<SearchKind>, fileExtension: String?, limit: Int = 60) async -> [SearchHit] {
         guard let index = searchIndex, let store = snapshots else { return [] }
         do {
+            // Text of a copy since replaced is left out inside the search, so it takes no place under the limit.
+            let versions = Dictionary(savedAssets.values.map { ($0.id, $0.relativePath) }, uniquingKeysWith: { $1 })
             let matches = try await index.search(
                 text, scope: scope, activeCourseIds: Set(activeCourses.map(\.courseId)),
-                kinds: kinds, fileExtension: fileExtension, limit: limit
+                kinds: kinds, fileExtension: fileExtension, limit: limit,
+                isCurrent: { versions[$0.resourceKey] == $0.version }
             )
             guard !Task.isCancelled, store === snapshots, index === searchIndex else { return [] }
-            return matches.filter { hit in
-                guard let position = hit.document else { return true }
-                return savedAssets[position.resourceKey]?.relativePath == position.version
-            }
+            return matches
         } catch is CancellationError {
             return []
         } catch {
@@ -62,13 +62,23 @@ extension AppModel {
         guard store === snapshots, !Task.isCancelled else { return }
         do {
             let index = try await store.searchDatabase()
+            let empty = try await index.count() == 0
+            // Clear both completed and partial walks before any seed rows can hide the empty index.
+            if empty {
+                try await store.clearSearchMarkers(courseIds: courses.map(\.courseId))
+            }
             guard store === snapshots, !Task.isCancelled else { return }
-            searchIndex = index
+            // Retry queries entered before the saved index was available, even if no rows change.
+            if searchIndex !== index {
+                searchIndex = index
+                searchRevision += 1
+            }
             searchIndexFailed = false
-            searchIndexedAt = coverage?.records.first?.hasPendingWork == false ? coverage?.lastSuccess : nil
-            searchCoverageIncomplete = coverage?.coverage != .complete
+            searchIndexedAt = !empty && coverage?.records.first?.hasPendingWork == false ? coverage?.lastSuccess : nil
+            // Not the saved coverage: earlier versions called a finished index unfinished for its archived courses.
+            searchCoverageIncomplete = empty || coverage?.records.first?.hasPendingWork != false
             // An upgrade from the JSON index keeps everything searchable offline until the first full refresh.
-            if try await index.count() == 0,
+            if empty,
                let legacy = await store.load(LegacySearchGroup.self, collection: "search-index")?.records {
                 for group in legacy {
                     await indexSearchGroup(Self.legacySearchPrefix + group.group, hits: group.hits, complete: true, store: store)
@@ -137,14 +147,17 @@ extension AppModel {
 
         let includeArchived = UserDefaults.standard.bool(forKey: "LaerIndexArchivedCourses")
         let selected = includeArchived ? activeCourses + archivedCourses : activeCourses
+        /// The setting changed during this crawl, so another one starts for the courses it now asks for.
+        func restartsForNewSetting() -> Bool {
+            guard includeArchived != UserDefaults.standard.bool(forKey: "LaerIndexArchivedCourses") else { return false }
+            isIndexing = false
+            Task { await changeSearchCoverage() }
+            return true
+        }
         var complete = true
         for course in selected {
             guard session.isCurrent(self) else { return }
-            if includeArchived != UserDefaults.standard.bool(forKey: "LaerIndexArchivedCourses") {
-                isIndexing = false
-                Task { await changeSearchCoverage() }
-                return
-            }
+            if restartsForNewSetting() { return }
             let id = course.courseId
             do {
                 let result = try await searchCollection(.plans(courseId: id), session: session)
@@ -184,8 +197,9 @@ extension AppModel {
                 complete = false
             }
         }
-        guard session.isCurrent(self) else { return }
-        searchCoverageIncomplete = !complete || (!includeArchived && !archivedCourses.isEmpty)
+        guard session.isCurrent(self), !restartsForNewSetting() else { return }
+        // Archived courses the person has not asked for are not still to come.
+        searchCoverageIncomplete = !complete
         searchIndexedAt = complete ? Date() : nil
         if complete, let index = searchIndex, (try? await index.removeGroups(prefix: Self.legacySearchPrefix)) != nil,
            session.isCurrent(self), index === searchIndex {
@@ -194,6 +208,8 @@ extension AppModel {
         guard session.isCurrent(self) else { return }
         try? await store.save([SearchCoverage(hasPendingWork: !complete)], collection: "search-coverage",
                               coverage: searchCoverageIncomplete ? .incomplete : .complete, checkpoint: nil, at: Date())
+        guard session.isCurrent(self) else { return }
+        _ = restartsForNewSetting()
     }
 
     /// Returns the collection's complete saved records while they are fresh, else reads it and saves a
@@ -479,9 +495,9 @@ extension AppModel {
             hit.courseId.map(known.contains) ?? true
         }
         do {
-            try await index.update(group: group, hits: indexed, complete: complete)
+            let changed = try await index.update(group: group, hits: indexed, complete: complete)
             guard store === snapshots, index === searchIndex else { return false }
-            searchRevision += 1
+            if changed { searchRevision += 1 }
             return true
         } catch is CancellationError {
             return false
@@ -522,6 +538,7 @@ extension AppModel {
     func removeRecognizedSearchText() async {
         guard let index = searchIndex, !searchOCRIsClearing else { return }
         searchOCRIsClearing = true
+        navigation.forgetRecognizedText()
         UserDefaults.standard.set(false, forKey: Self.searchOCRPreference)
         searchOCRBatch?.cancel()
         let worker = searchDocumentWorker
@@ -568,7 +585,7 @@ extension AppModel {
     private func isCurrentSearchDocument(_ work: SearchDocumentWork, index: SearchDatabase, downloads: DownloadStore) -> Bool {
         guard !Task.isCancelled, index === searchIndex, downloads === self.downloads,
               savedAssets[work.asset.id] == work.asset else { return false }
-        if let courseId = work.resource?.courseId, coursesState.lastSuccess != nil, !coursesState.isIncomplete {
+        if let courseId = work.resource?.courseId ?? work.asset.courseId, coursesState.lastSuccess != nil, !coursesState.isIncomplete {
             return courses.contains(where: { $0.courseId == courseId })
         }
         return true

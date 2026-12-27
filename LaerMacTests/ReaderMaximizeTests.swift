@@ -20,7 +20,7 @@ private struct SlideHost: View {
         let layout = ReaderSweepLayout(
             windowWidth: windowWidth, sidebarWidth: driver.sidebarWidth, preferredReaderWidth: 500, progress: driver.progress
         )
-        ViewerSplit(sweep: layout, dragStartWidth: .constant(nil), onToggleFull: {}) {
+        ViewerSplit(sweep: layout, onToggleFull: {}) {
             Color.clear.onGeometryChange(for: CGFloat.self) { $0.size.width } action: { driver.courseWidth = $0 }
         }
         .frame(width: windowWidth - driver.sidebarWidth, height: 400)
@@ -80,7 +80,7 @@ private struct FocusHost: View {
         let layout = ReaderSweepLayout(
             windowWidth: 1180, sidebarWidth: 220, preferredReaderWidth: 500, progress: model.viewerIsFull ? 1 : 0
         )
-        ViewerSplit(sweep: layout, dragStartWidth: .constant(nil), onToggleFull: {}) {
+        ViewerSplit(sweep: layout, onToggleFull: {}) {
             TextField("Search plans", text: $query).padding()
         }
         .frame(width: 960, height: 400)
@@ -120,19 +120,24 @@ struct ReaderMaximizeFocusTests {
             /// The field editor stands in for its text field while it is edited.
             func focusedField() -> NSTextField? { (window.firstResponder as? NSTextView)?.delegate as? NSTextField }
 
-            try await settle { pdfView() != nil && field() != nil }
+            // The document can take the focus only once it is open, which is when the reader offers Find.
+            @MainActor func offersFind() -> Bool {
+                AccessibilityTree.first(in: host) { AccessibilityTree.label(of: $0) == "Find in document" } != nil
+            }
+            try await settle { pdfView() != nil && field() != nil && offersFind() }
+            try #require(offersFind(), "The document never opened")
             let search = try #require(field())
             #expect(window.makeFirstResponder(search))
             #expect(focusedField() === search)
 
             model.viewerIsFull = true
-            try await settle()
+            try await settle { window.firstResponder === pdfView() }
             #expect(focusedField() == nil, "Typing would still edit the hidden Plans search field")
             let document = try #require(pdfView())
             #expect(window.firstResponder === document, "Focus should be on the document: \(String(describing: window.firstResponder))")
 
             model.viewerIsFull = false
-            try await settle()
+            try await settle { focusedField() === search }
             #expect(focusedField() === search, "Restore returns focus to the field: \(String(describing: window.firstResponder))")
         }
     }

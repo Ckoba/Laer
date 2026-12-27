@@ -415,13 +415,14 @@ final class ReaderPerfProbe {
             var cover: Duration?
             var first: Duration?
             let deadline = start + .seconds(45)
-            while !job.isFinished, ContinuousClock.now < deadline {
+            while !job.isFinished, !office.failed.contains(id), ContinuousClock.now < deadline {
                 if cover == nil, job.coverPDF != nil { cover = ContinuousClock.now - start }
                 if first == nil, !job.capturedPages.isEmpty { first = ContinuousClock.now - start }
                 try? await Task.sleep(for: .milliseconds(5))
             }
-            let pages = (try? await job.result()).flatMap { PDFDocument(url: $0)?.pageCount } ?? 0
-            emit("OFFICE [\(file.pathExtension.lowercased())#\(index)] kb=\(kb) coverMs=\(cover.map(Self.ms) ?? "-") firstPageMs=\(first.map(Self.ms) ?? "-") fullMs=\(Self.ms(ContinuousClock.now - start)) pages=\(pages)")
+            let pdf = try? await job.result()
+            let pages = pdf.flatMap { PDFDocument(url: $0)?.pageCount } ?? 0
+            emit("\(pdf == nil ? "FAILED OFFICE" : "OFFICE") [\(file.pathExtension.lowercased())#\(index)] kb=\(kb) coverMs=\(cover.map(Self.ms) ?? "-") firstPageMs=\(first.map(Self.ms) ?? "-") fullMs=\(Self.ms(ContinuousClock.now - start)) pages=\(pages)")
         }
     }
 
@@ -1015,7 +1016,7 @@ final class ReaderPerfProbe {
                         var coverMs: String?
                         var firstCapturedMs: String?
                         let deadline = ContinuousClock.now + .seconds(45)
-                        while !job.isFinished, ContinuousClock.now < deadline {
+                        while !job.isFinished, !office.failed.contains(probeId), ContinuousClock.now < deadline {
                             if coverMs == nil, job.coverPDF != nil {
                                 coverMs = Self.msSince(t0)
                             }

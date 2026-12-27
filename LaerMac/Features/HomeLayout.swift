@@ -7,7 +7,6 @@ struct HomeTileSize: Codable, Hashable, Sendable {
 
     static let s1x1 = HomeTileSize(columns: 1, rows: 1)
     static let s2x1 = HomeTileSize(columns: 2, rows: 1)
-    static let s1x2 = HomeTileSize(columns: 1, rows: 2)
     static let s2x2 = HomeTileSize(columns: 2, rows: 2)
     static let s4x1 = HomeTileSize(columns: 4, rows: 1)
     static let s4x2 = HomeTileSize(columns: 4, rows: 2)
@@ -61,23 +60,15 @@ enum HomeBlock: String, CaseIterable, Codable, Identifiable, Sendable {
     /// Sizes this section supports, ordered from smallest to largest footprint.
     var supportedSizes: [HomeTileSize] {
         switch self {
-        case .due: [.s1x1, .s2x1, .s2x2, .s4x2]
-        case .schedule: [.s1x1, .s2x1, .s2x2, .s4x2]
-        case .updates: [.s1x1, .s2x1, .s2x2, .s4x2]
-        case .messages: [.s1x1, .s2x1, .s2x2, .s4x2]
-        case .plans: [.s1x1, .s2x1, .s2x2, .s4x2]
+        case .due, .schedule, .updates, .messages, .plans: [.s1x1, .s2x1, .s2x2, .s4x2]
         case .exams: [.s1x1, .s2x1, .s2x2, .s4x1]
         }
     }
 
     var defaultSize: HomeTileSize {
         switch self {
-        case .due: .s2x2
-        case .schedule: .s2x2
-        case .plans: .s2x2
-        case .updates: .s2x1
-        case .messages: .s2x1
-        case .exams: .s2x1
+        case .due, .schedule, .plans: .s2x2
+        case .updates, .messages, .exams: .s2x1
         }
     }
 
@@ -123,7 +114,6 @@ enum HomeBlock: String, CaseIterable, Codable, Identifiable, Sendable {
 
     func nextSize(after current: HomeTileSize, maxColumns: Int) -> HomeTileSize {
         let sizes = distinctSizes(maxColumns: maxColumns)
-        guard !sizes.isEmpty else { return defaultSize }
         let clamped = current.clamped(to: maxColumns)
         if let index = sizes.firstIndex(where: { $0.clamped(to: maxColumns) == clamped }) {
             return sizes[(index + 1) % sizes.count]
@@ -133,7 +123,6 @@ enum HomeBlock: String, CaseIterable, Codable, Identifiable, Sendable {
 
     func previousSize(before current: HomeTileSize, maxColumns: Int) -> HomeTileSize {
         let sizes = distinctSizes(maxColumns: maxColumns)
-        guard !sizes.isEmpty else { return defaultSize }
         let clamped = current.clamped(to: maxColumns)
         if let index = sizes.firstIndex(where: { $0.clamped(to: maxColumns) == clamped }) {
             return sizes[(index - 1 + sizes.count) % sizes.count]

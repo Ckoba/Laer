@@ -39,9 +39,11 @@ defaults:
   run:
     shell: bash
 
+# Three jobs side by side: none uses what another builds, and one after another they took 20 to 24 minutes,
+# half of it the Release build.
 jobs:
-  verify:
-    name: Build and test
+  release-build:
+    name: Release build
     # Expression string comparison ignores case.
     if: github.repository == 'Ckoba/Laer' || github.event_name == 'workflow_dispatch'
     # Same Xcode major as development (27); the macos-26 image only has Xcode 26.
@@ -63,11 +65,21 @@ jobs:
             LAER_SWIFT_TREAT_WARNINGS_AS_ERRORS=YES \
             CODE_SIGNING_ALLOWED=NO build > "$RUNNER_TEMP/build.log" 2>&1 || {
               # xcbeautify can drop compiler diagnostics; print the raw ones.
-              grep -nE "error:|Stack dump|Segmentation|signal " "$RUNNER_TEMP/build.log" | head -80
+              grep -nE "error:|Stack dump|Segmentation|signal " "$RUNNER_TEMP/build.log" | head -80 || true
               tail -60 "$RUNNER_TEMP/build.log"
               exit 1
             }
           xcbeautify --renderer github-actions < "$RUNNER_TEMP/build.log"
+
+  core-tests:
+    name: LaerCore tests
+    if: github.repository == 'Ckoba/Laer' || github.event_name == 'workflow_dispatch'
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Test LaerCore with SwiftPM
         run: |
@@ -76,6 +88,16 @@ jobs:
           # Vision text recognition returns nothing on the hosted Xcode 27 VM; OCR specs run locally.
           swift test --package-path Packages/LaerCore --scratch-path "$RUNNER_TEMP/spm" --skip DocumentOCRTests \
             -Xswiftc -warnings-as-errors
+
+  app-tests:
+    name: App tests
+    if: github.repository == 'Ckoba/Laer' || github.event_name == 'workflow_dispatch'
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Run headless tests
         run: |

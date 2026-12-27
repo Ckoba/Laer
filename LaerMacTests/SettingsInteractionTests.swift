@@ -34,8 +34,8 @@ struct SettingsInteractionTests {
         }
     }
 
-    /// A lecture card's file row opens on click: no ⋯ button, and its context menu has no library search or citation.
-    @Test func lectureFileRowHasNoMenuButtonOrLibraryItems() async throws {
+    /// A lecture card's file row opens on click; the rest is in its context menu.
+    @Test func lectureFileRowOpensItsMenuOnRightClick() async throws {
         let plan = try JSONDecoder().decode(PlanPreview.self, from: Data(
             #"{"id":7,"elements":[{"id":8,"title":"Handout.pdf","isResource":true}]}"#.utf8
         ))
@@ -50,8 +50,6 @@ struct SettingsInteractionTests {
                 let row = try #require(elements.first {
                     AccessibilityTree.label(of: $0) == "Handout" || AccessibilityTree.title(of: $0) == "Handout"
                 })
-                let labels = elements.flatMap { [AccessibilityTree.label(of: $0), AccessibilityTree.title(of: $0)] }.compactMap { $0 }
-                #expect(!labels.contains { $0.hasPrefix("Actions for") }, "\(labels)")
                 let frame = window.convertFromScreen(try #require(row.accessibilityFrame?()))
                 let event = try #require(NSEvent.mouseEvent(
                     with: .rightMouseDown, location: CGPoint(x: frame.midX, y: frame.midY), modifierFlags: [],
@@ -61,7 +59,6 @@ struct SettingsInteractionTests {
                 let menu = try #require(fileMenu(in: host, for: event))
                 let titles = menu.items.map(\.title)
                 #expect(titles.contains("Copy Title"), "\(titles)")
-                #expect(!titles.contains("Copy Citation") && !titles.contains("Search Library"), "\(titles)")
             }
         }
     }

@@ -38,7 +38,9 @@ final class WebSession: NSObject {
         return view
     }()
     let dataStore = WKWebsiteDataStore.nonPersistent()
-    private var navigationWaiters: [CheckedContinuation<Void, Never>] = []
+    private var navigationWaiters: [(navigation: WKNavigation, continuation: CheckedContinuation<Void, Never>)] = []
+    /// The preparation under way, shared by everyone who needs it: a second load would end the first.
+    @ObservationIgnored private var preparation: (revision: Int, task: Task<Void, Never>)?
     @ObservationIgnored let fileLookup = FileAcquirer.Lookup()
     private(set) var hasFileSession = false
     private(set) var fileSessionRevision = 0
@@ -52,25 +54,22 @@ final class WebSession: NSObject {
         webView.url.map { ItslearningHosts.sameOrigin($0, site.baseURL) } ?? false
     }
 
-    func waitForNavigation(timeout: Duration) async {
+    /// Waits for this load to end. A load it replaced ends first and says nothing about this one.
+    private func wait(for navigation: WKNavigation?, timeout: Duration) async {
+        guard let navigation else { return }
         let timer = Task { [weak self] in
             try? await Task.sleep(for: timeout)
-            if !Task.isCancelled { self?.releaseWaiters() }
+            if !Task.isCancelled { self?.releaseWaiters(of: navigation) }
         }
-        await withCheckedContinuation { navigationWaiters.append($0) }
+        await withCheckedContinuation { navigationWaiters.append((navigation, $0)) }
         timer.cancel()
     }
 
-    private func releaseWaiters() {
-        let waiters = navigationWaiters
-        navigationWaiters = []
-        waiters.forEach { $0.resume() }
-    }
-
-    /// A small same-origin page, so reads don't keep a full dashboard running.
-    func loadLightPage() async {
-        webView.load(URLRequest(url: site.baseURL.appending(path: "robots.txt")))
-        await waitForNavigation(timeout: .seconds(15))
+    /// Ends the waits for one load, or every wait.
+    private func releaseWaiters(of navigation: WKNavigation? = nil) {
+        let ended = navigationWaiters.filter { navigation == nil || $0.navigation === navigation }
+        navigationWaiters.removeAll { navigation == nil || $0.navigation === navigation }
+        ended.forEach { $0.continuation.resume() }
     }
 
     /// How one in-page GET is made. Each read keeps its own headers, redirect, timeout and size rules.
@@ -163,7 +162,7 @@ final class WebSession: NSObject {
         return ReadResponse(
             status: status,
             contentType: fields["contentType"] as? String ?? "",
-            retryAfter: (fields["retryAfter"] as? String).flatMap(TimeInterval.init),
+            retryAfter: (fields["retryAfter"] as? String).flatMap { ReadResponse.retryAfter(header: $0) },
             finalURL: (fields["finalURL"] as? String).flatMap(URL.init(string:)),
             body: Data((fields["body"] as? String ?? "").utf8)
         )
@@ -173,15 +172,31 @@ final class WebSession: NSObject {
         await dataStore.httpCookieStore.allCookies()
     }
 
+    /// The web view has no page of the site to read from yet. A file's own sign-in makes the session in another view.
+    var needsPreparation: Bool { preparation != nil || !hasFileSession || !isOnSiteOrigin }
+
     /// Establish the same account's website session on a small page, without visiting any files.
     func prepareFileSession(client: ItslearningClient) async {
-        guard !hasFileSession else { return }
+        guard needsPreparation else { return }
+        if let preparation, preparation.revision == fileSessionRevision { return await preparation.task.value }
         let revision = fileSessionRevision
+        let task = Task { await openLightPage(client: client, revision: revision) }
+        preparation = (revision, task)
+        await task.value
+        if preparation?.task == task { preparation = nil }
+    }
+
+    /// The account's work is ending, so nothing more is loaded for it.
+    func cancelPreparation() {
+        preparation?.task.cancel()
+        preparation = nil
+    }
+
+    private func openLightPage(client: ItslearningClient, revision: Int) async {
         let page = site.baseURL.appending(path: "robots.txt")
         guard let link = try? await client.ssoURL(for: page), !Task.isCancelled,
-              ItslearningHosts.sameOrigin(link, site.baseURL), revision == fileSessionRevision, !hasFileSession else { return }
-        webView.load(URLRequest(url: link))
-        await waitForNavigation(timeout: .seconds(15))
+              ItslearningHosts.sameOrigin(link, site.baseURL), revision == fileSessionRevision else { return }
+        await wait(for: webView.load(URLRequest(url: link)), timeout: .seconds(15))
         if !Task.isCancelled, webView.url == page, revision == fileSessionRevision {
             hasFileSession = true
             Perf.mark("file site session ready")
@@ -234,15 +249,15 @@ extension WebSession: WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        releaseWaiters()
+        releaseWaiters(of: navigation)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        releaseWaiters()
+        releaseWaiters(of: navigation)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        releaseWaiters()
+        releaseWaiters(of: navigation)
     }
 }
 

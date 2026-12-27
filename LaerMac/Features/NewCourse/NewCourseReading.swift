@@ -14,6 +14,20 @@ struct NewCourseReading: Equatable {
         for line in column.readingLines {
             var title = ""
             var link: URL?
+            var tookAddress = false
+            /// The brackets an address stood alone in go with it.
+            func append(_ text: String) {
+                defer { tookAddress = false }
+                let before = title.trimmingCharacters(in: .whitespaces)
+                let after = text.drop(while: \.isWhitespace)
+                guard tookAddress, let open = before.last, let close = after.first, ["()", "[]"].contains("\(open)\(close)") else {
+                    title += text
+                    return
+                }
+                let rest = after.dropFirst()
+                let gap = rest.first.map { $0.isLetter || $0.isNumber } == true ? " " : ""
+                title = before.dropLast().trimmingCharacters(in: .whitespaces) + gap + rest
+            }
             func appendRow() {
                 let trim = link == nil ? CharacterSet.whitespacesAndNewlines : Self.linkSeparators
                 let text = title.trimmingCharacters(in: trim)
@@ -23,7 +37,7 @@ struct NewCourseReading: Equatable {
             for run in line {
                 guard let address = run.link,
                       let url = webAddress(address) ?? site.flatMap({ ReaderRoute.websiteURL(address, site: $0) }) else {
-                    title += run.text
+                    append(run.text)
                     continue
                 }
                 if let link, link != url {
@@ -33,7 +47,9 @@ struct NewCourseReading: Equatable {
                 link = url
                 // A detector may add the scheme to an address the teacher wrote without one.
                 if webAddress(run.text) == nil && !url.absoluteString.hasSuffix("://" + run.text) && run.text != address {
-                    title += run.text
+                    append(run.text)
+                } else {
+                    tookAddress = true
                 }
             }
             appendRow()

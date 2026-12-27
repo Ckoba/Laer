@@ -6,7 +6,7 @@ import Security
 /// Nothing writes them any more.
 @MainActor
 struct SessionVault {
-    private static let service = "app.laer.Laer.session"
+    static var service: String { LiveCopy.keychainService("app.laer.Laer.session") }
 
     let site: Site
 

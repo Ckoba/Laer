@@ -28,7 +28,7 @@ struct ReaderRouteSpecTests {
         body: Data("<html><form><input type='password'></form></html>".utf8))
 
     private enum Shows: Equatable {
-        case page, emptyPage, siteView, websiteOnly, noLongerAvailable, nothing
+        case page, emptyPage, siteView, websiteOnly, noLongerAvailable, nothing, ambiguous
     }
 
     private static let markers: [(Shows, String)] = [
@@ -73,7 +73,7 @@ struct ReaderRouteSpecTests {
 
     @Test func eachItemAndAnswerHasOneDestination() async throws {
         for entry in Self.cases {
-            let labels = try await reader(entry.resource, page: entry.page) { labels in
+            let labels = try await reader(entry.resource, page: entry.page, expectsSessionEnd: entry.shows == .nothing) { labels in
                 Self.shows(labels) != .nothing || entry.shows == .nothing
             }
             #expect(Self.shows(labels) == entry.shows, "\(entry.name): \(labels)")
@@ -106,13 +106,15 @@ struct ReaderRouteSpecTests {
 
     private static func shows(_ labels: [String]) -> Shows {
         let found = markers.filter { _, marker in labels.contains { $0.localizedCaseInsensitiveContains(marker) } }
-        return found.count == 1 ? found[0].0 : .nothing
+        guard let first = found.first else { return .nothing }
+        return found.count == 1 ? first.0 : .ambiguous
     }
 
     // MARK: - Hosting
 
     private func reader(
-        _ resource: Resource, page: ReadResponse, settled: ([String]) -> Bool
+        _ resource: Resource, page: ReadResponse, expectsSessionEnd: Bool = false,
+        settled: ([String]) -> Bool
     ) async throws -> [String] {
         let transport = RecordingTransport(fallback: FixtureWorld()) { request in
             guard request.routeTemplate == "pages/{id}/v1" else { return nil }
@@ -120,7 +122,10 @@ struct ReaderRouteSpecTests {
         }
         let model = await AppModel.forTesting(transport: transport)
         do {
-            let labels = try await render(resource, model: model, transport: transport, settled: settled)
+            let labels = try await render(resource, model: model, transport: transport) { labels in
+                (!expectsSessionEnd || model.sessionNotice != nil) && settled(labels)
+            }
+            if expectsSessionEnd { try #require(model.sessionNotice != nil) }
             await model.cleanupForTesting()
             return labels
         } catch {

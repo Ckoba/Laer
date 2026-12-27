@@ -20,6 +20,10 @@ enum PDFControllers {
 
     static func controller(for url: URL) -> PDFController? { table[url]?.value }
 
+    static func unregister(_ controller: PDFController) {
+        table = table.filter { $0.value.value != nil && $0.value.value !== controller }
+    }
+
     /// The document as rotated on screen, for exporting. Nil when nothing is rotated.
     static func rotatedDocument(_ url: URL) -> PDFDocument? {
         guard let controller = controller(for: url), controller.hasRotation else { return nil }
@@ -40,6 +44,28 @@ final class PDFController: ObservableObject {
     @Published private(set) var pageCount = 0
     @Published private(set) var pageIndex = 0
     @Published private(set) var loadFailed = false
+    struct AppliedPageRequest: Equatable {
+        var startPage: Int?
+        var pageRequest: UUID?
+        var searchMatch: String?
+    }
+
+    private struct SavedViewport {
+        var autoScales: Bool
+        var scaleFactor: CGFloat
+        var pageIndex: Int
+        /// The spot on that page just below the floating controls.
+        var point: CGPoint
+        var clipX: CGFloat?
+        var width: CGFloat
+    }
+
+    @Published var hasLoadedPDF = false
+    var hasOpenedInitialPage = false
+    var hasLeftFirstPage = false
+    var appliedPageRequest: AppliedPageRequest?
+    private var savedViewport: SavedViewport?
+
     /// Bumps when pages change so the thumbnails redraw.
     @Published private(set) var revision = 0
     /// What Find watches. While an Office preview is still gaining pages it holds still, so each new page
@@ -54,6 +80,8 @@ final class PDFController: ObservableObject {
     private let fileId: String
     private var hasCover = false
     private var showsDownloadPreview = false
+    /// An Office preview still missing pages. If the conversion ends while the tab is hidden, the finished file replaces it.
+    private var showsPartialOffice = false
 
     private static let rotationsKey = "viewerPageRotations"
 
@@ -102,19 +130,75 @@ final class PDFController: ObservableObject {
         if let selectionObserver { NotificationCenter.default.removeObserver(selectionObserver) }
     }
 
+    /// Called as the panel goes and as the view leaves the window, in either order. The first one counts until the place is
+    /// restored: `releaseHiddenFit` may have changed it since.
+    func saveViewport() {
+        guard savedViewport == nil, view.isInTab, let document = view.document, view.bounds.width > 0, let place = view.topPlace else { return }
+        savedViewport = SavedViewport(
+            autoScales: view.autoScales,
+            scaleFactor: view.scaleFactor,
+            pageIndex: document.index(for: place.page),
+            point: place.point,
+            clipX: view.documentScrollView?.contentView.bounds.minX,
+            width: view.bounds.width
+        )
+    }
+
+    func clearSavedViewport() { savedViewport = nil }
+
+    func restoreViewportIfNeeded() {
+        guard let saved = savedViewport, view.isInTab, view.bounds.width > 0, let document = view.document else { return }
+        savedViewport = nil
+        let widthChanged = abs(view.bounds.width - saved.width) >= 0.5
+        var fits = saved.autoScales
+        // Still held, but in a window that has become too small for the page.
+        if let held = heldFit, view.bounds.width <= held.width + 0.5 {
+            heldFit = nil
+            fits = fits || abs(saved.scaleFactor - held.scale) < 0.001
+        }
+        if fits {
+            if widthChanged || !view.autoScales {
+                refit()
+                view.layoutDocumentView()
+            }
+        } else {
+            if view.autoScales { view.autoScales = false }
+            if abs(view.scaleFactor - saved.scaleFactor) > 0.0005 { view.scaleFactor = saved.scaleFactor }
+        }
+        if let page = document.page(at: min(saved.pageIndex, document.pageCount - 1)) {
+            view.scroll(to: saved.point, on: page, x: fits ? nil : saved.clipX)
+        }
+    }
+
+    /// Ends the reader for good when its tab closes. Leaving the window only pauses its work.
+    func tearDown() {
+        savedViewport = nil
+        markup.close()
+        markup.detach()
+        citationLinks.remove()
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
+        if let selectionObserver { NotificationCenter.default.removeObserver(selectionObserver) }
+        selectionObserver = nil
+        view.tearDown()
+        PDFControllers.unregister(self)
+    }
+
     /// Opening a large document can take a moment, so it happens away from the main thread.
     func load(_ url: URL) async {
-        guard view.document == nil || showsDownloadPreview else { return }
+        guard view.document == nil || showsDownloadPreview || showsPartialOffice else { return }
         let box = await Task.detached(priority: .userInitiated) { DocumentBox(LaerPDFDocument(url: url)) }.value
         guard !Task.isCancelled else { return }
         guard let document = box.document else {
             loadFailed = true
             return
         }
-        if showsDownloadPreview, let preview = view.document?.page(at: 0), let first = document.page(at: 0) {
+        let index = view.currentPage.flatMap { view.document?.index(for: $0) } ?? 0
+        if showsDownloadPreview || showsPartialOffice,
+           let preview = view.document?.page(at: index), let page = document.page(at: index) {
             let scale = view.scaleFactor
             let autoScales = view.autoScales
-            keepingPlace(from: preview, to: first, in: document) {
+            keepingPlace(from: preview, to: page, in: document) {
                 install(document)
                 if !autoScales {
                     view.autoScales = false
@@ -124,6 +208,10 @@ final class PDFController: ObservableObject {
             showsDownloadPreview = false
             allowsRotation = true
             revision += 1
+            // Find still holds the stand-in document.
+            findRevision = revision
+            showsPartialOffice = false
+            hasCover = false
         } else {
             install(document)
         }
@@ -167,6 +255,7 @@ final class PDFController: ObservableObject {
         }
 
         guard document.pageCount > 0 else { return }
+        showsPartialOffice = !office.isFinished
         if installed == nil {
             install(document)
             Perf.mark("office first PDF page usable")
@@ -189,32 +278,43 @@ final class PDFController: ObservableObject {
         }
     }
 
-    /// A stand-in first page gives way to the real one where the reader was, with their selection.
+    /// A stand-in page or document gives way to the real one where the reader was, with their selection.
     private func keepingPlace(from old: PDFPage, to new: PDFPage, in document: PDFDocument, _ swap: () -> Void) {
         let viewport = view.currentDestination?.point
-        let selected = selection(on: old)
+        let selected = selectedText()
         swap()
         if let viewport { view.go(to: PDFDestination(page: new, at: viewport)) }
-        restoreSelection(selected, on: new, in: document)
+        restoreSelection(selected, in: document)
     }
 
-    private func selection(on page: PDFPage) -> (text: String, ranges: [NSRange])? {
-        guard let selection = view.currentSelection, let text = selection.string else { return nil }
-        let ranges = (0..<selection.numberOfTextRanges(on: page)).map { selection.range(at: $0, on: page) }
-        return (text, ranges)
+    private struct SelectedText {
+        var pageIndex: Int
+        var range: NSRange
+        var text: String?
     }
 
-    private func restoreSelection(_ selected: (text: String, ranges: [NSRange])?, on page: PDFPage, in document: PDFDocument) {
-        guard let selected, !selected.ranges.isEmpty else { return }
+    /// The selection by page number, so it can be made again on the pages that replace these.
+    private func selectedText() -> [SelectedText] {
+        guard let selection = view.currentSelection, let document = view.document else { return [] }
+        return selection.pages.flatMap { page in
+            (0..<selection.numberOfTextRanges(on: page)).map {
+                let range = selection.range(at: $0, on: page)
+                return SelectedText(pageIndex: document.index(for: page), range: range, text: page.selection(for: range)?.string)
+            }
+        }
+    }
+
+    private func restoreSelection(_ selected: [SelectedText], in document: PDFDocument) {
+        let pieces = selected.compactMap { piece -> PDFSelection? in
+            guard piece.pageIndex < document.pageCount, let page = document.page(at: piece.pageIndex),
+                  piece.range.location != NSNotFound, NSMaxRange(piece.range) <= page.numberOfCharacters,
+                  let selection = page.selection(for: piece.range), selection.string == piece.text else { return nil }
+            return selection
+        }
+        guard !pieces.isEmpty, pieces.count == selected.count else { return }
         let restored = PDFSelection(document: document)
-        let pieces = selected.ranges.compactMap { range -> PDFSelection? in
-            guard range.location != NSNotFound, NSMaxRange(range) <= page.numberOfCharacters else { return nil }
-            return page.selection(for: range)
-        }
         restored.add(pieces)
-        if restored.string == selected.text {
-            view.setCurrentSelection(restored, animate: false)
-        }
+        view.setCurrentSelection(restored, animate: false)
     }
 
     private func install(_ document: PDFDocument) {
@@ -279,6 +379,7 @@ final class PDFController: ObservableObject {
         view.layoutDocumentView()
         refit()
         if let anchor { view.go(to: anchor) }
+        view.zoomPreviews.discard()
         revision += 1
     }
 
@@ -294,15 +395,27 @@ final class PDFController: ObservableObject {
     /// `autoScales` is on, PDFKit refits to every width change, so the current size is pinned first.
     /// The page fits again once the reader is back at the width it had, or narrower, unless it was zoomed since.
     func holdScaleForResize() {
-        guard view.document != nil, view.autoScales else { return }
-        let scale = view.scaleFactor
+        guard view.document != nil, savedViewport?.autoScales ?? view.autoScales else { return }
+        let scale = savedViewport?.scaleFactor ?? view.scaleFactor
         view.autoScales = false
         view.scaleFactor = scale
-        heldFit = (scale, view.frame.width)
+        heldFit = (scale, savedViewport?.width ?? view.frame.width)
+        savedViewport?.autoScales = false
+    }
+
+    /// The reader is back in the split. A visible page fits again as its view narrows; a hidden one has no layout to
+    /// see that, and the split may be wider by the time its tab returns.
+    func releaseHiddenFit() {
+        guard let saved = savedViewport, let held = heldFit else { return }
+        heldFit = nil
+        guard abs(saved.scaleFactor - held.scale) < 0.001 else { return }
+        savedViewport?.autoScales = true
+        savedViewport?.width = held.width
     }
 
     private func endHeldFit(atWidth width: CGFloat) {
-        guard let held = heldFit, width <= held.width + 0.5 else { return }
+        // A hidden tab's fit is settled when its place is restored.
+        guard savedViewport == nil, let held = heldFit, width <= held.width + 0.5 else { return }
         heldFit = nil
         if abs(view.scaleFactor - held.scale) < 0.001 { refit() }
     }

@@ -22,7 +22,7 @@ struct StudyLink: Codable, Hashable, Identifiable, Sendable {
         return url
     }
 
-    private static let key = "studyLinks"
+    static let key = "studyLinks"
 
     static func saved() -> [StudyLink] {
         guard let data = UserDefaults.standard.data(forKey: key) else { return [] }
@@ -49,9 +49,20 @@ struct ExamPlanState: Equatable {
     var fileURL: URL?
     var fetchedAt: Date?
     var matches: [ExamPlanMatch] = []
+    /// The pages are being searched, so no match yet says nothing.
+    var isMatching = false
+    /// The courses `matches` was looked up for; nil before the first look.
+    fileprivate var matchedCourses: [CourseTitle]?
+
+    init(phase: Phase = .idle, fileURL: URL? = nil, fetchedAt: Date? = nil, matches: [ExamPlanMatch] = []) {
+        self.phase = phase
+        self.fileURL = fileURL
+        self.fetchedAt = fetchedAt
+        self.matches = matches
+    }
 }
 
-private struct CourseTitle: Sendable {
+private struct CourseTitle: Equatable, Sendable {
     var id: Int
     var title: String
 }
@@ -85,20 +96,26 @@ extension AppModel {
         }
     }
 
-    private var examPlanFile: URL { localDataRoot.appending(path: "ExamPlan.pdf") }
+    static let examPlanTabID = "exam-plan"
+    var examPlanFile: URL { localDataRoot.appending(path: "ExamPlan.pdf") }
 
     func cancelExamPlan() {
         examPlanGeneration += 1
         examPlanTask?.cancel()
         examPlanTask = nil
         if examPlan.phase == .loading { examPlan.phase = .idle }
+        examPlan.isMatching = false
     }
 
     /// Shows the saved copy at once and fetches a new one at most every twelve hours.
     /// A failed fetch keeps the saved copy.
     func loadExamPlan(force: Bool = false) async {
         guard case .ready = authState, !Task.isCancelled,
-              let address = examPlanAddress, let url = StudyLink(title: "", address: address).url else { return }
+              let address = examPlanAddress else { return }
+        guard let url = StudyLink(title: "", address: address).url else {
+            examPlan.phase = .failed("The exam plan’s address isn’t a web address.")
+            return
+        }
         if !force, let examPlanTask {
             await examPlanTask.value
             return
@@ -119,13 +136,25 @@ extension AppModel {
         if examPlan.fileURL == nil, FileManager.default.fileExists(atPath: file.path) {
             examPlan.fileURL = file
             examPlan.fetchedAt = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-            let matches = await matchExamPlan(file)
-            guard isCurrent() else { return }
-            examPlan.matches = matches
         }
+        // Courses can arrive or be starred after the saved plan was read, also while it is being read.
+        func matchCourses() async -> Bool {
+            while examPlan.fileURL != nil, examPlan.matchedCourses != examPlanCourses {
+                let courses = examPlanCourses
+                examPlan.isMatching = true
+                let matches = await matchExamPlan(file, courses: courses)
+                guard isCurrent() else { return false }
+                examPlan.matches = matches
+                examPlan.matchedCourses = courses
+            }
+            examPlan.isMatching = false
+            return true
+        }
+        guard await matchCourses() else { return }
         if !force, let last = examPlan.fetchedAt, Date().timeIntervalSince(last) < 12 * 60 * 60 { return }
         examPlan.phase = .loading
         do {
+            guard !LiveCopy.isOn else { throw URLError(.notConnectedToInternet) }
             let (data, response) = try await URLSession.shared.data(from: url)
             guard isCurrent() else { return }
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { throw APIError.unexpectedStatus(0) }
@@ -135,20 +164,23 @@ extension AppModel {
             examPlan.fileURL = file
             examPlan.fetchedAt = Date()
             examPlan.matches = []
-            let matches = await matchExamPlan(file)
-            guard isCurrent() else { return }
-            examPlan.matches = matches
+            examPlan.matchedCourses = nil
+            guard await matchCourses() else { return }
             examPlan.phase = .idle
         } catch {
             guard isCurrent() else { return }
             Logger(subsystem: "app.laer.Laer", category: "exam-plan").notice("fetch failed: \(String(describing: type(of: error)), privacy: .public)")
             examPlan.phase = .failed(examPlan.fileURL == nil ? "The exam plan couldn't be fetched." : "Showing the saved copy. The update failed.")
+            _ = await matchCourses()
         }
     }
 
-    /// Finds the pages that name each active course, off the main thread.
-    private func matchExamPlan(_ file: URL) async -> [ExamPlanMatch] {
-        let titles = activeCourses.map { CourseTitle(id: $0.courseId, title: $0.shortTitle) }
+    private var examPlanCourses: [CourseTitle] {
+        activeCourses.map { CourseTitle(id: $0.courseId, title: $0.shortTitle) }
+    }
+
+    /// Finds the pages that name each course, off the main thread.
+    private func matchExamPlan(_ file: URL, courses titles: [CourseTitle]) async -> [ExamPlanMatch] {
         let task = Task.detached(priority: .utility) { () -> [ExamPlanMatch] in
             guard !Task.isCancelled, let document = PDFDocument(url: file) else { return [] }
             var pages: [String] = []
@@ -173,7 +205,8 @@ extension AppModel {
 
     func openExamPlan(page: Int? = nil) {
         guard let file = examPlan.fileURL else { return }
-        viewerItem = ViewerItem(id: "exam-plan", title: "Exam plan", fileURL: file, startPage: page)
+        viewerItem = ViewerItem(id: Self.examPlanTabID, title: "Exam plan", fileURL: file, startPage: page,
+                                pageRequest: page == nil ? nil : UUID())
     }
 
     // MARK: - Announcements and recent files

@@ -45,7 +45,8 @@ public struct RichTableCell: Hashable, Sendable {
 public enum RichBlock: Hashable, Sendable {
     case heading(level: Int, runs: [RichRun])
     case paragraph([RichRun])
-    case listItem(ordered: Bool, number: Int, depth: Int, runs: [RichRun])
+    /// `number` is nil for text that continues the item above, after something else interrupted it.
+    case listItem(ordered: Bool, number: Int?, depth: Int, runs: [RichRun])
     case quote([RichRun])
     case code(String)
     case image(source: String, alt: String?)
@@ -111,11 +112,30 @@ public enum RichText {
 
     // MARK: - Plain text
 
-    /// True when the text has at least one tag. Messages and some descriptions arrive as plain
+    /// True when the text has at least one HTML tag. Messages and some descriptions arrive as plain
     /// text, where line breaks are the author's and must not be collapsed as HTML would.
     static func containsMarkup(_ text: String) -> Bool {
-        text.range(of: #"<[A-Za-z/!?]"#, options: .regularExpression) != nil
+        var index = text.startIndex
+        while let open = text[index...].firstIndex(of: "<") {
+            if text[open...].hasPrefix("<!--") { return true }
+            index = text.index(after: open)
+            guard let end = Reader.tagEnd(in: text, after: open) else { continue }
+            let tag = text[index..<end]
+            if htmlTags.contains(Reader.tagName(tag)) || tag.lowercased().hasPrefix("!doctype") { return true }
+        }
+        return false
     }
+
+    /// Anything else in angle brackets, such as a placeholder or an address, is the author's text.
+    private static let htmlTags = Set("""
+        a abbr acronym address applet area article aside audio b base basefont bdi bdo big blink blockquote body br button \
+        canvas caption center cite code col colgroup data datalist dd del details dfn dialog dir div dl dt em embed \
+        fieldset figcaption figure font footer form frame frameset h1 h2 h3 h4 h5 h6 head header hgroup hr html i iframe \
+        img input ins kbd label legend li link main map mark marquee math menu menuitem meta meter nav nobr noframes \
+        noscript object ol optgroup option output p param picture pre progress q rp rt ruby s samp script section select \
+        slot small source span strike strong style sub summary sup svg table tbody td template textarea tfoot th thead \
+        time title tr track tt u ul var video wbr
+        """.split(separator: " ").map(String.init))
 
     /// Plain text as paragraphs at blank lines, keeping single line breaks, with web and mail
     /// addresses made into links.
@@ -151,6 +171,13 @@ public enum RichText {
     private struct ListContext {
         var ordered: Bool
         var nextNumber = 1
+        var item: ListItem?
+    }
+
+    /// An open `<li>`, and the block holding its text so far.
+    private struct ListItem {
+        var number: Int
+        var block: Int?
     }
 
     /// Inline styling an open tag adds; nil leaves the outer style alone.
@@ -173,11 +200,13 @@ public enum RichText {
         var quoteDepth = 0
         var preText: String?
         var skipDepth = 0
-        var itemNumber: Int?
+        /// An open `<li>` outside any list.
+        var looseItem: ListItem?
         var tableDepth = 0
         var tableRows: [[RichTableCell]] = []
         var tableRow: [RichTableCell]?
         var cell: RichTableCell?
+        var tableMedia: [RichBlock] = []
         var media: (kind: CourseMedia.Kind, sources: [String])?
 
         mutating func read(_ html: String) {
@@ -186,13 +215,20 @@ public enum RichText {
                 if html[index...].hasPrefix("<!--") {
                     index = html[index...].range(of: "-->")?.upperBound ?? html.endIndex
                 } else if html[index] == "<", let close = Self.tagEnd(in: html, after: index) {
-                    let tag = String(html[html.index(after: index)..<close])
-                    handle(tag: tag)
+                    let tag = html[html.index(after: index)..<close]
+                    if Self.isAddress(tag) {
+                        let address = String(tag)
+                        links.append(Self.safeLink(address))
+                        text(address.lowercased().hasPrefix("mailto:") ? String(address.dropFirst(7)) : address)
+                        links.removeLast()
+                    } else {
+                        handle(tag: String(tag))
+                    }
                     index = html.index(after: close)
                 } else {
                     let next = html[index...].firstIndex(of: "<") ?? html.endIndex
                     if next == index {
-                        // A lone "<" with no closing ">": keep it as text.
+                        // A "<" that opens no tag: keep it as text.
                         text("<")
                         index = html.index(after: index)
                     } else {
@@ -203,7 +239,40 @@ public enum RichText {
             }
         }
 
-        private static func tagEnd(in html: String, after start: String.Index) -> String.Index? {
+        /// A tag's lowercased name, without the slash that closes it.
+        static func tagName(_ tag: Substring) -> String {
+            (tag.hasPrefix("/") ? tag.dropFirst() : tag).prefix { !$0.isWhitespace && $0 != "/" }.lowercased()
+        }
+
+        /// `<https://…>` and `<mailto:…>`, as mail apps write addresses.
+        static func isAddress(_ tag: Substring) -> Bool {
+            let lower = tag.lowercased()
+            return ["http://", "https://", "mailto:"].contains(where: lower.hasPrefix) && !lower.contains(where: \.isWhitespace)
+        }
+
+        /// The ">" of the tag that "<" opens, or nil when it opens none, as in "x < 3" or "a<b and c>d".
+        static func tagEnd(in html: String, after start: String.Index) -> String.Index? {
+            guard let end = closingBracket(in: html, after: start) else { return nil }
+            let tag = html[html.index(after: start)..<end]
+            if tag.hasPrefix("!") || tag.hasPrefix("?") || isAddress(tag) { return end }
+            let name = tagName(tag)
+            guard let first = name.unicodeScalars.first, ("a"..."z").contains(first),
+                  name.unicodeScalars.allSatisfy({ $0.isASCII && ($0.properties.isAlphabetic || "0123456789:-_.".unicodeScalars.contains($0)) })
+            else { return nil }
+            // A one-letter tag takes only known bare attributes, so "a<b and c>d" compares.
+            let rest = tag.drop { $0 == "/" }.dropFirst(name.count)
+            if name.count == 1, !rest.contains("="),
+               !rest.split(whereSeparator: { $0.isWhitespace || $0 == "/" }).allSatisfy({ bareAttributes.contains($0.lowercased()) }) { return nil }
+            return end
+        }
+
+        /// Attributes that may stand without a value in a one-letter tag.
+        private static let bareAttributes: Set<String> = [
+            "align", "class", "contenteditable", "dir", "download", "draggable", "hidden", "href", "id", "inert", "itemscope",
+            "lang", "name", "nowrap", "rel", "spellcheck", "style", "target", "title", "translate",
+        ]
+
+        private static func closingBracket(in html: String, after start: String.Index) -> String.Index? {
             var quote: Character?
             var index = html.index(after: start)
             while index < html.endIndex {
@@ -224,6 +293,7 @@ public enum RichText {
 
         mutating func finish() -> [RichBlock] {
             finishMedia()
+            finishPre()
             if tableDepth > 0 {
                 tableDepth = 1
                 closeTable()
@@ -266,7 +336,7 @@ public enum RichText {
             if raw.hasPrefix("!") || raw.hasPrefix("?") { return }
             let isClosing = raw.hasPrefix("/")
             let body = isClosing ? String(raw.dropFirst()) : raw
-            let name = body.prefix { !$0.isWhitespace && $0 != "/" }.lowercased()
+            let name = Self.tagName(raw[...])
             let attributes = Attributes(body)
 
             if ["script", "style", "noscript", "template", "form", "select", "button", "textarea", "svg", "head", "title"].contains(name) {
@@ -276,6 +346,8 @@ public enum RichText {
             }
             guard skipDepth == 0 else { return }
 
+            // A video left open in a table cell ends with the cell, or it would swallow the rest of the text.
+            if tableDepth > 0, ["td", "th", "tr", "table"].contains(name) { finishMedia() }
             if media != nil {
                 if (name == "video" || name == "audio") && isClosing {
                     finishMedia()
@@ -327,7 +399,7 @@ public enum RichText {
                 flush()
             case ("h1", false), ("h2", false), ("h3", false), ("h4", false), ("h5", false), ("h6", false):
                 flush()
-                headingLevel = Int(name.dropFirst()) ?? 1
+                headingLevel = Int(name.dropFirst())
             case ("h1", true), ("h2", true), ("h3", true), ("h4", true), ("h5", true), ("h6", true):
                 flush()
                 headingLevel = nil
@@ -343,14 +415,14 @@ public enum RichText {
                 if let index = lists.indices.last {
                     let value = attributes["value"].flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
                     let number = value ?? lists[index].nextNumber
-                    itemNumber = number
+                    lists[index].item = ListItem(number: number)
                     lists[index].nextNumber = number < Int.max ? number + 1 : Int.max
                 } else {
-                    itemNumber = 1
+                    looseItem = ListItem(number: 1)
                 }
             case ("li", true):
                 flush()
-                itemNumber = nil
+                if lists.isEmpty { looseItem = nil } else { lists[lists.count - 1].item = nil }
             case ("blockquote", false):
                 flush()
                 quoteDepth += 1
@@ -361,11 +433,7 @@ public enum RichText {
                 flush()
                 preText = ""
             case ("pre", true):
-                if let text = preText, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    let code = text.trimmingCharacters(in: .newlines)
-                    if cell != nil { runs.append(RichRun(text: code, code: true)) } else { blocks.append(.code(code)) }
-                }
-                preText = nil
+                finishPre()
             case ("hr", _):
                 flush()
                 if cell == nil { blocks.append(.rule) }
@@ -384,25 +452,38 @@ public enum RichText {
                     append(alt)
                 }
             case ("video", false), ("audio", false):
-                guard cell == nil else { break }
-                flush()
                 let source = attributes["src"].flatMap(Self.safeLink)
                 media = (name == "video" ? .video : .audio, source.map { [$0] } ?? [])
                 if raw.hasSuffix("/") { finishMedia() }
             case ("iframe", false), ("embed", false), ("object", false):
-                if cell == nil {
-                    flush()
-                    blocks.append(.embed(source: (attributes["src"] ?? attributes["data"]).flatMap(Self.safeLink) ?? ""))
-                }
+                appendMedia(.embed(source: (attributes["src"] ?? attributes["data"]).flatMap(Self.safeLink) ?? ""))
             default:
                 break
             }
         }
 
+        mutating func finishPre() {
+            guard let text = preText else { return }
+            preText = nil
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            let code = text.trimmingCharacters(in: .newlines)
+            if cell != nil { runs.append(RichRun(text: code, code: true)) } else { blocks.append(.code(code)) }
+        }
+
         mutating func finishMedia() {
             guard let media else { return }
             self.media = nil
-            blocks.append(.media(sources: media.sources, kind: media.kind))
+            appendMedia(.media(sources: media.sources, kind: media.kind))
+        }
+
+        /// A cell holds only runs, so media inside one follows its table.
+        mutating func appendMedia(_ block: RichBlock) {
+            if cell != nil {
+                tableMedia.append(block)
+            } else {
+                flush()
+                blocks.append(block)
+            }
         }
 
         /// The inline styling a tag stands for, or nil when the tag is not an inline style tag.
@@ -465,6 +546,10 @@ public enum RichText {
         mutating func closeTable() {
             closeRow()
             flush()
+            defer {
+                blocks += tableMedia
+                tableMedia = []
+            }
             let rows = tableRows.filter { $0.contains { !$0.runs.isEmpty } }
             tableRows = []
             guard !rows.isEmpty else { return }
@@ -495,9 +580,17 @@ public enum RichText {
                 cell!.runs += trimmed
             } else if let headingLevel {
                 blocks.append(.heading(level: headingLevel, runs: trimmed))
-            } else if let itemNumber {
-                let ordered = lists.last?.ordered ?? false
-                blocks.append(.listItem(ordered: ordered, number: itemNumber, depth: max(0, lists.count - 1), runs: trimmed))
+            } else if var item = lists.isEmpty ? looseItem : lists.last?.item {
+                if let block = item.block, block == blocks.count - 1,
+                   case .listItem(let ordered, let number, let depth, let runs) = blocks[block] {
+                    // Later paragraphs of an item become lines of that item.
+                    blocks[block] = .listItem(ordered: ordered, number: number, depth: depth, runs: runs + [RichRun(text: "\n")] + trimmed)
+                } else {
+                    blocks.append(.listItem(ordered: lists.last?.ordered ?? false, number: item.block == nil ? item.number : nil,
+                                            depth: max(0, lists.count - 1), runs: trimmed))
+                    item.block = blocks.count - 1
+                    if lists.isEmpty { looseItem = item } else { lists[lists.count - 1].item = item }
+                }
             } else if quoteDepth > 0 {
                 blocks.append(.quote(trimmed))
             } else {
@@ -560,6 +653,28 @@ public enum RichText {
                 table[String(name)] = String(Character(Unicode.Scalar(UInt8(0xA0 + offset))))
             }
             table["shy"] = ""
+            // Greek in code point order. U+03A2 is unassigned.
+            let greek = """
+            Alpha Beta Gamma Delta Epsilon Zeta Eta Theta Iota Kappa Lambda Mu Nu Xi Omicron Pi Rho - Sigma Tau Upsilon \
+            Phi Chi Psi Omega
+            """
+            for (offset, name) in greek.split(separator: " ").enumerated() where name != "-" {
+                table[String(name)] = String(Character(Unicode.Scalar(UInt32(0x391 + offset))!))
+                table[name.lowercased()] = String(Character(Unicode.Scalar(UInt32(0x3B1 + offset))!))
+            }
+            let symbols = """
+            sigmaf ς thetasym ϑ upsih ϒ piv ϖ fnof ƒ circ ˆ tilde ˜ Yuml Ÿ dagger † Dagger ‡ permil ‰ prime ′ Prime ″ \
+            lsaquo ‹ rsaquo › oline ‾ frasl ⁄ image ℑ weierp ℘ real ℜ alefsym ℵ harr ↔ crarr ↵ lArr ⇐ uArr ⇑ rArr ⇒ \
+            dArr ⇓ hArr ⇔ forall ∀ part ∂ exist ∃ empty ∅ nabla ∇ isin ∈ notin ∉ ni ∋ prod ∏ sum ∑ lowast ∗ radic √ \
+            prop ∝ infin ∞ ang ∠ and ∧ or ∨ cap ∩ cup ∪ int ∫ there4 ∴ sim ∼ cong ≅ asymp ≈ equiv ≡ sub ⊂ sup ⊃ nsub ⊄ \
+            sube ⊆ supe ⊇ oplus ⊕ otimes ⊗ perp ⊥ sdot ⋅ lceil ⌈ rceil ⌉ lfloor ⌊ rfloor ⌋ loz ◊ spades ♠ clubs ♣ \
+            hearts ♥ diams ♦
+            """.split(separator: " ")
+            for index in stride(from: 0, to: symbols.count, by: 2) { table[String(symbols[index])] = String(symbols[index + 1]) }
+            table["lang"] = "\u{2329}"
+            table["rang"] = "\u{232A}"
+            table["lrm"] = ""
+            table["rlm"] = ""
             return table
         }()
 
@@ -583,12 +698,18 @@ public enum RichText {
             return output
         }
 
+        /// As in browsers, 128 to 159 are the Windows-1252 characters, not control codes.
+        private static func character(_ code: UInt32) -> String? {
+            if (0x80...0x9F).contains(code), let text = String(bytes: [UInt8(code)], encoding: .windowsCP1252) { return text }
+            return Unicode.Scalar(code).map { String(Character($0)) }
+        }
+
         private static func value(for entity: Substring) -> String? {
             if entity.hasPrefix("#x") || entity.hasPrefix("#X") {
-                return UInt32(entity.dropFirst(2), radix: 16).flatMap(Unicode.Scalar.init).map { String(Character($0)) }
+                return UInt32(entity.dropFirst(2), radix: 16).flatMap(character)
             }
             if entity.hasPrefix("#") {
-                return UInt32(entity.dropFirst()).flatMap(Unicode.Scalar.init).map { String(Character($0)) }
+                return UInt32(entity.dropFirst()).flatMap(character)
             }
             // Case matters for letters (Æ and æ); fall back to lowercase for "&AMP;" and friends.
             return named[String(entity)] ?? named[entity.lowercased()]

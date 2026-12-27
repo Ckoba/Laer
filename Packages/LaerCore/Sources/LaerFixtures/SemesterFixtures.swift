@@ -18,20 +18,26 @@ public struct SemesterFixtures: Sendable {
         /// The session the file belongs to, or the file's own subject.
         public let subject: String
         public let points: [String]
+        /// The real file, in a semester read from a folder. nil is drawn.
+        public var url: URL?
+        /// The page's HTML, for an element that is a page and not a file.
+        var page: String?
+        var type = "LearningToolElement"
     }
 
     struct Session {
         let id: Int
         let title: String
         let topic: Int?
-        let start: Date
+        /// nil for a plan without a date.
+        let start: Date?
         let hours: Double
         let room: String
         var note: String?
         var readings: String?
         var files: [File]
         var isExercise = false
-        var end: Date { start.addingTimeInterval(hours * 3600) }
+        var end: Date? { start?.addingTimeInterval(hours * 3600) }
     }
 
     struct Course {
@@ -43,6 +49,8 @@ public struct SemesterFixtures: Sendable {
         var sessions: [Session]
         var loose: [File]
         var isActive = true
+        /// The course as its folder describes it; nil for an invented one.
+        var folder: SemesterFolder.Course?
     }
 
     let phase: Phase
@@ -51,6 +59,9 @@ public struct SemesterFixtures: Sendable {
     private let monday: Date
     private let termLabel: String
     private(set) var courses: [Course] = []
+    private(set) var folder: SemesterFolder?
+    /// What the person changed, in a semester read from a folder.
+    public private(set) var writes: SemesterWrites?
 
     /// - Parameter questionsIn: days until one more session, with no files, in the methods course.
     public init(phase: Phase, questionsIn days: Int? = nil, now: Date = Date(), calendar: Calendar = .current) {
@@ -64,10 +75,36 @@ public struct SemesterFixtures: Sendable {
         let year = calendar.component(.year, from: now)
         termLabel = "autumn \(year)"
         courses = [governance(), economy(), methods(), environment(), archived()]
-        if let days, let day = calendar.date(byAdding: .day, value: days, to: today) {
+        if let days {
             courses[2].sessions.append(Session(id: 33_900, title: "Questions before the exam", topic: nil,
-                                               start: day.addingTimeInterval(10 * 3600), hours: 2, room: "D14", files: []))
+                                               start: FixtureResponses.relativeDate(days: days, hours: 10, now: now, calendar: calendar), hours: 2, room: "D14", files: []))
         }
+    }
+
+    /// The semester a folder on this Mac describes (`SemesterFolder`), on its own dates.
+    public init(folder url: URL, writes: SemesterWrites? = nil, now: Date = Date()) throws {
+        self.init(phase: .exams, now: now)
+        let folder = try SemesterFolder.read(url)
+        self.folder = folder
+        self.writes = writes
+        courses = folder.courses.map { Self.course($0, in: url) }
+    }
+
+    private static func course(_ course: SemesterFolder.Course, in folder: URL) -> Course {
+        let files = (course.resources ?? []).flatMap(\.all).filter { $0.items == nil }.map { item in
+            File(id: item.id, name: item.name, kind: .reading, subject: item.name, points: [course.title],
+                 url: item.path.map { folder.appending(path: $0) }, page: item.text, type: item.type ?? "LearningToolElement")
+        }
+        let byID = Dictionary(files.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let topics = course.topics ?? []
+        let sessions = (course.sessions ?? []).map { session in
+            let hours = session.start.flatMap { start in session.end.map { $0.timeIntervalSince(start) / 3600 } } ?? 0
+            return Session(id: session.id, title: session.title ?? "", topic: session.topic.flatMap(topics.firstIndex),
+                           start: session.start, hours: hours, room: "", note: session.description, readings: session.readings,
+                           files: (session.files ?? []).compactMap { byID[$0] })
+        }
+        return Course(id: course.id, name: course.title, code: course.code ?? "", teacher: "", topics: topics, sessions: sessions,
+                      loose: files, isActive: course.isActive ?? true, folder: course)
     }
 
     /// Every file a course shows, by element ID.
@@ -157,7 +194,7 @@ public struct SemesterFixtures: Sendable {
     private func economy() -> Course {
         let id = 32
         let names = ["Introduction", "Scarcity and choice 1", "Scarcity and choice 2", "Efficiency and fairness", "Firms and prices 1",
-                     "Firms and prices 2", "Supply and demand", "Justice, the moral economy and the limits of what markets should sell",
+                     "Firms and prices 2", "Supply and demand", "Fair shares, old favours and the limits of what markets should sell",
                      "Education and skills", "Ageing cities", "Migration", "Crisis and serious tension in open economies",
                      "Technology and work"]
         let sessions = names.enumerated().map { index, name in
@@ -180,7 +217,7 @@ public struct SemesterFixtures: Sendable {
         }
         return Course(
             id: id, name: "Political Economy of Cities", code: "XMPL201-1", teacher: "Tomas Example",
-            topics: ["Microeconomics lectures", "Politics lectures"], sessions: sessions,
+            topics: ["Economics part", "Politics part"], sessions: sessions,
             loose: [File(id: 329_001, name: "Old exam 1.pdf", kind: .exercise, subject: "Old exam", points: ["Short answers", "One model", "One essay"]),
                     File(id: 329_002, name: "Old exam 1 answers.pdf", kind: .exercise, subject: "Old exam answers", points: ["Short answers", "One model", "One essay"])])
     }
@@ -240,8 +277,9 @@ public struct SemesterFixtures: Sendable {
 
     // MARK: Routes
 
-    private func title(_ course: Course) -> String {
-        "\(course.name), \(course.isActive ? termLabel : "spring \(termLabel.suffix(4))").  Northport. (\(course.code))"
+    func title(_ course: Course) -> String {
+        if let folder = course.folder { return folder.title }
+        return "\(course.name), \(course.isActive ? termLabel : "spring \(termLabel.suffix(4))").  Northport. (\(course.code))"
     }
 
     private func course(in path: String) -> Course? {
@@ -252,11 +290,16 @@ public struct SemesterFixtures: Sendable {
 
     func body(for request: ReadRequest, isStarred: (Int, Bool) -> Bool) -> String? {
         let course = course(in: request.path)
+        if let folder, let body = body(for: request, in: folder, course: course) { return body }
         switch request.routeTemplate {
         case "courses/v4":
-            return page(courses.map { ["CourseId": $0.id, "Title": title($0), "CourseCode": $0.code, "Url": "/main.aspx?CourseID=\($0.id)"] })
+            return page(courses.map { course in
+                var item: [String: Any] = ["CourseId": course.id, "Title": title(course), "CourseCode": course.code, "Url": "/main.aspx?CourseID=\(course.id)"]
+                item["LastUpdatedUtc"] = course.folder?.updated.map(stamp)
+                return item
+            })
         case "courses/cards/starred/v1":
-            return page(courses.filter { isStarred($0.id, $0.isActive) }.map { ["CourseId": $0.id, "IsFavouriteCourse": true] })
+            return page(courses.filter { writes?.state.courseStars[$0.id] ?? isStarred($0.id, $0.isActive) }.map { ["CourseId": $0.id, "IsFavouriteCourse": true] })
         case "course/{id}/plans/all/v1":
             return FixtureResponses.plansPage(course.map(plans) ?? [])
         case "course/{id}/plans/{planId}/v2":
@@ -275,10 +318,13 @@ public struct SemesterFixtures: Sendable {
             return course.map { resources($0) }
         case "courses/{id}/folders/{id}/resources/v1":
             guard let course, let folder = request.path.split(separator: "/").compactMap({ Int($0) }).last else { return nil }
+            if let resources = course.folder?.resources {
+                return listing((resources.flatMap(\.all).first { $0.id == folder }?.items ?? []).map { element($0, in: course) })
+            }
             return listing(course.sessions.filter { $0.topic.map { course.id * 100 + $0 } == folder }.flatMap(\.files).map(element))
         case "courses/{id}/resources/search/v1":
             let query = request.query.first { $0.name == "searchText" }?.value ?? ""
-            let found = (course.map { $0.loose + $0.sessions.flatMap(\.files) } ?? []).filter { $0.name.localizedStandardContains(query) }
+            let found = (course.map { $0.folder == nil ? $0.loose + $0.sessions.flatMap(\.files) : $0.loose } ?? []).filter { $0.name.localizedStandardContains(query) }
             return listing(found.map { element($0).merging(["CourseId": course!.id]) { $1 } })
         case "calendar/events/v1":
             return page(courses.flatMap(events))
@@ -316,13 +362,13 @@ public struct SemesterFixtures: Sendable {
     }
 
     private func plans(_ course: Course) -> [String] {
-        let dated = course.sessions.enumerated().map { index, session in
+        let dated = course.sessions.map { session in
             FixturePlans.plan(
-                id: session.id, title: session.title, start: session.start, stop: session.end, description: session.note,
+                id: session.id, title: session.title.isEmpty ? nil : session.title, start: session.start, stop: session.end, description: session.note,
                 topic: session.topic.map { (id: course.id * 100 + $0, name: course.topics[$0]) },
                 resources: session.files.map { ($0.id, $0.name) })
         }
-        guard !course.sessions.isEmpty else { return [] }
+        guard !course.sessions.isEmpty, course.folder == nil else { return dated }
         let information = FixturePlans.plan(id: course.id * 1_000 + 900, title: "Course information", start: nil, stop: nil,
                                             resources: course.loose.prefix(1).map { ($0.id, $0.name) })
         // Some teachers leave an empty plan behind.
@@ -331,11 +377,23 @@ public struct SemesterFixtures: Sendable {
     }
 
     private func events(_ course: Course) -> [[String: Any]] {
+        if let folder = course.folder {
+            let planned = (folder.sessions ?? []).compactMap { session -> SemesterFolder.Booking? in
+                guard let title = session.booking, let start = session.start, let end = session.end else { return nil }
+                return .init(id: session.id, title: title, start: start, end: end)
+            }
+            return (planned + (folder.bookings ?? [])).map {
+                ["EventId": $0.id, "EventTitle": $0.title, "EventType": "Course", "CourseId": course.id, "LocationId": course.id,
+                 "LocationTitle": title(course), "FromDate": stamp($0.start), "ToDate": stamp($0.end)]
+            }
+        }
         func event(_ id: Int, _ kind: String, _ room: String, _ start: Date, _ end: Date) -> [String: Any] {
             ["EventId": id, "EventTitle": "\(kind) - Northport \(room)", "EventType": "Course", "CourseId": course.id, "LocationId": course.id,
              "LocationTitle": title(course), "FromDate": stamp(start), "ToDate": stamp(end)]
         }
-        var events = course.sessions.map { event($0.id, $0.isExercise ? "Team 2 - Exercises" : "Lecture", $0.room, $0.start, $0.end) }
+        var events = course.sessions.compactMap { session in
+            session.start.map { event(session.id, session.isExercise ? "Team 2 - Exercises" : "Lecture", session.room, $0, session.end!) }
+        }
         // A room stays booked after the last lecture, with no plan behind it.
         if course.id == 31 {
             let (week, weekday) = phase == .teaching ? (10, 5) : (17, 1)
@@ -349,17 +407,29 @@ public struct SemesterFixtures: Sendable {
     private func stream(_ course: Course) -> [[String: Any]] {
         let host = "https://example.itslearning.com"
         let by: [String: Any] = ["FullName": course.teacher]
+        func name(_ post: [String: Any]) -> String { (post["PublishedBy"] as? [String: String])?["FullName"] ?? course.teacher }
         var items: [(Date, [String: Any])] = posts(course).map { post in
             let date = post["PublishedDate"] as! String
             return (ISO8601DateFormatter().date(from: date) ?? now, [
                 "NotificationId": post["LightBulletinId"]!, "ElementId": 0, "ElementType": "Unknown",
-                "Text": "\(course.teacher) posted an update in \(title(course))", "LocationTitle": title(course),
+                "Text": "\(name(post)) posted an update in \(title(course))", "LocationTitle": title(course),
                 "Url": "\(host)/ContentArea/ContentArea.aspx?LocationID=\(course.id)",
                 "ContentUrl": "\(host)/Course/Course.aspx?CourseId=\(course.id)",
-                "LightBulletin": ["Text": post["Text"]!], "PublishedDate": date, "PublishedBy": by])
+                "LightBulletin": ["Text": post["Text"]!], "PublishedDate": date, "PublishedBy": post["PublishedBy"]!])
         }
-        for session in course.sessions.filter({ !$0.files.isEmpty && $0.start < now }).suffix(5) {
-            let posted = session.start.addingTimeInterval(-7_200)
+        if let folder = course.folder {
+            items += (folder.updates ?? []).map { update in
+                let link = update.file.map { "LearningToolElement/ViewLearningToolElement.aspx?LearningToolElementId=\($0)" } ?? "Resources?CourseID=\(course.id)"
+                return (update.date, [
+                    "NotificationId": update.id, "ElementId": update.file ?? 0, "ElementType": update.file == nil ? "Unknown" : "LearningToolElement",
+                    "Text": update.text, "LocationTitle": title(course), "Url": "\(host)/main.aspx?CourseID=\(course.id)",
+                    "ContentUrl": "\(host)/\(link)", "PublishedDate": stamp(update.date), "PublishedBy": ["FullName": update.by]])
+            }
+            return items.sorted { $0.0 > $1.0 }.map(\.1)
+        }
+        let started = course.sessions.compactMap { session in session.start.flatMap { $0 < now ? (session, $0) : nil } }
+        for (session, start) in started.filter({ !$0.0.files.isEmpty }).suffix(5) {
+            let posted = start.addingTimeInterval(-7_200)
             items.append((posted, [
                 "NotificationId": session.id, "ElementId": session.files[0].id, "ElementType": "LearningToolElement",
                 "Text": "\(course.teacher) added \(session.files[0].name) in \(title(course))", "LocationTitle": title(course),
@@ -367,8 +437,8 @@ public struct SemesterFixtures: Sendable {
                 "ContentUrl": "\(host)/LearningToolElement/ViewLearningToolElement.aspx?LearningToolElementId=\(session.files[0].id)",
                 "PublishedDate": stamp(posted), "PublishedBy": by]))
         }
-        if let session = course.sessions.last(where: { $0.start < now }) {
-            let posted = session.start.addingTimeInterval(-86_400)
+        if let (_, start) = started.last {
+            let posted = start.addingTimeInterval(-86_400)
             items.append((posted, [
                 "NotificationId": course.id * 100 + 99, "ElementId": 0, "ElementType": "Unknown",
                 "Text": "\(course.teacher) added the folder Exam preparation in \(title(course))", "LocationTitle": title(course),
@@ -380,6 +450,12 @@ public struct SemesterFixtures: Sendable {
     }
 
     private func posts(_ course: Course) -> [[String: Any]] {
+        if let folder = course.folder {
+            return (folder.posts ?? []).map {
+                ["LightBulletinId": $0.id, "Text": $0.text, "Pinned": $0.isPinned ?? false, "AllowComments": false, "CommentsCount": 0,
+                 "PublishedDate": stamp($0.date), "PublishedBy": ["FullName": $0.by]]
+            }
+        }
         func post(_ offset: Int, days: Double, _ text: String, pinned: Bool = false) -> [String: Any] {
             ["LightBulletinId": course.id * 100 + offset, "Text": text, "Pinned": pinned, "AllowComments": false, "CommentsCount": 0,
              "PublishedDate": stamp(now.addingTimeInterval(-days * 86_400)), "PublishedBy": ["FullName": course.teacher]]
@@ -451,6 +527,7 @@ public struct SemesterFixtures: Sendable {
     }
 
     private func resources(_ course: Course) -> String {
+        if let folder = course.folder { return listing((folder.resources ?? []).map { element($0, in: course) }) }
         func folder(_ id: Int, _ name: String) -> [String: Any] {
             ["ElementId": id, "ElementType": "Folder", "Title": name, "LearningObjectId": 0, "LearningObjectInstanceId": 0]
         }
@@ -460,20 +537,28 @@ public struct SemesterFixtures: Sendable {
     }
 
     private func element(_ file: File) -> [String: Any] {
-        ["ElementId": file.id, "ElementType": "LearningToolElement", "Title": file.name, "LearningObjectId": 0, "LearningObjectInstanceId": 0]
+        var element: [String: Any] = ["ElementId": file.id, "ElementType": file.type, "Title": file.name, "LearningObjectId": 0, "LearningObjectInstanceId": 0]
+        // The site's own tool ID for a page.
+        if file.page != nil { element["LearningToolId"] = 5 }
+        return element
+    }
+
+    private func element(_ item: SemesterFolder.Item, in course: Course) -> [String: Any] {
+        if item.items == nil, let file = course.loose.first(where: { $0.id == item.id }) { return element(file) }
+        return ["ElementId": item.id, "ElementType": "Folder", "Title": item.name, "LearningObjectId": 0, "LearningObjectInstanceId": 0]
     }
 
     private func listing(_ items: [[String: Any]]) -> String { #"{"Resources": \#(page(items))}"# }
 
-    private func page(_ items: [[String: Any]]) -> String {
+    func page(_ items: [[String: Any]]) -> String {
         FixtureResponses.page(items.map { json($0) }.joined(separator: ","), count: items.count)
     }
 
-    private func json(_ value: [String: Any]) -> String {
+    func json(_ value: [String: Any]) -> String {
         String(decoding: try! JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self)
     }
 
-    private func stamp(_ date: Date) -> String { date.ISO8601Format() }
+    func stamp(_ date: Date) -> String { date.ISO8601Format() }
 }
 
 #endif

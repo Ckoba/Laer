@@ -4,6 +4,42 @@ Notable changes to Laer are listed here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+## [0.1.11] - 2026-12-27
+
+The new interface for everyone, search inside slides, and many small fixes.
+
+### Added
+- Search finds words inside saved PowerPoint and Word files, and opens the slide.
+- A task shows the answer you handed in.
+- New interface: exam dates you add show in Calendar and What's due.
+- Files you had open come back after you quit Laer.
+- New interface: Save course is in a course's right-click menu.
+
+### Changed
+- The new interface is now the default. If you chose Classic, you keep it, and you can switch in Settings.
+- Return sends a message, and Command-Return starts a new line.
+- Choosing a highlight colour in the reader marks text as you drag, until you choose another tool.
+- New interface: folders in Resources stay open when you come back.
+- New interface: Plans has no overview above the lectures in a narrow window.
+
+### Fixed
+- Undo after writing a note in a PDF no longer crashes Laer.
+- Return in a message no longer erases the text.
+- Finished tasks are no longer shown as overdue.
+- Find in a PDF no longer covers the word it found, and always marks it.
+- Dark PDF pages: coloured slide titles no longer have holes.
+- New interface: folding a topic in Plans no longer leaves lectures in the wrong place, and searching starts at the first match.
+- New interface: messages fit a narrow window, and one you just sent is in view.
+- New interface: starring an old course no longer empties Home.
+- New interface: week view shows every hour beside an open file.
+- Control-Command-S brings the sidebar back.
+- Dragging a file tab no longer moves the window.
+- New interface: an exam date that couldn't be removed can be removed again.
+- New interface: Plans scrolls smoothly in long courses.
+
+### Security
+- The part of Laer that installs updates has the latest security fixes.
+
 ## [0.1.10] - 2026-12-23
 
 A Home for exam season, files that open where you stopped reading, and a calmer Plans.
@@ -181,7 +217,8 @@ Bug fixes and polish.
 - Opt-in lecture briefs, made on your Mac with Apple Intelligence.
 - A menu bar icon with upcoming lectures.
 
-[Unreleased]: https://github.com/Ckoba/Laer/compare/v0.1.10...HEAD
+[Unreleased]: https://github.com/Ckoba/Laer/compare/v0.1.11...HEAD
+[0.1.11]: https://github.com/Ckoba/Laer/releases/tag/v0.1.11
 [0.1.10]: https://github.com/Ckoba/Laer/releases/tag/v0.1.10
 [0.1.9]: https://github.com/Ckoba/Laer/releases/tag/v0.1.9
 [0.1.8]: https://github.com/Ckoba/Laer/releases/tag/v0.1.8

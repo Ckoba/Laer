@@ -10,9 +10,16 @@ struct NewCourseResourcesView: View {
     @Environment(Navigation.self) private var navigation
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var open: Set<String>
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @State private var keyboardNavigation: Bool
+    private let keyboardAccess: () -> Bool
+    /// Open until the person has opened or closed one themselves.
+    private let initiallyOpen: Set<String>
     @State private var searchOverrides: [String: Bool] = [:]
-    @State private var isReadingForSearch = false
+    /// The walk through the folders a search has not read yet, while one runs. Only the walk that set it clears it.
+    @State private var searchRead: UUID?
+    /// The folders this search has asked for, so one that cannot be read is asked for once; Retry is for the rest.
+    @State private var searchedFolders: Set<Int> = []
     @State private var optionsHeight: CGFloat = 0
     @State private var revealsHidden = false
     @State private var sort: NewCourseResourceSort
@@ -34,15 +41,18 @@ struct NewCourseResourcesView: View {
 
     init(
         course: Course, account: String?, query: String, width: CGFloat, openFolders: Set<String> = [],
-        sort: NewCourseResourceSort = .courseOrder, filter: NewCourseResourceFilter = .all, endSearch: @escaping () -> Void = {}
+        sort: NewCourseResourceSort = .courseOrder, filter: NewCourseResourceFilter = .all,
+        keyboardAccess: @escaping () -> Bool = { NSApp.isFullKeyboardAccessEnabled }, endSearch: @escaping () -> Void = {}
     ) {
+        self.keyboardAccess = keyboardAccess
+        _keyboardNavigation = State(initialValue: keyboardAccess())
         self.endSearch = endSearch
         _sort = State(initialValue: sort)
         _filter = State(initialValue: filter)
         self.course = course
         self.query = query
         self.width = width
-        _open = State(initialValue: openFolders)
+        initiallyOpen = openFolders
         _hiddenStored = AppStorage(wrappedValue: "", CoursePreference.hiddenResources.key(courseId: course.courseId, account: account))
     }
 
@@ -53,6 +63,11 @@ struct NewCourseResourcesView: View {
     static let levelIndent: CGFloat = 20
 
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
+    /// Kept with the window, not this view, which goes with its course.
+    private var open: Set<String> {
+        get { navigation.openResourceFolders[course.courseId] ?? initiallyOpen }
+        nonmutating set { navigation.openResourceFolders[course.courseId] = newValue }
+    }
     private var rootKey: String { AppModel.folderKey(courseId: course.courseId, folderId: nil) }
     private var searching: Bool { !NewCourseText.words(query).isEmpty }
     private var filtering: Bool { searching || filter != .all }
@@ -65,7 +80,7 @@ struct NewCourseResourcesView: View {
     private func scanSaved() {
         guard savedCandidates != nil, let store = model.downloads else { savedKeys = []; return }
         NewCourseRenders.note(.savedScan)
-        savedKeys = Set(model.savedAssets.values.lazy.filter { store.fileURLIfPresent(for: $0) != nil }.map(\.id))
+        savedKeys = Set(store.copiesOnDisk(Array(model.savedAssets.values)).map(\.id))
     }
 
     private var hidden: Set<String> { NewCourseHiddenResources.decode(hiddenStored) }
@@ -148,10 +163,17 @@ struct NewCourseResourcesView: View {
             .task(id: navigation.folder(for: course.courseId).opening) {
                 let place = navigation.folder(for: course.courseId)
                 guard place.opening != nil, let folder = place.path.last else { return }
-                await reveal(folder.elementId, proxy: proxy)
+                await reveal(folder.elementId, opening: place.opening, proxy: proxy)
             }
         }
+        // Control-F7 can change keyboard navigation without Laer ever resigning active.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didUpdateNotification)) { _ in
+            let enabled = keyboardAccess()
+            if keyboardNavigation != enabled { keyboardNavigation = enabled }
+        }
         .onChange(of: query) { searchOverrides = [:] }
+        // With nothing left to show, the next item hidden goes away as the first did.
+        .onChange(of: hiddenCount) { if hiddenCount == 0 { revealsHidden = false } }
         .onChange(of: savedCandidates, initial: true) { scanSaved() }
         .onChange(of: model.downloads.map(ObjectIdentifier.init)) { scanSaved() }
         .onChange(of: filter) { searchOverrides = [:] }
@@ -163,13 +185,23 @@ struct NewCourseResourcesView: View {
         .task(id: model.downloads.map(ObjectIdentifier.init)) {
             await model.offlineFileSaves.restore(courseId: course.courseId, using: model)
         }
-        .task(id: OpenKey(open: open.sorted(), searching: searching, known: known.folders.count, loaded: known.children.count)) {
-            await readFolders(known.folders)
+        .task(id: OpenKey(
+            open: searching ? [] : open.sorted(), known: searching ? 0 : known.folders.count, searching: searching,
+            // Stays set until the walk is over: a folder that arrives must not start it again and cancel the next read.
+            hasUnread: searching && (searchRead != nil || nextUnreadFolder(in: known) != nil)
+        )) {
+            if searching {
+                await readFoldersForSearch()
+            } else {
+                searchRead = nil
+                searchedFolders = []
+                await readOpenFolders(known.folders)
+            }
         }
         .onChange(of: model.staleChecks) {
             Task {
                 await model.loadFolder(courseId: course.courseId, folderId: nil)
-                await readFolders(known.folders)
+                if searching { searchedFolders = [] } else { await readOpenFolders(known.folders) }
             }
         }
         .courseRefresh { [courseId = course.courseId, open] in
@@ -283,14 +315,14 @@ struct NewCourseResourcesView: View {
 
     private struct OpenKey: Equatable {
         var open: [String]
+        var known: Int
         var searching: Bool
         /// A search typed before the course's list arrived starts once there are folders to look in.
-        var known: Int
-        var loaded: Int
+        var hasUnread: Bool
     }
 
     /// Opens a folder reached from search or a plan where it sits, with the folders around it, and brings it into view.
-    private func reveal(_ folder: Int, proxy: ScrollViewProxy) async {
+    private func reveal(_ folder: Int, opening: UUID?, proxy: ScrollViewProxy) async {
         await model.loadFolder(courseId: course.courseId, folderId: nil)
         // The saved listings nearly always know the way. When they don't, folders never read are the likeliest to.
         var path: [Resource]?
@@ -298,6 +330,9 @@ struct NewCourseResourcesView: View {
             path = await self.path(to: folder, reading: reading)
         }
         guard let path, let top = path.first, !Task.isCancelled else { return }
+        // Shown before, and closed since: coming back to the course does not open it again.
+        if navigation.shownFolderOpenings[course.courseId] == opening, !open.isSuperset(of: path.map(\.id)) { return }
+        navigation.shownFolderOpenings[course.courseId] = opening
         filter = .all
         endSearch()
         if hidden.contains(top.id) { revealsHidden = true }
@@ -331,21 +366,38 @@ struct NewCourseResourcesView: View {
         return nil
     }
 
-    /// Reads the listing of each open folder that is due, and while searching every folder not read yet, so a match
-    /// deep inside is found.
-    private func readFolders(_ folders: [String: Resource]) async {
-        let wanted: [Resource]
-        if searching {
-            wanted = folders.values.filter { model.resources[AppModel.folderKey(courseId: course.courseId, folderId: $0.elementId)] == nil }
-        } else {
-            wanted = open.compactMap { folders[$0] }
-        }
-        isReadingForSearch = searching && !wanted.isEmpty
-        for folder in wanted.sorted(by: { $0.elementId < $1.elementId }) {
+    /// Reads the listing of each open folder that is due.
+    private func readOpenFolders(_ folders: [String: Resource]) async {
+        for folder in open.compactMap({ folders[$0] }).sorted(by: { $0.elementId < $1.elementId }) {
             guard !Task.isCancelled else { return }
             await model.loadFolder(courseId: course.courseId, folderId: folder.elementId)
         }
-        isReadingForSearch = false
+    }
+
+    /// The first folder with no listing that this search has not asked for.
+    private func nextUnreadFolder(
+        in known: (root: [Resource], children: [String: [Resource]], folders: [String: Resource])
+    ) -> Int? {
+        known.folders.values.lazy.filter { known.children[$0.id] == nil && !searchedFolders.contains($0.elementId) }
+            .map(\.elementId).min()
+    }
+
+    /// Reads every folder not read yet, and those found inside them, so a match deep inside is found.
+    private func readFoldersForSearch() async {
+        guard nextUnreadFolder(in: listings(hidden: hidden)) != nil else {
+            // A walk cancelled as its last folder arrived left its mark.
+            searchRead = nil
+            return
+        }
+        let read = UUID()
+        searchRead = read
+        while let folder = nextUnreadFolder(in: listings(hidden: hidden)) {
+            await model.loadFolder(courseId: course.courseId, folderId: folder)
+            // Cancelled: whatever comes next sets or clears the mark itself.
+            guard !Task.isCancelled else { return }
+            searchedFolders.insert(folder)
+        }
+        if searchRead == read { searchRead = nil }
     }
 
     /// Under what a search or filter found: folders it could not look in may hold more.
@@ -407,7 +459,7 @@ struct NewCourseResourcesView: View {
         let text = query.trimmingCharacters(in: .whitespaces)
         // Only a list that was read can have no matches; before that, its load (or its failure) shows instead.
         if filtering, hasRoot || state.lastSuccess != nil {
-            if isReadingForSearch || readingCachedFolders {
+            if searchRead != nil || readingCachedFolders {
                 ProgressView().controlSize(.small).frame(maxWidth: .infinity).padding(.top, 60)
             } else if searching {
                 NewCourseTabState(icon: Symbol.search, content: .message("No results for “\(text)”"))
@@ -442,7 +494,8 @@ struct NewCourseResourcesView: View {
                 NewCourseFileRow(
                     file: NewCourseFile(resource: resource), courseId: course.courseId,
                     leading: Space.rowInset + Self.iconColumn + indent,
-                    hide: hideAction(for: row, resource: resource), keys: (cursor, row.id)
+                    hide: hideAction(for: row, resource: resource), keys: (cursor, row.id),
+                    deferControls: !voiceOver && !keyboardNavigation
                 )
                 .opacity(row.isHiddenByPerson ? 0.55 : 1)
             }

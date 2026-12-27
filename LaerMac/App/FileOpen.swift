@@ -48,7 +48,7 @@ enum FileOpen {
     }
 
     static var currentInterface: HomeInterface {
-        HomeInterface(usesNewUI: UserDefaults.standard.bool(forKey: HomeInterface.preferenceKey))
+        HomeInterface(usesNewUI: HomeInterface.usesNewUI())
     }
 
     /// A fetcher hands over a temporary file, which is removed if it cannot be committed.

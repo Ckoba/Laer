@@ -1,5 +1,6 @@
 import AppKit
 import PDFKit
+import SwiftUI
 import Testing
 @testable import Laer
 
@@ -58,5 +59,57 @@ import Testing
         #expect(try pointer(at: CGPoint(x: 60, y: 306)) == .iBeam, "over text")
         #expect(try pointer(at: CGPoint(x: 200, y: 180)) == .arrow, "over nothing that can be selected")
         #expect(try pointer(at: CGPoint(x: 60, y: 55)) == .pointingHand, "over a link")
+    }
+
+    /// Every Laer window's pointer moves reach the panel. Only those in its own window can mean its page ticks.
+    @Test func thePointerInAnotherWindowDoesNotOpenThePages() async throws {
+        try await withTestModel { model in
+            let url = try writeFindFixturePDF()
+            defer { try? FileManager.default.removeItem(at: url) }
+            let suite = "LaerReaderPointer-\(UUID())"
+            let preferences = try #require(UserDefaults(suiteName: suite))
+            defer { discardTestDefaults(preferences, suite: suite) }
+            let host = NSHostingView(rootView: PDFPanel(
+                url: url, fileId: "pointer", startPage: nil, pageRequest: nil, searchMatch: nil, isCurrent: true, isVisible: true,
+                office: nil, firstPDFPage: nil, matchingPages: [], focusRequest: nil, usesNewUI: true, showsDrawer: false,
+                drawerSection: .constant(.pages), citationReadings: [], isSlideDeck: false, openCitation: { _ in },
+                setFindTarget: { _, _ in }
+            ).environment(model).environment(model.navigation).defaultAppStorage(preferences))
+            let size = CGSize(width: 600, height: 700)
+            let reader = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: false)
+            let settings = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: false)
+            reader.contentView = host
+            defer { reader.contentView = nil }
+
+            @MainActor func isOpen() -> Bool {
+                AccessibilityTree.first(in: host) { $0.accessibilityIdentifier?() == "viewer.pages.pin" } != nil
+            }
+            @MainActor func settle(until done: @MainActor () -> Bool) async throws {
+                for _ in 0..<60 {
+                    host.layoutSubtreeIfNeeded()
+                    if done() { return }
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+            }
+            /// A slow move onto the ticks at the trailing edge, which opens the pages at once.
+            @MainActor func approachTicks(in window: NSWindow, at start: TimeInterval) throws {
+                for step in 0..<6 {
+                    let event = try #require(NSEvent.mouseEvent(
+                        with: .mouseMoved, location: CGPoint(x: 570 + 4 * Double(step), y: size.height / 2), modifierFlags: [],
+                        timestamp: start + 0.02 * Double(step), windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                        clickCount: 0, pressure: 0
+                    ))
+                    NSApp.sendEvent(event)
+                }
+            }
+            try await settle { AccessibilityTree.first(in: host) { $0.accessibilityIdentifier?() == "viewer.pages.ticks" } != nil }
+            try await settle { false }
+            try approachTicks(in: settings, at: 10)
+            try await settle(until: isOpen)
+            #expect(!isOpen(), "the pointer in another window opened the pages")
+            try approachTicks(in: reader, at: 20)
+            try await settle(until: isOpen)
+            #expect(isOpen(), "the pointer on the ticks opens the pages")
+        }
     }
 }

@@ -23,12 +23,27 @@ extension AppModel {
     /// What is known about the plans `upcomingLectures` reads, for telling "none coming" from "not
     /// read yet": a date once every active course's plans have been read, else loading, the first
     /// failure, or unknown. The courses are the ones Home and the menu bar load.
-    var upcomingPlansState: CollectionState {
-        // With no courses ever read, the courses failure is why there are no lectures.
+    var upcomingPlansState: CollectionState { activeCoursesState(plansState) }
+
+    /// The same without the courses starred since `known` were read, so one still loading does not make what is known
+    /// about the others unknown.
+    func upcomingPlansState(knowing known: Set<Int>) -> CollectionState {
+        if activeCourses.allSatisfy({ !known.contains($0.courseId) }) { return upcomingPlansState }
+        return activeCoursesState(plansState) { known.contains($0) || self.plansState[$0]?.lastSuccess != nil }
+    }
+
+    /// The same for the updates Home lists together.
+    var recentUpdatesState: CollectionState { activeCoursesState(updatesState) }
+
+    private func activeCoursesState(
+        _ statesByCourse: [Int: CollectionState], counts: (Int) -> Bool = { _ in true }
+    ) -> CollectionState {
+        // With no courses ever read, the courses failure is why there is nothing.
         if coursesState.lastSuccess == nil, case .failed(let message) = coursesState.phase {
             return CollectionState(phase: .failed(message))
         }
-        let states = activeCourses.prefix(Self.activePlanLoadLimit).map { plansState[$0.courseId] ?? CollectionState() }
+        let states = activeCourses.prefix(Self.activePlanLoadLimit).filter { counts($0.courseId) }
+            .map { statesByCourse[$0.courseId] ?? CollectionState() }
         let dates = states.compactMap(\.lastSuccess)
         // A partial read can't prove "none coming", so it stays unknown.
         if dates.count == states.count, !states.contains(where: \.isIncomplete) {

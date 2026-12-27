@@ -62,7 +62,7 @@ final class TestDefaultsRegistry: @unchecked Sendable {
 
     /// Removes empty UUID-named suite files that earlier runs left in the test app's own container.
     func sweepLeftovers(olderThan age: TimeInterval = 120) {
-        guard Bundle.main.bundleIdentifier?.hasSuffix(".tests") == true, let folder = preferencesFolder,
+        guard StoredPreferences.isTestApp, let folder = preferencesFolder,
               let files = try? FileManager.default.contentsOfDirectory(
                 at: folder, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]) else { return }
         let pattern = /.+[-.][0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\.plist/

@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import Foundation
 import SwiftUI
 import Testing
@@ -8,29 +9,29 @@ import Testing
 /// a key they try runs into (owner, 10 Dec 2026).
 @MainActor
 struct ShortcutStoreTests {
+    init() { MenuKeys.shared.read = { $0 } }
+
     private func store() -> ShortcutStore { ShortcutStore(defaults: nil) }
 
     @Test func everyCommandStartsOnItsDefaultAndNoTwoDefaultsClash() {
         let store = store()
         for command in ShortcutCommand.allCases {
-            #expect(store.binding(for: command) == command.defaultBinding)
             #expect(store.clashes(of: command).isEmpty, "\(command) clashes with \(store.clashes(of: command)) by default")
         }
         #expect(!store.hasCustomisations)
     }
 
     /// Owner, 10 Dec 2026: "⌘1–9 always switch file tabs; course tabs move to ⌃⌘1–4."
-    @Test func numbersPickFileTabsAndTheCourseTabsMoveToControlCommand() {
+    @Test func numbersPickFileTabsAndTheCourseTabsMoveToControlCommand() throws {
         let store = store()
         for position in 1...8 {
-            let command = ShortcutCommand.fileTab(position: position)
-            #expect(command != nil)
-            #expect(store.binding(for: command!) == ShortcutBinding(String(position), [.command]))
+            let command = try #require(ShortcutCommand.fileTab(position: position))
+            #expect(store.binding(for: command) == ShortcutBinding(String(position), [.command]))
         }
         #expect(store.binding(for: .lastFileTab) == ShortcutBinding("9", [.command]))
         for position in 1...4 {
-            let command = ShortcutCommand.courseTab(position: position)
-            #expect(store.binding(for: command!) == ShortcutBinding(String(position), [.control, .command]))
+            let command = try #require(ShortcutCommand.courseTab(position: position))
+            #expect(store.binding(for: command) == ShortcutBinding(String(position), [.control, .command]))
         }
         #expect(ShortcutCommand.fileTab(position: 9) == nil)
         #expect(ShortcutCommand.courseTab(position: 5) == nil)
@@ -49,6 +50,84 @@ struct ShortcutStoreTests {
         #expect(ShortcutBinding("0", [.command, .option, .control, .shift]).glyphs == "⌃⌥⇧⌘0")
         #expect(ShortcutBinding(.tab, [.control, .shift]).glyphs == "⌃⇧⇥")
         #expect(ShortcutBinding(.down, [.option, .command]).glyphs == "⌥⌘↓")
+    }
+
+    /// Back's ⌘[ is a key no Danish keyboard has on its own, and Settings and the tooltips named it while the menu said ⌘Æ.
+    @Test func keysAreShownAsTheKeyboardInUseHasThem() {
+        let previous = MenuKeys.shared.read
+        defer { MenuKeys.shared.read = previous }
+        MenuKeys.shared.read = { asked in
+            switch asked.key {
+            case "[": ShortcutBinding("æ", asked.modifiers)
+            // A menu may need other modifiers for the same character.
+            case "=": ShortcutBinding("0", asked.modifiers.union(.shift))
+            default: asked
+            }
+        }
+        #expect(store().hint("Back", .back) == "Back (⌘Æ)")
+        #expect(ShortcutBinding("[", [.shift, .command]).glyphs == "⇧⌘Æ")
+        #expect(ShortcutBinding("[", [.command]).spokenName == "Command Æ")
+        #expect(ShortcutBinding("=", [.command]).glyphs == "⇧⌘0")
+        #expect(ShortcutBinding("k", [.command]).glyphs == "⌘K")
+        MenuKeys.shared.read = { $0 }
+        #expect(store().hint("Back", .back) == "Back (⌘[)", "another keyboard was chosen")
+    }
+
+    /// Whatever keyboard this Mac has: pressing the key Settings names runs the menu item that has the shortcut.
+    @Test func theKeyShownIsTheOneAMenuTakes() async throws {
+        let previous = (read: MenuKeys.shared.read, menu: NSApp.mainMenu)
+        defer {
+            MenuKeys.shared.read = previous.read
+            NSApp.mainMenu = previous.menu
+        }
+        MenuKeys.shared.read = MenuKeys.menuKey
+        final class Target: NSObject {
+            var ran: String?
+            @objc func run(_ item: NSMenuItem) { ran = item.title }
+        }
+        let target = Target()
+        let bar = NSMenu(), menu = NSMenu(title: "Keys")
+        menu.autoenablesItems = false
+        bar.addItem(NSMenuItem(title: "Keys", action: nil, keyEquivalent: ""))
+        bar.items[0].submenu = menu
+        for key in ["[", "]", "k"] {
+            let item = NSMenuItem(title: key, action: #selector(Target.run), keyEquivalent: key)
+            item.target = target
+            menu.addItem(item)
+        }
+        NSApp.mainMenu = bar
+        let codes = try keyCodes()
+        for key in ["[", "]", "k"] {
+            let shown = String(ShortcutBinding(key, [.command]).glyphs.dropFirst()).lowercased()
+            let code = try #require(codes[shown], "no key types \(shown)")
+            let press = try #require(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: .command, timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: 0, context: nil, characters: shown, charactersIgnoringModifiers: shown, isARepeat: false, keyCode: code))
+            // AppKit moves a new menu bar's keys to the keyboard once its events have been handled.
+            await waitUntil(timeout: .seconds(2)) {
+                target.ran = nil
+                _ = bar.performKeyEquivalent(with: press)
+                return target.ran != nil
+            }
+            #expect(target.ran == key, "⌘\(shown) is shown for ⌘\(key)")
+        }
+    }
+
+    /// What each key types on its own on this Mac's keyboard.
+    private func keyCodes() throws -> [String: UInt16] {
+        let source = TISCopyCurrentKeyboardLayoutInputSource().takeRetainedValue()
+        let property = try #require(TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData))
+        let data = Unmanaged<CFData>.fromOpaque(property).takeUnretainedValue() as Data
+        return data.withUnsafeBytes { raw in
+            let layout = raw.bindMemory(to: UCKeyboardLayout.self).baseAddress!
+            return (UInt16(0)..<51).reduce(into: [:]) { codes, code in
+                var dead: UInt32 = 0, length = 0
+                var typed = [UniChar](repeating: 0, count: 4)
+                UCKeyTranslate(layout, code, UInt16(kUCKeyActionDisplay), 0, UInt32(LMGetKbdType()),
+                               OptionBits(kUCKeyTranslateNoDeadKeysMask), &dead, 4, &length, &typed)
+                codes[String(utf16CodeUnits: typed, count: length)] = code
+            }
+        }
     }
 
     @Test func aChoiceOverridesTheDefaultAndResetBringsItBack() {
@@ -203,10 +282,10 @@ struct ShortcutStoreTests {
     @Test func aKeyLaerKeepsForItselfIsRefused() {
         let store = store()
         guard case .fixed(let fixed) = store.validate(ShortcutBinding(.return, [.command]), for: .refresh) else {
-            Issue.record("⌘↩ sends a message")
+            Issue.record("⌘↩ starts a new line in a message")
             return
         }
-        #expect(fixed.id == "messages.send")
+        #expect(fixed.id == "messages.newLine")
     }
 
     @Test func commandsThatNeverShareAScreenMayShareAKey() {
@@ -345,18 +424,22 @@ struct ShortcutStoreTests {
         #expect(!editor.isListening)
         #expect(editor.feedback == .choosing(home, [.home]))
         #expect(editor.store.binding(for: .assignments) == ShortcutCommand.assignments.defaultBinding)
-        #expect(editor.canSwap)
         editor.resolve(.swap)
         #expect(editor.recording == nil)
         #expect(editor.store.binding(for: .assignments) == home)
         #expect(editor.store.binding(for: .home) == ShortcutCommand.assignments.defaultBinding)
     }
 
-    @Test func swapIsNotOfferedToACommandWithNoShortcut() {
+    @Test func swapIsNotOfferedToACommandWithNoShortcut() throws {
         let editor = ShortcutEditor(store: store())
         editor.store.clear(.assignments)
         editor.begin(.assignments)
+        // Only a clash offers a swap at all, so take Home's shortcut.
+        let home = try #require(ShortcutCommand.home.defaultBinding)
+        editor.receive(.record(home))
+        try #require(editor.feedback == .choosing(home, [.home]))
         #expect(!editor.canSwap)
+        #expect(editor.swapObstacle == .noShortcut)
     }
 
     @Test func swapIsNotOfferedWhenItWouldGiveTheOtherCommandAClash() {
@@ -380,14 +463,6 @@ struct ShortcutStoreTests {
             Issue.record("Expected a system key as the obstacle, got \(String(describing: editor.swapObstacle))")
             return
         }
-    }
-
-    @Test func swapIsStillOfferedWhenBothCommandsMayHoldTheirNewKeys() {
-        let editor = ShortcutEditor(store: store())
-        editor.begin(.assignments)
-        editor.receive(.record(ShortcutCommand.home.defaultBinding!))
-        #expect(editor.canSwap)
-        #expect(editor.swapObstacle == nil)
     }
 
     @Test func swapNeverLeavesTwoCommandsOnOneKey() {

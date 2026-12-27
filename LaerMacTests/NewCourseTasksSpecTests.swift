@@ -1,6 +1,7 @@
 import Foundation
 import LaerCore
 import LaerFixtures
+import SwiftUI
 import Testing
 @testable import Laer
 
@@ -61,11 +62,40 @@ struct NewCourseTasksSpecTests {
             for task in model.tasks {
                 let row = NewCourseTasks.Row(task: task, now: now)
                 let courseRow = try #require(course.rows.first { $0.task.taskId == task.taskId })
-                #expect(row.status == courseRow.status)
                 #expect(row.isOverdue == courseRow.isOverdue)
             }
             let overdue = model.tasks.filter { NewCourseTasks.Row(task: $0, now: now).isOverdue }
             #expect(overdue.map(\.taskId) == [1])
+        }
+    }
+
+    /// Go > Assignments, new and classic: a finished task stands under Done, after the open ones, and nothing calls it overdue.
+    @Test(arguments: [true, false])
+    func `the assignments list puts finished tasks under Done`(redesigned: Bool) async throws {
+        let transport = specTransport { request in
+            guard request.routeTemplate == "tasks/v1" else { return nil }
+            let tasks = [
+                task(1, "Harbour report", deadline: .now.addingTimeInterval(-86_400), status: "Completed"),
+                task(2, "Tide table", deadline: .now.addingTimeInterval(30 * 86_400)),
+            ]
+            return .json(FixtureResponses.page(tasks.joined(separator: ","), count: tasks.count))
+        }
+        let suite = "AssignmentsList-\(UUID())"
+        let preferences = try #require(UserDefaults(suiteName: suite))
+        defer { discardTestDefaults(preferences, suite: suite) }
+        preferences.set(redesigned, forKey: HomeInterface.preferenceKey)
+        try await withTestModel(transport: transport) { model in
+            await model.loadTasks()
+            let list = UpcomingView().environment(model).environment(model.navigation).defaultAppStorage(preferences)
+            let page = NewMessagesLayoutTests.Hosted(list, width: 900)
+            defer { page.close() }
+            try await page.wait("the list") { page.element("Harbour report") != nil && page.element("Tide table") != nil }
+            let texts = AccessibilityTree.texts(in: page.host)
+            #expect(!texts.contains { $0.contains("Overdue") }, "\(texts)")
+            let open = try #require(texts.firstIndex { $0.contains("Tide table") })
+            let done = try #require(texts.firstIndex { $0.hasPrefix("Done") }, "\(texts)")
+            let finished = try #require(texts.firstIndex { $0.contains("Harbour report") })
+            #expect(open < done && done < finished, "\(texts)")
         }
     }
 

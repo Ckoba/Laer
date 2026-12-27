@@ -8,7 +8,7 @@ struct NewTabPage: View {
     @Environment(Navigation.self) private var navigation
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
     @State private var showsAllRecent = false
 
     private static let recentShown = 3

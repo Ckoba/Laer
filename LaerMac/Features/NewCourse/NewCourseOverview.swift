@@ -39,12 +39,11 @@ struct NewCourseOverviewRow: Identifiable, Equatable {
     var kind: Kind
     var planID: Int?
     var date: String?
-    var topic: String?
 }
 
 extension NewCoursePlansLayout {
     /// One row per plan, no numbers and no count. Pinned shortcuts are left out: pinned plans are listed in their place.
-    func overviewRows(order: NewCourseOverviewOrder, compact: Bool = false) -> [NewCourseOverviewRow] {
+    func overviewRows(order: NewCourseOverviewOrder) -> [NewCourseOverviewRow] {
         func planRow(_ entry: NewCoursePlanEntry) -> NewCourseOverviewRow {
             NewCourseOverviewRow(
                 id: "plan-\(entry.id)", title: entry.oneLineTitle,
@@ -77,9 +76,7 @@ extension NewCoursePlansLayout {
                 }
                 for (position, entry) in runs.flatMap(\.entries).enumerated() {
                     if !overlaps, now == .beforeEntry(sectionID: first.id, index: position) { rows.append(nowRow) }
-                    var row = planRow(entry)
-                    if compact, showsTopics { row.topic = first.name }
-                    rows.append(row)
+                    rows.append(planRow(entry))
                 }
             }
         case .date:
@@ -95,7 +92,7 @@ extension NewCoursePlansLayout {
                 }
             }
         }
-        return compact ? rows.filter { $0.planID != nil } : rows
+        return rows
     }
 
     /// A course where every topic is one session named after it ("Fieldwork" over "4. Fieldwork"), so its

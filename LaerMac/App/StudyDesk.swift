@@ -65,6 +65,8 @@ struct StudyDesk: Equatable {
     struct ExamSet: Equatable, Identifiable {
         let file: File
         let answers: File?
+        /// The file is answers to a paper the course does not have.
+        var isAnswers = false
         var id: String { file.id }
     }
 
@@ -390,7 +392,7 @@ extension StudyDesk {
                 if answers[paper] == nil { answers[paper] = file }
             }
             return files.filter { !sheets.contains($0.title) }
-                .map { ExamSet(file: $0, answers: answers[$0.title]) }
+                .map { ExamSet(file: $0, answers: answers[$0.title], isAnswers: !$0.title.questions.isEmpty) }
                 .enumerated()
                 .sorted { ($1.element.file.title.examOrder, $0.offset) < ($0.element.file.title.examOrder, $1.offset) }
                 .map(\.element)

@@ -123,7 +123,7 @@ public struct FixtureResponses: Sendable {
 
     /// A week from now, so the essay assignment is still open whenever the tests run.
     static var openDeadline: String {
-        ISO8601DateFormatter().string(from: Calendar.current.startOfDay(for: Date()).addingTimeInterval(7 * 86_400 + 22 * 3600))
+        date(days: 7, hours: 22)
     }
 
     public static func page(_ items: String, count: Int) -> String {
@@ -157,16 +157,21 @@ public struct FixtureResponses: Sendable {
         }
     }
 
-    static func date(days: Double = 0, hours: Double = 0) -> String {
+    static func date(days: Int = 0, hours: Double = 0) -> String {
         relativeDate(days: days, hours: hours).ISO8601Format()
     }
 
-    static func planDate(days: Double = 0, hours: Double = 0) -> String {
+    static func planDate(days: Int = 0, hours: Double = 0) -> String {
         planDate(relativeDate(days: days, hours: hours))
     }
 
-    private static func relativeDate(days: Double, hours: Double) -> Date {
-        Calendar.current.startOfDay(for: Date()).addingTimeInterval(days * 86_400 + hours * 3600)
+    /// A wall clock time some days from today, the same whether or not the clocks change in between.
+    /// Negative hours count back from midnight.
+    static func relativeDate(days: Int, hours: Double, now: Date = Date(), calendar: Calendar = .current) -> Date {
+        let daysInHours = (hours / 24).rounded(.down)
+        let minutes = Int((hours - daysInHours * 24) * 60)
+        let day = calendar.date(byAdding: .day, value: days + Int(daysInHours), to: calendar.startOfDay(for: now))!
+        return calendar.date(bySettingHour: minutes / 60, minute: minutes % 60, second: 0, of: day)!
     }
 
     static let lectureStart = ISO8601DateFormatter().date(from: "2026-11-02T13:00:00Z")!

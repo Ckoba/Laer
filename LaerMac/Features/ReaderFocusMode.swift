@@ -31,38 +31,10 @@ enum ReaderFocusChrome {
     /// The smallest corner radius the panel's mask takes while focus mode squares it off; see `SidebarSplit`.
     nonisolated static let leastPanelRadius: CGFloat = 0.5
 
-    /// The window's own title shows once the old controls have gone and leaves before they come back, so the file's
-    /// name never shows twice during the slide. `progress` is focus mode's, 0 at rest and 1 when the reader fills the window.
-    static func showsNativeTitle(isFocused: Bool, progress: CGFloat) -> Bool { isFocused && progress >= 1 }
-
     /// The floating content clear above the document: the title bar and 6pt, for what starts below it as
     /// Find does. In full screen the title bar is the system's to show, so the document starts at the reader's
     /// usual gutter.
     @MainActor static func topInset(isFullScreen: Bool) -> CGFloat { isFullScreen ? 0 : titleBarHeight + Space.s6 }
-}
-
-/// Samples focus mode's progress, 0 at rest and 1 when the reader fills the window, so every edge moves together.
-struct ReaderFocusExpansion<Content: View>: View, Animatable {
-    nonisolated var progress: CGFloat
-    @ViewBuilder var content: (CGFloat) -> Content
-
-    nonisolated var animatableData: CGFloat {
-        get { progress }
-        set { progress = newValue }
-    }
-
-    var body: some View {
-        let sample = min(max(progress, 0), 1)
-        content(sample)
-            .environment(\.readerFocusProgress, sample)
-            // Each sample already places every edge.
-            .transaction(value: sample) { $0.animation = nil }
-    }
-}
-
-extension EnvironmentValues {
-    /// How far focus mode has come in, from 0 at rest to 1 when the reader fills the window.
-    @Entry var readerFocusProgress: CGFloat = 0
 }
 
 /// The focus-mode title: the file and, for a PDF or an Office preview, the page in view. AppKit draws it as the
@@ -663,10 +635,9 @@ final class ReaderFocusEscape {
 /// What focus mode adds to the reader: the title, Esc, and keyboard focus kept out of the hidden course.
 struct ReaderFocusLayer: ViewModifier {
     @Environment(AppModel.self) private var model
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
     /// The annotation tools open when focus mode began, reopened when it ends.
     @State private var reopensMarkup: ReaderPDFMarkup?
-    @Environment(\.readerFocusProgress) private var progress
     let find: ReaderFind
     @Binding var isFullScreen: Bool
     let handoff: ReaderFocusHandoff
@@ -676,10 +647,15 @@ struct ReaderFocusLayer: ViewModifier {
     func body(content: Content) -> some View {
         content
             .overlay(alignment: .top) {
-                if ReaderFocusChrome.showsNativeTitle(isFocused: model.readerIsFocused, progress: progress), let item = model.viewerItem {
-                    ReaderFocusTitleBar(title: item.title, fileURL: item.fileURL, controller: controller,
-                                        showsStrip: !isFullScreen)
+                // The window's own title shows once the old controls have gone and leaves before they come back, so
+                // the file's name never shows twice during the slide.
+                SlideSample(progress: model.readerIsFocused ? 1 : 0) { arrival in
+                    if model.readerIsFocused, arrival >= 1, let item = model.viewerItem {
+                        ReaderFocusTitleBar(title: item.title, fileURL: item.fileURL, controller: controller,
+                                            showsStrip: !isFullScreen)
+                    }
                 }
+                .motion(Motion.sidebarCollapse, value: model.readerFocusSlideCount)
             }
             .background {
                 ReaderFocusWindowWatch(isFocused: model.readerIsFocused, findIsOpen: find.isOpen,

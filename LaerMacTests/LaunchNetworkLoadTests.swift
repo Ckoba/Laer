@@ -119,4 +119,32 @@ struct LaunchNetworkLoadTests {
             await prefetch.value
         }
     }
+
+    /// Background reads hold every background slot. A course opened then is read at once, also when the prefetch had
+    /// already asked for it.
+    @Test(arguments: ["courses/{id}/resources/v1", "course/{id}/plans/all/v1"])
+    func openingACourseThePrefetchIsWaitingForReadsItAtOnce(route: String) async throws {
+        let network = Self.site(delay: .zero) { $0.routeTemplate == "courses/{id}/topics/v1" }
+        try await withTestModel(transport: network) { model in
+            await model.refreshCourses()
+            @MainActor func open() async {
+                if route.hasSuffix("resources/v1") { await model.loadFolder(courseId: 101, folderId: nil) }
+                else { await model.loadPlans(courseId: 101) }
+            }
+            let slots = RequestLimitTransport.defaultLimit / 2
+            let background = (0..<slots).map { index in
+                Task { await RequestLane.$current.withValue(.background) { await model.loadTopics(courseId: 110 + index) } }
+            }
+            await network.waitUntilHeld(slots)
+            let prefetch = Task { await RequestLane.$current.withValue(.background) { await open() } }
+            try await Task.sleep(for: .milliseconds(100))
+            try #require(!network.routes.contains(route))
+
+            let opened = Task { await open() }
+            await waitUntil(timeout: .seconds(2)) { network.routes.contains(route) }
+            #expect(network.routes.contains(route))
+            network.releaseHeld()
+            for task in background + [prefetch, opened] { await task.value }
+        }
+    }
 }

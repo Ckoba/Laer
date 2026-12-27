@@ -183,7 +183,6 @@ struct NewUITokenContrastTests {
 
         try check(tokens.unreadFilterBlue, on: glass, minimum: 3, "Messages unread filter icon on glass")
         try check(tokens.unreadFilterBlue, on: selectedGlass, minimum: 3, "Messages unread filter icon on selected glass")
-        try check(tokens.courseKindColor(.slides), on: canvas, minimum: 3, "Messages amber star on canvas")
         try check(tokens.courseOverdue, on: messageTint, minimum: 4.5, "Messages destructive Delete label")
         // An overdue deadline in the bell, in the one overdue red, at rest and under every row fill, pressed or not,
         // in Home's list and the popover.
@@ -287,39 +286,40 @@ struct NewUITokenContrastTests {
         let contrast = ink.contrast(with: background)
         #expect(contrast >= minimum, "\(role) has \(contrast):1 contrast, needs \(minimum):1")
     }
+}
 
-    private struct SRGB {
-        let channels: [Double]
-        let alpha: Double
+/// A colour's sRGB channels, for measuring contrast against what is under it.
+struct SRGB {
+    let channels: [Double]
+    let alpha: Double
 
-        init(_ color: Color) throws {
-            let rgb = try #require(NSColor(color).usingColorSpace(.sRGB))
-            channels = [rgb.redComponent, rgb.greenComponent, rgb.blueComponent]
-            alpha = rgb.alphaComponent
+    init(_ color: Color) throws {
+        let rgb = try #require(NSColor(color).usingColorSpace(.sRGB))
+        channels = [rgb.redComponent, rgb.greenComponent, rgb.blueComponent]
+        alpha = rgb.alphaComponent
+    }
+
+    private init(channels: [Double]) {
+        self.channels = channels
+        alpha = 1
+    }
+
+    func over(_ background: SRGB) -> SRGB {
+        SRGB(channels: zip(channels, background.channels).map { foreground, background in
+            foreground * alpha + background * (1 - alpha)
+        })
+    }
+
+    func contrast(with other: SRGB) -> Double {
+        let first = luminance
+        let second = other.luminance
+        return (max(first, second) + 0.05) / (min(first, second) + 0.05)
+    }
+
+    private var luminance: Double {
+        let linear = channels.map { value in
+            value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
         }
-
-        private init(channels: [Double]) {
-            self.channels = channels
-            alpha = 1
-        }
-
-        func over(_ background: SRGB) -> SRGB {
-            SRGB(channels: zip(channels, background.channels).map { foreground, background in
-                foreground * alpha + background * (1 - alpha)
-            })
-        }
-
-        func contrast(with other: SRGB) -> Double {
-            let first = luminance
-            let second = other.luminance
-            return (max(first, second) + 0.05) / (min(first, second) + 0.05)
-        }
-
-        private var luminance: Double {
-            let linear = channels.map { value in
-                value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
-            }
-            return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
-        }
+        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
     }
 }

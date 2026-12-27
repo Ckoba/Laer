@@ -42,7 +42,7 @@ enum CourseTab: Hashable, CaseIterable {
 }
 
 struct CourseDetailView: View {
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
     let course: Course
 
     var body: some View {
@@ -203,7 +203,7 @@ private struct CourseDetailContent: View {
                     }
                 }
             }
-            if let metadata = plan.detailMetadata {
+            if let metadata = plan.detailMetadata(in: model.planZones) {
                 Text(metadata)
                     .font(Type.t13)
                     .foregroundStyle(Color.textMuted)
@@ -446,7 +446,7 @@ struct PlansView: View {
         var topics: [Topic]
         var minute: Date
         var locale: Locale
-        var timeZone: TimeZone
+        var zones: NewCoursePlanZones
     }
 
     private struct ListContent {
@@ -459,15 +459,15 @@ struct PlansView: View {
     private func listContent(for plans: [PlanPreview]) -> ListContent {
         let key = ListKey(
             plans: plans, topics: model.topics[course.courseId] ?? [], minute: currentMinute(),
-            locale: .current, timeZone: .current
+            locale: .current, zones: model.planZones
         )
         return listMemo.value(for: key) {
             let now = Date()
             let groups = PlanTopics.groups(plans, topics: key.topics, now: now)
             var planRanges: [Int: String] = [:]
-            for plan in plans { planRanges[plan.id] = plan.rangeText }
+            for plan in plans { planRanges[plan.id] = plan.rangeText(in: key.zones) }
             var topicRanges: [String: String] = [:]
-            for group in groups ?? [] { topicRanges[group.id] = group.rangeText }
+            for group in groups ?? [] { topicRanges[group.id] = group.rangeText(in: key.zones) }
             return ListContent(
                 sections: PlanOrder.sections(plans, now: now), groups: groups,
                 planRanges: planRanges, topicRanges: topicRanges
@@ -634,27 +634,28 @@ extension PlanPreview {
         name?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? "Untitled plan"
     }
 
-    fileprivate var detailMetadata: String? {
+    fileprivate func detailMetadata(in zones: NewCoursePlanZones) -> String? {
         let topicName = topic?.name?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
         let distinctTopic = topicName.flatMap { $0.compare(displayTitle, options: .caseInsensitive) == .orderedSame ? nil : $0 }
-        let date = start != nil || stop != nil ? rangeText : nil
+        let date = start != nil || stop != nil ? rangeText(in: zones) : nil
         return [distinctTopic, date].compactMap { $0 }.joined(separator: " · ").nonEmpty
     }
 
     /// The plan's dates in the one week-range format Plans and Calendar share; "From" or "Until"
-    /// when only one end is known, "No dates" when neither is.
-    fileprivate var rangeText: String {
-        if let start, let stop {
+    /// when only one end is known, "No dates" when neither is. A whole day at the school keeps its date on a Mac in another zone.
+    fileprivate func rangeText(in zones: NewCoursePlanZones) -> String {
+        let local = zones.plan(self)
+        if let start = local.start, let stop = local.stop {
             return StudyDates.weekRange(start, stop)
         }
-        return StudyDates.planRange(start: start, stop: stop)
+        return StudyDates.planRange(start: local.start, stop: local.stop)
     }
 }
 
 extension PlanTopicGroup {
     /// The span of the topic's dated plans, in the plans' own range format, or nil when none has dates.
-    fileprivate var rangeText: String? {
-        let dates = plans.flatMap { [$0.start, $0.stop] }.compactMap { $0 }
+    fileprivate func rangeText(in zones: NewCoursePlanZones) -> String? {
+        let dates = plans.map(zones.plan).flatMap { [$0.start, $0.stop] }.compactMap { $0 }
         guard let first = dates.min(), let last = dates.max() else { return nil }
         return first < last ? StudyDates.weekRange(first, last) : first.formatted(.dateTime.day().month(.abbreviated))
     }
@@ -734,7 +735,7 @@ private struct CurrentPlan: View {
                     .lineLimit(2)
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: Space.s8)
-                Text(StudyDates.lecture(plan, timeZone: timeZone) ?? plan.rangeText)
+                Text(StudyDates.lecture(plan, timeZone: timeZone) ?? plan.rangeText(in: .init(school: timeZone)))
                     .font(Type.t12)
                     .foregroundStyle(Color.textMuted)
                     .monospacedDigit()
@@ -956,7 +957,7 @@ struct UpcomingView: View {
     @Environment(Navigation.self) private var navigation
     @State private var onlyActive = true
     @State private var memo = Memo<UpcomingKey, UpcomingSections>()
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
     @Environment(\.colorScheme) private var scheme
 
     /// In `Navigation`, so the open assignment is a history entry.
@@ -972,6 +973,7 @@ struct UpcomingView: View {
                         .id(elementId)
                 } else {
                     PageReaderView(resource: task.pageResource(elementId: elementId)) { navigation.leaveTask(inNewInterface: usesNewUI) }
+                        .id(elementId)
                 }
             } else if case .task(let id) = navigation.searchTarget?.destination {
                 PageScroll {
@@ -1012,8 +1014,8 @@ struct UpcomingView: View {
         let groups: [(String, [StudyTask])] = [
             ("Overdue", sections.overdue), ("Today", sections.today),
             ("This week", sections.thisWeek), ("Later", sections.later),
-        ]
-        let firstGroup = groups.first { !$0.1.isEmpty }?.0 ?? (sections.noDeadline.isEmpty ? nil : "No deadline")
+            ("No deadline", sections.noDeadline), ("Done", sections.done),
+        ].filter { !$0.1.isEmpty }
         // The header scrolls with the list, inside the one page inset, so nothing is reserved
         // between the title and the first heading: the first heading drops its space above.
         return PageScroll(spacing: 0, lazy: true) {
@@ -1034,29 +1036,21 @@ struct UpcomingView: View {
                 }
             }
             FreshnessLine(state: state)
-            if groups.allSatisfy({ $0.1.isEmpty }), sections.noDeadline.isEmpty {
+            if groups.isEmpty {
                 EmptyState(state: state, empty: "No upcoming tasks")
             }
-            ForEach(groups.filter { !$0.1.isEmpty }, id: \.0) { title, tasks in
+            ForEach(groups, id: \.0) { title, tasks in
                 ListGroup(title: title, count: tasks.count) {
                     ForEach(tasks) { task in
                         TaskRow(
                             task: task,
-                            isOverdue: StudyDates.usable(task.deadline).map { $0 < now } ?? false,
-                            now: now
+                            isOverdue: title == "Overdue",
+                            now: now,
+                            underNoDeadline: title == "No deadline"
                         )
                     }
                 }
-                .padding(.top, Self.groupTopAdjustment(isFirst: title == firstGroup))
-            }
-            if !sections.noDeadline.isEmpty {
-                // A plain heading like the others; its rows are always shown.
-                ListGroup(title: "No deadline", count: sections.noDeadline.count) {
-                    ForEach(sections.noDeadline) { task in
-                        TaskRow(task: task, now: now, underNoDeadline: true)
-                    }
-                }
-                .padding(.top, Self.groupTopAdjustment(isFirst: firstGroup == "No deadline"))
+                .padding(.top, Self.groupTopAdjustment(isFirst: title == groups.first?.0))
             }
         }
         .dividedRows(on: usesNewUI ? NewUITokens(scheme: scheme).canvas : .stage)
@@ -1074,17 +1068,15 @@ struct TaskRow: View {
     @Environment(AppModel.self) private var model
     @Environment(Navigation.self) private var navigation
     let task: StudyTask
-    /// Draws the date in `Color.danger`. There is no "Overdue" word or badge.
+    /// The classic interface only colours the date; the redesigned one says "Overdue".
     var isOverdue = false
     /// The clock for the new interface's "Overdue" wording; the list passes its minute.
     var now: Date = .now
     /// The row is listed under "No deadline", which the new interface's row then leaves unsaid.
     var underNoDeadline = false
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
     @Environment(\.colorScheme) private var scheme
     @State private var action = WriteAction()
-
-    private var isAssignment: Bool { task.opensAssignment }
 
     private var destination: Navigation.TaskDestination { navigation.taskDestination(for: task) }
 
@@ -1181,7 +1173,7 @@ struct TaskRow: View {
 
     private func markComplete() async {
         guard let elementId = task.elementId, case .ready(let person) = model.authState else { return }
-        let assignment = isAssignment
+        let assignment = task.opensAssignment
         if await action.run({
             try await model.write {
                 try await $0.setTaskStatus(elementId: elementId, personId: person.personId, status: .completed, isAssignment: assignment)

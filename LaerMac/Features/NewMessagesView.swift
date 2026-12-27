@@ -11,6 +11,7 @@ struct NewMessagesView: View {
     @Environment(\.locale) private var locale
     @State private var loader = ConversationLoader()
     @State private var query = ""
+    @State private var searchTexts = NewMessagesSearchTexts()
     @State private var unreadOnly = false
     /// The conversation being read stays in the unread filter until the person leaves it.
     @State private var keptID: Int?
@@ -19,11 +20,14 @@ struct NewMessagesView: View {
     @FocusState private var listFocused: Bool
     /// In one column, the conversation the arrow keys are on; Return opens it in the list's place.
     @State private var listedID: Int?
-    /// The keyboard opened the conversation that took the list's place: the reply field takes the keyboard, and
-    /// the list gets it back.
-    @State private var openedByKeyboard = false
+    /// The conversation the keyboard opened in the list's place: its reply field takes the keyboard, and the list
+    /// gets it back.
+    @State private var keyboardOpenedID: Int?
+    /// Goes up when the person asks for what is new, so the open conversation is read too.
+    @State private var refreshes = 0
 
     private static let singleColumnBelow: CGFloat = 700
+    private static let narrowBelow: CGFloat = 440
 
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
     private var session: CollectionSession { CollectionSession(model) }
@@ -36,7 +40,7 @@ struct NewMessagesView: View {
     }
 
     private var visible: [MessageThread] {
-        NewMessagesText.visible(records, query: query, unreadOnly: unreadOnly, keeping: keptID, me: me, locale: locale)
+        NewMessagesText.visible(records, query: query, in: searchTexts.plain, unreadOnly: unreadOnly, keeping: keptID, me: me, locale: locale)
     }
 
     private var selectedThread: MessageThread? {
@@ -57,6 +61,7 @@ struct NewMessagesView: View {
     var body: some View {
         GeometryReader { proxy in
             let single = proxy.size.width < Self.singleColumnBelow
+            let narrow = proxy.size.width < Self.narrowBelow
             Group {
                 if isEmptyInbox {
                     conversation(single: single)
@@ -77,8 +82,9 @@ struct NewMessagesView: View {
                     }
                 }
             }
-            .padding(.leading, single ? Space.s16 : Space.pageEdge)
-            .padding(.trailing, single ? Space.s16 : 0)
+            .environment(\.messagesAreNarrow, narrow)
+            .padding(.leading, narrow && showsConversation ? Space.s8 : single ? Space.s16 : Space.pageEdge)
+            .padding(.trailing, narrow && showsConversation ? Space.s8 : single ? Space.s16 : 0)
             .padding(.top, Space.s16)
             .padding(.bottom, single ? Space.s12 : 0)
         }
@@ -88,15 +94,15 @@ struct NewMessagesView: View {
         .navigationTitle("Messages")
         .accessibilityIdentifier("messages.redesigned")
         .task(id: session) { await loader.load(using: model) }
+        .task(id: query.isBlank ? [] : records) { if !query.isBlank { await searchTexts.read(records) } }
         .task(id: SearchRequest(target: navigation.searchTarget?.id, session: session)) { await openSearchTarget() }
         .onChange(of: selectedID) { _, id in
             if unreadOnly, let id { keptID = id } else if id == nil { keptID = nil }
-            if id == nil, openedByKeyboard {
-                openedByKeyboard = false
-                Task { listFocused = true }
-            }
+            if id == nil, keyboardOpenedID != nil { Task { listFocused = true } }
+            if id != keyboardOpenedID { keyboardOpenedID = nil }
         }
-        .refreshAction { await refresh() }
+        .refreshAction { await refreshAll() }
+        // The list only: reading the conversation marks it read on the site, so it does that itself when it is in front.
         .onChange(of: model.staleChecks) {
             if SnapshotFreshness.isDue(lastSuccess: state.lastSuccess) { Task { await refresh() } }
         }
@@ -119,12 +125,19 @@ struct NewMessagesView: View {
         await model.refreshUnreadThreadCount()
     }
 
+    /// The list, then the open conversation, which by then is known to hold something new or not.
+    private func refreshAll() async {
+        await refresh()
+        refreshes += 1
+    }
+
     private func startNew() {
         guard ParityGate.writes else { return }
         navigateConversation { navigation.writeNewMessage() }
     }
 
     private func select(_ id: Int) {
+        if id == selectedID { refreshes += 1 }
         navigateConversation { navigation.selectThread(id) }
     }
 
@@ -159,11 +172,23 @@ struct NewMessagesView: View {
                     navigation.selectThread(id)
                 }
             } else if let thread = selectedThread {
-                NewConversationView(thread: thread, me: me, focusesReply: openedByKeyboard, back: back) { newest in
+                NewConversationView(thread: thread, me: me, focusesReply: keyboardOpenedID == thread.threadId,
+                                    refreshes: refreshes, back: back) { newest in
                     loader.markRead(thread.threadId, through: newest)
                     await refresh(afterSend: true)
                 }
                     .id(thread.threadId)
+            } else if selectedID != nil, case .failed(let message) = state.phase, message != AppModel.signedOutMessage {
+                NewUIEmptyState(icon: Symbol.message, title: "\(message)") {
+                    NewUIEmptyAction(title: "Retry") { Task { await refresh() } }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if selectedID != nil, state.phase == .loading || state.phase == .idle && state.lastSuccess == nil {
+                ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityLabel("Loading messages")
+            } else if selectedID != nil, state.lastSuccess == nil {
+                // The session has ended, which the banner over the window says, with its own Sign in.
+                Color.clear
             } else {
                 NewUIEmptyState(icon: Symbol.message, title: placeholderTitle) {
                     if records.isEmpty, state.lastSuccess != nil, ParityGate.writes {
@@ -195,7 +220,7 @@ struct NewMessagesView: View {
                 }
                 ForEach(rows) { thread in
                     NewMessageRow(
-                        thread: thread, me: me, query: query,
+                        thread: thread, me: me, query: query, texts: searchTexts.plain,
                         selected: single ? listFocused && thread.threadId == listedID : thread.threadId == selectedID,
                         listFocused: listFocused, draft: replyDraft(thread), isLast: thread.id == rows.last?.id
                     ) { select(thread.threadId) }
@@ -203,14 +228,18 @@ struct NewMessagesView: View {
                 }
                 footer(rows)
             }
-            .focusable()
+            .keyboardList()
             .focused($listFocused)
-            .focusEffectDisabled()
+            .onChange(of: listFocused) { _, focused in
+                // Tab shows where the keyboard is at once, as in a course's files. Beside a conversation, a row is an open one.
+                guard focused, single, !NewHomeInput.isPointer, !rows.contains(where: { $0.threadId == listedID }) else { return }
+                listedID = rows.first?.threadId
+            }
             .onMoveCommand { move($0, in: rows, single: single) }
             .onKeyPress(.return, phases: .down) { press in
                 guard single, listFocused, press.modifiers.isEmpty, let listedID, rows.contains(where: { $0.threadId == listedID })
                 else { return .ignored }
-                openedByKeyboard = true
+                keyboardOpenedID = listedID
                 select(listedID)
                 return .handled
             }
@@ -260,7 +289,7 @@ struct NewMessagesView: View {
     }
 
     @ViewBuilder private func footer(_ rows: [MessageThread]) -> some View {
-        let trimmed = query.trimmingCharacters(in: .whitespaces)
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let searching = !trimmed.isEmpty
         if rows.isEmpty {
             if state.lastSuccess == nil {
@@ -428,6 +457,7 @@ private struct NewMessageRow: View {
     var untitled: String?
     let me: Int?
     let query: String
+    var texts: [String: String] = [:]
     let selected: Bool
     let listFocused: Bool
     let draft: String?
@@ -438,7 +468,7 @@ private struct NewMessageRow: View {
     var body: some View {
         let tokens = NewUITokens(scheme: scheme)
         let title = untitled ?? NewMessagesText.title(thread, me: me, locale: locale)
-        let preview = draft == nil ? NewMessagesText.preview(thread, me: me, matching: query) : nil
+        let preview = draft == nil ? NewMessagesText.preview(thread, me: me, matching: query, in: texts) : nil
         NewHomeButton(selected: selected, keyboardFocused: focused || (selected && listFocused), radius: Radius.m, action: action) {
             HStack(alignment: .center, spacing: Space.s8) {
                 NewMessagesBadge(badge: NewMessagesText.badge(thread, me: me, locale: locale), colorSeed: thread.threadId, size: 32)
@@ -511,5 +541,3 @@ private struct NewMessageRow: View {
         }
     }
 }
-
-// MARK: - Shared small pieces

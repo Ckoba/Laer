@@ -5,7 +5,7 @@ import SwiftUI
 struct NewFileSaveActions: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
-    @FocusState private var focused: Bool
+    @State private var focused = false
     @State private var confirmsRemoval = false
 
     static let width: CGFloat = 50
@@ -71,9 +71,9 @@ struct NewFileSaveActions: View {
         let action = { if saved { confirmsRemoval = true } else { model.startFileSave(resource) } }
         // Reached by Tab only with keyboard navigation on, as a button is.
         return Color.clear.frame(width: Size.control, height: Size.controlSmall)
+            .background { KeyboardFocusWatch(isFocused: $focused) }
             .focusable(interactions: .activate)
             .focusEffectDisabled()
-            .focused($focused)
             .onKeyPress(keys: [.space, .return]) { _ in
                 action()
                 return .handled
@@ -108,10 +108,11 @@ struct NewFileSaveActions: View {
             Image(systemName: symbol)
                 .font(.system(size: GlyphSize.control, weight: .medium))
                 .frame(width: Size.control, height: Size.controlSmall)
+                .background { if takesFocus { KeyboardFocusWatch(isFocused: $focused) } }
         }
         .help(Text(label))
         if takesFocus {
-            button.accessibilityLabel(Text(label)).focused($focused)
+            button.accessibilityLabel(Text(label))
         } else {
             button.focusable(false).accessibilityHidden(true)
         }

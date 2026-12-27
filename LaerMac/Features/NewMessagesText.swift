@@ -1,6 +1,25 @@
 import Foundation
 import LaerCore
 
+/// The plain text of the loaded messages, for a search to look through. Read once per message and kept while its
+/// conversation is loaded: the cache the rows draw from drops texts when there are many, and a search asks for all.
+@MainActor
+@Observable
+final class NewMessagesSearchTexts {
+    /// By the message's HTML.
+    private(set) var plain: [String: String] = [:]
+
+    func read(_ threads: [MessageThread]) async {
+        let wanted = Set(threads.flatMap(NewMessagesText.messages(of:)).compactMap(\.text))
+        let missing = wanted.subtracting(plain.keys)
+        let read = missing.isEmpty ? [:] : await Task.detached(priority: .userInitiated) {
+            Dictionary(uniqueKeysWithValues: missing.map { ($0, ParsedRichText(html: $0).preview) })
+        }.value
+        guard !Task.isCancelled, !missing.isEmpty || plain.count > wanted.count else { return }
+        plain = plain.filter { wanted.contains($0.key) }.merging(read) { _, new in new }
+    }
+}
+
 /// What the redesigned Messages page says about a conversation: its title, its circle, who wrote the
 /// last message and which conversations a search or the unread filter keeps. Rules are in
 /// `docs/ui-redesign.md`, "Messages".
@@ -102,12 +121,12 @@ enum NewMessagesText {
     }
 
     /// The newest message that mentions `query`, written the same way.
-    static func preview(_ thread: MessageThread, me: Int?, matching query: String) -> String? {
+    static func preview(_ thread: MessageThread, me: Int?, matching query: String, in texts: [String: String]) -> String? {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return preview(thread, me: me) }
         let folded = TextFold.fold(query)
         return messages(of: thread).reversed()
-            .first { TextFold.fold(searchText(of: $0)).contains(folded) }
+            .first { TextFold.fold(searchText(of: $0, in: texts)).contains(folded) }
             .flatMap { preview(of: $0, in: thread, me: me) }
     }
 
@@ -127,7 +146,10 @@ enum NewMessagesText {
     /// The message's own words, else its file or link.
     private static func body(of message: InstantMessage) -> String {
         if message.isDeleted == true { return String(localized: "Message deleted") }
-        let text = RichTextCache.preview(message.text ?? "")
+        return text(RichTextCache.preview(message.text ?? ""), or: message)
+    }
+
+    private static func text(_ text: String, or message: InstantMessage) -> String {
         if !text.isEmpty { return text }
         if let file = message.attachmentName, !file.isBlank { return attachmentTitle(file) }
         if let link = message.linkTitle, !link.isBlank { return link }
@@ -136,19 +158,18 @@ enum NewMessagesText {
 
     /// A file's name without its extension: the icon says the kind.
     static func attachmentTitle(_ name: String) -> String {
-        let url = URL(fileURLWithPath: name)
-        let stem = url.deletingPathExtension().lastPathComponent
-        return url.pathExtension.isEmpty || stem.isEmpty ? name : stem
+        NewMaterialFileRow.displayName(name)
     }
 
-    private static func messages(of thread: MessageThread) -> [InstantMessage] {
+    static func messages(of thread: MessageThread) -> [InstantMessage] {
         var all = thread.recentMessages?.items ?? []
         if let last = thread.lastMessage, !all.contains(where: { $0.messageId == last.messageId }) { all.append(last) }
         return all.sorted { $0.messageId < $1.messageId }
     }
 
-    private static func searchText(of message: InstantMessage) -> String {
-        [body(of: message), message.attachmentName, message.linkTitle].compactMap { $0 }.joined(separator: " ")
+    private static func searchText(of message: InstantMessage, in texts: [String: String]) -> String {
+        let body = message.isDeleted == true ? body(of: message) : text(message.text.flatMap { texts[$0] } ?? "", or: message)
+        return [body, message.attachmentName, message.linkTitle].compactMap { $0 }.joined(separator: " ")
     }
 
     // MARK: Search and filter
@@ -156,14 +177,19 @@ enum NewMessagesText {
     /// The conversations a search and the unread filter leave, in the order given. The conversation
     /// being read stays in the unread filter until the person leaves it.
     static func visible(
-        _ threads: [MessageThread], query: String, unreadOnly: Bool, keeping keptID: Int?, me: Int?, locale: Locale = .current
+        _ threads: [MessageThread], query: String, in texts: [String: String] = [:], unreadOnly: Bool, keeping keptID: Int?,
+        me: Int?, locale: Locale = .current
     ) -> [MessageThread] {
         let query = TextFold.fold(query.trimmingCharacters(in: .whitespacesAndNewlines))
         return threads.filter { thread in
             if unreadOnly, !thread.hasUnread, thread.threadId != keptID { return false }
             guard !query.isEmpty else { return true }
             if TextFold.fold(title(thread, me: me, locale: locale)).contains(query) { return true }
-            return messages(of: thread).contains { TextFold.fold(searchText(of: $0)).contains(query) }
+            // Also the people in a named group, and one who wrote there and has left.
+            let people = others(thread, me: me).compactMap(name(of:))
+                + messages(of: thread).filter { me == nil || $0.createdBy != me }.compactMap(\.createdByName)
+            if Set(people).contains(where: { TextFold.fold($0).contains(query) }) { return true }
+            return messages(of: thread).contains { TextFold.fold(searchText(of: $0, in: texts)).contains(query) }
         }
     }
 

@@ -16,7 +16,7 @@ struct NewCourseTasks {
         init(task: StudyTask, now: Date) {
             self.init(
                 task: task,
-                isOverdue: realDate(task.deadline).map { $0 < now && !Self.isFinished(task) } ?? false
+                isOverdue: realDate(task.deadline).map { $0 < now && !task.isFinished } ?? false
             )
         }
 
@@ -26,30 +26,16 @@ struct NewCourseTasks {
         var status: String {
             StudyDates.statusText(task.status) ?? String(localized: "Not submitted")
         }
-
-        static func isFinished(_ task: StudyTask) -> Bool {
-            switch task.status?.lowercased() {
-            case "submitted", "handedin", "completed", "done": true
-            default: false
-            }
-        }
     }
 
     let rows: [Row]
     var showsFilter: Bool { !rows.isEmpty }
 
     init(_ tasks: [StudyTask], courseID: Int, now: Date, calendar: Calendar) {
-        let courseTasks = tasks.filter { $0.courseId == courseID }
         let sections = UpcomingList.sections(
-            courseTasks.filter { !Row.isFinished($0) }, activeCourseIds: [], now: now, calendar: calendar
+            tasks.filter { $0.courseId == courseID }, activeCourseIds: [], now: now, calendar: calendar
         )
-        let finished = courseTasks.filter(Row.isFinished).sorted {
-            let lhs = realDate($0.deadline) ?? .distantPast
-            let rhs = realDate($1.deadline) ?? .distantPast
-            if lhs != rhs { return lhs > rhs }
-            return $0.title.localizedStandardCompare($1.title) == .orderedAscending
-        }
-        let remaining = sections.today + sections.thisWeek + sections.later + finished + sections.noDeadline
+        let remaining = sections.today + sections.thisWeek + sections.later + sections.done + sections.noDeadline
         rows = sections.overdue.map { Row(task: $0, isOverdue: true) } +
             remaining.map { Row(task: $0, isOverdue: false) }
     }

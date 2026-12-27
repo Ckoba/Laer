@@ -17,14 +17,9 @@ final class LectureBriefs {
     private static let askedKey = "LaerOnDeviceBriefsAsked"
 
     private(set) var generated: [Int: GeneratedBrief] = [:]
-    /// The plan whose brief is being written now.
     private(set) var workingPlanId: Int?
     var isEnabled: Bool {
         didSet { UserDefaults.standard.set(isEnabled, forKey: Self.enabledKey) }
-    }
-    /// True once the person answered the question after sign-in, either way.
-    private(set) var hasAsked: Bool {
-        didSet { UserDefaults.standard.set(hasAsked, forKey: Self.askedKey) }
     }
 
     @ObservationIgnored private(set) var store: GeneratedBriefStore?
@@ -34,21 +29,15 @@ final class LectureBriefs {
     @ObservationIgnored var attempted: Set<String> = []
     init() {
         let defaults = UserDefaults.standard
-        hasAsked = defaults.bool(forKey: Self.askedKey)
         // Only an answer to the question turns this on; an older default of on does not count.
         isEnabled = defaults.bool(forKey: Self.askedKey) && defaults.bool(forKey: Self.enabledKey)
         // Folders picked in earlier versions are no longer read or written.
         for key in ["notesFolderBookmark", "briefExportFolderBookmark"] { defaults.removeObject(forKey: key) }
     }
 
-    /// Ask once, after sign-in, and only where the model can run.
-    var shouldAsk: Bool {
-        isAvailable && !hasAsked && !ProcessInfo.processInfo.arguments.contains("-LaerUITestReset")
-    }
+    /// The person answered the question after sign-in, either way.
+    func markAsked() { UserDefaults.standard.set(true, forKey: Self.askedKey) }
 
-    func markAsked() { hasAsked = true }
-
-    /// The feature shows only where the model can run.
     var isAvailable: Bool { OnDeviceModel.isAvailable }
 
     func open(root: URL, accountKey: String) async {
@@ -83,6 +72,7 @@ final class LectureBriefs {
         worker?.cancel()
         worker = nil
         queue = []
+        attempted = []
         generated = [:]
         try? await store?.removeAll()
     }

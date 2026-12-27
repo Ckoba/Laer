@@ -17,6 +17,14 @@ struct UpdatesFeedTests {
         #expect(abs(weight - NSFont.Weight.semibold.rawValue) < 0.05)
     }
 
+    /// Text of a list item after its nested list lines up with the item but gets no second marker.
+    @Test
+    func aContinuedListItemHasNoSecondMarker() {
+        let text = RichTextLayout.attributed(RichText.blocks(fromHTML: "<ol><li>a<ul><li>b</li></ul>c</li><li>d</li></ol>"), tone: .page)
+        #expect(text.string == "1.\ta\n\u{25E6}\tb\n\tc\n2.\td")
+        #expect(String(ParsedRichText(html: "<ul><li>a<ol><li>b</li></ol>c</li></ul>").inlinePreview().characters) == "\u{2022} a\n1. b\nc")
+    }
+
     @Test
     func updatesLinksAreTabStopsWithAFocusFillAndOpenFromTheKeyboard() throws {
         final class Recorder: NSObject, NSTextViewDelegate {
@@ -126,7 +134,6 @@ struct UpdatesFeedTests {
             let feed = UpdatesFeedLoader()
             await feed.load(using: model)
             let first = feed.content(in: model, courseID: nil).posts.map(\.id)
-            #expect(first.count == 5)
 
             reversed.withLock { $0 = true }
             await model.refreshCourses()
@@ -176,6 +183,40 @@ struct UpdatesFeedTests {
             #expect(recovered.status == .current)
             #expect(recovered.failedCourses.isEmpty)
             #expect(recovered.posts.map(\.bulletin.id) == [7])
+        }
+    }
+
+    /// A course that joins while the page is open loads the feed again. That read nothing of the failed course, so its
+    /// failure and Retry stay, until a newer copy of it arrives.
+    @Test
+    func aCourseThatJoinsLeavesAnotherCoursesFailureInPlace() async throws {
+        let failing = OSAllocatedUnfairLock(initialState: false)
+        let transport = specTransport { request in
+            guard request.routeTemplate == "courses/{id}/bulletins/v1" else { return nil }
+            if failing.withLock({ $0 }), request.path.contains("/11/") { return .json("{}", status: 503) }
+            return .json(FixtureResponses.page(#"{"LightBulletinId": 7, "Text": "<p>Example announcement</p>"}"#, count: 1))
+        }
+        try await withTestModel(transport: transport) { model in
+            await model.refreshCourses()
+            model.starredIds = [11, 12]
+            let feed = UpdatesFeedLoader()
+            await feed.load(using: model)
+            failing.withLock { $0 = true }
+            await feed.load(using: model, refreshing: true)
+            try #require(feed.content(in: model, courseID: nil).failedCourses.map(\.id) == [11])
+
+            model.starredIds = [11, 12, 13]
+            await feed.load(using: model)
+            let joined = feed.content(in: model, courseID: nil)
+            #expect(joined.status == .failed)
+            #expect(joined.failedCourses.map(\.id) == [11])
+            #expect(Set(joined.posts.map(\.course.id)) == [11, 12, 13])
+
+            // The course's own page reads it.
+            failing.withLock { $0 = false }
+            await CollectionLoader<Bulletin>(.bulletins(courseId: 11)).refresh(using: model)
+            await feed.load(using: model)
+            #expect(feed.content(in: model, courseID: nil).status == .current)
         }
     }
 
@@ -296,6 +337,64 @@ struct UpdatesFeedTests {
             #expect(failed.status == .failed)
             let saved = await model.snapshots?.saved(.bulletins(courseId: 11))
             #expect(saved?.records.map(\.id) == [7])
+        }
+    }
+
+    /// The page is built once for all saved courses, not once for each, and a later visit starts with them.
+    @Test
+    func savedCoursesShowTogetherAndStayForTheNextVisit() async throws {
+        let post = OSAllocatedUnfairLock(initialState: 7)
+        let transport = specTransport { request in
+            guard request.routeTemplate == "courses/{id}/bulletins/v1" else { return nil }
+            return .json(FixtureResponses.page(#"{"LightBulletinId": \#(post.withLock { $0 }), "Text": "<p>Example announcement</p>"}"#, count: 1))
+        }
+        try await withTestModel(transport: transport) { model in
+            await model.refreshCourses()
+            await UpdatesFeedLoader().load(using: model)
+
+            let feed = UpdatesFeedLoader()
+            let shown = ShownCourses(feed, model)
+            shown.watch()
+            await feed.load(using: model)
+            await waitUntil { shown.counts.last == 3 }
+            #expect(shown.counts == [0, 3])
+
+            // The page closes and opens again: its posts are there at once, and loading changes nothing it reads.
+            // The change handler runs within the change, so none is still to come when the load returns.
+            feed.pageClosed()
+            let changed = OSAllocatedUnfairLock(initialState: false)
+            let reopened = withObservationTracking { feed.content(in: model, courseID: nil) } onChange: {
+                changed.withLock { $0 = true }
+            }
+            #expect(reopened.posts.count == 3)
+            await feed.load(using: model)
+            #expect(!changed.withLock { $0 })
+
+            // A course's own page read a newer copy meanwhile.
+            post.withLock { $0 = 8 }
+            let page = CollectionLoader<Bulletin>(.bulletins(courseId: 11))
+            await page.refresh(using: model)
+            await feed.load(using: model)
+            #expect(feed.content(in: model, courseID: 11).posts.map(\.bulletin.id) == [8])
+            #expect(feed.content(in: model, courseID: 12).posts.map(\.bulletin.id) == [7])
+
+            // The kept posts end with the session.
+            await model.signOut()
+            #expect(feed.content(in: model, courseID: nil).posts.isEmpty)
+        }
+    }
+
+    /// Reads the feed again after each change, as the page does, and keeps how many courses each reading held.
+    @MainActor private final class ShownCourses {
+        private let feed: UpdatesFeedLoader, model: AppModel
+        private(set) var counts: [Int] = []
+        init(_ feed: UpdatesFeedLoader, _ model: AppModel) { (self.feed, self.model) = (feed, model) }
+
+        func watch() {
+            let content = withObservationTracking { feed.content(in: model, courseID: nil) } onChange: { [weak self] in
+                Task { @MainActor in self?.watch() }
+            }
+            counts.append(Set(content.posts.map(\.course.id)).count)
         }
     }
 

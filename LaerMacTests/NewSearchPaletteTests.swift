@@ -111,8 +111,8 @@ struct NewSearchPaletteTests {
     }
 
     @Test func aCourseTokenShowsTheCoursesInitials() {
-        #expect(NewSearchPalette.monogram("Marine Ecology", locale: Locale(identifier: "en_US")) == "ME")
-        #expect(NewSearchPalette.monogram("Statistics", locale: Locale(identifier: "en_US")) == "ST")
+        #expect(NewHomeNames.initials("Marine Ecology", locale: Locale(identifier: "en_US")) == "ME")
+        #expect(NewHomeNames.initials("Statistics", locale: Locale(identifier: "en_US")) == "ST")
     }
 
     @Test(arguments: [ColorScheme.light, .dark])
@@ -142,34 +142,42 @@ struct NewSearchPaletteTests {
         }
     }
 
-    private struct SRGB {
-        let channels: [Double]
-        let alpha: Double
-
-        init(_ color: Color) throws {
-            let rgb = try #require(NSColor(color).usingColorSpace(.sRGB))
-            channels = [rgb.redComponent, rgb.greenComponent, rgb.blueComponent]
-            alpha = rgb.alphaComponent
-        }
-
-        private init(channels: [Double]) {
-            self.channels = channels
-            alpha = 1
-        }
-
-        func over(_ background: SRGB) -> SRGB {
-            SRGB(channels: zip(channels, background.channels).map { $0 * alpha + $1 * (1 - alpha) })
-        }
-
-        func contrast(with other: SRGB) -> Double {
-            let first = luminance
-            let second = other.luminance
-            return (max(first, second) + 0.05) / (min(first, second) + 0.05)
-        }
-
-        private var luminance: Double {
-            let linear = channels.map { $0 <= 0.04045 ? $0 / 12.92 : pow(($0 + 0.055) / 1.055, 2.4) }
-            return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+    /// The keyboard's Delete key first empties the field; pressed again, it takes the course away.
+    @Test(arguments: [false, true]) func deleteInAnEmptySearchRemovesTheCourse(usesNewUI: Bool) async throws {
+        try await withTestModel { model in
+            let before = UserDefaults.standard.object(forKey: HomeInterface.preferenceKey)
+            UserDefaults.standard.set(usesNewUI, forKey: HomeInterface.preferenceKey)
+            defer { UserDefaults.standard.set(before, forKey: HomeInterface.preferenceKey) }
+            let state = SearchReturnState(
+                text: "a", scope: .course(11), kind: nil, fileType: nil, selectedID: nil, visibleCount: 60,
+                localHits: [], onlineHits: [], onlineSummary: nil, expandedDocuments: []
+            )
+            let host = NSHostingView(rootView: CommandPalette(restoring: state).environment(model).environment(model.navigation))
+            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 900, height: 700), styleMask: .titled, backing: .buffered, defer: false)
+            window.contentView = host
+            defer { window.contentView = nil }
+            @MainActor func namesTheCourse() -> Bool {
+                host.layoutSubtreeIfNeeded()
+                return AccessibilityTree.texts(in: host).contains { $0.contains("Searching in") }
+            }
+            await waitUntil { namesTheCourse() && window.firstResponder is NSTextView }
+            let editor = try #require(window.firstResponder as? NSTextView)
+            editor.setSelectedRange(NSRange(location: 1, length: 0))
+            @MainActor func pressDelete() throws {
+                for type in [NSEvent.EventType.keyDown, .keyUp] {
+                    window.sendEvent(try #require(NSEvent.keyEvent(
+                        with: type, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                        windowNumber: window.windowNumber, context: nil, characters: "\u{7F}",
+                        charactersIgnoringModifiers: "\u{7F}", isARepeat: false, keyCode: 51)))
+                }
+            }
+            try pressDelete()
+            await waitUntil { host.layoutSubtreeIfNeeded(); return editor.string.isEmpty }
+            #expect(editor.string.isEmpty)
+            #expect(namesTheCourse(), "The first press only edits the text")
+            try pressDelete()
+            await waitUntil { !namesTheCourse() }
+            #expect(!namesTheCourse())
         }
     }
 }

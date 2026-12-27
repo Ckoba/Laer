@@ -14,7 +14,7 @@ struct CommandPalette: View {
     @State private var scrollEdges = NewPaletteScrollEdges.Visibility()
     @FocusState private var isFieldFocused: Bool
     // The redesigned palette floats as glass with results as rows; the classic one keeps its panel.
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
     @Environment(\.colorScheme) private var scheme
     // Changed in Settings; read here for the status lines and online search.
     @AppStorage("LaerSearchOnline") private var onlinePreference = false
@@ -53,7 +53,7 @@ struct CommandPalette: View {
             // Dims the whole window, toolbar included, so no strip of the top bar is left bright.
             (usesNewUI ? NewUITokens(scheme: scheme).paletteScrim : Color.scrim.opacity(0.5))
                 .ignoresSafeArea()
-                .onTapGesture(perform: close)
+                .onTapGesture(perform: navigation.dismissPalette)
                 .accessibilityHidden(true)
             panel(in: geo.size)
                 .accessibilityElement(children: .contain)
@@ -137,7 +137,7 @@ struct CommandPalette: View {
             focus: $isFieldFocused,
             onSubmit: openHighlighted,
             onMove: move,
-            onEscape: close,
+            onEscape: navigation.dismissPalette,
             onClearScope: { chooseScope(.everywhere) }
         )
     }
@@ -221,9 +221,9 @@ struct CommandPalette: View {
                 .onSubmit(openHighlighted)
                 .onKeyPress(.downArrow) { move(1); return .handled }
                 .onKeyPress(.upArrow) { move(-1); return .handled }
-                .onKeyPress(.escape) { close(); return .handled }
+                .onKeyPress(.escape) { navigation.dismissPalette(); return .handled }
                 // Backspace in an empty field removes the course token, as in Mail and Finder.
-                .onKeyPress(.delete) {
+                .onKeyPress(keys: [.deleteKey], phases: .down) { _ in
                     guard search.text.isEmpty, search.scopedCourse != nil else { return .ignored }
                     search.scope = .everywhere
                     return .handled
@@ -533,10 +533,6 @@ struct CommandPalette: View {
     /// One history entry: Back from the result reopens this palette as it is now.
     private func open(_ hit: SearchHit) {
         navigation.openSearchResult(hit, from: search.returnState(selecting: hit.id))
-    }
-
-    private func close() {
-        navigation.dismissPalette()
     }
 
     private static let topOffset: CGFloat = 72

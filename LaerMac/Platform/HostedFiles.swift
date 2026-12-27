@@ -80,7 +80,11 @@ struct HostedNetwork: Sendable {
     let pictures: URLSession
     private let protocolClasses: [AnyClass]?
 
+    #if DEBUG
+    static let live = LiveCopy.isBuild ? FixtureNetwork.session : HostedNetwork(protocolClasses: nil)
+    #else
     static let live = HostedNetwork(protocolClasses: nil)
+    #endif
 
     init(protocolClasses: [AnyClass]?) {
         self.protocolClasses = protocolClasses

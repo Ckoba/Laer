@@ -514,6 +514,12 @@ struct ReaderFocusModeTests {
         #expect(handedOut != other, "Both copies are at \(handedOut.path)")
         #expect(try String(contentsOf: handedOut, encoding: .utf8) == "first", "The first copy was replaced")
 
+        let longTitle = String(repeating: "👨‍👩‍👧‍👦", count: 120)
+        let shortened = try #require(ViewerFiles.namedCopy(of: first, title: longTitle))
+        #expect(shortened.pathExtension == "pdf")
+        #expect(longTitle.hasPrefix(shortened.deletingPathExtension().lastPathComponent))
+        #expect(try Data(contentsOf: shortened) == Data("first".utf8))
+
         let proxy = try #require(ViewerFiles.focusCopy(of: first, title: "Syllabus.pdf"))
         #expect(proxy != handedOut)
         ViewerFiles.removeFocusCopy(proxy)
@@ -522,6 +528,25 @@ struct ReaderFocusModeTests {
 
         ViewerFiles.removeFocusCopy(handedOut)
         #expect(FileManager.default.fileExists(atPath: handedOut.path), "A copy that is not a focus copy was removed")
+    }
+
+    /// Another app saves its edits into the copy it was given. Handing the file out again keeps them, gives the
+    /// original beside them, and makes no third copy.
+    @Test func aCopyEditedInAnotherAppIsNeverReplaced() throws {
+        let source = FileManager.default.temporaryDirectory.appending(component: "\(UUID()).docx")
+        try Data("original".utf8).write(to: source)
+        defer { try? FileManager.default.removeItem(at: source) }
+        let first = try #require(ViewerFiles.namedCopy(of: source, title: "Essay.docx"))
+        defer { try? FileManager.default.removeItem(at: first.deletingLastPathComponent()) }
+        #expect(ViewerFiles.namedCopy(of: source, title: "Essay.docx") == first)
+        try Data("my edits".utf8).write(to: first)
+
+        let second = try #require(ViewerFiles.namedCopy(of: source, title: "Essay.docx"))
+        defer { try? FileManager.default.removeItem(at: second.deletingLastPathComponent()) }
+        #expect(try String(contentsOf: first, encoding: .utf8) == "my edits")
+        #expect(try String(contentsOf: second, encoding: .utf8) == "original")
+        #expect(second.lastPathComponent == "Essay.docx")
+        #expect(ViewerFiles.namedCopy(of: source, title: "Essay.docx") == second)
     }
 
     /// Reviewer, 10 Dec 2026: a focus copy opened in Preview was deleted on Esc, and after a Finder drag moved the
@@ -688,12 +713,18 @@ struct ReaderFocusModeTests {
                 let area = host.convert(list.bounds, from: list).intersection(host.bounds)
                 guard !area.isEmpty, let image = host.bitmapImageRepForCachingDisplay(in: area) else { return 0 }
                 host.cacheDisplay(in: area, to: image)
-                let background = image.colorAt(x: 2, y: 2)?.usingColorSpace(.deviceRGB)?.brightnessComponent ?? 0
+                // Straight from the bitmap: a colour object per pixel took seconds for each picture.
+                guard let pixels = image.bitmapData, image.bitsPerSample == 8, image.samplesPerPixel >= 3,
+                      !image.isPlanar, !image.bitmapFormat.contains(.alphaFirst) else { return 0 }
+                func level(_ x: Int, _ y: Int) -> Int {
+                    let pixel = pixels + y * image.bytesPerRow + x * image.bitsPerPixel / 8
+                    return Int(max(pixel[0], pixel[1], pixel[2]))
+                }
+                let background = level(2, 2)
                 var count = 0
                 for y in stride(from: 0, to: image.pixelsHigh, by: 2) {
                     for x in stride(from: 0, to: image.pixelsWide, by: 2) {
-                        let level = image.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB)?.brightnessComponent ?? background
-                        if abs(level - background) > 0.2 { count += 1 }
+                        if abs(level(x, y) - background) > 51 { count += 1 }
                     }
                 }
                 return count
@@ -713,6 +744,7 @@ struct ReaderFocusModeTests {
 
             model.setReaderFocused(true)
             try await settle(host, attempts: 100) { minX() < 1 }
+            #expect(minX() < 1, "Focus mode left the course at \(minX())")
             let hidden = try #require(layout())
             #expect(hidden.size == before.size, "The hidden course laid out again at \(hidden.size), was \(before.size)")
             #expect(hidden.offset == before.offset, "The hidden list moved to \(hidden.offset), was \(before.offset)")
@@ -752,6 +784,7 @@ struct ReaderFocusModeTests {
             host.layoutSubtreeIfNeeded()
             model.setReaderFocused(true)
             host.layoutSubtreeIfNeeded()
+            try #require(model.readerIsFocused)
 
             preferences.set(false, forKey: HomeInterface.preferenceKey)
             for _ in 0..<50 where model.readerIsFocused {
@@ -811,7 +844,9 @@ struct ReaderFocusModeTests {
             window.contentView = host
             defer { window.contentView = nil }
             host.layoutSubtreeIfNeeded()
-            try #require(window.makeFirstResponder(host))
+            let field = try #require(descendants(of: host).first { $0 is ReaderFindField.Field })
+            try #require(window.makeFirstResponder(field))
+            try #require(find.isOpen && model.readerIsFocused)
 
             let escape = try #require(NSEvent.keyEvent(
                 with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
@@ -825,10 +860,10 @@ struct ReaderFocusModeTests {
             }
 
             press()
+            try #require(!find.isOpen, "Esc closes Find")
             #expect(model.readerIsFocused, "Esc with Find open is Find's")
 
-            find.close()
-            host.layoutSubtreeIfNeeded()
+            try #require(window.makeFirstResponder(host))
             press()
             #expect(!model.readerIsFocused, "Esc leaves focus mode")
         }

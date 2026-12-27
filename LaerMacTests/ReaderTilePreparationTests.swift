@@ -9,8 +9,8 @@ import Testing
 final class ReaderTilePreparationTests {
     /// Pages hold their document weakly.
     private var documents: [PDFDocument] = []
-    /// Other suites show readers meanwhile, which clear and fill the app's own store.
-    private let tiles = ReaderPDFDarkRenderer.TileStore()
+    /// Other suites show readers meanwhile, which take from the memory all readers share.
+    private let tiles = ReaderPDFDarkRenderer.TileStore(sharing: .init())
     private typealias Grid = ReaderPDFDarkRenderer.TileGrid
     private typealias Key = ReaderPDFDarkRenderer.TileKey
 
@@ -99,6 +99,52 @@ final class ReaderTilePreparationTests {
         #expect(try !isShown(shown * 1.002) && !isShown(shown / 1.002))
     }
 
+    /// PDFKit asks for the tiles of some zooms, such as 2.05485 pixels to a point, under a figure that rounds the other
+    /// way. They were not recognised as the ones prepared, and every tile on screen was drawn a second time, one by one.
+    @Test(.timeLimit(.minutes(1))) func aZoomRoundedTheOtherWayStillGetsItsPreparedTile() async throws {
+        let page = try book(pages: 1)[0], shown: CGFloat = 2.05485
+        func key(_ place: (ctm: CGAffineTransform, clip: CGRect)) -> Key? { Key(page: page, box: .cropBox, ctm: place.ctm, clip: place.clip) }
+        let prepared = try #require(key(Grid(pixelsPerPoint: shown).tile(column: 0, row: 0)))
+        let asked = try #require([shown - 1e-7, shown + 1e-7].map { Grid(pixelsPerPoint: $0).tile(column: 0, row: 0) }.first { key($0) != prepared })
+        let renderer = try #require(ReaderPDFDarkRenderer.shared)
+        // Built first, so nothing slow comes between preparing the tile and asking for it.
+        try #require(await Task.detached { page.pageMap(for: .cropBox, renderer: renderer, wait: true) != nil }.value)
+
+        // The prepared tile is plain red, so what is drawn tells whether it was used.
+        let red = try canvas(1026)
+        red.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+        red.fill(CGRect(x: 0, y: 0, width: 1026, height: 1026))
+        let place = asked.clip.applying(asked.ctm).standardized
+        let marked = ReaderPDFDarkRenderer.Tile(image: try #require(red.makeImage()), pixels: place, ctm: asked.ctm)
+        tiles.shownZoom.withLock { $0 = (shown, .cropBox) }
+        let (_, generation) = tiles.claim([(prepared, true)], except: nil)
+        tiles.finish(prepared, generation: generation, marked)
+
+        let drawn = try await draw(page, asked)
+        let middle = (513 * 1026 + 513) * 4
+        #expect(Array(drawn[middle..<middle + 4]) == [0, 0, 255, 255], "The prepared tile was left behind and drawn again")
+    }
+
+    /// Two dark PDFs side by side each keep their prepared tiles, within one limit on memory for both.
+    @Test func aBusyReaderLeavesAnotherReadersTilesAlone() throws {
+        #expect(ReaderPDFPageStyle().tiles !== ReaderPDFPageStyle().tiles)
+        let budget = ReaderPDFDarkRenderer.TileStore.Budget()
+        func fill(_ count: Int) throws -> (ReaderPDFDarkRenderer.TileStore, Set<Key>) {
+            let page = try book(pages: 1)[0], store = ReaderPDFDarkRenderer.TileStore(sharing: budget)
+            let keys = try (0..<count).map { column in
+                let tile = Grid(pixelsPerPoint: 2).tile(column: column, row: 0)
+                return try #require(Key(page: page, box: .cropBox, ctm: tile.ctm, clip: tile.clip))
+            }
+            let (_, generation) = store.claim(keys.map { ($0, true) }, except: nil)
+            for key in keys { store.finish(key, generation: generation, nil) }
+            return (store, Set(keys))
+        }
+        let (quiet, kept) = try fill(6)
+        let (busy, _) = try fill(ReaderPDFDarkRenderer.TileStore.Budget.limit * 2)
+        #expect(quiet.prepared == kept)
+        #expect(quiet.prepared.count + busy.prepared.count == ReaderPDFDarkRenderer.TileStore.Budget.limit)
+    }
+
     /// Tiles are drawn several at a time through Core Graphics. That must put down what PDFKit's own drawing does.
     @Test(arguments: [0, 90, 180, 270]) func tileContentMatchesPDFKitsDrawing(rotation: Int) throws {
         let pages = try book(pages: 1)
@@ -151,8 +197,9 @@ final class ReaderTilePreparationTests {
             view.scaleFactor = scale
             return view
         }
-        // Nothing here waits, so no other suite's reader comes between.
-        @MainActor func shownZoom() -> CGFloat? { ReaderPDFDarkRenderer.TileStore.reader.shownZoom.withLock { $0?.pixels } }
+        @MainActor func shownZoom() -> CGFloat? {
+            (readers[1].document as? LaerPDFDocument)?.pageStyle.tiles.shownZoom.withLock { $0?.pixels }
+        }
         let clip = try #require(readers[1].documentScrollView?.contentView)
         clip.scroll(to: CGPoint(x: clip.bounds.minX, y: clip.bounds.minY + 40))
         let shown = try #require(shownZoom())

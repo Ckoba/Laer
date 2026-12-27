@@ -62,7 +62,12 @@ extension View {
 /// How often parts of the Plans list redraw or are measured again, counted in Debug builds only, so a
 /// spec can check that scrolling moves the overview's mark and redraws or re-measures no plan or file.
 @MainActor enum NewCourseRenders {
-    enum Part: Hashable { case plan, planMeasure, file, currentMark, planPosition, openLabel
+    enum Part: Hashable {
+        /// A plan's height worked out from its texts, without laying it out.
+        case planHeight
+        case plan, planMeasure, file, currentMark, planPosition, openLabel
+        /// A topic's heading drawn, in the list or pinned.
+        case heading
         /// One pass of the Plans position logic over everything reported since the last.
         case settle
         /// A plan's pin button drawn.
@@ -75,8 +80,23 @@ extension View {
         case fileCheck
         /// One pass over every saved file to find which are still on disk, for Saved first and the Saved filter.
         case savedScan
+        /// The whole Plans list laid out.
+        case list
+        /// The overview beside the list built.
+        case overview
+        /// The overview scrolled to the plan in view.
+        case overviewScroll
         /// The course head's search field built, shown or not.
         case searchField
+        /// An offline-files control body built.
+        case offlineControl
+        /// One saved-copy check inside `OfflineFileSaves.savedCopies`.
+        case offlineCopyCheck
+        /// One count of the files on disk while a save runs.
+        case offlineCount
+        /// A lookup of which plan to mark for the open file and scroll position.
+        case markedPlanLookup
+        /// A linear scan of one plan's elements when looking up a file's plan.
     }
 
     #if DEBUG

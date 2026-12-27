@@ -14,6 +14,9 @@ struct NewHomeView: View {
     /// The day the narrow column lists; nil follows the lecture shown, or today.
     @State private var companionDay: Date?
     @State private var hasLoaded = false
+    /// The active courses when all of them had last been read. One starred since does not count until it is read too, so
+    /// Home keeps what it shows meanwhile.
+    @State private var readCourses: Set<Int> = []
     /// What the student had opened when Home came up. Opening a file leaves the desk alone, so the row clicked stays
     /// under the pointer and the next one is where it was; closing the reader brings it up to date.
     @State private var studied: (opens: [RecentFile], positions: [String: StudyLog.Position])?
@@ -72,9 +75,9 @@ struct NewHomeView: View {
             } ?? false
             // No plan is coming, but the calendar may still hold a lecture: the column waits for it, and for the saved
             // files, rather than drawing a page that jumps away a moment later.
-            let noneComing = !teachingIsNear && plansState.lastSuccess != nil
+            let noneComing = !teachingIsNear && model.upcomingPlansState(knowing: readCourses).lastSuccess != nil
             // The files first: SwiftUI redraws for a state only if it was read, and the week may come after them.
-            let isSettled = filesAreRestored && weekIsRead
+            let isSettled = (filesAreRestored || model.activeCourses.contains { readCourses.contains($0.courseId) }) && weekIsRead
             let isWaiting = noneComing && !isSettled && !weekFailed
             // With no teaching ahead, one course's material takes the place of the lecture and the week.
             let desk = noneComing && isSettled ? desk(upcoming: upcoming, now: now) : nil
@@ -95,7 +98,10 @@ struct NewHomeView: View {
                 let heights = columnHeights(for: shownWeek, in: geometry.size.height)
                 let compact = listWidth == nil && NewHomeCompanion.isCompact(width: leftWidth)
                 let retry: () -> Void = {
-                    Task { await loadSchedule(browseRequest ?? defaultRequest, on: browseRequest == nil ? .home : .homeBrowse) }
+                    Task {
+                        await loadSchedule(browseRequest ?? defaultRequest, on: browseRequest == nil ? .home : .homeBrowse)
+                        if let lookAheadRequest { await loadSchedule(lookAheadRequest, on: .homeLookAhead) }
+                    }
                 }
                 let columnHeight = geometry.size.height - Self.verticalInset - Self.bottomInset
                 let sessionEnded = lecture == nil && !week.hasResult && week.state.lastSuccess == nil && model.sessionNotice != nil
@@ -134,7 +140,8 @@ struct NewHomeView: View {
                                         let remaining = scheduleTop.map { geometry.size.height - Self.verticalInset - Self.bottomInset - $0 } ?? 0
                                         schedule(shownWeek, scale: scale, lecture: lecture, defaultWeek: defaultWeek,
                                                  now: now, width: leftWidth,
-                                                 availableHeight: lecture == nil ? remaining : heights.schedule) { target in
+                                                 availableHeight: lecture == nil ? remaining : heights.schedule,
+                                                 retry: retry) { target in
                                             NewHomeInput.animate(nil) { scroll.scrollTo(target) }
                                         }
                                         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("new-home-content")).minY } action: {
@@ -190,6 +197,7 @@ struct NewHomeView: View {
                 async let notifications: Void = activity.load(using: model, refreshing: true)
                 await model.loadActivePlans()
                 await loadSchedule(defaultRequest, on: .home)
+                if let lookAheadRequest { await loadSchedule(lookAheadRequest, on: .homeLookAhead) }
                 await notifications
             }
         }
@@ -199,11 +207,14 @@ struct NewHomeView: View {
         .navigationTitle("Home")
         .accessibilityIdentifier("home.redesigned")
         .onAppear { studied = studyNow }
+        .onChange(of: allAreRead ? model.activeCourses.map(\.courseId) : nil, initial: true) { _, courses in
+            if let courses { readCourses = Set(courses.prefix(AppModel.activePlanLoadLimit)) }
+        }
         .onChange(of: model.recentFilesPersonId) { studied = studyNow }
         .onChange(of: model.viewerItem == nil) { _, closed in
             if closed { studied = studyNow }
         }
-        .task {
+        .task(id: model.activeCourses.map(\.courseId)) {
             await model.loadActivePlans()
             hasLoaded = true
         }
@@ -249,7 +260,8 @@ struct NewHomeView: View {
 
     private func schedule(
         _ week: ScheduleWeek, scale: NewHomeScheduleScale, lecture: NewHomeLecture?, defaultWeek: Date,
-        now: Date, width: CGFloat, availableHeight: CGFloat, revealInHome: @escaping (NewHomeSchedule.RevealTarget) -> Void
+        now: Date, width: CGFloat, availableHeight: CGFloat, retry: @escaping () -> Void,
+        revealInHome: @escaping (NewHomeSchedule.RevealTarget) -> Void
     ) -> some View {
         let blocks = week.days.flatMap(\.blocks)
         let focusedEvent = if let selection {
@@ -265,7 +277,8 @@ struct NewHomeView: View {
                 previous: { moveWeek(-1, from: week, defaultWeek: defaultWeek) },
                 today: { showToday(now: now) },
                 next: { moveWeek(1, from: week, defaultWeek: defaultWeek) }
-            )
+            ),
+            retry: retry
         )
     }
 
@@ -323,6 +336,8 @@ struct NewHomeView: View {
             restored.contains($0.courseId) || topLevel(of: $0) != nil
         }
     }
+
+    private var allAreRead: Bool { model.upcomingPlansState.lastSuccess != nil && filesAreRestored }
 
     /// What lies at the top of a course's Resources; nil before it has been read.
     private func topLevel(of course: Course) -> [Resource]? {

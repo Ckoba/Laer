@@ -1,4 +1,5 @@
 import Foundation
+import UniformTypeIdentifiers
 
 /// A file whose bytes are on disk. `id` is the caller's resource key.
 public struct LocalAsset: Codable, Sendable, Hashable, Identifiable {
@@ -52,6 +53,8 @@ public actor DownloadStore {
     private var entries: [String: LocalAsset]?
     /// Set when an unreadable manifest could not be moved aside; writing would destroy it.
     private var manifestBlocked = false
+    /// The list was there but could not be read, so an empty answer does not mean that nothing is saved.
+    public private(set) var listWasUnreadable = false
     private var isRetired = false
 
     public init(rootDirectory: URL, accountKey: String) {
@@ -138,6 +141,30 @@ public actor DownloadStore {
         let listed = Set((try? FileManager.default.contentsOfDirectory(atPath: downloadsDirectory.path)) ?? [])
         return entries.filter { listed.contains($0.relativePath) || isOnDisk($0) }
             .sorted { $0.downloadedAt > $1.downloadedAt }
+    }
+
+    /// A regular file listed under its exact name needs no further lookup. Let the volume resolve
+    /// other names, including case-only renames, just as it does when opening a single file.
+    public nonisolated func copiesOnDisk(_ assets: [LocalAsset]) -> [LocalAsset] {
+        copiesOnDisk(assets, lookup: fileURLIfPresent(for:))
+    }
+
+    nonisolated func copiesOnDisk(_ assets: [LocalAsset], lookup: (LocalAsset) -> URL?) -> [LocalAsset] {
+        // A small folder should not have to read the whole account's Downloads directory.
+        guard assets.count >= 32, let directory = opendir(downloadsDirectory.path) else {
+            return assets.filter { lookup($0) != nil }
+        }
+        defer { closedir(directory) }
+        var files: Set<String> = []
+        while let entry = readdir(directory) {
+            guard entry.pointee.d_type == DT_REG else { continue }
+            let length = Int(entry.pointee.d_namlen)
+            let name = withUnsafeBytes(of: &entry.pointee.d_name) {
+                String(decoding: $0.prefix(length), as: UTF8.self)
+            }
+            files.insert(name)
+        }
+        return assets.filter { files.contains($0.relativePath) || lookup($0) != nil }
     }
 
     public func fileURL(for asset: LocalAsset) -> URL {
@@ -341,14 +368,19 @@ public actor DownloadStore {
     static func safeExtension(name: String, contentType: String?) -> String? {
         let fromName = (name as NSString).pathExtension.lowercased()
         let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789")
+        let type = contentType?.lowercased().split(separator: ";").first?.trimmingCharacters(in: .whitespaces)
+        let fromType = type.flatMap { extensionsByType[$0] }
         if (1...10).contains(fromName.count),
            fromName.unicodeScalars.allSatisfy(allowed.contains),
            !blockedExtensions.contains(fromName) {
-            return fromName
+            // "Lecture 3.2" and "Notes v1.final" have a dot but no extension, so a suffix this Mac doesn't know
+            // gives way to the content type, unless that type is one many formats are sent as.
+            let isKnown = UTType(filenameExtension: fromName).map { !$0.isDynamic } ?? false
+            let isGeneric = type == "application/zip" || type == "text/plain"
+            guard !isKnown, let fromType, !isGeneric || fromName.allSatisfy(\.isNumber) else { return fromName }
+            return fromType
         }
-        guard let type = contentType?.lowercased().split(separator: ";").first?
-            .trimmingCharacters(in: .whitespaces) else { return nil }
-        return extensionsByType[type]
+        return fromType
     }
 
     // MARK: - Manifest
@@ -378,6 +410,7 @@ public actor DownloadStore {
     }
 
     private func preserveUnreadableManifest() {
+        listWasUnreadable = true
         let stamp = Int(Date().timeIntervalSince1970)
         let aside = accountDirectory.appendingPathComponent("download-manifest.unreadable-\(stamp)-\(UUID().uuidString.prefix(8)).json")
         if (try? FileManager.default.moveItem(at: manifestURL, to: aside)) == nil {

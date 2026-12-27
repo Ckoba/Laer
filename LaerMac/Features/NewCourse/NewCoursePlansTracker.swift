@@ -282,6 +282,17 @@ struct NewCoursePlansTracker {
         return (next, scroll)
     }
 
+    /// The list stands where the jump under way wants it, or there is none.
+    var isAtJump: Bool {
+        guard let jump else { return true }
+        return top(ofMarker: jump.marker).map { abs($0 - jump.line) < 1 } ?? false
+    }
+
+    /// A jump's target is a marker, or the row of one that had not been placed when the jump was made.
+    func offset(ofTarget target: String) -> CGFloat? {
+        offset(ofMarker: target.hasPrefix(Self.rowID("")) ? String(target.dropFirst(Self.rowID("").count)) : target)
+    }
+
     private func offset(ofMarker marker: String) -> CGFloat? {
         marker.hasPrefix("plan-") ? Int(marker.dropFirst(5)).flatMap { planMarkerOffsets[$0] } : headerOffsets[marker]
     }
@@ -341,7 +352,7 @@ struct NewCoursePlansTracker {
 
     /// Last start at or above the reading line, a third of the way down the list, or the first below it. Equal
     /// starts are ordered by reading order, independent of the order SwiftUI reported their frames.
-    private func planInView() -> Int? {
+    func planInView() -> Int? {
         guard !starts.isEmpty else { return outline.firstPlanRow }
         return starts[index(at: scrollOffset + height / 3)].id
     }
@@ -359,13 +370,38 @@ struct NewCoursePlansTracker {
         }
     }
 
-    /// Keep a viewport on either side ready before a flick reaches it. Include the plan that
-    /// crosses the upper edge even if its own start is several screens above it.
-    var nearbyPlans: Set<Int> {
+    /// What a search that takes the list over is to give back, and how far below the scroller's top edge: where a jump under
+    /// way was going, or the place; a list with every topic folded has only headings to go by.
+    var placeForSearch: (marker: String, top: CGFloat)? {
+        guard hasLanded, !outline.isSearching else { return nil }
+        if let jump { return (jump.marker, jump.line) }
+        if let place { return (Self.planMarker(place.planID), place.top) }
+        return headerTops.min { abs($0.value) < abs($1.value) }.map { ($0.key, $0.value) }
+    }
+
+    /// The plans in the window or within `reach` of it. Include the plan that crosses the upper edge even if its own
+    /// start is several screens above it.
+    func plans(within reach: CGFloat) -> Set<Int> {
         guard !starts.isEmpty else { return [] }
-        let first = index(at: scrollOffset - height)
-        let last = index(at: scrollOffset + 2 * height)
+        let first = index(at: scrollOffset - reach)
+        let last = index(at: scrollOffset + height + reach)
         return Set(starts[first...last].map(\.id))
+    }
+
+    /// The topic whose heading is held at `line`, and where its top is: at the line, or pushed up by the next section's
+    /// start. The scroll alone decides, so it reverses with it. Nil while no heading has reached the line.
+    func pinned(at line: CGFloat) -> (marker: String, top: CGFloat)? {
+        guard let held = headerOffsets.filter({ $0.value - scrollOffset <= line }).max(by: { $0.value < $1.value }) else { return nil }
+        let top = NewCoursePlansChrome.top(natural: held.value - scrollOffset, distance: pushDistances[held.key], pin: line)
+        // Pushed right out, with no heading after it to take its place: plans with no topic follow.
+        return top > line - NewCoursePlansChrome.push ? (held.key, top) : nil
+    }
+
+    /// The headings that show at the list's top, from the top down: the one held at `line`, and those on their way there
+    /// that have come above `reach`.
+    func headings(at line: CGFloat, above reach: CGFloat) -> [(marker: String, top: CGFloat)] {
+        let coming = headerOffsets.map { (marker: $0.key, top: $0.value - scrollOffset) }.filter { $0.top > line && $0.top < reach }
+        return (pinned(at: line).map { [$0] } ?? []) + coming.sorted { $0.top < $1.top }
     }
 
     private func index(at line: CGFloat) -> Int {

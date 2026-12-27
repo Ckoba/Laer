@@ -189,6 +189,15 @@ struct WeekScheduleSpecTests {
         }
     }
 
+    @Test func previewUsesItsReferenceDay() throws {
+        let start = try #require(Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: Date(timeIntervalSince1970: 1_600_000_000)))
+        let event = CalendarEvent(eventId: 1, title: "Lecture", fromDate: start, toDate: start.addingTimeInterval(1800))
+        let block = try #require(WeekSchedule.days(events: [event], weekContaining: start, calendar: .current)
+            .flatMap(\.blocks).first)
+        let now = Calendar.current.startOfDay(for: start)
+        #expect(ScheduleWeek.timeLabel(for: block, as: .preview(now: now)) == StudyDates.timeRange(block.start, block.end))
+    }
+
     @Test func titleUsesTheGivenCalendar() throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try #require(TimeZone(identifier: "Pacific/Kiritimati"))

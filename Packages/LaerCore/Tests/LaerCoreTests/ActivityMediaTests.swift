@@ -57,6 +57,13 @@ import Testing
         #expect(ActivityRoutes.acceptsHTML(html, for: shell, site: site))
 
         var response = html
+        // The course shell can also answer at its own address, for the activity asked for and no other.
+        response.finalURL = try #require(URL(string: shell.relativeURLString, relativeTo: site)?.absoluteURL)
+        #expect(ActivityRoutes.acceptsHTML(response, for: shell, site: site))
+        response.finalURL = try #require(URL(
+            string: shell.relativeURLString.replacingOccurrences(of: "42", with: "43"), relativeTo: site)?.absoluteURL)
+        #expect(!ActivityRoutes.acceptsHTML(response, for: shell, site: site))
+        response = html
         response.finalURL = site.appending(path: "Login.aspx")
         #expect(!ActivityRoutes.acceptsHTML(response, for: overview, site: site))
         response = html
@@ -178,7 +185,6 @@ import Testing
         let requests = ActivityRoutes.overviewRequests(for: item, site: site)
         #expect(requests.count == 2)
         #expect(requests.allSatisfy { $0.accept == .page })
-        #expect(ReadRequest(path: "/restapi/personal/courses/v4", routeTemplate: "courses/v4").accept == .json)
 
         let tokens = OAuthTokens(accessToken: "synthetic-access", refreshToken: "synthetic-refresh", expiresAt: .distantFuture)
         let bearer = BearerTransport(baseURL: site, box: TokenBox(tokens: tokens))

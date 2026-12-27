@@ -19,10 +19,10 @@ struct NewCourseOverview: View {
     /// Read here, not passed in, so the plan in view changing redraws the overview alone.
     let positions: NewCoursePlanPositions
     let hue: NewUITokens.CourseColors
-    @Binding var isOpen: Bool
+    /// Nil where the pane has no room for the panel: the ticks stand alone, with no button.
+    let isOpen: Binding<Bool>?
     @Binding var order: NewCourseOverviewOrder
     let availableHeight: CGFloat
-    let stacked: Bool
     let select: (Int) -> Void
 
     static let panelWidth: CGFloat = 264
@@ -31,14 +31,7 @@ struct NewCourseOverview: View {
     /// The Date/Topic switch and the space under it. It starts right under the head, so the button beside it sits on
     /// the line of a topic pinned there while the panel is closed.
     static let toolbarHeight = Size.control + Space.s4
-    /// A stacked Topic row: the title on one line and the date and topic on the one under it.
-    static let stackedTopicRowHeight = Size.listRowCompact + Space.s12
-
-    /// The height of one index row beside the reader, where the index sits above the lectures.
-    static func stackedRowHeight(order: NewCourseOverviewOrder) -> CGFloat {
-        order == .topic ? stackedTopicRowHeight : Size.listRowCompact
-    }
-    private var stackedTopic: Bool { stacked && order == .topic }
+    private var showsPanel: Bool { isOpen?.wrappedValue ?? false }
 
     /// The scroll id of a plan's line in the panel. The panel sits inside the list's scroll reader, so its ids
     /// are kept apart from the list's markers and rows: a jump in the list never has two targets.
@@ -49,8 +42,9 @@ struct NewCourseOverview: View {
     }
 
     var body: some View {
+        let _ = NewCourseRenders.note(.overview)
         ZStack(alignment: .topLeading) {
-            if isOpen {
+            if showsPanel {
                 panel
                     .transition(.opacity)
             } else {
@@ -58,11 +52,15 @@ struct NewCourseOverview: View {
                 // the window's foot and its middle is the content's.
                 rail.padding(.top, Space.s12).padding(.leading, NewCourseMetrics.railInset)
             }
-            toggle
+            if let isOpen { toggle(isOpen) }
         }
         // Esc closes the open panel wherever the keyboard focus is: a click on its plain buttons gives it none.
-        // Plans stays alive behind the course's other tabs, where Esc is not its to take.
-        .background { if isOpen, courseTabActive { NewCourseOverviewEscape { setOpen(false) } } }
+        // Plans stays alive behind the course's other tabs and a reader that fills the window, where Esc is not its to take.
+        .background {
+            if let isOpen, isOpen.wrappedValue, courseTabActive, !model.viewerIsFull {
+                NewCourseOverviewEscape { isOpen.wrappedValue = false }
+            }
+        }
     }
 
     // MARK: Button
@@ -71,16 +69,17 @@ struct NewCourseOverview: View {
     /// Its icon starts on the text guide; the hover fill hangs left of it.
     private static let toggleLeading = textGuide - Space.s6
 
-    private var toggle: some View {
-        NewHomeButton(radius: Radius.small, action: { setOpen(!isOpen) }) {
+    private func toggle(_ isOpen: Binding<Bool>) -> some View {
+        // Reserving a column changes every wrapping width. Reflow once, without interpolating widths.
+        NewHomeButton(radius: Radius.small, action: { isOpen.wrappedValue.toggle() }) {
             Image(systemName: Symbol.overview)
                 .font(.system(size: GlyphSize.control))
                 .foregroundStyle(tokens.muted)
                 .padding(.leading, Space.s6)
                 .frame(width: Self.toggleWidth, height: Size.controlSmall, alignment: .leading)
         }
-        .accessibilityLabel(isOpen ? "Close overview" : "Plan overview")
-        .help(isOpen ? "Close overview" : "Plan overview")
+        .accessibilityLabel(isOpen.wrappedValue ? "Close overview" : "Plan overview")
+        .help(isOpen.wrappedValue ? "Close overview" : "Plan overview")
         .accessibilityIdentifier("course.overview.toggle")
         .padding(.leading, Self.toggleLeading)
         // Centred on the panel's Date/Topic switch, which is 2 pt taller on each side.
@@ -98,20 +97,46 @@ struct NewCourseOverview: View {
 
     // MARK: Panel
 
-    private var rows: [NewCourseOverviewRow] { layout.overviewRows(order: order, compact: stacked) }
+    private var rows: [NewCourseOverviewRow] { layout.overviewRows(order: order) }
+
+    /// The person scrolls the list, or it glides to a place.
+    private var listMoves: Bool {
+        positions.isScrolling || (positions.scrollView as? NewCoursePlansScrollView)?.isGliding == true
+    }
+
+    /// Brings the marked row into view, once the list has come to rest: following every plan that passed, the panel flew
+    /// up and down beside a scroll (owner, 27 Dec 2026). A panel that has just opened, where `old` is the mark itself,
+    /// does not wait.
+    private func follow(_ id: Int, from old: Int?, in lines: [NewCourseOverviewRow], using proxy: ScrollViewProxy) {
+        // From the last mark the panel was brought to, not one that only passed.
+        let from = measure.waiting.map(\.from) ?? old
+        measure.stopWaiting()
+        guard listMoves, old != id else { return reveal(id, from: from, in: lines, using: proxy) }
+        measure.waiting = (from, Task {
+            while listMoves {
+                try? await Task.sleep(for: .milliseconds(50))
+                guard !Task.isCancelled else { return }
+            }
+            measure.waiting = nil
+            reveal(id, from: from, in: lines, using: proxy)
+        })
+    }
 
     /// On opening or a jump across the panel, put a whole row at the top. Estimate only how
     /// many rows fit above the mark. SwiftUI anchors the actual row, including wrapped titles.
     private func reveal(_ id: Int, from old: Int? = nil, in lines: [NewCourseOverviewRow], using proxy: ScrollViewProxy) {
         let target = Self.lineID(forPlan: id)
-        guard !stacked, let index = lines.firstIndex(where: { $0.planID == id }) else {
+        guard let index = lines.firstIndex(where: { $0.planID == id }) else {
             proxy.scrollTo(target, anchor: .center)
             return
         }
         let height = max(0, availableHeight - Self.toolbarHeight)
         if let old, let previous = lines.firstIndex(where: { $0.planID == old }),
            CGFloat(abs(index - previous)) * Size.listRowCompact < height {
-            // Keep the person's own scroll position while the next mark is still visible.
+            // Keep the person's own scroll position while the next mark is still visible. Asking for a row that is in
+            // view moves nothing, but lays the whole panel out.
+            if measure.shows(lines[index].id) { return }
+            NewCourseRenders.note(.overviewScroll)
             proxy.scrollTo(target)
             return
         }
@@ -127,12 +152,12 @@ struct NewCourseOverview: View {
         // The lazy rows report where they sit once the scroll has drawn them.
         for _ in 0..<3 {
             try? await Task.sleep(for: .milliseconds(30))
-            guard !Task.isCancelled, let wanted = measure.tops[target] else { return }
+            guard !Task.isCancelled, let wanted = measure.frames[target]?.minY else { return }
             // Stopped short: the target sits below the top although the list's end is already in view.
             guard wanted > 0.5, measure.contentEnd <= measure.viewport + 0.5,
-                  let next = measure.tops.filter({ $0.value >= -0.5 }).min(by: { $0.value < $1.value })
+                  let next = measure.frames.filter({ $0.value.minY >= -0.5 }).min(by: { $0.value.minY < $1.value.minY })
             else { continue }
-            endRoom = max(0, next.value)
+            endRoom = max(0, next.value.minY)
             await Task.yield()
             proxy.scrollTo("overview-" + next.key, anchor: .top)
             return
@@ -147,6 +172,7 @@ struct NewCourseOverview: View {
 
     private var panel: some View {
         let lines = rows
+        let marked = current
         // Every dated row uses the same trailing edge, even when some dates also need a year.
         let dates = lines.compactMap(\.date)
         let dateWidth = dateMeasure.value(for: dates) {
@@ -168,13 +194,13 @@ struct NewCourseOverview: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(lines) { row in
-                            overviewRow(row, dateWidth: dateWidth, isFirst: row.id == lines.first?.id)
+                            overviewRow(row, dateWidth: dateWidth, current: marked, isFirst: row.id == lines.first?.id)
                                 .background {
                                     Color.clear
-                                        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.viewportSpace)).minY } action: {
-                                            measure.tops[row.id] = $0
+                                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.viewportSpace)) } action: {
+                                            measure.frames[row.id] = $0
                                         }
-                                        .onDisappear { measure.tops[row.id] = nil }
+                                        .onDisappear { measure.frames[row.id] = nil }
                                 }
                                 // A row the top edge cuts fades as a whole, so no half line of text stands there.
                                 .visualEffect { row, geometry in
@@ -198,32 +224,29 @@ struct NewCourseOverview: View {
                 .task(id: landing) {
                     if let landing { await holdWholeRow(landing.row, using: proxy) }
                 }
-                .onChange(of: current, initial: true) { old, new in
+                .onChange(of: marked, initial: true) { old, new in
                     guard let new else { return }
                     NewCourseRenders.note(.currentMark)
-                    reveal(new, from: old, in: lines, using: proxy)
+                    follow(new, from: old, in: lines, using: proxy)
                 }
+                .onDisappear { measure.stopWaiting() }
                 .onChange(of: order) {
-                    measure.tops = [:]
+                    measure.stopWaiting()
+                    measure.frames = [:]
                     endRoom = 0
                     // Date and Topic share plan IDs. Wait for the new row positions before aiming.
                     DispatchQueue.main.async {
                         if let current { reveal(current, in: lines, using: proxy) }
                     }
                 }
-                // Beside the reader, topic headings become inline labels and only three rows fit.
-                // The selected plan may not change, but its position in the index does.
-                .onChange(of: stacked) {
-                    if let current { reveal(current, in: lines, using: proxy) }
-                }
             }
         }
         .frame(maxWidth: .infinity)
         .frame(height: availableHeight)
         .background(tokens.canvas)
-        .overlay(alignment: stacked ? .bottom : .trailing) {
+        .overlay(alignment: .trailing) {
             Rectangle().fill(tokens.hairline)
-                .frame(width: stacked ? nil : 0.5, height: stacked ? 0.5 : nil)
+                .frame(width: 0.5)
                 .allowsHitTesting(false)
         }
         .accessibilityElement(children: .contain)
@@ -238,7 +261,7 @@ struct NewCourseOverview: View {
         .accessibilityLabel("Order")
     }
 
-    @ViewBuilder private func overviewRow(_ row: NewCourseOverviewRow, dateWidth: CGFloat, isFirst: Bool = false) -> some View {
+    @ViewBuilder private func overviewRow(_ row: NewCourseOverviewRow, dateWidth: CGFloat, current: Int?, isFirst: Bool) -> some View {
         switch row.kind {
         case .heading(let isPast):
             Text(verbatim: row.title)
@@ -254,63 +277,33 @@ struct NewCourseOverview: View {
         case .plan(let isPast, let isDim):
             let isCurrent = row.planID == current
             NewHomeButton(radius: Radius.m, action: { if let id = row.planID { select(id) } }) {
-                Group {
-                    let title = Text(verbatim: row.title)
-                        .font(NewUITokens.font(.control, isCurrent ? .medium : .regular))
-                        .foregroundStyle(isCurrent ? tokens.text : isDim || isPast ? tokens.coursePastMuted : tokens.text)
-                        .lineLimit(stacked ? 1 : 2)
-                        .truncationMode(.tail)
-                    if stackedTopic {
-                        // The title keeps its own line; the date and topic share the one under it. Every row is
-                        // the same height, so choosing a lecture or scrolling never reflows the index.
-                        VStack(alignment: .leading, spacing: 0) {
-                            title
-                            if row.date != nil || row.topic != nil {
-                                HStack(spacing: Space.s4) {
-                                    if let date = row.date {
-                                        Text(verbatim: date)
-                                            .monospacedDigit()
-                                            .lineLimit(1)
-                                            .fixedSize()
-                                    }
-                                    if row.date != nil, row.topic != nil { Text(verbatim: "·").accessibilityHidden(true) }
-                                    if let topic = row.topic {
-                                        Text(verbatim: topic).lineLimit(1).truncationMode(.tail)
-                                    }
-                                }
-                                .font(NewUITokens.font(.caption))
-                                // Never brighter than the title it sits under.
-                                .foregroundStyle(!isCurrent && (isDim || isPast) ? tokens.coursePastMuted : tokens.muted)
-                            }
-                        }
-                        .padding(.horizontal, Space.rowInset)
-                        .frame(maxWidth: .infinity, minHeight: Self.stackedTopicRowHeight, maxHeight: Self.stackedTopicRowHeight,
-                               alignment: .leading)
-                    } else {
-                        HStack(alignment: .firstTextBaseline, spacing: Space.s8) {
-                            if let date = row.date {
-                                Text(verbatim: date)
-                                    .font(NewUITokens.font(.caption))
-                                    .monospacedDigit()
-                                    .foregroundStyle(isCurrent ? tokens.text : isDim || isPast ? tokens.coursePastMuted : tokens.muted)
-                                    .lineLimit(1)
-                                    .fixedSize()
-                                    .frame(width: dateWidth, alignment: .trailing)
-                            }
-                            title
-                                .padding(.vertical, Space.s4)
-                                .layoutPriority(1)
-                        }
-                        .padding(.horizontal, Space.rowInset)
-                        .frame(maxWidth: .infinity, minHeight: Size.listRowCompact, alignment: .leading)
+                let title = Text(verbatim: row.title)
+                    .font(NewUITokens.font(.control, isCurrent ? .medium : .regular))
+                    .foregroundStyle(isCurrent ? tokens.text : isDim || isPast ? tokens.coursePastMuted : tokens.text)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                HStack(alignment: .firstTextBaseline, spacing: Space.s8) {
+                    if let date = row.date {
+                        Text(verbatim: date)
+                            .font(NewUITokens.font(.caption))
+                            .monospacedDigit()
+                            .foregroundStyle(isCurrent ? tokens.text : isDim || isPast ? tokens.coursePastMuted : tokens.muted)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .frame(width: dateWidth, alignment: .trailing)
                     }
+                    title
+                        .padding(.vertical, Space.s4)
+                        .layoutPriority(1)
                 }
+                .padding(.horizontal, Space.rowInset)
+                .frame(maxWidth: .infinity, minHeight: Size.listRowCompact, alignment: .leading)
                 .background {
                     if isCurrent { RoundedRectangle(cornerRadius: Radius.m, style: .continuous).fill(hue.tint) }
                 }
             }
             .accessibilityIdentifier("course.overview.plan.\(row.planID ?? 0)")
-            .help([row.title, row.topic].compactMap { $0 }.joined(separator: " · "))
+            .help(row.title)
             .accessibilityAddTraits(isCurrent ? .isSelected : [])
         case .now:
             Rectangle().fill(tokens.now).frame(height: 1)
@@ -323,18 +316,25 @@ struct NewCourseOverview: View {
                 .frame(height: Space.s12)
         }
     }
-
-    private func setOpen(_ open: Bool) {
-        // Reserving a column changes every wrapping width. Reflow once, without interpolating widths.
-        isOpen = open
-    }
 }
 
 /// Where the index's drawn rows sit; written while drawing and read only by a landing, so it redraws nothing.
 private final class NewCourseOverviewMeasure {
-    var tops: [String: CGFloat] = [:]
+    var frames: [String: CGRect] = [:]
     var contentEnd: CGFloat = 0
     var viewport: CGFloat = 0
+    /// The wait for the list to come to rest, and the mark the panel was last brought to.
+    var waiting: (from: Int?, task: Task<Void, Never>)?
+
+    func stopWaiting() {
+        waiting?.task.cancel()
+        waiting = nil
+    }
+
+    /// Whether the whole row is in view.
+    func shows(_ row: String) -> Bool {
+        frames[row].map { $0.minY >= 0 && $0.maxY <= viewport } ?? false
+    }
 }
 
 /// One landing; its own identity, so landing on the same row again is settled again.

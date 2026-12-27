@@ -166,12 +166,6 @@ struct ReaderPagesHoverTests {
         #expect(tab.action(at: CGPoint(x: 579, y: tickCenterY), at: 10.12, isOpen: false, closeScheduled: false) == .open)
     }
 
-    @Test func aHiddenTabIgnoresThePointer() {
-        let tab = hover(isCurrent: false)
-        #expect(tab.action(at: trailingInside, at: 11.00, isOpen: false, closeScheduled: false) == .none)
-        #expect(tab.action(at: CGPoint(x: 10, y: tickCenterY), at: 11.05, isOpen: false, closeScheduled: false) == .none)
-    }
-
     @Test func leavingTheOpenDrawerSchedulesACloseAndReturningKeepsItOpen() {
         let tab = hover()
         #expect(tab.action(at: CGPoint(x: 10, y: tickCenterY), at: 12.00, isOpen: true, closeScheduled: false) == .scheduleClose)

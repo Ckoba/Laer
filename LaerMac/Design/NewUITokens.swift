@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-struct NewUITokens {
+struct NewUITokens: Equatable {
     let scheme: ColorScheme
     private let courseColorSlots: [Int: Int]
 
@@ -189,17 +189,16 @@ struct NewUITokens {
 
     private var ink: Color { dark ? .white : .black }
 
-    static let spacing: CGFloat = 16
-    static let inset: CGFloat = 24
+    static var spacing: CGFloat { 16 }
+    static var inset: CGFloat { 24 }
     /// A screen's one raised card (`Radius.card`).
-    static let lectureRadius: CGFloat = Radius.card
-    static let lectureHeight: CGFloat = 368
+    static var lectureRadius: CGFloat { Radius.card }
+    static var lectureHeight: CGFloat { 368 }
     static var proseMeasure: CGFloat {
         ("0" as NSString).size(withAttributes: [.font: nativeFont(.content)]).width * 68
     }
-    static let detailRadius: CGFloat = 24
-    static let notificationRadius: CGFloat = 18
-    static let controlRadius: CGFloat = Radius.m
+    static var notificationRadius: CGFloat { 18 }
+    static var controlRadius: CGFloat { Radius.m }
 
     /// The top of a card's edge: in dark a faint light rim, which Increase Contrast turns into the 3:1 hairline.
     var cardTopEdge: Color { dark && !increaseContrast ? .white.opacity(0.08) : hairline }
@@ -358,7 +357,6 @@ struct NewHomeButton<Label: View>: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.newHomePressInput) private var pressInput
     @Environment(\.newHomeKeyboardFillSuppressed) private var fillSuppressed
-    @FocusState private var focused: Bool
     @State private var hovered = false
     @State private var pressPulse: UUID?
 
@@ -396,7 +394,7 @@ struct NewHomeButton<Label: View>: View {
             } else if let itemFocus {
                 button.focused(itemFocus.binding, equals: itemFocus.id)
             } else {
-                button.focused($focused)
+                button
             }
         }
         .highlightOnHover { hovered = $0 }
@@ -425,7 +423,7 @@ struct NewHomeButton<Label: View>: View {
             action()
         }, label: label)
             .buttonStyle(Style(
-                tokens: NewUITokens(scheme: scheme), selected: selected, focused: (focused || keyboardFocused) && !fillSuppressed,
+                tokens: NewUITokens(scheme: scheme), selected: selected, focused: keyboardFocused, tracksFocus: itemFocus == nil, fillSuppressed: fillSuppressed,
                 hovered: hovered, radius: radius, eventState: eventState, focusAppearance: focusAppearance,
                 pulsing: pressPulse != nil, pressScale: pressScale, hoverFill: hoverFill, pressFill: pressFill,
                 chromeInset: chromeInset, selectionIsPill: selectionIsPill,
@@ -435,13 +433,11 @@ struct NewHomeButton<Label: View>: View {
     }
 
     private struct Style: ButtonStyle {
-        @Environment(\.accessibilityReduceMotion) private var reduceMotion
-        @Environment(\.isEnabled) private var isEnabled
-        @Environment(\.newHomePressInput) private var pressInput
-        @State private var heldByPointer = false
         let tokens: NewUITokens
         let selected: Bool
         let focused: Bool
+        let tracksFocus: Bool
+        let fillSuppressed: Bool
         let hovered: Bool
         let radius: CGFloat
         let eventState: NewUITokens.EventState?
@@ -455,19 +451,40 @@ struct NewHomeButton<Label: View>: View {
         let selectionIsPill: Bool
         let hasRestShape: Bool
 
-        @ViewBuilder func makeBody(configuration: Configuration) -> some View {
-            let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        func makeBody(configuration: Configuration) -> some View { Chrome(style: self, configuration: configuration) }
+    }
+
+    /// Reads the keyboard's focus from where the button is. A focus state of its own for every button made SwiftUI gather
+    /// them all again, for the whole window, at each step of a resize.
+    private struct Chrome: View {
+        private let focus = OwnKeyboardFocus()
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.isEnabled) private var isEnabled
+        @Environment(\.newHomePressInput) private var pressInput
+        @State private var heldByPointer = false
+        let style: Style
+        let configuration: ButtonStyleConfiguration
+
+        init(style: Style, configuration: ButtonStyleConfiguration) {
+            self.style = style
+            self.configuration = configuration
+        }
+
+        private var focused: Bool { (style.focused || (style.tracksFocus && focus.isOn)) && !style.fillSuppressed }
+
+        var body: some View {
+            let shape = RoundedRectangle(cornerRadius: style.radius, style: .continuous)
             let reduced = pressInput?.reduceMotion ?? reduceMotion
-            let pressed = pulsing || (isEnabled && heldByPointer)
+            let pressed = style.pulsing || (isEnabled && heldByPointer)
             let label = configuration.label
-                .background { shape.inset(by: chromeInset).fill(fill(pressed: pressed)) }
-                .scaleEffect(pressed && !reduced ? pressScale : 1)
+                .background { shape.inset(by: style.chromeInset).fill(fill(pressed: pressed)) }
+                .scaleEffect(pressed && !reduced ? style.pressScale : 1)
                 .animation(reduced ? nil : Motion.press, value: pressed)
                 .contentShape(shape)
                 .onChange(of: configuration.isPressed) { _, down in
                     heldByPointer = down && (pressInput?.isPointer() ?? NewHomeInput.isPointer)
                 }
-            if focused, let focusAppearance {
+            if focused, let focusAppearance = style.focusAppearance {
                 label.foregroundStyle(focusAppearance.ink)
             } else {
                 label
@@ -475,13 +492,50 @@ struct NewHomeButton<Label: View>: View {
         }
 
         private func fill(pressed: Bool) -> Color {
-            if selected && selectionIsPill { return focused || pressed ? tokens.selectionOnPill : .clear }
-            if selected { return focused || pressed ? tokens.focusedSelection : tokens.selection }
-            if focused, let focusAppearance { return pressed ? focusAppearance.pressedFill : focusAppearance.fill }
-            if pressed { return pressFill ?? eventState.map(tokens.eventPress) ?? tokens.press }
-            if focused { return eventState == nil ? tokens.focus : tokens.eventFocus }
-            return isEnabled && hovered && !hasRestShape ? (hoverFill ?? tokens.hover) : .clear
+            let tokens = style.tokens
+            if style.selected && style.selectionIsPill { return focused || pressed ? tokens.selectionOnPill : .clear }
+            if style.selected { return focused || pressed ? tokens.focusedSelection : tokens.selection }
+            if focused, let focusAppearance = style.focusAppearance {
+                return pressed ? focusAppearance.pressedFill : focusAppearance.fill
+            }
+            if pressed { return style.pressFill ?? style.eventState.map(tokens.eventPress) ?? tokens.press }
+            if focused { return style.eventState == nil ? tokens.focus : tokens.eventFocus }
+            return isEnabled && style.hovered && !style.hasRestShape ? (style.hoverFill ?? tokens.hover) : .clear
         }
+    }
+}
+
+/// Whether the keyboard is on this control itself. SwiftUI's own value is that of the nearest thing around it that takes
+/// the keyboard. In a list that is one stop for Tab, that is the list, so every row would say it has the keyboard, unless
+/// the Mac's Keyboard navigation setting makes each button a stop of its own.
+struct OwnKeyboardFocus: DynamicProperty {
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.isInKeyboardList) private var isInKeyboardList
+
+    @MainActor var isOn: Bool { isFocused && (!isInKeyboardList || NSApp.isFullKeyboardAccessEnabled) }
+}
+
+extension View {
+    /// Makes a list one stop for the keyboard. The list says which row it is on; `OwnKeyboardFocus` says no for the rest.
+    func keyboardList() -> some View {
+        environment(\.isInKeyboardList, true)
+            .focusable()
+            .focusEffectDisabled()
+    }
+}
+
+/// Placed in the background of a button's label or of something focusable, says whether that has the keyboard; made
+/// focusable itself, it is not told. For a control that a list has many of: SwiftUI gathers every `@FocusState` in the window
+/// again whenever the list or the window is laid out.
+struct KeyboardFocusWatch: View {
+    private var focus = OwnKeyboardFocus()
+    @Binding var isFocused: Bool
+
+    init(isFocused: Binding<Bool>) { _isFocused = isFocused }
+
+    var body: some View {
+        let hasFocus = focus.isOn
+        Color.clear.onChange(of: hasFocus, initial: true) { if isFocused != hasFocus { isFocused = hasFocus } }
     }
 }
 
@@ -516,6 +570,8 @@ struct NewHomePressInput {
 
 extension EnvironmentValues {
     @Entry var newHomePressInput: NewHomePressInput?
+    /// Set by `keyboardList()`.
+    @Entry var isInKeyboardList = false
     /// The notification search field is the real first responder. SwiftUI's focus state can still name another
     /// view then (the list, an event), so nothing shows Home's keyboard-focus fill until the field lets go.
     @Entry var newHomeKeyboardFillSuppressed = false

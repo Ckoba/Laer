@@ -54,6 +54,13 @@ private struct AppearanceApplier: ViewModifier {
 
 enum HomeInterface: Equatable {
     static let preferenceKey = "LaerUseNewUI"
+    /// What someone who never chose gets (owner, 23 Dec 2026). A choice of Classic is stored and stays.
+    /// It is never written for them, because a stored choice is one way Laer knows an earlier install.
+    static let newIsDefault = true
+
+    static func usesNewUI(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: preferenceKey) == nil ? newIsDefault : defaults.bool(forKey: preferenceKey)
+    }
 
     case classic, redesigned
 

@@ -27,23 +27,12 @@ struct OfflineFilesControl: View {
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
 
     var body: some View {
-        let record = model.offlineFileSaves.record(for: scope)
-        let assets = model.offlineFileSaves.savedCopies(for: scope, using: model)
-        let saved = record?.isReady(with: assets) == true
-        let hasNewFiles = saved && model.offlineFileSaves.hasNewFiles(in: scope, using: model)
-        let ready = saved && !hasNewFiles
-        let saving = model.offlineFileSaves.progress != nil
-        let shown = scope.folderId == nil || folderHovered || focused != nil || showsPlan || removal != nil
+        let _ = NewCourseRenders.note(.offlineControl)
+        let progress = model.offlineFileSaves.progress
+        let saving = progress != nil
         HStack(spacing: Space.s4) {
-            if let progress = model.offlineFileSaves.progress, progress.scope == scope {
-                let count = assets.count { !$0.isAutoPrefetched }
-                ProgressView(value: Double(count), total: Double(progress.total))
-                    .progressViewStyle(.linear)
-                    .controlSize(.small)
-                    .frame(width: 40)
-                    .accessibilityLabel("Saving files")
-                Text("\(count.formatted()) / \(progress.total.formatted())")
-                    .monospacedDigit()
+            if let progress, progress.scope == scope {
+                ProgressReadout(saves: model.offlineFileSaves, total: progress.total)
                 NewHomeButton {
                     model.offlineFileSaves.stop(scope)
                 } label: {
@@ -51,6 +40,12 @@ struct OfflineFilesControl: View {
                 }
                 .accessibilityLabel("Stop saving files")
             } else {
+                let record = model.offlineFileSaves.record(for: scope)
+                let assets = model.offlineFileSaves.savedCopies(for: scope, using: model)
+                let saved = record?.isReady(with: assets) == true
+                let hasNewFiles = saved && model.offlineFileSaves.hasNewFiles(in: scope, using: model)
+                let ready = saved && !hasNewFiles
+                let shown = scope.folderId == nil || folderHovered || focused != nil || showsPlan || removal != nil
                 NewHomeButton {
                     showsPlan = true
                 } label: {
@@ -71,12 +66,7 @@ struct OfflineFilesControl: View {
                 .opacity((saving && !ready) || !isEnabled ? 0.4 : 1)
                 .disabled(saving)
                 .popover(isPresented: $showsPlan, arrowEdge: .bottom) {
-                    OfflineFilesPreview(scope: scope) { plan in
-                        _ = model.offlineFileSaves.start(plan, using: model)
-                        showsPlan = false
-                    } cancel: {
-                        showsPlan = false
-                    }
+                    OfflineFilesPreview(scope: scope, started: { removalFailed = false }) { showsPlan = false }
                 }
                 if !assets.isEmpty {
                     NewHomeIcon(symbol: Symbol.trash, title: String(localized: "Remove saved files")) {
@@ -128,15 +118,34 @@ struct OfflineFilesControl: View {
     }
 }
 
-private struct OfflineFilesPreview: View {
+private struct ProgressReadout: View {
+    let saves: OfflineFileSaves
+    let total: Int
+
+    var body: some View {
+        let count = saves.progressSavedCount
+        HStack(spacing: Space.s4) {
+            ProgressView(value: Double(count), total: Double(total))
+                .progressViewStyle(.linear)
+                .controlSize(.small)
+                .frame(width: 40)
+                .accessibilityLabel("Saving files")
+            Text("\(count.formatted()) / \(total.formatted())")
+                .monospacedDigit()
+        }
+    }
+}
+
+/// What saving a course or folder will do, with Save and Cancel. Nothing is saved before Save.
+struct OfflineFilesPreview: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
     @State private var plan: OfflineFilePlan?
     @State private var failed = false
 
     let scope: OfflineFileScope
-    let save: (OfflineFilePlan) -> Void
-    let cancel: () -> Void
+    var started: () -> Void = {}
+    let close: () -> Void
 
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
 
@@ -169,9 +178,13 @@ private struct OfflineFilesPreview: View {
             }
             HStack {
                 Spacer()
-                Button("Cancel", action: cancel)
+                Button("Cancel", action: close)
                     .keyboardShortcut(.cancelAction)
-                Button("Save") { if let plan { save(plan) } }
+                Button("Save") {
+                    guard let plan else { return }
+                    if model.offlineFileSaves.start(plan, using: model) != nil { started() }
+                    close()
+                }
                     .keyboardShortcut(.defaultAction)
                     .disabled(plan?.files.isEmpty != false || model.offlineFileSaves.progress != nil)
             }
@@ -179,6 +192,9 @@ private struct OfflineFilesPreview: View {
         .padding(Space.s16)
         .frame(width: 300)
         .task {
+            // From the sidebar the course's Resources may never have been open. A save writes what is remembered of
+            // all the course's saves, so the earlier ones are read first.
+            await model.offlineFileSaves.restore(courseId: scope.courseId, using: model)
             do {
                 let ready = try await model.prepareOfflineFiles(scope)
                 if !Task.isCancelled { plan = ready }

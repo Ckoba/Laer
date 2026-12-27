@@ -7,9 +7,13 @@ struct MainView: View {
     @Environment(AppModel.self) private var model
     private var navigation: Navigation { model.navigation }
 
+    #if DEBUG
+    var onWindowLayout: (() -> Void)?
+    #endif
+
     /// The person's own choice, kept between launches.
     @AppStorage("showsSidebar") private var savedSidebarPreference = true
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
     @State private var expandsSidebarOnNarrowHome = false
     @State private var expandsSidebarOnNarrowUpdates = false
     @State private var expandsSidebarOnNarrowCalendar = false
@@ -18,16 +22,25 @@ struct MainView: View {
     @State private var expandsSidebarOnNarrowMessages = false
     @State private var expandsSidebarOnNarrowCourse = false
     @State private var homeActivity: NewHomeActivity
+    @State private var updatesLoader: UpdatesFeedLoader
     /// Fixtures start expanded and keep changes local to the window.
     @State private var testSidebarPreference: Bool? =
         UserDefaults.standard.bool(forKey: "LaerUITestReset") ? true : nil
-    @State private var readerDragStartWidth: CGFloat?
+    @Environment(\.colorScheme) private var scheme
+    @State private var readerDrag = ReaderDrag()
+    @State private var unfocused = UnfocusedPlaces()
 
     /// The person's dragged sidebar width, kept between launches.
     @AppStorage("sidebarWidth") private var sidebarWidth = Double(Size.sidebar)
 
-    init(homeActivity: NewHomeActivity = NewHomeActivity()) {
+    /// Home's clock in tests; nil follows the real one.
+    private let fixedNow: Date?
+
+    init(homeActivity: NewHomeActivity = NewHomeActivity(), updatesLoader: UpdatesFeedLoader = UpdatesFeedLoader(),
+         fixedNow: Date? = nil) {
         _homeActivity = State(initialValue: homeActivity)
+        _updatesLoader = State(initialValue: updatesLoader)
+        self.fixedNow = fixedNow
     }
 
     private var prefersSidebar: Bool {
@@ -65,6 +78,7 @@ struct MainView: View {
         .motion(Motion.base, value: model.viewerItem == nil)
         .onChange(of: model.authGeneration) { _, _ in
             calendarPosition = NewCalendarPosition()
+            updatesLoader = UpdatesFeedLoader()
         }
         .onChange(of: redesignedReaderFocusPage, initial: true) { _, page in
             model.setReaderFocusOnOpen(page != nil)
@@ -114,36 +128,50 @@ struct MainView: View {
             model.updateSearchOCR()
         }
         .paletteAction { navigation.openPalette() }
-        // Settings removes recognized text without access to this window's navigation.
-        .onChange(of: model.searchOCRIsClearing) { _, clearing in if clearing { navigation.forgetRecognizedText() } }
     }
 
     private var windowContent: some View {
         GeometryReader { geometry in
+            #if DEBUG
+            let _ = onWindowLayout?()
+            #endif
             // An open file keeps the sidebar, even maximised, so a student never loses their place;
             // only the person's own toggle hides it.
-            let narrowSidebar = geometry.size.width < 820 ? narrowSidebarPreference : nil
+            let isNarrow = geometry.size.width < 820
+            let narrowSidebar = isNarrow ? narrowSidebarPreference : nil
             let expanded = narrowSidebar?.wrappedValue ?? prefersSidebar
-            // Focus mode lifts the reader over the top bar and the sidebar slides out, so it fills the window.
-            ReaderFocusExpansion(progress: model.readerIsFocused ? 1 : 0) { focus in
-                VStack(spacing: 0) {
-                    topBar(showsSidebar: expanded, narrowSidebar: narrowSidebar)
-                        .opacity(1 - focus)
-                        .allowsHitTesting(!model.readerIsFocused)
-                        .accessibilityHidden(model.readerIsFocused)
-                    readerShell(windowWidth: geometry.size.width, expanded: expanded, focus: focus)
-                        .padding(.top, -Size.topBar * focus)
-                }
-                .overlayPreferenceValue(ReaderTitleBarBounds.self) { bounds in
-                    titleBarTabs(bounds).opacity(1 - focus).allowsHitTesting(!model.readerIsFocused)
-                }
+            let sidebarWidth = expanded ? clampedSidebarWidth : Sidebar.compactWidth
+            // Focus mode lifts the reader over the top bar and the sidebar slides out, so it fills the window. The
+            // layout is focus mode's own from the first frame; only the drawing travels.
+            // The sidebar needs the last split only when it toggles. Observing the divider here would rebuild
+            // the entire window on every drag, including the course and the reader controls.
+            let resting = sweep(windowWidth: geometry.size.width - Size.frameEdge, sidebarWidth: sidebarWidth,
+                                progress: model.viewerIsFull ? 1 : 0, preferredWidth: unfocused.split?.preferredReaderWidth)
+            let focus = focusSlide(readerEdge: resting.readerEdge, sidebarWidth: sidebarWidth)
+            let widths = Sidebar.compactWidth...clampedSidebarWidth
+            let change = SidebarChange.following(unfocused.sidebarChange, isExpanded: expanded, resting: resting, widths: widths)
+            let slide = change.slide(widths: widths).during(focus)
+            VStack(spacing: 0) {
+                topBar(showsSidebar: expanded)
+                    .focusFade(focus)
+                    .allowsHitTesting(!model.readerIsFocused)
+                    .accessibilityHidden(model.readerIsFocused)
+                readerShell(windowWidth: geometry.size.width, sidebarWidth: sidebarWidth, slide: slide, focus: focus)
+                    .padding(.top, model.readerIsFocused ? -Size.topBar : 0)
+                    .focusSlide(focus, from: Size.topBar, axis: .vertical)
             }
-            .motion(model.readerIsFocused ? Motion.sidebarCollapse : Motion.sidebarExpand, value: model.readerFocusSlideCount)
+            .overlayPreferenceValue(ReaderTitleBarBounds.self) { bounds in
+                titleBarTabs(bounds, slide: slide)
+                    .focusFade(focus)
+                    .allowsHitTesting(!model.readerIsFocused)
+            }
             .background(Color.rail)
             .background(WindowButtonWatch(
                 firstButtonCenterX: Size.firstWindowButtonCenter, centerY: Size.topBar / 2,
                 aligns: !model.readerIsFocused
             ))
+            .onChange(of: expanded, initial: true) { unfocused.sidebarChange = change }
+            .onChange(of: isNarrow, initial: true) { unfocused.isNarrow = isNarrow }
         }
         .environment(\.usesRedesignedFocus, usesNewUI)
         .task(id: usesNewUI ? CollectionSession(model) : nil) {
@@ -165,62 +193,96 @@ struct MainView: View {
         .onChange(of: model.selection) { homeActivity.popoverIsOpen = false }
     }
 
+    private func focusSlide(readerEdge: CGFloat, sidebarWidth: CGFloat) -> ReaderFocusSlide {
+        let current = ReaderFocusSlide(readerEdge: readerEdge, sidebarWidth: sidebarWidth)
+        guard model.readerIsFocused else { return current }
+        var slide = unfocused.split.map { ReaderFocusSlide(readerEdge: $0.readerEdge, sidebarWidth: $0.sidebarWidth) } ?? current
+        slide.isFocused = true
+        slide.slides = model.readerFocusSlides
+        return slide
+    }
+
     /// The open file tabs in the title bar, above the reader only.
-    @ViewBuilder private func titleBarTabs(_ bounds: [ReaderTitleBarBounds.Region: Anchor<CGRect>]) -> some View {
+    @ViewBuilder private func titleBarTabs(
+        _ bounds: [ReaderTitleBarBounds.Region: Anchor<CGRect>], slide: SidebarSlide
+    ) -> some View {
         if usesNewUI, let reader = bounds[.reader], let space = bounds[.available] {
             GeometryReader { proxy in
                 let available = proxy[space]
                 let panel = proxy[reader]
                 // Keep the title-bar controls clear where the reader extends underneath them.
-                let tabs = available.intersection(
+                let placed = available.intersection(
                     CGRect(x: panel.minX, y: available.minY, width: panel.width, height: available.height)
                 )
+                // Focus mode hides the tabs where they are; following the reader would lay them out again.
+                let tabs = model.readerIsFocused ? unfocused.tabs ?? placed : placed
+                let edge = model.readerIsFocused ? tabs.minX : panel.minX
                 if !tabs.isEmpty {
-                    FileTabStrip(inTitleBar: true)
-                        .frame(width: tabs.width, height: tabs.height, alignment: .leading)
-                        .position(x: tabs.midX, y: tabs.midY)
+                    // The strip's trailing edge is the window's, so only its leading edge follows the sidebar, where the
+                    // reader's own edge is drawn. The row of tabs is not laid out again, only the width it shows through,
+                    // as when the divider is dragged.
+                    SlideSample(progress: slide.readerProgress, isFraction: false) { place in
+                        let start = max(available.minX, edge + slide.panelTravel * (place - slide.readerPlace))
+                        let width = max(0, tabs.maxX - start)
+                        FileTabStrip(inTitleBar: true)
+                            .frame(width: width, height: tabs.height, alignment: .leading)
+                            .position(x: tabs.maxX - width / 2, y: tabs.midY)
+                    }
+                        .motion(slide.animation, value: slide.isExpanded)
+                        .onChange(of: tabs, initial: true) { _, tabs in
+                            if !model.readerIsFocused { unfocused.tabs = tabs }
+                        }
                 }
             }
         }
     }
 
-    private func readerShell(windowWidth: CGFloat, expanded: Bool, focus: CGFloat) -> some View {
+    private func sweep(
+        windowWidth: CGFloat, sidebarWidth: CGFloat, progress: CGFloat, preferredWidth: CGFloat? = nil
+    ) -> ReaderSweepLayout {
+        ReaderSweepLayout(
+            windowWidth: max(0, windowWidth), sidebarWidth: sidebarWidth,
+            preferredReaderWidth: preferredWidth, progress: progress,
+            detailIsEmpty: model.homeColumnIsEmpty && (model.selection == .home || model.selection == nil)
+        )
+    }
+
+    private func readerShell(
+        windowWidth: CGFloat, sidebarWidth: CGFloat, slide: SidebarSlide, focus: ReaderFocusSlide
+    ) -> some View {
         let target: CGFloat = model.viewerIsFull ? 1 : 0
-        let splitSidebarWidth = expanded ? clampedSidebarWidth : Sidebar.compactWidth
         let pane = coursePane
         return ReaderExpansion(progress: target) { sample in
-            let progress = readerDragStartWidth == nil ? sample : target
-            let layout = ReaderSweepLayout(
-                windowWidth: max(0, windowWidth - Size.frameEdge * (1 - focus)),
-                sidebarWidth: splitSidebarWidth,
-                preferredReaderWidth: model.viewerWidth, progress: max(progress, focus),
-                detailIsEmpty: model.homeColumnIsEmpty && (model.selection == .home || model.selection == nil)
-            )
+            let progress = readerDrag.startWidth == nil ? sample : target
             shell(
-                showsSidebar: expanded,
-                sidebarWidth: splitSidebarWidth,
-                sweep: layout,
-                focus: focus,
-                pane: pane
+                sidebarWidth: sidebarWidth,
+                sweep: sweep(windowWidth: windowWidth - (focus.isFocused ? 0 : Size.frameEdge),
+                             sidebarWidth: sidebarWidth, progress: focus.isFocused ? 1 : progress),
+                slide: slide, focus: focus, pane: pane
             )
-            .motion(expanded ? Motion.sidebarExpand : Motion.sidebarCollapse, value: expanded)
             .transaction(value: progress) { transaction in
                 // Each sample already places the moving edge.
                 if model.viewerItem != nil { transaction.animation = nil }
             }
         }
-        .motion(model.viewerIsFull ? Motion.sidebarCollapse : Motion.sidebarExpand, value: model.readerSlideCount)
+        .motion(Motion.readerExpansion, value: model.readerSlideCount)
+    }
+
+    /// A button's shortcut keeps the action the button was first drawn with, so everything is looked up when it runs: what
+    /// shows now, how wide the window is and which screen is open.
+    private func toggleSidebar() {
+        if unfocused.isNarrow, let narrowSidebarPreference {
+            narrowSidebarPreference.wrappedValue.toggle()
+        } else {
+            prefersSidebar.toggle()
+        }
     }
 
     /// The wider top edge of the frame: room for the window buttons, then the sidebar toggle.
-    private func topBar(showsSidebar: Bool, narrowSidebar: Binding<Bool>?) -> some View {
+    private func topBar(showsSidebar: Bool) -> some View {
         HStack(spacing: Space.s4) {
             IconButton(Symbol.sidebar, label: showsSidebar ? "Hide sidebar" : "Show sidebar", symbolSize: 16) {
-                if let narrowSidebar {
-                    narrowSidebar.wrappedValue = !showsSidebar
-                } else {
-                    prefersSidebar = !showsSidebar
-                }
+                toggleSidebar()
             }
             .shortcut(.toggleSidebar)
             .accessibilityIdentifier("topbar.sidebar")
@@ -267,28 +329,29 @@ struct MainView: View {
 
     /// The sidebar and the rounded container holding the screen and the file.
     private func shell(
-        showsSidebar: Bool, sidebarWidth: CGFloat, sweep: ReaderSweepLayout, focus: CGFloat, pane: some View
+        sidebarWidth: CGFloat, sweep: ReaderSweepLayout, slide: SidebarSlide, focus: ReaderFocusSlide, pane: some View
     ) -> some View {
-        SidebarSplit(
-            width: sidebarWidth, expandedWidth: clampedSidebarWidth, sweep: sweep, focus: focus
-        ) {
-            Sidebar(showsLabels: showsSidebar, expandedWidth: clampedSidebarWidth, usesNewUI: usesNewUI)
+        SidebarSplit(width: sidebarWidth, expandedWidth: clampedSidebarWidth, sweep: sweep, slide: slide, focus: focus,
+                     fill: model.viewerItem == nil ? courseFill : .stage) {
+            Sidebar(showsLabels: slide.isExpanded, expandedWidth: clampedSidebarWidth, usesNewUI: usesNewUI)
                 .overlay(alignment: .trailing) {
-                    if showsSidebar {
+                    if slide.isExpanded {
                         SidebarResizeHandle(width: $sidebarWidth)
                             .transition(.identity)
                     }
                 }
         } panel: { layout in
             ViewerSplit(
-                focusesDocument: redesignedReaderFocusPage != nil, sweep: layout,
-                dragStartWidth: $readerDragStartWidth, onToggleFull: {
-                    model.setReaderFull(!model.viewerIsFull)
-                }
+                focusesDocument: redesignedReaderFocusPage != nil, sweep: layout, slide: slide, focus: focus,
+                courseFill: courseFill,
+                drag: readerDrag, onRestingSplit: { unfocused.split = $0 }
             ) { pane }
             .overlay { HistorySwipeOverlay() }
         }
     }
+
+    /// The colour behind the open screen, for the strips a slide leaves uncovered.
+    private var courseFill: Color { usesNewUI ? NewUITokens(scheme: scheme).canvas : .stage }
 
     private var coursePane: some View {
         VStack(spacing: 0) {
@@ -320,7 +383,7 @@ struct MainView: View {
         case .home, nil:
             switch homeInterface {
             case .redesigned:
-                NewHomeView(activity: homeActivity, showUpdates: showUpdates)
+                NewHomeView(activity: homeActivity, showUpdates: showUpdates, fixedNow: fixedNow)
             case .classic:
                 HomeView()
             }
@@ -340,7 +403,7 @@ struct MainView: View {
             }
         case .updates:
             if usesNewUI {
-                NewUpdatesView()
+                NewUpdatesView(loader: updatesLoader)
             } else {
                 Color.clear
                     .task { navigation.showClassicUpdatesFromFeed() }
@@ -401,6 +464,18 @@ struct MainView: View {
     }
 }
 
+/// Where things last were outside focus mode and when the sidebar changed. An object, because the layout closures that read it can hold an older
+/// copy of a `@State` value, and recording a place must not draw the window again.
+@MainActor private final class UnfocusedPlaces {
+    /// The title bar tabs keep this place while focus mode hides them.
+    var tabs: CGRect?
+    /// Focus mode's slide keeps the start it had at entry, even if the sidebar changes on the way.
+    var split: ReaderSweepLayout?
+    var sidebarChange: SidebarChange?
+    /// Whether the window is too narrow for the person's own sidebar choice, so each screen has one of its own.
+    var isNarrow = false
+}
+
 struct ReaderTitleBarBounds: PreferenceKey {
     enum Region { case reader, available }
 
@@ -411,54 +486,71 @@ struct ReaderTitleBarBounds: PreferenceKey {
     }
 }
 
-/// The sidebar and content panel share an edge.
-private struct SidebarSplit<SidebarContent: View, Panel: View>: View, Animatable {
-    nonisolated var width: CGFloat
+/// Only the sidebar follows the changing width. The panel lays out at its destination and slides there.
+struct SidebarSplit<SidebarContent: View, Panel: View>: View {
+    let width: CGFloat
     let expandedWidth: CGFloat
     let sweep: ReaderSweepLayout
-    /// Focus mode's progress: the sidebar slides out to the left as a whole and the frame's edges close.
-    var focus: CGFloat = 0
+    let slide: SidebarSlide
+    let focus: ReaderFocusSlide
+    let fill: Color
     @ViewBuilder var sidebar: () -> SidebarContent
     @ViewBuilder var panel: (ReaderSweepLayout) -> Panel
 
-    nonisolated var animatableData: CGFloat {
-        get { width }
-        set { width = newValue }
-    }
-
     var body: some View {
-        let visibleWidth = min(max(width, Sidebar.compactWidth), expandedWidth)
-        let sidebarWidth = visibleWidth
-        let hasDetailsRoom = sidebarWidth >= Sidebar.compactWidth + Size.sidebarIconSlot
-        let isInTransition = sidebarWidth > Sidebar.compactWidth && sidebarWidth < expandedWidth
-        let expansion = (sidebarWidth - Sidebar.compactWidth) / (expandedWidth - Sidebar.compactWidth)
+        let focused = focus.isFocused
         GeometryReader { geometry in
-            let shownWidth = visibleWidth * (1 - focus)
-            let panelWidth = max(0, sweep.windowWidth - shownWidth)
-            let panelHeight = max(0, geometry.size.height - Size.frameEdge * (1 - focus))
+            // In focus mode the sidebar rests just outside the window's leading edge, where its slide ends.
+            let slot = focused ? 0 : width
+            let panelWidth = max(0, sweep.windowWidth - slot)
+            let panelHeight = max(0, geometry.size.height - (focused ? 0 : Size.frameEdge))
             HStack(alignment: .top, spacing: 0) {
-                sidebar()
-                    .environment(\.sidebarHasDetailsRoom, hasDetailsRoom)
-                    .environment(\.sidebarIsInTransition, isInTransition)
-                    .environment(\.sidebarExpansion, expansion)
-                    .frame(width: sidebarWidth, alignment: .leading)
-                    .frame(width: visibleWidth, height: geometry.size.height, alignment: .topLeading)
-                    .clipped()
-                    .contentShape(Rectangle())
-                    .frame(width: shownWidth, alignment: .topTrailing)
-                    .clipped()
-                    .allowsHitTesting(focus == 0)
-                    .accessibilityHidden(focus > 0)
-                panel(sweep.matchingSidebar(shownWidth))
+                sidebarColumn(height: geometry.size.height)
+                    .frame(width: slot, alignment: focused ? .topTrailing : .topLeading)
+                    .focusSlide(focus, from: focus.sidebarWidth)
+                    // The course slides out behind the sidebar in focus mode; otherwise the panel slides over it.
+                    .zIndex(focused ? 1 : 0)
+                    .allowsHitTesting(!focused)
+                    .accessibilityHidden(focused)
+                panel(sweep.matchingSidebar(slot))
                     .frame(width: panelWidth, height: panelHeight)
-                    // Mask the exact panel bounds at every sample of the sidebar animation. The radius stops short of
-                    // zero: SwiftUI draws a square mask differently, and the course pane, empty-clipped while focus mode
-                    // hides it, came back from that with a stale mask and a blank Plans list (reviewer, 10 Dec 2026).
-                    .mask { RoundedRectangle(cornerRadius: max(Radius.panel * (1 - focus), ReaderFocusChrome.leastPanelRadius), style: .continuous) }
+                    .sidebarSlide(slide, travel: slide.panelTravel)
+                    // The content slides inside a window-sized mask. Moving the mask with the
+                    // content would carry the right corners away, cutting into the PDF controls
+                    // on reversal. Only the leading edge follows the sidebar.
+                    .frame(width: sweep.windowWidth, alignment: .trailing)
+                    .background { fill.allowsHitTesting(false) }
+                    // Apply the antialiased edge once where the panel and its fill overlap.
+                    .compositingGroup()
+                    .mask {
+                        SlideSample(progress: slide.progress) { sample in
+                            // Keep the focus mask rounded: a square mask can leave Plans blank on return.
+                            RoundedRectangle(cornerRadius: focused ? ReaderFocusChrome.leastPanelRadius : Radius.panel,
+                                             style: .continuous)
+                                .padding(.leading, focused ? 0 : Sidebar.compactWidth + slide.panelTravel * sample)
+                        }
+                        .motion(slide.animation, value: slide.isExpanded)
+                    }
+                    .frame(width: panelWidth, alignment: .trailing)
+                    .contentShape(Rectangle())
             }
         }
-        // The interpolated width is already an animation frame.
-        .animation(nil, value: width)
+    }
+
+    /// Each row clips its full-width label inside its own trailing inset as the sidebar narrows.
+    private func sidebarColumn(height: CGFloat) -> some View {
+        let content = sidebar().transaction(value: slide.isExpanded) { $0.animation = nil }
+        return SlideSample(progress: slide.progress) { expansion in
+            content
+                .environment(\.sidebarHasDetailsRoom,
+                             expansion * (expandedWidth - Sidebar.compactWidth) >= Size.sidebarIconSlot)
+                .environment(\.sidebarIsInTransition, expansion > 0 && expansion < 1)
+                .environment(\.sidebarExpansion, expansion)
+                .frame(width: Sidebar.compactWidth + slide.panelTravel * expansion, height: height, alignment: .topLeading)
+                .clipped()
+                .contentShape(Rectangle())
+        }
+        .motion(slide.animation, value: slide.isExpanded)
     }
 }
 
@@ -547,6 +639,8 @@ private struct Sidebar: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.locale) private var locale
     @State private var activeAction = WriteAction()
+    /// The course whose menu asked to save it.
+    @State private var savingCourse: Int?
     @State private var isUpdateOpen = false
 
     var body: some View {
@@ -612,7 +706,7 @@ private struct Sidebar: View {
         .environment(\.rowHoverFill, Color.sidebarHover)
         .environment(\.sidebarMovingLabelWidth, expandedWidth - Self.compactWidth)
         .background(Color.rail)
-        .updateCheckAction(isActive: usesNewUI) {
+        .updateCheckAction {
             isUpdateOpen = true
             switch updater.phase {
             case .available, .checking: break
@@ -672,7 +766,7 @@ private struct Sidebar: View {
     }
 
     private var updateLabel: LocalizedStringKey {
-        if !usesNewUI { return "Update available" }
+        if !usesNewUI, updater.isVisible { return "Update available" }
         if case .available = updater.phase { return "Update available" }
         return "App update"
     }
@@ -725,7 +819,7 @@ private struct Sidebar: View {
     private var footer: some View {
         VStack(alignment: .leading, spacing: Space.s2) {
             sessionRecovery
-            if updater.isVisible || (usesNewUI && isUpdateOpen) {
+            if updater.isVisible || isUpdateOpen {
                 HStack(spacing: 0) {
                     UpdateRailButton(usesNewUI: usesNewUI, isOpen: $isUpdateOpen)
                     Text(updateLabel)
@@ -800,16 +894,23 @@ private struct Sidebar: View {
                         await toggleActive(course)
                     }
                 }
+                // Its progress and Stop are in the redesigned Resources.
+                if usesNewUI { SaveCourseMenuItem { savingCourse = course.courseId } }
                 if let url = model.absoluteURL(course.url) {
                     Button("Open on the website") { NSWorkspace.shared.open(url) }
                 }
+            }
+            .popover(isPresented: Binding(
+                get: { savingCourse == course.courseId }, set: { if !$0, savingCourse == course.courseId { savingCourse = nil } }
+            ), arrowEdge: .trailing) {
+                OfflineFilesPreview(scope: .init(courseId: course.courseId)) { savingCourse = nil }
             }
             .id(AppModel.Selection.course(course.courseId))
             .transition(usesNewUI ? .offset(y: -Space.s4).combined(with: .opacity) : .identity)
     }
 
     private func toggleActive(_ course: Course) async {
-        _ = await activeAction.run { await model.toggleActive(course) }
+        _ = await activeAction.run { try await model.toggleActive(course) }
     }
 
     private var courseListState: some View {
@@ -1039,16 +1140,26 @@ struct ActiveMenuItem: View {
     let toggle: () async -> Void
 
     var body: some View {
-        // With nothing starred every course counts as active, but none has been made active.
-        let isActive = !model.archivedCourses.isEmpty && model.activeCourses.contains { $0.courseId == courseId }
+        // The star itself: with nothing starred every course counts as active, but none has been made active.
+        let isActive = model.starredIds.contains(courseId)
         Button(isActive ? "Remove from active" : "Make active") { Task { await toggle() } }
             .disabled(action.isRunning)
     }
 }
 
+/// Reads whether a save is running itself, as `ActiveMenuItem` reads the active list.
+private struct SaveCourseMenuItem: View {
+    @Environment(AppModel.self) private var model
+    let ask: () -> Void
+
+    var body: some View {
+        Button("Save course", action: ask).disabled(model.offlineFileSaves.progress != nil)
+    }
+}
+
 /// At rest the label fits the row. While the sidebar moves, or sits closed, it keeps its
 /// expanded layout and the edge clips it, so it never re-truncates frame by frame.
-private struct SidebarRowLabel<Icon: View, Label: View>: View {
+struct SidebarRowLabel<Icon: View, Label: View>: View {
     @Environment(\.sidebarMovingLabelWidth) private var movingLabelWidth
     @Environment(\.sidebarIsInTransition) private var isInTransition
     let showsLabel: Bool

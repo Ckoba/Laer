@@ -19,12 +19,6 @@ final class TemporarySandbox: @unchecked Sendable {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         return root
     }
-
-    func removeAll() {
-        lock.lock()
-        defer { lock.unlock() }
-        try? FileManager.default.removeItem(at: url)
-    }
 }
 
 /// Shared by every test in this process; removed again when the process exits (a killed run is swept by `just clean-caches`).

@@ -87,12 +87,7 @@ struct HomeEditLayoutTests {
     /// A two-row tile dragged next to a one-row tile, above a row Home closes up: every row the
     /// held tile can land in is drawn where the pointer finds it.
     @Test func heldTileSnapsToTheRowsAsDrawn() {
-        func item(_ block: HomeBlock, _ size: HomeTileSize, column: Int, row: Int) -> HomeLayout.Item {
-            var item = HomeLayout.Item(block: block, size: size)
-            item.positions["4"] = HomeGridCell(column: column, row: row)
-            return item
-        }
-        let visible = [item(.due, .s2x1, column: 0, row: 0), item(.plans, .s2x2, column: 0, row: 2)]
+        let visible = [Self.item(.due, .s2x1, column: 0, row: 0), Self.item(.plans, .s2x2, column: 0, row: 2)]
         var placed = HomeGridRows()
         placed.append(height: 100, gap: 32)
         placed.append(height: 0, gap: 0)

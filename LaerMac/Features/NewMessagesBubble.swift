@@ -1,6 +1,16 @@
 import LaerCore
 import SwiftUI
 
+/// What the person is doing to one message: its star or delete under way, why that failed, and whether they are being
+/// asked to confirm the delete. Kept by the conversation, because a row far off screen is let go with its state.
+@MainActor
+@Observable
+final class NewMessageWork {
+    let action = WriteAction()
+    /// Only asks. The delete is sent by the question's own Delete button.
+    var confirmingDelete = false
+}
+
 /// One message: a bubble in a run, with its star and delete buttons on hover or keyboard focus.
 struct NewMessageBubble: View {
     private enum Tool: Hashable { case star, delete }
@@ -8,21 +18,36 @@ struct NewMessageBubble: View {
     @Environment(AppModel.self) private var model
     @Environment(Navigation.self) private var navigation
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.messagesAreNarrow) private var narrow
     @Environment(\.locale) private var locale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var action = WriteAction()
     @State private var starBounce = 0
     @State private var pointerStar = false
-    @State private var confirmingDelete = false
     @State private var hovering = false
     @FocusState private var focusedTool: Tool?
     let entry: NewMessagesTranscript.Entry
     let threadId: Int
     let imageURL: String?
+    let work: NewMessageWork
     /// What the person just did to it, shown at once wherever in the conversation it is.
     let changed: (InstantMessage) -> Void
     let onChange: () async -> Void
 
+    #if DEBUG
+    /// Told of each message made for the transcript and each one drawn, so a spec can count them.
+    static var worked: ((Work) -> Void)?
+    #endif
+
+    enum Work { case made, drawn(Int64) }
+
+    static func note(_ work: Work) {
+        #if DEBUG
+        worked?(work)
+        #endif
+    }
+
+    private var action: WriteAction { work.action }
+    private var confirmingDelete: Bool { work.confirmingDelete }
     private var message: InstantMessage { entry.placement.message }
     private var isMine: Bool { entry.placement.isMine }
     private var isDeleted: Bool { message.isDeleted == true }
@@ -30,7 +55,6 @@ struct NewMessageBubble: View {
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
     /// A group's received runs reserve the 28 pt picture and its 8 pt gap before the bubble.
     private static let avatarColumn: CGFloat = 36
-    /// The bubble's horizontal text padding.
     private static let textInset = Space.s12
     private var ink: Color { isMine && !isDeleted ? tokens.sentInk : tokens.text }
     private var inkMuted: Color { isMine && !isDeleted ? tokens.sentInk.opacity(0.8) : tokens.muted }
@@ -54,6 +78,7 @@ struct NewMessageBubble: View {
     private var standaloneFile: Bool { !isDeleted && text == nil && link == nil && attachment != nil }
 
     var body: some View {
+        let _ = Self.note(.drawn(entry.id))
         VStack(alignment: isMine ? .trailing : .leading, spacing: 3) {
             if let label = entry.senderLabel {
                 Text(label).font(NewUITokens.font(.secondary)).foregroundStyle(tokens.muted)
@@ -62,9 +87,9 @@ struct NewMessageBubble: View {
             }
             HStack(alignment: .bottom, spacing: 8) {
                 if entry.inGroup, !isMine { avatar }
-                if isMine { Spacer(minLength: 56); tools; star }
-                bubble
-                if !isMine { star; tools; Spacer(minLength: 56) }
+                if isMine { Spacer(minLength: narrow ? Space.s8 : 56); if !narrow { tools }; star }
+                bubble.overlay(alignment: isMine ? .topLeading : .topTrailing) { if narrow { floatingTools } }
+                if !isMine { star; if !narrow { tools }; Spacer(minLength: narrow ? Space.s8 : 56) }
             }
             if message.isEdited == true, !isDeleted {
                 // Under the bubble's text edge: past the avatar column only where a group shows one.
@@ -233,10 +258,22 @@ struct NewMessageBubble: View {
                 }
             }
             .padding(.bottom, 2)
-            .opacity(hovering || focusedTool != nil || confirmingDelete ? 1 : 0)
+            .opacity(toolsShow ? 1 : 0)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
         }
     }
+
+    /// With no room beside the bubble, they float over its inner corner.
+    private var floatingTools: some View {
+        tools
+            .padding(.top, 2).padding(.horizontal, 2)
+            .background {
+                if showsTools, toolsShow { Color.clear.newMessagesGlass(RoundedRectangle(cornerRadius: Radius.m, style: .continuous)) }
+            }
+            .offset(y: -Space.s16)
+    }
+
+    private var toolsShow: Bool { hovering || focusedTool != nil || confirmingDelete }
 
     @ViewBuilder private var contextActions: some View {
         Button(isStarred ? "Unstar" : "Star", action: startStarToggle)
@@ -270,7 +307,7 @@ struct NewMessageBubble: View {
     }
 
     private func showConfirmation(_ show: Bool) {
-        NewHomeInput.animate(toolAnimation) { confirmingDelete = show }
+        NewHomeInput.animate(toolAnimation) { work.confirmingDelete = show }
     }
 
     private func startStarToggle() {
@@ -296,7 +333,7 @@ struct NewMessageBubble: View {
     private func delete() async {
         let id = message.messageId
         let deleted = await action.run { _ = try await model.write { try await $0.deleteMessage(messageId: id) } }
-        confirmingDelete = false
+        work.confirmingDelete = false
         guard deleted else { return }
         var gone = message
         gone.isDeleted = true

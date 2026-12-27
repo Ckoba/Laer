@@ -46,6 +46,20 @@ struct OnboardingSpecTests {
         #expect(LaunchHistory.record(version: "2.0", in: store) == .same)
     }
 
+    /// Someone who never chose gets the new interface, and a stored Classic stays. Asking stores nothing, so a fresh
+    /// install is still told from an earlier one.
+    @Test func theNewInterfaceIsTheDefaultAndClassicIsKept() throws {
+        let (store, suite) = try makeTestDefaults("LaerOnboardingSpec")
+        defer { discardTestDefaults(store, suite: suite) }
+        #expect(HomeInterface.usesNewUI(in: store))
+        #expect(LaunchHistory.record(version: "2.0", in: store) == .firstLaunch)
+
+        store.set(false, forKey: HomeInterface.preferenceKey)
+        #expect(!HomeInterface.usesNewUI(in: store))
+        store.set(true, forKey: HomeInterface.preferenceKey)
+        #expect(HomeInterface.usesNewUI(in: store))
+    }
+
     @Test func whatsNewShowsOnceAndNeverToSomeoneAlreadyOnTheNewInterface() throws {
         let (store, suite) = try makeTestDefaults("LaerOnboardingSpec")
         defer { discardTestDefaults(store, suite: suite) }
@@ -96,7 +110,6 @@ struct OnboardingSpecTests {
         defer { discardTestDefaults(store, suite: suite) }
         try await withTestModel { model in
             #expect(launch(model, store: store, version: "2.0", savedSchool: true) == .whatsNew(Onboarding.defaultWhatsNew))
-            #expect(launch(model, store: store, version: "2.0") == nil)
             #expect(launch(model, store: store, version: "2.0") == nil)
         }
     }

@@ -71,7 +71,7 @@ struct NewCourseHeadFitTests {
 
     @Test func narrowHeadsUseTheMenuAndWideOnesUseWholeLabels() async throws {
         #expect(try await read(.plans, width: 600).segmented == false)
-        #expect(try await read(.resourcesTab, width: 1200).segmented)
+        #expect(try await read(.materials, width: 1200).segmented)
     }
 
     /// Owner, 9 Dec 2026 ("move the course tab switch to the right"): the course name holds the left of the head
@@ -105,6 +105,30 @@ struct NewCourseHeadFitTests {
         }
         #expect(Set(places).count == 1, "the tabs moved between course tabs at \(width): \(places)")
         #expect((places.first ?? 0) > width / 2, "the tabs start at \(places.first ?? 0) of \(width)")
+    }
+
+    /// A menu with nothing in it is no control: a tab without search, in a course the website has no address for.
+    @Test(arguments: [CGFloat(180), 220, 1_200])
+    func theHeadHasNoEmptyMenu(width: CGFloat) async throws {
+        for hasWebsite in [false, true] {
+            let head = NewCourseHead(
+                title: "Marine Ecology and Policy", tabs: CourseTab.redesigned, selection: .calendar, select: { _ in }, query: .constant(""),
+                searchLabel: nil, showsToday: false, today: {}, hasWebsite: hasWebsite, openWebsite: {}, edge: 28, searchInMenu: false
+            )
+            let host = NSHostingView(rootView: head.frame(width: width, height: 60))
+            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: width, height: 60), styleMask: .borderless, backing: .buffered, defer: true)
+            window.contentView = host
+            defer { window.contentView = nil }
+            let ids = Set(CourseTab.redesigned.map(\.identifier))
+            for _ in 0..<100 where AccessibilityTree.first(in: host, where: {
+                ids.contains($0.accessibilityIdentifier?() ?? "") || Self.isTabMenu($0)
+            }) == nil {
+                host.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let more = AccessibilityTree.first(in: host) { $0.accessibilityIdentifier?() == "course.more" }
+            #expect((more != nil) == hasWebsite, "at \(width), website \(hasWebsite)")
+        }
     }
 
     /// The tab menu, read by role: macOS 27 drops the menu's "Course tab" label. The ⋯ menu is the head's other one.
@@ -266,8 +290,4 @@ struct NewCourseHeadFitTests {
         #expect(try await fieldsBuilt(query: "example") > 0, "the open field was not seen")
         #expect(try await fieldsBuilt(query: "") == 0, "the search field is built while hidden")
     }
-}
-
-private extension CourseTab {
-    static let resourcesTab = CourseTab.materials
 }

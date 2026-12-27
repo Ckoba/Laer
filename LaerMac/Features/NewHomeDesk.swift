@@ -334,7 +334,8 @@ private struct NewHomeDeskHeader: View {
                 .accessibilityLabel(content.course.displayTitle)
                 .accessibilityAddTraits(.isHeader)
                 .padding(.horizontal, Space.rowInset)
-            HStack(spacing: 0) {
+            // The column beside a file can be narrower than the row: what does not fit goes on a second line.
+            FlowTokens(spacing: 0) {
                 link(String(localized: "Plans"), Symbol.plans, id: "plans") { model.navigation.openPlans(courseId: id) }
                 link(String(localized: "Resources"), Symbol.folder, id: "resources") {
                     model.navigation.openResources(courseId: id)
@@ -397,11 +398,12 @@ struct NewHomeDeskDatePopover: View {
     var openPlan: (() -> Void)?
     let set: (Date?) -> Void
 
-    /// The system's calendar, which has one size.
-    private static let width: CGFloat = 148
+    /// The date was asked to go. If that could not be saved, it can be asked again.
+    @State private var isRemoving = false
 
     var body: some View {
         let tokens = NewUITokens(scheme: scheme)
+        let canRemove = exam != nil || (isRemoving && isUnsaved)
         VStack(alignment: .leading, spacing: Space.s12) {
             VStack(alignment: .leading, spacing: Space.s2) {
                 Text("Exam date")
@@ -412,8 +414,11 @@ struct NewHomeDeskDatePopover: View {
                     .foregroundStyle(tokens.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            NewHomeDeskCalendar(day: exam ?? now, set: set)
-                .fixedSize()
+            Text("itslearning doesn’t give this date, so you add it yourself.")
+                .font(NewUITokens.font(.caption))
+                .foregroundStyle(tokens.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            MonthDayPicker(title: String(localized: "Exam date"), day: exam, now: now, set: set)
             if isUnsaved {
                 Text("The date couldn’t be saved on this Mac.")
                     .font(NewUITokens.font(.caption))
@@ -421,14 +426,19 @@ struct NewHomeDeskDatePopover: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("home.desk.examDate.unsaved")
             }
-            if openPlan != nil || exam != nil {
+            if openPlan != nil || canRemove {
                 VStack(alignment: .leading, spacing: 0) {
                     if let openPlan { action("Open exam plan", identifier: "plan", perform: openPlan) }
-                    if exam != nil { action("Remove date", identifier: "remove") { set(nil) } }
+                    if canRemove {
+                        action("Remove date", identifier: "remove") {
+                            isRemoving = true
+                            set(nil)
+                        }
+                    }
                 }
             }
         }
-        .frame(width: Self.width, alignment: .leading)
+        .frame(width: MonthDayPicker.width, alignment: .leading)
         .padding(Space.s16)
     }
 
@@ -442,47 +452,6 @@ struct NewHomeDeskDatePopover: View {
         }
         .padding(.leading, -Space.rowInset)
         .accessibilityIdentifier("home.desk.examDate.\(identifier)")
-    }
-}
-
-/// The system's calendar. SwiftUI's own picker reports only clicks: with the arrow keys its day moves and nothing is
-/// saved.
-private struct NewHomeDeskCalendar: NSViewRepresentable {
-    let day: Date
-    let set: (Date) -> Void
-
-    final class Picker: NSDatePicker {
-        var set: (Date) -> Void = { _ in }
-
-        override func keyDown(with event: NSEvent) {
-            let before = dateValue
-            super.keyDown(with: event)
-            if dateValue != before { picked() }
-        }
-
-        @objc func picked() { set(dateValue) }
-    }
-
-    func makeNSView(context: Context) -> Picker {
-        let picker = Picker()
-        picker.datePickerStyle = .clockAndCalendar
-        picker.datePickerElements = .yearMonthDay
-        picker.isBordered = false
-        picker.drawsBackground = false
-        picker.focusRingType = .none
-        picker.setAccessibilityLabel(String(localized: "Exam date"))
-        picker.target = picker
-        picker.action = #selector(Picker.picked)
-        return picker
-    }
-
-    func updateNSView(_ picker: Picker, context: Context) {
-        picker.set = set
-        picker.locale = context.environment.locale
-        picker.calendar = context.environment.calendar
-        picker.timeZone = context.environment.calendar.timeZone
-        // `day` is this minute when no date is set: writing it every minute could turn back a month being looked at.
-        if !context.environment.calendar.isDate(picker.dateValue, inSameDayAs: day) { picker.dateValue = day }
     }
 }
 
@@ -615,7 +584,8 @@ private struct NewHomeDeskExamSet: View {
     var body: some View {
         let tokens = NewUITokens(scheme: scheme)
         HStack(spacing: Space.s4) {
-            NewHomeDeskLine(title: NewMaterialFileRow.displayName(set.file.resource.title), file: set.file.resource,
+            NewHomeDeskLine(title: NewMaterialFileRow.displayName(set.file.resource.title), detail: set.isAnswers ? String(localized: "Answers") : nil,
+                            file: set.file.resource,
                             selected: model.viewerItem?.id == set.file.id, identifier: "home.desk.exam.\(set.file.id)") {
                 open(set.file)
             }

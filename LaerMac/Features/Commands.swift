@@ -17,7 +17,7 @@ struct LaerCommands: Commands {
         CommandGroup(after: .appSettings) { content.appSettings }
         CommandGroup(after: .appInfo) { content.updates }
         #if DEBUG
-        CommandMenu("Debug") { content.debug }
+        if SemesterCopy.student == nil { CommandMenu("Debug") { content.debug } }
         #endif
     }
 }
@@ -37,7 +37,7 @@ struct LaerCommandContent: DynamicProperty {
     @FocusedValue(\.pageFind) private var pageFind
     @FocusedValue(\.readerPage) private var readerPage
     @AppStorage(LaerScenePreferences.showsMenuBarKey) private var showsMenuBarExtra = true
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
     @AppStorage(LaerScenePreferences.showsReaderControlsKey) private var showsReaderControls = true
     @AppStorage(ReaderPageAppearance.key) private var pageAppearance = ReaderPageAppearance.matchAppearance
 
@@ -56,17 +56,17 @@ struct LaerCommandContent: DynamicProperty {
             Divider()
             Button("Reset Seen State") { model.resetOnboardingSeen() }
         }
-        .disabled(!isReady)
+        .disabled(!model.hasVerifiedIdentity)
     }
     #endif
 
     @ViewBuilder var newItem: some View {
-        Button(Self.title(.newTab)) { model.openNewTab() }
+        Button(ShortcutCommand.newTab.title()) { model.openNewTab() }
             .shortcut(.newTab, in: model.shortcuts)
-            .disabled(!isReady)
-        Button(Self.title(.reopenClosedTab)) { model.reopenClosedTab() }
+            .disabled(!model.hasVerifiedIdentity)
+        Button(ShortcutCommand.reopenClosedTab.title()) { model.reopenClosedTab() }
             .shortcut(.reopenClosedTab, in: model.shortcuts)
-            .disabled(!isReady || !model.canReopenClosedTab)
+            .disabled(!model.hasVerifiedIdentity || !model.canReopenClosedTab)
     }
 
     /// ⌘W closes the showing tab in the main window, and otherwise the front window (Settings, or the
@@ -96,10 +96,10 @@ struct LaerCommandContent: DynamicProperty {
 
     @ViewBuilder var windowArrangement: some View {
         // Shift-⌘-[ and ], beside Back and Forward on ⌘[ and ].
-        Button(Self.title(.previousTab)) { fileTabs?.actions.previous() }
+        Button(ShortcutCommand.previousTab.title()) { fileTabs?.actions.previous() }
             .shortcut(.previousTab, in: model.shortcuts)
             .disabled(fileTabs?.availability != true)
-        Button(Self.title(.nextTab)) { fileTabs?.actions.next() }
+        Button(ShortcutCommand.nextTab.title()) { fileTabs?.actions.next() }
             .shortcut(.nextTab, in: model.shortcuts)
             .disabled(fileTabs?.availability != true)
         Divider()
@@ -115,7 +115,7 @@ struct LaerCommandContent: DynamicProperty {
                 .shortcut(ShortcutCommand.fileTab(position: number) ?? .lastFileTab, in: model.shortcuts)
                 .disabled(!canShowNumberedTab)
             }
-            Button(Self.title(.lastFileTab)) { fileTabs?.actions.show(AppModel.lastTabNumber) }
+            Button(ShortcutCommand.lastFileTab.title()) { fileTabs?.actions.show(AppModel.lastTabNumber) }
                 .shortcut(.lastFileTab, in: model.shortcuts)
                 .disabled(!canShowNumberedTab)
             Divider()
@@ -123,9 +123,6 @@ struct LaerCommandContent: DynamicProperty {
     }
 
     static let numberedTabLimit = 8
-
-    /// The menu item and the Keyboard pane share one name for each command, so they cannot drift apart.
-    private static func title(_ command: ShortcutCommand) -> String { command.title() }
 
     /// The open search palette uses ⌘1 to ⌘6 for its own tabs, so the numbered file tabs step aside, as the
     /// course tabs do.
@@ -141,20 +138,20 @@ struct LaerCommandContent: DynamicProperty {
         let readerFind = current()
         let canStep = reader?.availability == true || page?.availability == true
         Menu("Find") {
-            Button(Self.title(.find)) { current()?.actions.open() }
+            Button(ShortcutCommand.find.title()) { current()?.actions.open() }
                 .keyboardShortcut(readerFind == nil ? nil : model.shortcuts.keyboardShortcut(for: .find))
                 .disabled(readerFind == nil)
-            Button(Self.title(.findNext)) { current()?.actions.step(.next) }
+            Button(ShortcutCommand.findNext.title()) { current()?.actions.step(.next) }
                 .keyboardShortcut(canStep ? model.shortcuts.keyboardShortcut(for: .findNext) : nil)
                 .disabled(!canStep)
-            Button(Self.title(.findPrevious)) { current()?.actions.step(.previous) }
+            Button(ShortcutCommand.findPrevious.title()) { current()?.actions.step(.previous) }
                 .keyboardShortcut(canStep ? model.shortcuts.keyboardShortcut(for: .findPrevious) : nil)
                 .disabled(!canStep)
         }
     }
 
     @ViewBuilder var toolbar: some View {
-        Button(Self.title(.refresh)) {
+        Button(ShortcutCommand.refresh.title()) {
             let current = refreshCurrent
             Task {
                 await model.refreshAll()
@@ -162,7 +159,7 @@ struct LaerCommandContent: DynamicProperty {
             }
         }
             .shortcut(.refresh, in: model.shortcuts)
-            .disabled(!isReady)
+            .disabled(!model.hasVerifiedIdentity)
         Button(model.viewerIsFull ? "Restore Split View" : "Expand Reader") {
             var transaction = Transaction()
             transaction.disablesAnimations = true
@@ -173,7 +170,7 @@ struct LaerCommandContent: DynamicProperty {
         .disabled(model.viewerItem == nil || model.readerIsFocused)
         if usesNewUI {
             // Named for what it does next, like Expand Reader and Focus Mode beside it.
-            Button(showsReaderControls ? "Hide Reader Controls" : Self.title(.showReaderControls)) { showsReaderControls.toggle() }
+            Button(showsReaderControls ? "Hide Reader Controls" : ShortcutCommand.showReaderControls.title()) { showsReaderControls.toggle() }
                 .shortcut(.showReaderControls, in: model.shortcuts)
             // ⌥⌘T, as Preview's Hide Toolbar.
             Button(model.readerIsFocused ? "Exit Focus Mode" : "Enter Focus Mode") { model.toggleReaderFocus() }
@@ -182,11 +179,11 @@ struct LaerCommandContent: DynamicProperty {
         }
         Divider()
         Group {
-            Button(Self.title(.zoomIn)) { readerPage?.actions.zoom(.larger) }
+            Button(ShortcutCommand.zoomIn.title()) { readerPage?.actions.zoom(.larger) }
                 .shortcut(.zoomIn, in: model.shortcuts)
-            Button(Self.title(.zoomOut)) { readerPage?.actions.zoom(.smaller) }
+            Button(ShortcutCommand.zoomOut.title()) { readerPage?.actions.zoom(.smaller) }
                 .shortcut(.zoomOut, in: model.shortcuts)
-            Button(Self.title(.zoomToFit)) { readerPage?.actions.zoom(.fit) }
+            Button(ShortcutCommand.zoomToFit.title()) { readerPage?.actions.zoom(.fit) }
                 .shortcut(.zoomToFit, in: model.shortcuts)
         }
         .disabled(readerPage == nil)
@@ -201,42 +198,42 @@ struct LaerCommandContent: DynamicProperty {
     }
 
     @ViewBuilder var go: some View {
-        Button(Self.title(.back)) { history?.actions.back() }
+        Button(ShortcutCommand.back.title()) { history?.actions.back() }
             .shortcut(.back, in: model.shortcuts)
-            .disabled(!isReady || history?.availability.canGoBack != true)
-        Button(Self.title(.forward)) { history?.actions.forward() }
+            .disabled(!model.hasVerifiedIdentity || history?.availability.canGoBack != true)
+        Button(ShortcutCommand.forward.title()) { history?.actions.forward() }
             .shortcut(.forward, in: model.shortcuts)
-            .disabled(!isReady || history?.availability.canGoForward != true)
+            .disabled(!model.hasVerifiedIdentity || history?.availability.canGoForward != true)
         Divider()
-        Button(Self.title(.search)) { openPalette?.actions() }
+        Button(ShortcutCommand.search.title()) { openPalette?.actions() }
             .shortcut(.search, in: model.shortcuts)
-            .disabled(!isReady || openPalette == nil)
-        Button(Self.title(.goToPage)) { readerPage?.actions.goToPage() }
+            .disabled(!model.hasVerifiedIdentity || openPalette == nil)
+        Button(ShortcutCommand.goToPage.title()) { readerPage?.actions.goToPage() }
             .shortcut(.goToPage, in: model.shortcuts)
             .disabled(readerPage == nil)
         Divider()
-        Button(Self.title(.home)) { model.navigation.show(.home) }
+        Button(ShortcutCommand.home.title()) { model.navigation.show(.home) }
             .shortcut(.home, in: model.shortcuts)
-            .disabled(!isReady)
-        Button(Self.title(.assignments)) { model.navigation.show(.upcoming) }
+            .disabled(!model.hasVerifiedIdentity)
+        Button(ShortcutCommand.assignments.title()) { model.navigation.show(.upcoming) }
             .shortcut(.assignments, in: model.shortcuts)
-            .disabled(!isReady)
+            .disabled(!model.hasVerifiedIdentity)
         if ParityGate.personalCalendar {
-            Button(Self.title(.calendar)) { model.navigation.show(.calendar) }
+            Button(ShortcutCommand.calendar.title()) { model.navigation.show(.calendar) }
                 .shortcut(.calendar, in: model.shortcuts)
-                .disabled(!isReady)
+                .disabled(!model.hasVerifiedIdentity)
         }
         if ParityGate.messages {
-            Button(Self.title(.messages)) { model.navigation.show(.messages) }
+            Button(ShortcutCommand.messages.title()) { model.navigation.show(.messages) }
                 .shortcut(.messages, in: model.shortcuts)
-                .disabled(!isReady)
+                .disabled(!model.hasVerifiedIdentity)
         }
-        Button(Self.title(.nextCourse)) { model.navigation.moveCourse(by: 1, redesigned: usesNewUI) }
+        Button(ShortcutCommand.nextCourse.title()) { model.navigation.moveCourse(by: 1, redesigned: usesNewUI) }
             .shortcut(.nextCourse, in: model.shortcuts)
-            .disabled(!isReady || model.courses.isEmpty)
-        Button(Self.title(.previousCourse)) { model.navigation.moveCourse(by: -1, redesigned: usesNewUI) }
+            .disabled(!model.hasVerifiedIdentity || model.courses.isEmpty)
+        Button(ShortcutCommand.previousCourse.title()) { model.navigation.moveCourse(by: -1, redesigned: usesNewUI) }
             .shortcut(.previousCourse, in: model.shortcuts)
-            .disabled(!isReady || model.courses.isEmpty)
+            .disabled(!model.hasVerifiedIdentity || model.courses.isEmpty)
         Divider()
         ForEach(Array(model.navigation.menuCourseTabs(redesigned: usesNewUI).enumerated()), id: \.element.tab) { index, item in
             let tab = item.tab
@@ -260,9 +257,9 @@ struct LaerCommandContent: DynamicProperty {
         Button("Sign Out") {
             Task { await model.signOut() }
         }
-        .disabled(!isReady)
+        .disabled(!model.hasVerifiedIdentity)
         Button("Sign Out and Remove Local Data…") { model.confirmsRemovingLocalData = true }
-            .disabled(!isReady)
+            .disabled(!model.hasVerifiedIdentity)
         // Signed in, it asks first, as Settings does; the ellipsis says so (owner, 16 Dec 2026).
         Button("Change Institution…") {
             if SettingsAccountAction(state: model.authState, hasInstitution: true) == .signOut { model.confirmsChangingInstitution = true }
@@ -280,11 +277,6 @@ struct LaerCommandContent: DynamicProperty {
             }
         }
         .disabled(updater.isBusy || !updater.canCheck)
-    }
-
-    private var isReady: Bool {
-        if case .ready = model.authState { return true }
-        return false
     }
 }
 

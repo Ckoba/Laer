@@ -13,6 +13,7 @@ struct MessagesView: View {
     @State private var searchThread: MessageThread?
     @State private var searchSession: CollectionSession?
     @State private var composingNew = false
+    @State private var newMessageRequests = 0
 
     var body: some View {
         HStack(spacing: 0) {
@@ -21,14 +22,14 @@ struct MessagesView: View {
             Rectangle().fill(Color.border).frame(width: 1)
             Group {
                 if composingNew {
-                    NewMessageView(onClose: { composingNew = false }) { threadId in
+                    NewMessageView(kept: navigation.classicNewMessage, requests: newMessageRequests, onClose: { composingNew = false }) { threadId in
                         composingNew = false
-                        await loader.refresh(using: model)
+                        await loader.refresh(using: model, afterSend: true)
                         navigation.selectThread(threadId)
                     }
                 } else if let thread = records.first(where: { $0.threadId == selectedThread })
                             ?? (searchSession == session ? searchThread.flatMap { $0.threadId == selectedThread ? $0 : nil } : nil) {
-                    ThreadView(thread: thread, me: myId) { await loader.refresh(using: model) }
+                    ThreadView(thread: thread, me: myId) { await loader.refresh(using: model, afterSend: true) }
                         .id(thread.threadId)
                 } else {
                     // Centred in the pane, like Mail with no message selected.
@@ -43,6 +44,8 @@ struct MessagesView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .navigationTitle("Messages")
+        // Back and Forward open a conversation without a click in the list.
+        .onChange(of: selectedThread) { _, thread in if thread != nil { composingNew = false } }
         .task(id: session) { await loader.load(using: model) }
         .task(id: SearchRequest(target: navigation.searchTarget?.id, session: session)) {
             guard case .thread(let id) = navigation.searchTarget?.destination else { return }
@@ -74,6 +77,7 @@ struct MessagesView: View {
                 if ParityGate.writes {
                     IconButton(Symbol.compose, label: "New message") {
                         composingNew = true
+                        newMessageRequests += 1
                         navigation.selectThread(nil)
                     }
                     .help("New message")
@@ -97,7 +101,7 @@ struct MessagesView: View {
                             composingNew = false
                             navigation.selectThread(thread.threadId)
                         }) {
-                            ThreadRow(thread: thread, isSelected: thread.threadId == selectedThread, me: myId,
+                            ThreadRow(thread: thread, me: myId,
                                       draft: navigation.replyDrafts[thread.threadId])
                         }
                         // A divided row with its own line: its fill covers that line and the one above.
@@ -265,7 +269,6 @@ final class ConversationLoader {
 
 private struct ThreadRow: View {
     let thread: MessageThread
-    let isSelected: Bool
     let me: Int?
     /// Unsent reply text, shown in place of the last message, as Mail marks a draft.
     var draft: String?
@@ -468,7 +471,12 @@ private struct ThreadView: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 0) {
                             if case .failed(let message) = historyState.phase {
-                                ErrorLine(message).padding(.bottom, Space.s8)
+                                HStack(spacing: Space.s8) {
+                                    ErrorLine(message)
+                                    // Earlier messages are asked for again by scrolling up.
+                                    if !loadedHistory { TextButton("Retry") { Task { await loadLatest() } } }
+                                }
+                                .padding(.bottom, Space.s8)
                             }
                             if placements.isEmpty, loadedHistory {
                                 EmptyLine("No messages in this conversation")
@@ -477,7 +485,11 @@ private struct ThreadView: View {
                                 ForEach(placements) { placement in
                                     MessageRow(message: placement.message, threadId: thread.threadId,
                                                placement: placement, isGroup: isGroup,
-                                               imageURL: thread.senderImageURLString(for: placement.message), onChange: onChange)
+                                               imageURL: thread.senderImageURLString(for: placement.message),
+                                               onDeleted: { gone in
+                                                   history[gone.id] = gone
+                                                   updatePlacements()
+                                               }, onChange: onChange)
                                         .padding(.top, placement.isFirst ? 0 : (placement.startsGroup ? Space.s12 : Space.s2))
                                         .id(placement.message.messageId)
                                 }
@@ -533,10 +545,7 @@ private struct ThreadView: View {
             updatePlacements()
         }
         .onChange(of: visibleMessage) { _, visible in requestOlderMessages(near: visible) }
-        .task {
-            await loadHistory(before: nil)
-            requestOlderMessages(near: visibleMessage)
-        }
+        .task { await loadLatest() }
         .task(id: olderCursor) {
             guard let olderCursor else { return }
             await loadHistory(before: olderCursor)
@@ -554,6 +563,11 @@ private struct ThreadView: View {
         guard !Task.isCancelled, hasMoreHistory, olderCursor == nil,
               let visible, placements.prefix(4).contains(where: { $0.id == visible }) else { return }
         olderCursor = placements.first?.id
+    }
+
+    private func loadLatest() async {
+        await loadHistory(before: nil)
+        requestOlderMessages(near: visibleMessage)
     }
 
     private func loadHistory(before cursor: Int64?) async {
@@ -640,6 +654,8 @@ private struct MessageRow: View {
     let isGroup: Bool
     /// The sender's picture, resolved from the thread's participants.
     let imageURL: String?
+    /// The message as it is now. The list read again afterwards carries only the newest messages.
+    let onDeleted: (InstantMessage) -> Void
     let onChange: () async -> Void
     @State private var confirmingDelete = false
     @State private var action = WriteAction()
@@ -900,10 +916,13 @@ private struct MessageRow: View {
 
     private func delete() async {
         let id = message.messageId
-        if await action.run({ _ = try await model.write { try await $0.deleteMessage(messageId: id) } }) {
-            await onChange()
-        }
+        let deleted = await action.run { _ = try await model.write { try await $0.deleteMessage(messageId: id) } }
         confirmingDelete = false
+        guard deleted else { return }
+        var gone = message
+        gone.isDeleted = true
+        onDeleted(gone)
+        await onChange()
     }
 }
 
@@ -927,10 +946,12 @@ private struct ReplyComposer: View {
         nonmutating set { navigation.replyDrafts[threadId] = newValue.isEmpty ? nil : newValue }
     }
     private var textBinding: Binding<String> { Binding(get: { text }, set: { text = $0 }) }
-    @State private var attachments = AttachmentDraft()
-    @State private var action = WriteAction()
+    /// The files and the send are kept with the text, so opening another conversation loses neither.
+    private var compose: NewMessagesCompose { navigation.classicReplyCompose(for: threadId) }
+    private var attachments: AttachmentDraft { compose.attachments }
+    private var action: WriteAction { compose.action }
 
-    private var canSend: Bool { !action.isRunning && !attachments.isLoading && (!text.isBlank || !attachments.files.isEmpty) }
+    private var canSend: Bool { compose.canSend(text: text) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s6) {
@@ -946,6 +967,8 @@ private struct ReplyComposer: View {
     private func send() async {
         guard canSend else { return }
         let body = text
+        // Closing the window meanwhile starts a new set of files, which this send must not clear.
+        let attachments = attachments
         let parts = attachments.files.map(\.part)
         let threadId = threadId
         let sent = await action.run {
@@ -954,7 +977,8 @@ private struct ReplyComposer: View {
             }
         }
         if sent {
-            text = ""
+            // Another reply may have been started in a new window meanwhile.
+            if text == body { text = "" }
             attachments.clear()
             await onSent()
         }

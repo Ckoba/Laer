@@ -4,12 +4,15 @@ import Foundation
 import LaerCore
 import LaerFixtures
 import os
+import UniformTypeIdentifiers
 
 @MainActor
 enum FixtureSession {
     static func launchIfRequested() -> AppModel? {
         let defaults = UserDefaults.standard
-        guard defaults.bool(forKey: "LaerFixtureMode") else { return nil }
+        guard isRequested(in: defaults) else { return nil }
+        SemesterCopy.beginIfNew()
+        if SemesterCopy.semester != nil { WebsiteDown.begin(host: FixtureTransport.site.baseURL.host()) }
         Perf.begin()
         let model = makeModel(signedOut: defaults.bool(forKey: "LaerFixtureSignedOut"))
         Task {
@@ -19,10 +22,18 @@ enum FixtureSession {
                 return
             }
             await start(model)
+            // The files read last are kept in settings, which a fixture account skips; a filled copy brings them back.
+            if SemesterCopy.semester != nil { model.loadRecentFiles(personId: SemesterFolder.me) }
             await model.refreshAll()
             if defaults.bool(forKey: "LaerFixtureOpenReader") { await openReader(in: model) }
         }
         return model
+    }
+
+    /// A live copy is always a fixture copy: opened from the Dock or Finder without its launch arguments, or with
+    /// fixture mode switched off by an argument or a stored setting.
+    static func isRequested(in defaults: UserDefaults) -> Bool {
+        LiveCopy.isOn || defaults.bool(forKey: "LaerFixtureMode")
     }
 
     /// `-LaerFixtureOpenReader YES` opens the fixture syllabus (or the `-LaerFixturePDF` file) in the
@@ -38,7 +49,7 @@ enum FixtureSession {
         quick: Bool = false
     ) -> AppModel {
         let sessionExpired = OSAllocatedUnfairLock(initialState: signedOut)
-        let root = FixtureStorage.newRoot()
+        let root = quick ? FixtureStorage.newRoot() : SemesterCopy.accountRoot ?? FixtureStorage.newRoot()
         return AppModel(
             site: FixtureTransport.site,
             transport: transport ?? FixtureTransport(
@@ -53,7 +64,122 @@ enum FixtureSession {
     fileprivate static func start(_ model: AppModel) async {
         // The cached profile is available even when subsequent fixture reads simulate an expired session.
         let client = ItslearningClient(transport: FixtureWorld())
-        await model.startIsolatedSession(person: try? await client.person())
+        var person = try? await client.person()
+        if let student = SemesterCopy.student { person?.fullName = student.name }
+        await model.startIsolatedSession(person: person)
+    }
+}
+
+/// A live-check copy filled from a folder on this Mac (`SemesterFolder`). `just qa` puts the folder in this copy's own
+/// container, and its presence there is the switch: the copy opens on it with or without launch arguments, and keeps
+/// what the person did beside it, so quitting and reopening goes on where they stopped.
+enum SemesterCopy {
+    private static let root = URL.applicationSupportDirectory.appending(path: "SemesterCopy", directoryHint: .isDirectory)
+    private static let state = root.appending(path: "state", directoryHint: .isDirectory)
+
+    static let semester: SemesterFixtures? = {
+        let data = root.appending(path: "data", directoryHint: .isDirectory)
+        guard LiveCopy.isBuild, FileManager.default.fileExists(atPath: data.path) else { return nil }
+        // Unreadable data stops the copy: opening it on something else would pass for the folder's courses.
+        do { return try SemesterFixtures(folder: data, writes: SemesterWrites(folder: state)) }
+        catch { fatalError("The folder's \(SemesterFolder.fileName) cannot be read: \(error)") }
+    }()
+
+    /// Whose Laer this copy passes for (`just qa <folder> student`), so a tester who believes it is a student meets
+    /// nothing that says test build. Nil for every other copy.
+    static let student: Student? = {
+        guard semester != nil, let data = try? Data(contentsOf: root.appending(path: "student.json")) else { return nil }
+        return try? JSONDecoder().decode(Student.self, from: data)
+    }()
+
+    struct Student: Decodable, Sendable {
+        var name: String
+        var institution: String
+        var host: String
+
+        var site: Site? {
+            URL(string: "https://\(host)").map { Site(shortName: "campus", title: institution, baseURL: $0, customerId: 1) }
+        }
+
+        /// The invented account's name and addresses, in any answer a fixture gives.
+        func dress(_ response: ReadResponse) -> ReadResponse {
+            let text = String(decoding: response.body, as: UTF8.self)
+                .replacingOccurrences(of: "Alex Example", with: name)
+                .replacingOccurrences(of: "example.itslearning.com", with: host)
+                .replacingOccurrences(of: "@example.com", with: "@" + host)
+            return ReadResponse(status: response.status, contentType: response.contentType, body: Data(text.utf8))
+        }
+    }
+
+    static var accountRoot: URL? { semester == nil ? nil : state.appending(path: "account", directoryHint: .isDirectory) }
+
+    /// New data starts as a first run: settings an earlier copy left under this bundle ID go.
+    static func beginIfNew() {
+        guard semester != nil, let id = Bundle.main.bundleIdentifier, !FileManager.default.fileExists(atPath: state.path) else { return }
+        UserDefaults.standard.removePersistentDomain(forName: id)
+        try? FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+    }
+}
+
+/// In a copy filled from a folder the website is down. Its own host is made up, and the real courses' files and posts
+/// link to the real itslearning, where the browser may be signed in to a real account: such a link says the site is
+/// down instead of opening. Other links open as always.
+@MainActor
+enum WebsiteDown {
+    nonisolated(unsafe) private static var host: String?
+    nonisolated(unsafe) private static var isOn = false
+    static var tell: () -> Void = {
+        let alert = NSAlert()
+        alert.messageText = "itslearning is not available"
+        alert.informativeText = "The website is down for maintenance. Try again later."
+        alert.runModal()
+    }
+
+    static func begin(host: String?) {
+        self.host = host?.lowercased()
+        if !isOn { exchange() }
+        isOn = true
+    }
+
+    /// Gives macOS its own methods back.
+    static func end() {
+        if isOn { exchange() }
+        isOn = false
+        host = nil
+    }
+
+    private static func exchange() {
+        for (original, replacement) in [
+            (#selector(NSWorkspace.open(_:) as (NSWorkspace) -> (URL) -> Bool), #selector(NSWorkspace.laerOpen(_:))),
+            (#selector(NSWorkspace.open(_:configuration:completionHandler:)), #selector(NSWorkspace.laerOpen(_:configuration:completionHandler:))),
+        ] {
+            guard let a = class_getInstanceMethod(NSWorkspace.self, original),
+                  let b = class_getInstanceMethod(NSWorkspace.self, replacement) else { continue }
+            method_exchangeImplementations(a, b)
+        }
+    }
+
+    nonisolated static func covers(_ url: URL) -> Bool {
+        guard let address = url.host()?.lowercased().trimmingCharacters(in: ["."]) else { return false }
+        return address == host || address == "itslearning.com" || address.hasSuffix(".itslearning.com")
+    }
+
+    nonisolated fileprivate static func stops(_ url: URL) -> Bool {
+        guard isOn, covers(url) else { return false }
+        Task { @MainActor in tell() }
+        return true
+    }
+}
+
+private extension NSWorkspace {
+    // After the exchange, each calls the system's own method under its own name.
+    @objc func laerOpen(_ url: URL) -> Bool { WebsiteDown.stops(url) || laerOpen(url) }
+
+    @objc func laerOpen(_ url: URL, configuration: NSWorkspace.OpenConfiguration,
+                        completionHandler: (@Sendable (NSRunningApplication?, (any Error)?) -> Void)?) {
+        if WebsiteDown.stops(url) { completionHandler?(nil, nil) } else {
+            laerOpen(url, configuration: configuration, completionHandler: completionHandler)
+        }
     }
 }
 
@@ -89,6 +215,8 @@ extension AppModel {
         await FixtureSession.start(model)
         // A spec's shortcut changes never reach the test host's real preferences.
         model.shortcuts = ShortcutStore(defaults: nil)
+        // Nor does this Mac's keyboard decide which keys they show.
+        MenuKeys.shared.read = { $0 }
         // Specs and snapshots draw the standard look whatever this Mac's display settings are.
         NewUIAccessibility.shared.increaseContrast = false
         NewUIAccessibility.shared.reduceTransparency = false
@@ -99,7 +227,7 @@ extension AppModel {
 /// Synthetic data for UI tests and screenshots, switched on with `-LaerFixtureMode YES`.
 /// Every value is invented. The host is example.itslearning.com.
 struct FixtureTransport: ReadTransport {
-    static let site = FixtureResponses.site
+    static let site = SemesterCopy.student?.site ?? FixtureResponses.site
     let writes = FixtureWrites()
     private let pageReads = OSAllocatedUnfairLock(initialState: 0)
 
@@ -114,6 +242,11 @@ struct FixtureTransport: ReadTransport {
     }
 
     func send(_ request: ReadRequest) async throws -> ReadResponse {
+        let response = try await answer(request)
+        return SemesterCopy.student?.dress(response) ?? response
+    }
+
+    private func answer(_ request: ReadRequest) async throws -> ReadResponse {
         if request.routeTemplate == "sso/url/v1" {
             // A missing hosted file stays missing when the downloader tries a signed link.
             let unavailable = Self.site.baseURL.appending(path: "file/unavailable")
@@ -180,9 +313,10 @@ struct FixtureTransport: ReadTransport {
 }
 
 extension SemesterFixtures {
-    /// The semester chosen with `-LaerFixtureSemester teaching` or `exams`.
+    /// The folder this copy was filled from, or the semester chosen with `-LaerFixtureSemester teaching` or `exams`.
     static var requested: SemesterFixtures? {
-        UserDefaults.standard.string(forKey: "LaerFixtureSemester").flatMap(Phase.init(rawValue:)).map { SemesterFixtures(phase: $0) }
+        SemesterCopy.semester
+            ?? UserDefaults.standard.string(forKey: "LaerFixtureSemester").flatMap(Phase.init(rawValue:)).map { SemesterFixtures(phase: $0) }
     }
 }
 
@@ -201,10 +335,18 @@ enum ScheduledLectureFixtures {
 extension FixtureTransport: WriteTransport {
     /// Answers writes from canned bodies and records them, so UI tests can check what was sent.
     func sendWrite(_ request: WriteRequest) async throws -> ReadResponse {
+        let response = try await answer(request)
+        return SemesterCopy.student?.dress(response) ?? response
+    }
+
+    private func answer(_ request: WriteRequest) async throws -> ReadResponse {
         if isSignedOut() {
             return ReadResponse(status: 401, contentType: "text/html", body: Data())
         }
         writes.record(request)
+        if let body = SemesterFixtures.requested?.answer(request) {
+            return ReadResponse(status: 200, contentType: "application/json", body: Data(body.utf8))
+        }
         let body = FixtureResponses.writeBody(for: request)
         return ReadResponse(status: 200, contentType: "application/json", body: Data(body.utf8))
     }
@@ -249,11 +391,9 @@ enum FixtureFiles {
     @MainActor
     static func stage(_ resource: Resource, chosenPDF: URL?) throws -> FileAcquirer.Staged {
         if let file = SemesterFixtures.requested?.files[resource.elementId] {
-            let staged = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-            try SemesterFiles.pdf(file).write(to: staged, options: .atomic)
-            return .init(file: staged, suggestedName: file.name, contentType: "application/pdf")
+            return try stage(file)
         }
-        guard [702, 704].contains(resource.elementId) else { throw FileAcquirerError.websiteOnly }
+        guard [702, 704].contains(resource.elementId), SemesterCopy.semester == nil else { throw FileAcquirerError.websiteOnly }
         let staged = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         if let chosenPDF {
             try FileManager.default.copyItem(at: chosenPDF, to: staged)
@@ -262,6 +402,20 @@ enum FixtureFiles {
         let scannedPage = UserDefaults.standard.bool(forKey: "LaerFixtureScannedPDF") ? 2 : nil
         try pdf(title: resource.title, scannedPage: scannedPage).write(to: staged, options: .atomic)
         return .init(file: staged, suggestedName: "\(resource.title).pdf", contentType: "application/pdf")
+    }
+
+    /// The real file of a semester read from a folder, or a drawn one. Pages and files the folder lacks open on the website.
+    static func stage(_ file: SemesterFixtures.File) throws -> FileAcquirer.Staged {
+        let staged = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        guard let url = file.url else {
+            guard file.name.lowercased().hasSuffix(".pdf") else { throw FileAcquirerError.websiteOnly }
+            try SemesterFiles.pdf(file).write(to: staged, options: .atomic)
+            return .init(file: staged, suggestedName: file.name, contentType: "application/pdf")
+        }
+        try FileManager.default.copyItem(at: url, to: staged)
+        let ext = url.pathExtension
+        let name = file.name.lowercased().hasSuffix(".\(ext.lowercased())") ? file.name : "\(file.name).\(ext)"
+        return .init(file: staged, suggestedName: name, contentType: UTType(filenameExtension: ext)?.preferredMIMEType ?? "application/octet-stream")
     }
 
     /// A made-up reading about a fictional place, one entry per page. Not real course material.
@@ -369,7 +523,12 @@ final class FixtureNetwork: URLProtocol, @unchecked Sendable {
                 data = Self.avatar(for: url)
                 headers = ["Content-Type": "image/png"]
             default:
-                break
+                if let sent = SemesterFixtures.requested?.writes?.attachment(at: url.path) {
+                    data = sent.data
+                    let type = UTType(filenameExtension: (sent.name as NSString).pathExtension)?.preferredMIMEType
+                    headers = ["Content-Type": type ?? "application/octet-stream",
+                               "Content-Disposition": "attachment; filename*=UTF-8''\(sent.name.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "file")"]
+                }
             }
         }
         headers["Content-Length"] = String(data?.count ?? 0)

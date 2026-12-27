@@ -4,7 +4,7 @@ import OSLog
 import Security
 
 /// The public OAuth client Laer signs in with. This is the identifier other open-source clients
-/// use, not one issued to Laer, so the website session stays available as a fallback.
+/// use, not one issued to Laer.
 public enum OAuthClient {
     /// The public client registered for itslearning's own mobile app. It is shared by every
     /// installation and is not a secret; it identifies the app type, not a person or Laer.
@@ -189,11 +189,10 @@ public struct OAuthTokenClient: Sendable {
             Logger(subsystem: "app.laer.Laer", category: "session").notice("token route status \(http.statusCode)")
             switch http.statusCode {
             case 200..<300: break
-            // A refused redirect ends here: nothing was sent to the new location.
-            case 300..<400: throw APIError.unexpectedStatus(http.statusCode)
             case 400, 401, 403: throw APIError.signedOut
             case 429: throw APIError.throttled(retryAfter: nil)
             case 500..<600: throw APIError.server(status: http.statusCode)
+            // A refused redirect ends here too: nothing was sent to the new location.
             default: throw APIError.unexpectedStatus(http.statusCode)
             }
             let decoded = try ItslearningClient.decode(Response.self, from: data, route: "oauth2/token")
@@ -290,7 +289,7 @@ public final class BearerTransport: WriteTransport, @unchecked Sendable {
     public func sendWrite(_ request: WriteRequest) async throws -> ReadResponse {
         var components = URLComponents()
         components.path = request.path
-        if !request.query.isEmpty { components.queryItems = request.query }
+        components.setRequestQuery(request.query)
         guard let relative = components.string, let url = URL(string: relative, relativeTo: baseURL)?.absoluteURL else {
             throw APIError.unexpectedStatus(0)
         }
@@ -318,7 +317,7 @@ public final class BearerTransport: WriteTransport, @unchecked Sendable {
             return ReadResponse(
                 status: http.statusCode,
                 contentType: http.value(forHTTPHeaderField: "Content-Type") ?? "",
-                retryAfter: http.value(forHTTPHeaderField: "Retry-After").flatMap(TimeInterval.init),
+                retryAfter: http.value(forHTTPHeaderField: "Retry-After").flatMap { ReadResponse.retryAfter(header: $0) },
                 finalURL: http.url,
                 redirectLocation: location.flatMap { $0.isEmpty ? nil : URL(string: $0, relativeTo: http.url)?.absoluteURL },
                 body: data

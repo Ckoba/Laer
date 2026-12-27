@@ -72,6 +72,8 @@ struct NewHomeNotification: Identifiable {
 
     static func displayedStacks(_ items: [Self], filter: Kind?, query: String) -> [Stack] {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The open search field covers the filters, so a search looks through everything.
+        let filter = query.isEmpty ? filter : nil
         let matches = items.filter {
             $0.appearsOnHome && (filter == nil || filter == $0.kind) && $0.matches(query)
         }
@@ -103,7 +105,7 @@ struct NewHomeNotification: Identifiable {
     /// Unfinished work past its deadline, worded and marked red as the course's Updates show the same task.
     func isOverdue(now: Date) -> Bool {
         guard let deadline, deadline < now, case .task(let task)? = destination else { return false }
-        return !NewCourseTasks.Row.isFinished(task)
+        return !task.isFinished
     }
 
     /// When a task is due, as Home and a course's Updates both show it: the weekday and time this week,
@@ -117,6 +119,10 @@ struct NewHomeNotification: Identifiable {
         let dayStyle = sameYear ? style.day().month(.abbreviated) : style.day().month(.abbreviated).year()
         return "\(deadline.formatted(dayStyle)) \(deadline.formatted(style.hour().minute()))"
     }
+
+    /// What clearing it stores. An update's site notice is listed on its own while the updates cannot be read. A task's
+    /// notice never is, and must not hide the task once its deadline, which is in its id, moves.
+    fileprivate var settledIDs: Set<String> { Set([id, kind == .task ? nil : siteReadID].compactMap { $0 }) }
 
     struct Stack: Identifiable {
         let items: [NewHomeNotification]
@@ -183,13 +189,37 @@ final class NewHomeActivity {
     private var seen: Set<String> = []
     private var session: CollectionSession?
     @ObservationIgnored private var settledFileProtected = false
-    @ObservationIgnored private var isLoading = false
+    @ObservationIgnored private var seenFileProtected = false
+    @ObservationIgnored private(set) var isLoading = false
     @ObservationIgnored private var pendingRefresh = false
     @ObservationIgnored private var lastRefresh: ContinuousClock.Instant?
     @ObservationIgnored private var hasCompletedRefresh = false
 
     private var threads = HomeContent.messageThreads()
     private var siteNotifications = CollectionLoader<ParityNotification>(.notifications)
+    @ObservationIgnored private var listMemo = Memo<ListSource, [NewHomeNotification]>()
+    #if DEBUG
+    /// How often the list was made anew, so a spec can check that drawing it again does not.
+    @ObservationIgnored private(set) var listRenewals = 0
+    #endif
+
+    /// Everything the list is made from. Whatever `makeItems` reads belongs here, or a change to it would not show.
+    private struct ListSource: Equatable {
+        let session: CollectionSession
+        let site: URL?
+        /// An unnamed group is titled by a list of its people, put together as the region does.
+        let locale: Locale
+        let courses: [Course]
+        let updates: [Int: [CourseUpdate]]
+        let tasks: [StudyTask]
+        let taskFirstSeen: [Int: Date]
+        let notices: [ParityNotification]
+        let threads: [MessageThread]
+        /// A message's text is read in the background, and is empty until then.
+        let previews: [String]
+        let seen: Set<String>
+        let settled: Set<String>
+    }
 
     func visibleItems(in stacks: [NewHomeNotification.Stack]) -> [NewHomeNotification] {
         stacks.flatMap { stack in openStacks.contains(stack.id) ? stack.items : Array(stack.items.prefix(1)) }
@@ -231,8 +261,8 @@ final class NewHomeActivity {
             hasCompletedRefresh = false
             threads = HomeContent.messageThreads()
             siteNotifications = CollectionLoader(.notifications)
-            settled = loadSettledIDs(at: model.homeActivityURL)
-            seen = savedIDs(at: model.homeSeenActivityURL)
+            (settled, settledFileProtected) = savedIDs(at: model.homeActivityURL)
+            (seen, seenFileProtected) = savedIDs(at: model.homeSeenActivityURL)
             undoIDs = []
             undoDeadline = nil
             saveFailed = false
@@ -302,8 +332,25 @@ final class NewHomeActivity {
         return String(localized: "\(sender) to \(group)")
     }
 
+    /// The list, kept until something in it changes: reading every update's text takes too long to do on each drawing.
     func items(in model: AppModel) -> [NewHomeNotification] {
-        guard session?.matches(model) == true else { return [] }
+        guard let session, session.matches(model) else {
+            listMemo = Memo()
+            return []
+        }
+        let source = ListSource(
+            session: session, site: model.site?.baseURL, locale: .current, courses: model.activeCourses, updates: model.updates,
+            tasks: model.tasks, taskFirstSeen: model.homeTaskFirstSeen, notices: siteNotifications.records,
+            threads: threads.records, previews: threads.records.map { RichTextCache.preview($0.lastMessage?.text ?? "") },
+            seen: seen, settled: settled
+        )
+        return listMemo.value(for: source) { makeItems(in: model) }
+    }
+
+    private func makeItems(in model: AppModel) -> [NewHomeNotification] {
+        #if DEBUG
+        listRenewals += 1
+        #endif
         let siteRecords = siteNotifications.records
         // Different posts can share a course link, so a match needs the same publication time too.
         // Index once by time, and claim each notice for the first update that matches it.
@@ -379,7 +426,7 @@ final class NewHomeActivity {
             )
         }
         return (updates + site + messages + tasks)
-            .filter { !settled.contains($0.id) }
+            .filter { settled.isDisjoint(with: $0.settledIDs) }
             .sorted { ($0.firstSeen ?? $0.date ?? .distantPast, $0.id)
                 > ($1.firstSeen ?? $1.date ?? .distantPast, $1.id) }
     }
@@ -392,7 +439,7 @@ final class NewHomeActivity {
     /// A task is on Home with a real due date, unfinished, in an active course.
     private func isEligible(_ task: StudyTask, courses: [Int: String]) -> Bool {
         realDate(task.deadline) != nil
-            && task.status?.caseInsensitiveCompare("Completed") != .orderedSame
+            && !task.isFinished
             && task.courseId.map { courses[$0] != nil } == true
     }
 
@@ -410,7 +457,6 @@ final class NewHomeActivity {
                 else if !isFeedback, type.contains("task") || type.contains("assignment") { .task }
                 else if type.contains("message") { .message }
                 else { .announcement }
-            guard let title = item.text.map(PlainText.from)?.nonEmpty else { return nil }
             if kind == .task {
                 let task = tasks.first { task in
                     [task.url, task.contentUrl].compactMap(model.absoluteURL).contains(where: urls.contains)
@@ -418,6 +464,7 @@ final class NewHomeActivity {
                 if let task, taskNotifications[task.id] == nil { taskNotifications[task.id] = item }
                 return nil
             }
+            guard let title = item.text.map(PlainText.from)?.nonEmpty else { return nil }
             let id = "notification/\(item.id)"
             return NewHomeNotification(
                 id: id, kind: kind, title: title, body: "", date: item.published,
@@ -434,7 +481,12 @@ final class NewHomeActivity {
         } else {
             selectedID = item.id
             let updated = seen.union([item.id, item.siteReadID].compactMap { $0 })
-            if updated != seen, save(updated, to: model.homeSeenActivityURL) { seen = updated }
+            guard updated != seen else { return }
+            guard !seenFileProtected else {
+                saveFailed = true
+                return
+            }
+            if save(updated, to: model.homeSeenActivityURL) { seen = updated }
         }
     }
 
@@ -444,10 +496,11 @@ final class NewHomeActivity {
             saveFailed = true
             return
         }
-        let updated = settled.union(ids)
+        let all = items(in: model).filter { ids.contains($0.id) }.reduce(into: ids) { $0.formUnion($1.settledIDs) }
+        let updated = settled.union(all)
         guard save(updated, to: model.homeActivityURL) else { return }
         settled = updated
-        undoIDs = ids
+        undoIDs = all
         undoDeadline = nil
         if let selectedID, ids.contains(selectedID) { self.selectedID = nil }
     }
@@ -482,39 +535,30 @@ final class NewHomeActivity {
         if let undoDeadline, now >= undoDeadline { expireUndo() }
     }
 
-    private func loadSettledIDs(at url: URL?) -> Set<String> {
-        settledFileProtected = false
-        guard let url else { return [] }
+    /// The saved ids, and whether the file must not be written over because what it holds is not known.
+    private func savedIDs(at url: URL?) -> (ids: Set<String>, isProtected: Bool) {
+        guard let url else { return ([], false) }
         do {
-            return try readIDs(from: url)
+            return (try JSONDecoder().decode(Set<String>.self, from: Data(contentsOf: url)), false)
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
-            return []
+            return ([], false)
         } catch {
             let log = Logger(subsystem: "app.laer.Laer", category: "home-notifications")
             guard error is DecodingError else {
                 // A file that can't be read right now isn't known to be corrupt. Keep it and don't overwrite it.
-                settledFileProtected = true
-                log.notice("load settled notifications failed (file read)")
-                return []
+                log.notice("load notification state failed (file read)")
+                return ([], true)
             }
-            log.notice("load settled notifications failed (decoding)")
+            log.notice("load notification state failed (decoding)")
             let preserved = url.appendingPathExtension("corrupt-\(UUID().uuidString)")
             do {
                 try FileManager.default.moveItem(at: url, to: preserved)
             } catch {
-                settledFileProtected = true
-                log.notice("preserve settled notifications failed (file move)")
+                log.notice("preserve notification state failed (file move)")
+                return ([], true)
             }
-            return []
+            return ([], false)
         }
-    }
-
-    private func savedIDs(at url: URL?) -> Set<String> {
-        url.flatMap { try? readIDs(from: $0) } ?? []
-    }
-
-    private func readIDs(from url: URL) throws -> Set<String> {
-        try JSONDecoder().decode(Set<String>.self, from: Data(contentsOf: url))
     }
 
     private func save(_ ids: Set<String>, to url: URL?) -> Bool {

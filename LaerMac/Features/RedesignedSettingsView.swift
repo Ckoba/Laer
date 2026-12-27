@@ -16,8 +16,6 @@ struct RedesignedSettingsView: View {
             }
         }
 
-        var icon: String { icon(selected: false) }
-
         func icon(selected: Bool) -> String {
             switch self {
             case .general: selected ? Symbol.settingsFilled : Symbol.settings
@@ -36,7 +34,7 @@ struct RedesignedSettingsView: View {
 
     @AppStorage(Appearance.key) private var appearance = Appearance.system
     @AppStorage(LaerScenePreferences.showsMenuBarKey) private var showsMenuBarExtra = true
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = false
+    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
     @AppStorage(AppModel.fetchesAheadKey) private var fetchesAhead = false
     @AppStorage("LaerSearchOnline") private var onlineEnabled = false
     @AppStorage("LaerIndexArchivedCourses") private var indexArchived = false
@@ -270,7 +268,7 @@ struct RedesignedSettingsView: View {
                 .disabled(model.searchOCRIsClearing)
                 SettingsRule()
                 SettingsRow(title: String(localized: "Recognized text")) {
-                    action("Remove…") { confirmation = .recognizedText }
+                    SettingsTextButton(title: "Remove…") { confirmation = .recognizedText }
                         .accessibilityLabel("Remove recognized text")
                         .disabled(model.searchOCRIsClearing || model.searchIndex == nil)
                 }
@@ -290,7 +288,7 @@ struct RedesignedSettingsView: View {
                         }
                         .font(.system(size: TypeScale.caption))
                     }
-                    action("Rebuild") { Task { await model.rebuildSearchIndex() } }
+                    SettingsTextButton(title: "Rebuild") { Task { await model.rebuildSearchIndex() } }
                         .disabled(model.isIndexing || model.searchOCRIsClearing || model.snapshots == nil)
                 }
             }
@@ -302,7 +300,7 @@ struct RedesignedSettingsView: View {
         SettingsGroup {
             if let site = model.site {
                 identity(title: site.title, subtitle: site.baseURL.host(), symbol: Symbol.institution, round: false, initials: false, tinted: false) {
-                    action("Change…") {
+                    SettingsTextButton(title: "Change…") {
                         if accountAction == .signOut { confirmation = .institution }
                         else { changeInstitution() }
                     }
@@ -318,16 +316,16 @@ struct RedesignedSettingsView: View {
                     subtitle: String(localized: "Signed in with itslearning"), symbol: Symbol.account,
                     initials: !name.isEmpty
                 ) {
-                    action("Sign Out") { Task { await model.signOut() } }
+                    SettingsTextButton(title: "Sign Out") { Task { await model.signOut() } }
                         .disabled(model.isEndingSession)
                 }
             } else {
                 identity(title: String(localized: "Not signed in"), symbol: Symbol.account, initials: false, tinted: false) {
                     switch accountAction {
                     case .chooseInstitution:
-                        action("Choose Institution…") { openWindow(id: "main") }
+                        SettingsTextButton(title: "Choose Institution…") { openWindow(id: "main") }
                     case .signIn:
-                        action("Sign In…") { model.beginSignIn() }
+                        SettingsTextButton(title: "Sign In…") { model.beginSignIn() }
                             .disabled(model.isSigningIn || model.isEndingSession)
                     case .none:
                         ProgressView().controlSize(.small)
@@ -341,7 +339,7 @@ struct RedesignedSettingsView: View {
         if accountAction == .signOut {
             SettingsGroup {
                 SettingsRow(title: String(localized: "Sign out and remove local data")) {
-                    action("Remove…", destructive: true) { confirmation = .localData }
+                    SettingsTextButton(title: "Remove…", destructive: true) { confirmation = .localData }
                         .accessibilityLabel("Sign out and remove local data")
                 }
             }
@@ -399,17 +397,6 @@ struct RedesignedSettingsView: View {
         let name = String(localized: title)
         return SettingsRow(title: name, subtitle: subtitle.map { String(localized: $0) }, icon: icon, iconTint: iconTint) {
             SettingsSwitch(title: name, isOn: isOn)
-        }
-    }
-
-    /// A push button. A destructive one has a red label, never a red fill (ui-redesign.md "Look").
-    private func action(_ title: LocalizedStringKey, destructive: Bool = false, perform: @escaping () -> Void) -> some View {
-        SettingsButton(fill: colors.button, edge: colors.edge, action: perform) {
-            Text(title)
-                .font(.system(size: TypeScale.control, weight: .medium))
-                .foregroundStyle(destructive ? colors.ui.courseOverdue : colors.ui.text)
-                .padding(.horizontal, Space.s12)
-                .frame(height: SettingsMetrics.buttonHeight)
         }
     }
 
