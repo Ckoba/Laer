@@ -414,16 +414,24 @@ import Testing
         @ObservationIgnored var widths: [CGFloat] = []
     }
 
-    private struct WidthHost: View {
+    /// Apart from its host, whose body runs for every sample: a reader made again there counted as changed, or not, by chance.
+    private struct WidthPage: View {
         let frame: WidthFrame
-        let scale: CGFloat
         var body: some View {
             GeometryReader { proxy in
                 let _ = frame.widths.append(proxy.size.width)
                 Color.clear
             }
-            .detailWidthSlide(frame.slide, width: 500, travel: -164)
-            .environment(\.displayScale, scale)
+        }
+    }
+
+    private struct WidthHost: View {
+        let frame: WidthFrame
+        let scale: CGFloat
+        var body: some View {
+            WidthPage(frame: frame)
+                .detailWidthSlide(frame.slide, width: 500, travel: -164)
+                .environment(\.displayScale, scale)
         }
     }
 
