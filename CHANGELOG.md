@@ -4,7 +4,7 @@ Notable changes to Laer are listed here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
-## [0.1.13] - 2026-12-27
+## [0.1.14] - 2026-12-27
 
 The new interface for everyone, search inside slides, and many small fixes.
 
@@ -220,8 +220,8 @@ Bug fixes and polish.
 - Opt-in lecture briefs, made on your Mac with Apple Intelligence.
 - A menu bar icon with upcoming lectures.
 
-[Unreleased]: https://github.com/Ckoba/Laer/compare/v0.1.13...HEAD
-[0.1.13]: https://github.com/Ckoba/Laer/releases/tag/v0.1.13
+[Unreleased]: https://github.com/Ckoba/Laer/compare/v0.1.14...HEAD
+[0.1.14]: https://github.com/Ckoba/Laer/releases/tag/v0.1.14
 [0.1.10]: https://github.com/Ckoba/Laer/releases/tag/v0.1.10
 [0.1.9]: https://github.com/Ckoba/Laer/releases/tag/v0.1.9
 [0.1.8]: https://github.com/Ckoba/Laer/releases/tag/v0.1.8

@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing tag to release, such as v0.1.6
+        description: Existing tag to release, such as v0.1.6; run the workflow from that tag too, or signing is refused
         required: true
         type: string
       publish:
@@ -79,8 +79,8 @@ jobs:
           # the Plans index row is not found through accessibility; and, since the runner image of 16 Dec 2026
           # (cause unknown; both passed there for 0.1.8 and still pass on a Mac), Home's schedule is not found at
           # the Air full-screen size and the course head's ⋯ menu check fails at every width.
-          # A seventh is skipped since 27 Dec 2026: how often the sidebar's test page is laid out comes out wrong
-          # on a busy Mac. The fault is in the test, not in Laer, and mended after 0.1.13: take the skip out for the next one.
+          # A seventh is skipped since 27 Dec 2026: how often the sidebar's test page is laid out came out
+          # wrong on a busy Mac. The fault was in the test, not in Laer, and is mended; the skip can go after 0.1.14.
           xcodebuild -project Laer.xcodeproj -scheme Laer -configuration Debug \
             -destination 'platform=macOS,arch=arm64' -derivedDataPath "$RUNNER_TEMP/dd-test" \
             -onlyUsePackageVersionsFromResolvedFile -only-testing:LaerMacTests \
