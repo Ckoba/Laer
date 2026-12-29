@@ -60,14 +60,38 @@ extension NewUITokens {
     /// near-black on the pale dark-mode red (white there is about 2:1; this is about 8:1).
     var courseOverdueMark: Color { courseDark ? hex(0x1E1E1E) : .white }
 
-    /// Past plans step back: topics and titles share one ink, clear of the quieter notes and times under them
-    /// (owner, 22 Dec 2026).
-    var coursePastTopic: Color { hex(courseDark ? 0xAEAEB6 : 0x44444A) }
-    var coursePastTitle: Color { coursePastTopic }
+    /// The next plan's card in Plans: its hairline draws the edge, and one small shadow lifts it a little off the page.
+    @ViewBuilder var planCard: some View {
+        let shape = RoundedRectangle(cornerRadius: Radius.popover, style: .continuous)
+        shape.fill(courseDark ? hex(0x2A2A2D) : card)
+            .shadow(color: .black.opacity(courseDark ? 0.24 : 0.05), radius: 5, y: 2)
+            .overlay { shape.strokeBorder(increaseContrast ? glassHairline : (courseDark ? Color.white : .black).opacity(0.10), lineWidth: 0.5) }
+    }
+
+    /// Between two plans.
+    var planLine: Color { increaseContrast ? hairline : (courseDark ? Color.white : .black).opacity(0.12) }
+    /// A plan off screen in the tick rail: those in view and the next one are the map, the rest a trace.
+    var railTick: Color { increaseContrast ? muted : hex(courseDark ? 0x48484C : 0xCDCDD0) }
+
     var coursePastFile: Color { hex(courseDark ? 0x9A9AA2 : 0x5A5A60) }
     var coursePastMuted: Color { increaseContrast ? hex(courseDark ? 0x9E9EA6 : 0x525258) : hex(courseDark ? 0x8C8C94 : 0x68686E) }
-    /// Secondary text on the raised next-plan card, a step quieter than its files.
-    /// Under Increase Contrast both take the stepped-up muted.
-    var courseCardMuted: Color { courseDark && !increaseContrast ? hex(0xB8B8BE) : muted }
-    var courseCardTime: Color { courseDark && !increaseContrast ? hex(0xA8A8B0) : muted }
+    /// Behind what a search found.
+    var courseMark: Color { courseDark ? .white.opacity(0.24) : .black.opacity(0.22) }
+
+    /// The text with what a search found marked, by its places in UTF-16.
+    func marking(_ places: [Range<Int>]?, in text: String) -> AttributedString { marking(places, in: AttributedString(text)) }
+
+    func marking(_ places: [Range<Int>]?, in text: AttributedString) -> AttributedString {
+        guard let places, !places.isEmpty else { return text }
+        var text = text
+        let words = String(text.characters)
+        for place in places {
+            let from = String.Index(utf16Offset: place.lowerBound, in: words), to = String.Index(utf16Offset: place.upperBound, in: words)
+            guard let start = AttributedString.Index(from, within: text), let end = AttributedString.Index(to, within: text), start < end else { continue }
+            text[start..<end].backgroundColor = courseMark
+            // Quiet words would be hard to read on it.
+            text[start..<end].foregroundColor = self.text
+        }
+        return text
+    }
 }

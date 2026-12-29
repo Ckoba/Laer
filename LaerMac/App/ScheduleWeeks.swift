@@ -7,8 +7,10 @@ import Observation
 @Observable
 final class ScheduleWeeks {
     enum Surface: Hashable {
-        /// `homeLookAhead` is the week after Home's when the lecture card finds nothing left in Home's week.
-        case home, homeBrowse, homeLookAhead, calendar, redesignedCalendar
+        /// `homeLookAhead` is the other week Home's lecture card may need: the one after Home's when nothing is left in
+        /// Home's week, or this week when the next plan is in a later one.
+        /// `whatsDue` is the weeks of the student's own exam dates, which the calendar may not be showing.
+        case home, homeBrowse, homeLookAhead, redesignedCalendar, whatsDue
     }
 
     struct Request: Equatable {
@@ -92,40 +94,43 @@ final class ScheduleWeeks {
         )
     }
 
-    func load(_ request: Request, on surface: Surface, using model: AppModel) async {
-        guard prepare([request], on: surface, using: model) else { return }
+    /// `others` are the weeks the screen shows beside this one. When two of its surfaces change places, each reads its
+    /// new week by itself, and the first one would drop the week the other is about to need.
+    func load(
+        _ request: Request, on surface: Surface, beside others: [(request: Request?, surface: Surface)] = [], using model: AppModel
+    ) async {
+        guard prepare([request], on: surface, beside: others, using: model) else { return }
+        await loadPrepared(request, on: surface, using: model)
+    }
+
+    /// Reads a week again if `surface` still shows it. After a wait the screen may have moved on, and asking for the old week
+    /// with `load` would drop the new one.
+    func reload(_ request: Request, on surface: Surface, using model: AppModel) async {
+        guard session == request.session else { return }
         await loadPrepared(request, on: surface, using: model)
     }
 
     /// The month grid needs all its weeks together, including the days from neighboring months.
-    func loadCalendar(_ requests: [Request], using model: AppModel) async {
-        let surface = Surface.redesignedCalendar
+    func loadCalendar(_ requests: [Request], on surface: Surface = .redesignedCalendar, using model: AppModel) async {
         guard prepare(requests, on: surface, using: model) else { return }
         // The weeks are read together; each one still checks it is wanted before it shows.
         await withTaskGroup(of: Void.self) { group in
             for request in requests {
-                group.addTask { await self.loadCalendarWeek(request, using: model) }
+                group.addTask { await self.loadPrepared(request, on: surface, using: model) }
             }
         }
     }
 
-    private func loadCalendarWeek(_ request: Request, using model: AppModel) async {
-        let surface = Surface.redesignedCalendar
-        guard request.session.isCurrent(model), requestedWeeks[surface]?.contains(request.start) == true else { return }
-        await loadPrepared(request, on: surface, using: model)
-    }
-
-    private func prepare(_ requests: [Request], on surface: Surface, using model: AppModel) -> Bool {
+    private func prepare(
+        _ requests: [Request], on surface: Surface, beside others: [(request: Request?, surface: Surface)] = [], using model: AppModel
+    ) -> Bool {
         guard let request = requests.first, request.session.isCurrent(model) else { return false }
         if session != request.session {
             reset()
             session = request.session
         }
-        let dates = Set(requests.map(\.start))
-        if surface == .calendar, let previous = requestedWeeks[surface], previous != dates {
-            model.navigation.cancelScheduledEventOpening()
-        }
-        requestedWeeks[surface] = dates
+        for case (let other?, let surface) in others { requestedWeeks[surface] = [other.start] }
+        requestedWeeks[surface] = Set(requests.map(\.start))
         // A week neither screen is using can be restored from disk on the next visit.
         let inUse = Set(requestedWeeks.values.joined())
         entries = entries.filter { inUse.contains($0.key) }
@@ -133,6 +138,7 @@ final class ScheduleWeeks {
     }
 
     private func loadPrepared(_ request: Request, on surface: Surface, using model: AppModel) async {
+        guard request.session.isCurrent(model), requestedWeeks[surface]?.contains(request.start) == true else { return }
         let id = UUID()
         entries[request.start, default: Entry()].pending[surface] = id
         entries[request.start]?.phase = .loading
@@ -195,20 +201,8 @@ struct ScheduleWeek {
             return day.map { [$0] } ?? []
         }
         return days.filter { day in
-            !calendar.isDateInWeekend(day.date) || day.blocks.contains { surface == .calendar || !$0.isAllDay }
+            !calendar.isDateInWeekend(day.date) || day.blocks.contains { surface == .redesignedCalendar || !$0.isAllDay }
         }
-    }
-
-    func title(for visible: [ScheduleDay], isDay: Bool, calendar: Calendar = .current) -> String {
-        let first = visible.first?.date ?? start
-        let last = visible.last?.date ?? (calendar.date(byAdding: .day, value: 6, to: start) ?? start)
-        let dates = Date.FormatStyle(calendar: calendar, timeZone: calendar.timeZone)
-        if isDay { return first.formatted(dates.weekday(.wide).day().month(.wide)) }
-        if last <= first || calendar.isDate(first, equalTo: last, toGranularity: .month) {
-            return first.formatted(dates.month(.wide).year())
-        }
-        let range = Date.IntervalFormatStyle(calendar: calendar, timeZone: calendar.timeZone)
-        return (first..<last).formatted(range.month(.abbreviated).year())
     }
 
     static func start(of date: Date, calendar: Calendar = .current) -> Date {
@@ -220,72 +214,11 @@ struct ScheduleWeek {
         return (day, start(of: day, calendar: calendar))
     }
 
-    static func todayAndTomorrow(in days: [ScheduleDay], calendar: Calendar = .current) -> [ScheduleDay] {
-        days.filter { calendar.isDateInToday($0.date) || calendar.isDateInTomorrow($0.date) }
-    }
-
     static func upcomingBlocks(in days: [ScheduleDay], now: Date) -> [ScheduleBlock] {
         days.flatMap(\.blocks)
             .filter { !$0.isAllDay && $0.end > now }
             .sorted { $0.start < $1.start }
     }
-
-    static func preview(from upcoming: [ScheduleBlock], now: Date, calendar: Calendar = .current) -> ArraySlice<ScheduleBlock> {
-        let tomorrow = calendar.date(byAdding: .day, value: 1, to: now) ?? now
-        let near = upcoming.filter {
-            calendar.isDate($0.start, inSameDayAs: now) || calendar.isDate($0.start, inSameDayAs: tomorrow)
-        }
-        if near.isEmpty, let first = upcoming.first {
-            return upcoming.prefix { calendar.isDate($0.start, inSameDayAs: first.start) }
-        }
-        return near[...]
-    }
-
-    static func stripBlocks(in day: ScheduleDay) -> [ScheduleBlock] {
-        day.blocks.filter(\.isAllDay) + day.blocks.filter { !$0.isAllDay }
-    }
-
-    static func dayLabels(_ day: ScheduleDay) -> (weekday: String, number: String) {
-        (day.date.formatted(.dateTime.weekday(.abbreviated)), day.date.formatted(.dateTime.day()))
-    }
-
-    enum TimeLabel {
-        case strip(now: Date)
-        case preview(now: Date)
-        case calendar
-    }
-
-    static func timeLabel(for block: ScheduleBlock, as label: TimeLabel) -> String {
-        var time: String { StudyDates.timeRange(block.start, block.end) }
-        switch label {
-        case .strip(let now):
-            if block.isAllDay { return String(localized: "All day") }
-            return ongoingLabel(for: block, now: now) ?? time
-        case .preview(let now):
-            if let ongoing = ongoingLabel(for: block, now: now) { return ongoing }
-            let calendar = Calendar.current
-            if calendar.isDate(block.start, inSameDayAs: now) { return time }
-            let day = calendar.isDateInToday(now)
-                ? dayWord.string(from: block.start)
-                : block.start.formatted(date: .complete, time: .omitted)
-            return "\(day) · \(time)"
-        case .calendar:
-            return time
-        }
-    }
-
-    private static func ongoingLabel(for block: ScheduleBlock, now: Date) -> String? {
-        guard block.start <= now, block.end > now else { return nil }
-        return "\(String(localized: "Now"))–\(StudyDates.time(block.end))"
-    }
-
-    private static let dayWord: DateFormatter = {
-        let f = DateFormatter()
-        f.dateStyle = .full
-        f.timeStyle = .none
-        f.doesRelativeDateFormatting = true
-        return f
-    }()
 
     /// One chip per all-day event, spanning every visible day it covers; rows keep overlapping chips apart.
     struct AllDaySpan: Identifiable {
@@ -307,10 +240,13 @@ struct ScheduleWeek {
                 }
             }
         }
-        var rowEnds: [Int] = []
-        for k in spans.indices {
-            let row = rowEnds.firstIndex { $0 < spans[k].first } ?? rowEnds.count
-            if row == rowEnds.count { rowEnds.append(spans[k].last) } else { rowEnds[row] = spans[k].last }
+        // An exam takes the first row, since Month and Week have room for only the first ones.
+        let exams = spans.indices.filter { OwnExamDay.isExam(spans[$0].block.event) }
+        var rows: [[ClosedRange<Int>]] = []
+        for k in exams + spans.indices.filter({ !exams.contains($0) }) {
+            let days = spans[k].first...spans[k].last
+            let row = rows.firstIndex { !$0.contains { $0.overlaps(days) } } ?? rows.count
+            if row == rows.count { rows.append([days]) } else { rows[row].append(days) }
             spans[k].row = row
         }
         return spans
@@ -336,24 +272,6 @@ struct ScheduleWeek {
         }
         flush()
         return result
-    }
-
-    static func hourText(_ hour: Int, on day: Date?) -> String {
-        if let day {
-            let time = day.addingTimeInterval(Double(hour) * 3600)
-            return Calendar.current.component(.minute, from: time) == 0
-                ? time.formatted(.dateTime.hour()) : StudyDates.time(time)
-        }
-        // The shared gutter gives clock times for ordinary days.
-        guard hour < 24 else { return "" }
-        var format = Date.FormatStyle.dateTime.hour()
-        format.timeZone = .gmt
-        return Date(timeIntervalSince1970: Double(hour) * 3600).formatted(format)
-    }
-
-    static func timeNeedsLabel(_ time: Date, hour: Int, calendar: Calendar) -> Bool {
-        let clock = calendar.dateComponents([.hour, .minute], from: time)
-        return clock.hour != hour || clock.minute != 0
     }
 }
 
@@ -426,15 +344,16 @@ extension AppModel {
     }
 
     func loadWeekEvents(weekContaining date: Date, calendar: Calendar = .current) async -> CalendarWeekLoad {
-        let session = CollectionSession(self)
+        let session = CollectionSession(self), search = account?.search
+        guard let reads = account?.reads else { return .cancelled }
         guard let collection = SnapshotCollection.weekEvents(containing: date, calendar: calendar) else {
             return .failed(String(localized: "The week couldn’t be loaded."))
         }
         do {
             // Only full weeks are stored. The live calendar can show partial results.
-            let (result, saved) = try await readAndCommit(collection, session: session, savePartial: false)
+            let (result, saved) = try await reads.readAndCommit(collection, savePartial: false)
             guard session.isCurrent(self), !result.isComplete || saved != nil else { return .cancelled }
-            await indexEvents(result.items, store: session.store)
+            await search?.indexEvents(result.items)
             guard session.isCurrent(self) else { return .cancelled }
             return .loaded(result.items, isComplete: result.isComplete)
         } catch is CancellationError {

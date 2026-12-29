@@ -9,7 +9,7 @@ struct NewCalendarInspector: View {
     @Environment(\.locale) private var locale
     @Environment(\.colorScheme) private var scheme
     @FocusState private var focusedFile: String?
-    @State private var openedFileID: String?
+    @State private var openedFile: NewHomeLectureMaterials.Opened?
     @State private var contentHeight: CGFloat?
     @State private var actionsHeight: CGFloat = 0
     @State private var eventMenuHovered = false
@@ -68,12 +68,12 @@ struct NewCalendarInspector: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Calendar details")
         .task(id: courseID) {
-            if let courseID { await model.loadPlans(courseId: courseID) }
+            if let courseID { await model.account?.content.loadPlans(courseId: courseID) }
         }
-        .onChange(of: model.viewerItem?.id) { previous, current in
-            guard current == nil, openedFileID == previous else { return }
-            focusedFile = previous
-            openedFileID = nil
+        .onChange(of: model.reader.item?.id) { previous, current in
+            guard current == nil, let opened = openedFile, opened.resource == previous else { return }
+            focusedFile = opened.row
+            openedFile = nil
         }
     }
 
@@ -83,12 +83,12 @@ struct NewCalendarInspector: View {
             courseTitle: presentation.course.heading, courseId: presentation.course.courseId,
             plan: presentation.plan, event: block.event, room: presentation.course.room
         )
-        let course = presentation.course.courseId.flatMap { id in model.courses.first { $0.id == id } }
+        let course = presentation.course.courseId.flatMap { id in model.account?.courses.all.first { $0.id == id } }
         // The calendar's own language: the day and from–to, never Home's countdown, which beside a clock reads
         // as the event's length.
         let timing = presentation.exactTime(calendar: calendar, locale: locale, now: now)
         let offersPlans = !showsEventActions && lecture.plan == nil && presentation.canOpenPlan
-            && course.map { model.plansState[$0.id]?.phase != .loading } == true
+            && course.map { model.account?.content.plansState[$0.id]?.phase != .loading } == true
         // Title first, then its details grouped close under it in one quiet style, as on Home's lecture card.
         if showsEventActions {
             heading(presentation.title)
@@ -140,7 +140,7 @@ struct NewCalendarInspector: View {
         if lecture.plan != nil, let courseID = lecture.courseId {
             planMaterials(lecture, courseID: courseID)
         } else if let course, presentation.canOpenPlan {
-            switch model.plansState[course.id]?.phase {
+            switch model.account?.content.plansState[course.id]?.phase {
             case .loading:
                 Spinner()
             case .failed(let reason):
@@ -164,7 +164,7 @@ struct NewCalendarInspector: View {
     }
 
     private func eventActions(_ presentation: NewCalendarEventPresentation) -> some View {
-        let course = model.courses.first { $0.id == presentation.course.courseId }
+        let course = model.account?.courses.all.first { $0.id == presentation.course.courseId }
         let website = EventMenuItems.website(for: presentation, course: course, model: model)
         let copyTitle = presentation.course.room == nil
             ? String(localized: "Copy time") : String(localized: "Copy time and room")
@@ -212,7 +212,7 @@ struct NewCalendarInspector: View {
         }
 
         var body: some View {
-            let course = model.courses.first { $0.id == presentation.course.courseId }
+            let course = model.account?.courses.all.first { $0.id == presentation.course.courseId }
             if let course {
                 Button { navigation.show(.course(course.id)) } label: {
                     Label("Open course", systemImage: Symbol.forward)
@@ -222,6 +222,12 @@ struct NewCalendarInspector: View {
                 Label(copyTitle, systemImage: Symbol.copy)
             }
             if let website = Self.website(for: presentation, course: course, model: model) { OpenOnWebsiteItem(url: website) }
+            // Home offers only starred courses, so the date must be able to go where it stands.
+            if OwnExamDay.isOwn(presentation.block.event), let courseID = presentation.course.courseId {
+                Button { model.account?.study.removeExamDay(courseId: courseID) } label: {
+                    Label("Remove date", systemImage: Symbol.trash)
+                }
+            }
         }
     }
 
@@ -263,28 +269,8 @@ struct NewCalendarInspector: View {
     }
 
     @ViewBuilder private func planMaterials(_ lecture: NewHomeLecture, courseID: Int) -> some View {
-        let files = lecture.fileRows(in: navigation)
-        let readings = lecture.readings(site: model.site?.baseURL)
-        if !files.isEmpty || !readings.isEmpty {
-            VStack(spacing: 0) {
-                ForEach(Array(readings.enumerated()), id: \.offset) { _, reading in
-                    NewHomeLectureReading(reading: reading)
-                }
-                ForEach(Array(files.enumerated()), id: \.offset) { index, row in
-                    if index != 0 || !readings.isEmpty {
-                        Rectangle().fill(tokens.hairline).frame(height: 0.5)
-                            .padding(.horizontal, 10)
-                    }
-                    NewHomeLectureFile(
-                        element: row.element, resource: row.resource, focusedFile: $focusedFile
-                    ) {
-                        if navigation.openPlanElement(row.element, courseId: courseID, plan: lecture.plan) != nil {
-                            openedFileID = row.resource.id
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, -10)
+        if !lecture.files.isEmpty || !lecture.readings(site: model.site?.baseURL).isEmpty {
+            NewHomeLectureMaterials(lecture: lecture, courseId: courseID, focusedFile: $focusedFile, isRuled: true) { openedFile = $0 }
         } else if lecture.showsEmptyPlan {
             Text("No materials posted.").font(NewUITokens.font(.content)).foregroundStyle(tokens.muted)
         }
@@ -325,18 +311,18 @@ struct NewCalendarInspector: View {
 
     private var agenda: some View {
         let end = calendar.date(byAdding: .day, value: 14, to: now) ?? now
-        let items = model.tasks.compactMap { task -> (task: StudyTask, date: Date)? in
+        let items = (model.account?.tasks.all ?? []).compactMap { task -> (task: StudyTask, date: Date)? in
             guard let date = realDate(task.deadline), date < end, !task.isFinished else { return nil }
             return (task, date)
         }
         let overdue = items.filter { $0.date < now }.sorted { ($0.date, $0.task.id) > ($1.date, $1.task.id) }
         let upcoming = items.filter { $0.date >= now }.sorted { ($0.date, $0.task.id) < ($1.date, $1.task.id) }
         let today = calendar.startOfDay(for: now)
-        let exams = model.ownExamDays(calendar: calendar).filter { exam in
-            guard exam.date >= today, exam.date < end else { return false }
-            let week = ScheduleWeeks.Request(weekContaining: exam.date, model: model, calendar: calendar)
-            return !model.scheduleWeeks.week(week, on: .redesignedCalendar).holds(exam, courses: model.courses)
+        let own = model.ownExamDays(calendar: calendar).filter { $0.date >= today && $0.date < end }.map { exam in
+            (exam: exam, week: ScheduleWeeks.Request(weekContaining: exam.date, model: model, calendar: calendar))
         }
+        let exams = own.filter { !model.scheduleWeeks.week($0.week, on: .whatsDue).holds($0.exam, courses: model.account?.courses.all ?? []) }.map(\.exam)
+        let weeks = own.reduce(into: [ScheduleWeeks.Request]()) { if $0.last != $1.week { $0.append($1.week) } }
         let ahead = (exams.map { (date: $0.date, item: AgendaItem.exam($0)) } + upcoming.map { ($0.date, .task($0.task)) })
             .enumerated().sorted { ($0.element.date, $0.offset) < ($1.element.date, $1.offset) }.map(\.element)
         let rows = overdue.map { (date: $0.date, item: AgendaItem.task($0.task)) } + ahead
@@ -358,10 +344,12 @@ struct NewCalendarInspector: View {
                 .padding(.horizontal, -8)
             }
             // An exam in the list says nothing about deadlines that were not read.
-            if items.isEmpty, exams.isEmpty || model.tasksState.lastSuccess == nil || model.tasksState.phase != .idle {
-                EmptyState(state: model.tasksState, empty: "Nothing due in the next two weeks")
+            if items.isEmpty, exams.isEmpty || model.account?.tasks.state.lastSuccess == nil || model.account?.tasks.state.phase != .idle {
+                EmptyState(state: model.account?.tasks.state ?? CollectionState(), empty: "Nothing due in the next two weeks")
             }
         }
+        // Whether itslearning has the exam too is only known once its week is read.
+        .task(id: weeks) { await model.scheduleWeeks.loadCalendar(weeks, on: .whatsDue, using: model) }
     }
 
     private enum AgendaItem {

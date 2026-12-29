@@ -16,13 +16,13 @@ struct SavedFilesSettings<Location: View>: View {
 
     private struct Removal {
         let target: Target
-        let store: DownloadStore
+        let files: AccountFiles
         let assets: [LocalAsset]
     }
 
     private struct Refresh: Equatable {
-        let store: ObjectIdentifier?
-        let revision: Int
+        let files: ObjectIdentifier?
+        let revision: Int?
         let courses: [Course]
     }
 
@@ -42,16 +42,15 @@ struct SavedFilesSettings<Location: View>: View {
                 location()
             }
             if let storage, !storage.groups.isEmpty {
-                let badges = SidebarCourseInitials.make(for: model.courses, locale: locale)
+                let badges = SidebarCourseInitials.make(for: model.account?.courses.all ?? [], locale: locale)
                 SettingsGroup {
                 ScrollView {
                     VStack(spacing: 0) {
                         ForEach(storage.groups) { group in
                             if group.id != storage.groups.first?.id { SettingsRule() }
                             HStack(spacing: Space.s12) {
-                                if let course = model.courses.first(where: { $0.courseId == group.id }),
-                                   let badge = badges[course.id] {
-                                    SidebarCourseBadgeView(badge: badge, courseID: course.id)
+                                if let id = group.id, let badge = badges[id] {
+                                    SidebarCourseBadgeView(badge: badge, courseID: id)
                                 }
                                 SettingsRowText(title: group.title)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -72,14 +71,14 @@ struct SavedFilesSettings<Location: View>: View {
                 ErrorLine("Some saved files couldn’t be removed.")
             }
         }
-        .task(id: Refresh(store: model.downloads.map(ObjectIdentifier.init),
-                          revision: model.savedStorageRevision, courses: model.courses)) {
-            let store = model.downloads
-            let files = await model.savedFileStorage()
-            guard !Task.isCancelled, store === model.downloads else { return }
-            storage = files
+        .task(id: Refresh(files: (model.account?.files).map(ObjectIdentifier.init),
+                          revision: model.account?.files.storageRevision, courses: model.account?.courses.all ?? [])) {
+            let files = model.account?.files
+            let current = await files?.storage() ?? SavedFileStorage()
+            guard !Task.isCancelled, files === model.account?.files else { return }
+            storage = current
         }
-        .onChange(of: model.downloads.map(ObjectIdentifier.init)) {
+        .onChange(of: (model.account?.files).map(ObjectIdentifier.init)) {
             storage = nil
             confirmation = nil
             removalFailed = false
@@ -104,9 +103,9 @@ struct SavedFilesSettings<Location: View>: View {
                         .contentTransition(.numericText(value: Double(bytes)))
                         .foregroundStyle(colors.ui.muted)
                     SettingsTextButton(title: "Remove…") {
-                        guard let store = model.downloads else { return }
+                        guard let files = model.account?.files else { return }
                         removalFailed = false
-                        changeConfirmation(Removal(target: target, store: store, assets: assets))
+                        changeConfirmation(Removal(target: target, files: files, assets: assets))
                     }
                     .accessibilityLabel(target == .all ? "Remove all saved files" : "Remove course’s saved files")
                     .disabled(assets.isEmpty || removing)
@@ -130,9 +129,9 @@ struct SavedFilesSettings<Location: View>: View {
         NewHomeInput.animate(animation) { confirmation = nil }
         removing = true
         Task {
-            let removed = await model.removeSavedFiles(request.assets, in: request.store)
-            let current = await model.savedFileStorage()
-            if request.store === model.downloads {
+            let removed = await request.files.removeSavedFiles(request.assets)
+            let current = await request.files.storage()
+            if !request.files.isClosed {
                 removalFailed = !removed
                 NewHomeInput.animate(animation) { storage = current }
             }

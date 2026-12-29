@@ -146,34 +146,6 @@ struct GeneratedBriefTests {
         concepts: [BriefConcept(term: "Example", definition: "A [[made-up]] thing.")]
     )
 
-    @Test func showsLikeAFolderBrief() {
-        let note = brief.lectureNote
-        #expect(note.courseId == 11)
-        #expect(note.brief?.summary?.kind == .fifteenMinutes)
-        #expect(note.brief?.sections.map(\.kind) == [.lead, .fifteenMinutes, .keyConcepts, .questionForClass])
-    }
-
-    @Test func danishBriefUsesDanishHeadings() {
-        var danish = brief
-        danish.language = "da"
-        #expect(danish.lectureNote.brief?.sections.compactMap(\.title) == ["Hvis du kun har 15 minutter", "Nøglebegreber", "Spørgsmål til timen"])
-    }
-
-    @Test func markdownRoundTripsThroughTheParser() throws {
-        let zone = try #require(TimeZone(identifier: "Europe/Berlin"))
-        let start = Date(timeIntervalSince1970: 1_800_000_000)
-        let text = brief.markdown(start: start, timeZone: zone)
-        let note = try #require(LectureNoteParser.parse(text, path: "Laer/example.md"))
-        #expect(note.courseId == 11)
-        #expect(note.timeZone == zone)
-        #expect(note.start == Calendar.current.date(bySetting: .second, value: 0, of: start))
-        #expect(note.brief?.sections.map(\.kind) == [.lead, .fifteenMinutes, .keyConcepts, .questionForClass])
-        // Model text cannot add headings or wikilinks to the note.
-        #expect(!text.contains("[["))
-        #expect(!text.contains("\n## Not"))
-        #expect(note.brief?.summary?.body == "The reading argues an example. Not a heading")
-    }
-
     @Test func sourceKeyChangesWithANewerCopy() {
         let asset = LocalAsset(id: "LearningToolElement-702", relativePath: "a", displayName: "a.pdf", byteCount: 10, contentType: nil, downloadedAt: Date(timeIntervalSince1970: 1))
         var newer = asset

@@ -15,7 +15,10 @@ enum FileExport {
     /// read here, on the main actor; a fresh copy of the file is opened and encoded in the background.
     static func write(_ document: PDFDocument, from source: URL, to destination: URL) async {
         let rotations = (0..<document.pageCount).map { document.page(at: $0)?.rotation ?? 0 }
+        // A fresh copy of a file that asks for a password is locked and can't be encoded.
+        let unlocked = UnlockedPDFCopy(of: document, source: source)
         let encoded: Data? = await Task.detached(priority: .userInitiated) {
+            if let unlocked { return unlocked.document.dataRepresentation() }
             guard let copy = PDFDocument(url: source), copy.pageCount == rotations.count else { return nil }
             for (index, rotation) in rotations.enumerated() { copy.page(at: index)?.rotation = rotation }
             return copy.dataRepresentation()
@@ -28,12 +31,15 @@ enum FileExport {
         await place(destination) { data }
     }
 
-    static func annotatedPDF(from source: URL, marks: [ReaderMark], rotations: [Int], to destination: URL) async {
+    static func annotatedPDF(from source: URL, unlocked: UnlockedPDFCopy?, marks: [ReaderMark], rotations: [Int], to destination: URL) async {
         guard source.standardizedFileURL.resolvingSymlinksInPath() != destination.standardizedFileURL.resolvingSymlinksInPath() else {
             show(CocoaError(.fileWriteFileExists), for: destination)
             return
         }
-        await place(destination) { try ReaderMark.annotatedPDF(from: source, marks: marks, rotations: rotations) }
+        await place(destination) {
+            if let unlocked { return try ReaderMark.annotatedPDF(in: unlocked.document, marks: marks, rotations: rotations) }
+            return try ReaderMark.annotatedPDF(from: source, marks: marks, rotations: rotations)
+        }
     }
 
     private static func place(_ destination: URL, bytes: @escaping @Sendable () throws -> Data) async {

@@ -170,8 +170,6 @@ private func waitUntil(_ condition: @Sendable () async -> Bool, sourceLocation: 
         await #expect(throws: RefreshError.paused) {
             try await coordinator.run(key: "other", generation: 1) { 1 }
         }
-        await coordinator.resume()
-        #expect(try await coordinator.run(key: "other", generation: 1) { 1 } == 1)
     }
 
     @Test(arguments: [3600.0, 1e300, .infinity])

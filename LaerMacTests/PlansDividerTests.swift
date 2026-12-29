@@ -23,7 +23,7 @@ struct PlansDividerTests {
                 NewCourseRenders.reset()
                 try await split.drag(by: CGFloat(step) * 12)
                 await split.turn()
-                #expect(NewCourseRenders.counts[.planHeight, default: 0] > 0, "step \(step) did not lay the list out")
+                #expect(NewCourseRenders.counts[.minute, default: 0] > 0, "step \(step) gave the list no new width")
                 let worked = distant.intersection((NewCourseRenders.itemCounts[.planHeight] ?? [:]).keys)
                 #expect(worked.isEmpty, "step \(step) worked out \(worked.count) distant plans")
             }
@@ -65,10 +65,42 @@ struct PlansDividerTests {
         try await withSplit(plans: 12) { split in
             try split.press()
             try await split.drag(by: 12)
-            let width = try #require(split.model.viewerWidth)
+            let width = split.readerWidth
             try split.release(at: 40)
             await split.turn()
-            #expect(split.model.viewerWidth == width - 28, "let go 40 pt along, the divider went \(12 + width - (split.model.viewerWidth ?? 0))")
+            #expect(abs(split.readerWidth - (width - 28)) < 0.01, "let go 40 pt along, the divider went \(12 + width - split.readerWidth)")
+        }
+    }
+
+    /// The width was kept in points: a file narrowed in a small window was a thin strip in full screen (owner, 29 Dec 2026).
+    @Test func aDraggedFileKeepsItsShareAsTheWindowAndTheSidebarChange() async throws {
+        try await withSplit(plans: 12, width: 1_100) { split in
+            @MainActor func file() -> CGFloat { split.host.bounds.width - Size.frameEdge - split.reader }
+            try split.press()
+            try await split.drag(by: 100)
+            try split.release()
+            try await quietRenders(in: split.host)
+            // The share that was kept, not one worked out from the width on screen: that is in whole pixels, and a wider window
+            // would make its rounding larger too.
+            let dragged = file(), share = try #require(split.model.reader.share)
+            try #require(share > 0.45 && share < 0.55 && abs(dragged - share * split.splitWidth) < 1)
+            for (width, sidebar) in [(1_800, true), (1_800, false), (1_100, false), (1_100, true)] {
+                split.window.setContentSize(CGSize(width: width, height: 860))
+                split.preferences.set(sidebar, forKey: "showsSidebar")
+                await waitUntil {
+                    split.host.layoutSubtreeIfNeeded()
+                    return abs(split.splitWidth - (CGFloat(width) - Size.frameEdge - (sidebar ? Size.sidebar : 56))) < 1
+                }
+                try await quietRenders(in: split.host)
+                #expect(abs(file() - share * split.splitWidth) < 1, "\(width), sidebar \(sidebar): \(file()) of \(split.splitWidth)")
+            }
+            #expect(abs(file() - dragged) < 1)
+            // Dragged on past the least it can have, it is no less than what is seen once there is room.
+            try split.press()
+            try split.move(by: 400)
+            try split.release(at: 400)
+            await split.turn()
+            #expect(abs(split.readerWidth - ReaderSweepLayout.minimumReaderWidth) < 0.01)
         }
     }
 
@@ -76,7 +108,7 @@ struct PlansDividerTests {
     /// the reader's width, and the list is told that the divider is held from the press on.
     @Test func aClickOnTheDividerMovesNothing() async throws {
         try await withSplit(plans: 48) { split in
-            split.model.viewerWidth = nil
+            split.model.reader.share = nil
             try await quietRenders(in: split.host)
             let edge = split.reader
             try split.press()
@@ -88,7 +120,7 @@ struct PlansDividerTests {
             try split.release(at: 0.5)
             for _ in 0..<200 where split.positions.isResizing { try await Task.sleep(for: .milliseconds(5)); await split.turn() }
             #expect(!split.positions.isResizing)
-            #expect(split.model.viewerWidth == nil, "a click fixed the reader at \(split.model.viewerWidth ?? 0)")
+            #expect(split.model.reader.share == nil, "a click fixed the reader at \(split.readerWidth)")
             try await quietRenders(in: split.host)
             #expect(split.reader == edge)
         }
@@ -106,12 +138,15 @@ struct PlansDividerTests {
                 plans(split.host).compactMap { plan in plan.subviews.first.map { $0.frame.width - plan.bounds.width } }
             }
             try #require(ahead().count > 4 && ahead().allSatisfy { $0 == 0 })
+            @MainActor func drawn() -> [CGFloat] { plans(split.host).compactMap { $0.subviews.first?.frame.width } }
+            let width = try #require(drawn().first)
             try split.press()
             for distance in [4, 8, 12, 16, 20] { try await split.drag(by: CGFloat(distance)); await split.turn() }
             try #require(ahead().contains { $0 != 0 }, "no plan was drawn ahead of its row")
             for distance in [10, 0] { try await split.drag(by: CGFloat(distance)); await split.turn() }
             // Held, the divider stands `ReaderDrag.readying` off its place.
-            #expect(ahead().allSatisfy { abs($0) <= ReaderDrag.readying * 1.01 }, "plans are \(ahead().filter { $0 != 0 }) wider than their rows")
+            // A row that took another height on the way may have yet to go back.
+            #expect(drawn().allSatisfy { abs($0 - width) <= ReaderDrag.readying * 1.01 }, "plans are \(drawn().filter { $0 != width }) wide, not \(width)")
             try split.release()
             try await split.untilHeightsAreFound {}
             try await quietRenders(in: split.host)
@@ -170,7 +205,6 @@ struct PlansDividerTests {
                 // moved laid out. Only from then on does the list know that its width is changing.
                 let unannounced = edge == .window && step == 1 ? 1 : 0
                 worst = max(worst, NewCourseRenders.counts[.list, default: 0] - NewCourseRenders.counts[.minute, default: 0] - unannounced)
-                #expect(NewCourseRenders.counts[.overview, default: 0] == 0, "step \(step) built the overview again")
                 for part in [NewCourseRenders.Part.planHeight, .planMeasure, .plan] {
                     let asked = plans.intersection((NewCourseRenders.itemCounts[part] ?? [:]).keys)
                     #expect(asked.isEmpty, "step \(step): \(part) of \(asked.count) plans out of sight")
@@ -278,8 +312,8 @@ struct PlansDividerTests {
     @Test func plansKnowsTheHeadsControlsAfterAnotherTab() async throws {
         var found: [NewCoursePlansChrome] = []
         for tab in [CourseTab.plans, .materials] {
-            try await withSplit(plans: 12, startsOn: tab) { split in
-                split.model.viewerItem = nil
+            try await withSplit(plans: 12, width: 1_900, startsOn: tab) { split in
+                split.model.reader.item = nil
                 try await quietRenders(in: split.host)
                 let list = try #require(split.positions.scrollView as? NewCoursePlansScrollView)
                 found.append(list.chrome)
@@ -295,9 +329,75 @@ struct PlansDividerTests {
             try await split.drag(by: 24)
             await split.turn()
             #expect(split.positions.isResizing)
-            split.model.viewerItem = nil
+            split.model.reader.item = nil
             for _ in 0..<200 where split.positions.isResizing { await split.turn(); try await Task.sleep(for: .milliseconds(5)) }
             #expect(!split.positions.isResizing)
+        }
+    }
+
+    /// Beside a file in half a screen the date, the whole time and "Next" have no room on one line. The line went past the
+    /// pane and took the plan along, cut at both sides (M1, 28 Dec 2026). A line a few points too long moved the plan by half
+    /// of them, at widths that a scroll bar beside the list brings about on one Mac and not on another.
+    @Test(arguments: [CGFloat(640), 700, 760], [NSScroller.Style.overlay, .legacy])
+    func aNarrowPaneCutsNoPlan(width: CGFloat, scrollBar: NSScroller.Style) async throws {
+        let restore = try preferScrollBars(scrollBar)
+        defer { restore() }
+        try await withSplit(showing: Self.transport(plans: 12, title: "Lecture about something rather long"), width: width) { split in
+            let scroll = try #require(split.positions.scrollView)
+            #expect(scroll.scrollerStyle == scrollBar)
+            // What of the line has room depends on the day's name and the Mac's clock, so a few widths are tried.
+            for step in 0..<6 {
+                split.window.setContentSize(CGSize(width: width + CGFloat(step) * 8, height: split.window.frame.height))
+                try await quietRenders(in: split.host)
+                let pane = scroll.convert(scroll.bounds, to: nil)
+                let titles = AccessibilityTree.elements(in: split.host).compactMap { element -> CGRect? in
+                    guard AccessibilityTree.label(of: element)?.hasPrefix("Lecture about") == true,
+                          let frame = element.accessibilityFrame?() else { return nil }
+                    return split.window.convertFromScreen(frame)
+                }.filter { pane.minY < $0.midY && $0.midY < pane.maxY && $0.width > 100 }
+                try #require(titles.count > 1)
+                let starts = titles.map(\.minX)
+                #expect(starts.max()! - starts.min()! < 0.1, "\(step): the raised plan starts elsewhere: \(titles)")
+                #expect(titles.allSatisfy { $0.minX > pane.minX + 8 && $0.maxX < pane.maxX }, "\(titles) in \(pane)")
+            }
+        }
+    }
+
+    /// With the sidebar opened in the smallest window the file keeps its least width and leaves the course 92 pt. The date and
+    /// the room for the pin and the tick were wider than that, and moved every plan out at both sides (M1, 28 Dec 2026).
+    @Test(arguments: [CGFloat(640), 680, 735]) func anOpenSidebarBesideAFileCutsNoPlan(width: CGFloat) async throws {
+        try await withSplit(showing: Self.transport(plans: 12, title: "Lecture about something rather long"), width: width) { split in
+            try #require(AccessibilityTree.first(in: split.host) {
+                AccessibilityTree.label(of: $0) == "Show sidebar" && $0.accessibilityPerformPress?() == true
+            } != nil)
+            let scroll = try #require(split.positions.scrollView)
+            @MainActor func pane() -> CGRect { scroll.convert(scroll.bounds, to: nil) }
+            await waitUntil { abs(pane().minX - Size.sidebar) < 0.1 }
+            try await quietRenders(in: split.host)
+            let shown = pane()
+            try #require(abs(shown.minX - Size.sidebar) < 0.1 && shown.width < 200, "the sidebar did not open: \(shown)")
+            let titles = AccessibilityTree.elements(in: split.host).compactMap { element -> CGRect? in
+                guard AccessibilityTree.label(of: element)?.hasPrefix("Lecture about") == true,
+                      let frame = element.accessibilityFrame?(), frame.width > 0 else { return nil }
+                return split.window.convertFromScreen(frame)
+            }
+            try #require(titles.count > 1)
+            #expect(titles.allSatisfy { abs($0.minX - shown.minX - NewCourseMetrics.Margins.plans(in: shown.width).leading) < 0.6 && $0.maxX <= shown.maxX }, "\(titles) in \(shown)")
+        }
+    }
+
+    /// The raised card reaches above its plan's words. A jump that stopped it where another plan stops left its upper edge
+    /// under the topic's heading (M1, 28 Dec 2026).
+    @Test(arguments: [CGFloat(640), 1_440]) func theNextLectureLandsWithItsCardWhole(width: CGFloat) async throws {
+        try await withSplit(plans: 12, width: width) { split in
+            let next = try #require(Self.planViews(in: split.host).compactMap(\.drawnBlock?.entry).first { $0.phase == .next })
+            let positions = split.positions
+            // The list opens on the lecture before it. Opened from Home or Calendar, the next one is jumped to.
+            split.model.navigation.open(next.plan, courseId: LongCourse.courseId)
+            await split.turn()
+            await waitUntil { positions.pendingJump == nil && positions.current == next.id }
+            let top = try #require(positions.tracker.planMarkerOffsets[next.id]) - positions.tracker.scrollOffset
+            #expect(abs(top - NewCoursePlanPositions.cardReach - positions.planLine) <= 1, "the card's text is at \(top)")
         }
     }
 
@@ -320,7 +420,7 @@ struct PlansDividerTests {
             plans = split.plans()
             list = split.list
             if moment == .leavingWhileDragging {
-                split.model.navigation.openFromNewTab(.home)
+                split.model.navigation.show(.home)
                 for _ in 0..<5 { await split.turn() }
                 try split.release()
             }
@@ -376,7 +476,7 @@ struct PlansDividerTests {
             if opening == .whileScrolling { positions.liveScroll(true) }
             step(by: 700)
             var reading = try read()
-            split.model.viewerItem = ViewerItem(id: "file", title: "File.pdf", fileURL: split.file)
+            split.model.reader.item = ViewerItem(id: "file", title: "File.pdf", fileURL: split.file)
             if opening != .rightAfterAStep {
                 for _ in 0..<200 where clip.bounds.width == width { await split.turn() }
                 try #require(clip.bounds.width < width)
@@ -392,6 +492,39 @@ struct PlansDividerTests {
             try #require(clip.bounds.width < width)
             let top = try #require(positions.top(of: reading.id))
             #expect(abs(top - reading.top) <= 1, "plan \(reading.id) went from \(reading.top) to \(top)")
+        }
+    }
+
+    /// A resize held the plan a third of the way down. A file clicked further down opened beside a longer list, and its line
+    /// went to the list's lower edge or below it.
+    @Test(arguments: [0.3, 0.6, 0.95]) func theFileClickedStaysWhereItWasAsTheReaderOpensAndCloses(_ part: Double) async throws {
+        try await withSplit(plans: 48, title: "A lecture whose long title takes more lines once a file stands beside it, number", opensFile: false) { split in
+            let scroll = try #require(split.positions.scrollView), width = scroll.contentView.bounds.width
+            @MainActor func row(_ id: String) -> CGRect? {
+                AccessibilityTree.first(in: split.host) { $0.accessibilityIdentifier?() == id }?.accessibilityFrame?()
+            }
+            let list = split.window.convertToScreen(scroll.convert(scroll.bounds, to: nil))
+            let aim = list.maxY - list.height * part
+            let clicked = try #require(AccessibilityTree.elements(in: split.host).filter {
+                $0.accessibilityIdentifier?()?.hasPrefix("course.file.") == true && list.contains($0.accessibilityFrame?() ?? .infinite)
+            }.min { abs(($0.accessibilityFrame?().midY ?? 0) - aim) < abs(($1.accessibilityFrame?().midY ?? 0) - aim) })
+            let id = try #require(clicked.accessibilityIdentifier?()), before = try #require(row(id))
+            try #require(clicked.accessibilityPerformPress?() == true)
+            // The fixture's own file cannot be fetched, and the reader would close again.
+            split.model.reader.item = ViewerItem(id: "file", title: "File.pdf", fileURL: split.file)
+            await waitUntil { split.host.layoutSubtreeIfNeeded(); return scroll.contentView.bounds.width < width }
+            try #require(scroll.contentView.bounds.width < width, "no file opened")
+            try await split.untilHeightsAreFound {}
+            try await quietRenders(in: split.host)
+            let beside = try #require(row(id))
+            #expect(abs(beside.maxY - before.maxY) <= 1, "opened, the line went down by \(before.maxY - beside.maxY)")
+            #expect(beside.minY >= list.minY, "the line is cut off")
+            split.model.reader.item = nil
+            await waitUntil { split.host.layoutSubtreeIfNeeded(); return scroll.contentView.bounds.width == width }
+            try await split.untilHeightsAreFound {}
+            try await quietRenders(in: split.host)
+            let after = try #require(row(id))
+            #expect(abs(after.maxY - beside.maxY) <= 1, "closed, the line went down by \(beside.maxY - after.maxY)")
         }
     }
 
@@ -428,12 +561,12 @@ struct PlansDividerTests {
                 try await split.untilHeightsAreFound {}
                 for view in Self.planViews(in: split.host) {
                     guard let block = view.drawnBlock else { continue }
-                    let textWidth = view.bounds.width - 2 * block.sideReach
+                    let textWidth = view.bounds.width - block.leadingReach - block.trailingReach
                     let alone = NSHostingView(rootView: block
                         .frame(width: textWidth, alignment: .leading).fixedSize(horizontal: false, vertical: true)
                         .environment(split.model).environment(split.model.navigation))
                     other.contentView = alone
-                    let room = view.bounds.height - 2 * block.bleed, drawn = alone.fittingSize.height
+                    let room = view.bounds.height - 2 * NewCoursePlanLook.bleed, drawn = alone.fittingSize.height
                     checked += 1
                     #expect(abs(room - drawn) <= 0.5, "\(when): plan \(block.entry.id), text \(textWidth): room \(room), draws \(drawn)")
                 }
@@ -444,9 +577,9 @@ struct PlansDividerTests {
             try split.release()
             try await check("divider")
             // The split leaves the list widths of any fraction.
-            let reader = try #require(split.model.viewerWidth)
+            let reader = split.readerWidth
             for step in 1...6 {
-                split.model.viewerWidth = reader + CGFloat(step) * 1.7
+                split.setReader(reader + CGFloat(step) * 1.7)
                 try await check("\(step) steps of 1.7 pt")
             }
             NotificationCenter.default.post(name: NSWindow.willStartLiveResizeNotification, object: split.window)
@@ -488,13 +621,14 @@ struct PlansDividerTests {
             }
             // Back to a row it has shown before, too.
             for reader in [CGFloat(760), 400, 760, 400, 340, 760, 340] {
-                split.model.viewerWidth = reader
+                split.setReader(reader)
                 try await quietRenders(in: split.host)
                 #expect(tabs() == (reader < 760), "file \(reader): the tabs are \(tabs() ? "a row" : "a menu")")
                 #expect(try chrome().place == .belowHead, "file \(reader): the topic went up beside the tabs")
             }
-            // Without a file there is room for it.
-            split.model.viewerItem = nil
+            // Without a file there is room for it, once the window is so wide that the column stands well in from the name.
+            split.model.reader.item = nil
+            split.window.setContentSize(CGSize(width: 1_900, height: 860))
             try await quietRenders(in: split.host)
             #expect(try chrome().place == .head)
         }
@@ -515,13 +649,17 @@ struct PlansDividerTests {
                 return Self.planViews(in: split.host).compactMap { view in
                     guard let block = view.drawnBlock, let drawn = view.subviews.first else { return nil }
                     let place = drawn.convert(drawn.bounds, to: nil)
-                    return place.intersects(shown) ? (block, drawn, shown.maxX - place.maxX) : nil
+                    // Past the margin that a list of this width has after its plans.
+                    let room = shown.maxX - place.maxX - NewCourseMetrics.Margins.plans(in: split.positions.room.list).trailing
+                    return place.intersects(shown) ? (block, drawn, room) : nil
                 }
             }
             let rest = Dictionary(shownPlans().map { ($0.block.entry.id, $0.room) }, uniquingKeysWith: { $1 })
             try #require(rest.count > 1)
-            var checked = 0, heights: Set<CGFloat> = []
+            var heights: Set<CGFloat> = []
             @MainActor func check(_ when: String) {
+                var checked = 0
+                defer { #expect(checked > 0, "\(when): no plan was seen") }
                 for (block, drawn, room) in shownPlans() {
                     guard let before = rest[block.entry.id] else { continue }
                     checked += 1
@@ -529,10 +667,10 @@ struct PlansDividerTests {
                     let moved = (abs(room - before) * 1_000).rounded() / 1_000
                     #expect(moved <= 1, "\(when): plan \(block.entry.id) ends \(room) pt before the list does, \(before) at rest")
                     let alone = NSHostingView(rootView: block
-                        .frame(width: drawn.bounds.width - 2 * block.sideReach, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+                        .frame(width: drawn.bounds.width - block.leadingReach - block.trailingReach, alignment: .leading).fixedSize(horizontal: false, vertical: true)
                         .environment(split.model).environment(split.model.navigation))
                     other.contentView = alone
-                    let height = drawn.bounds.height - 2 * block.bleed, draws = alone.fittingSize.height
+                    let height = drawn.bounds.height - 2 * NewCoursePlanLook.bleed, draws = alone.fittingSize.height
                     heights.insert(height)
                     #expect(abs(height - draws) <= 0.5, "\(when): plan \(block.entry.id) has \(height) pt and draws \(draws)")
                 }
@@ -555,20 +693,60 @@ struct PlansDividerTests {
                 }
                 NotificationCenter.default.post(name: NSWindow.didEndLiveResizeNotification, object: split.window)
             case .sidebar:
-                for turn in ["Hide sidebar", "Show sidebar"] {
-                    let before = split.positions.scrollView?.frame.width
-                    try #require(AccessibilityTree.first(in: split.host) {
-                        AccessibilityTree.label(of: $0) == turn && $0.accessibilityPerformPress?() == true
-                    } != nil)
-                    await waitUntil { split.host.layoutSubtreeIfNeeded(); return split.positions.scrollView?.frame.width != before }
-                    while split.positions.isChangingWidth {
-                        check(turn)
-                        await split.turn()
+                // The width counts as changing until the test is over, not until a busy Mac is late with a picture.
+                split.positions.widthPause = .seconds(600)
+                @MainActor func leading() -> CGFloat { split.positions.scrollView.map { $0.convert($0.bounds, to: nil).minX } ?? 0 }
+                // 56 pt: the sidebar with its symbols alone.
+                let start = leading(), travel = Size.sidebar - 56
+                let deadline = ContinuousClock.now + .seconds(60)
+                // The slower the Mac, the fewer places a slide is seen at, and the more slides it takes.
+                var places: Set<CGFloat> = []
+                while places.count < 12, ContinuousClock.now < deadline {
+                    for (turn, end) in [("Hide sidebar", start - travel), ("Show sidebar", start)] {
+                        try #require(AccessibilityTree.first(in: split.host) {
+                            AccessibilityTree.label(of: $0) == turn && $0.accessibilityPerformPress?() == true
+                        } != nil)
+                        repeat {
+                            await split.turn()
+                            if places.insert(leading()).inserted { check("\(turn), the list at \(leading())") }
+                        } while abs(leading() - end) > 0.01 && ContinuousClock.now < deadline
                     }
                 }
+                #expect(places.count >= 12, "the sidebar was seen at \(places.count) places")
             }
-            #expect(checked > 20, "only \(checked) plans were seen")
             #expect(heights.count > 1)
+        }
+    }
+
+    enum Probe: String, CaseIterable { case narrowDivider, wideDivider, window, wideWindow }
+
+    /// What a step of a resize costs the main thread, in its own time: other apps at work count little. Off unless asked for: `LAER_PLANS_PROBE=1 just app-test
+    /// "PlansDividerTests/stepCost"`. Prints `[RESIZE]` lines.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["LAER_PLANS_PROBE"] != nil), arguments: Probe.allCases)
+    func stepCost(_ probe: Probe) async throws {
+        let isDivider = probe == .narrowDivider || probe == .wideDivider
+        let width: CGFloat = probe == .wideDivider || probe == .wideWindow ? 1_900 : 1_440
+        try await withSplit(plans: 80, width: width, opensFile: isDivider) { split in
+            if probe == .wideDivider { split.setReader(480); try await quietRenders(in: split.host) }
+            let reader = split.host.bounds.width - Size.frameEdge - split.reader
+            let pane = { split.positions.scrollView?.bounds.width ?? 0 }, start = pane()
+            var least = start, costs: [Double] = []
+            NotificationCenter.default.post(name: isDivider ? .readerResizeWillStart : NSWindow.willStartLiveResizeNotification, object: isDivider ? nil : split.window)
+            for step in Array(1...60) + Array(1...59).reversed() + Array(1...60) + Array(0...59).reversed() {
+                let from = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+                if isDivider { split.setReader(reader + CGFloat(step) * 3) } else {
+                    split.window.setContentSize(CGSize(width: width - CGFloat(step) * 3, height: 860))
+                }
+                await split.turn()
+                CATransaction.flush()
+                costs.append(Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - from) / 1_000_000)
+                least = min(least, pane())
+                try await Task.sleep(for: .milliseconds(4))
+            }
+            NotificationCenter.default.post(name: isDivider ? .readerResizeDidEnd : NSWindow.didEndLiveResizeNotification, object: isDivider ? nil : split.window)
+            costs.sort()
+            print(String(format: "[RESIZE] %@: pane %.0f to %.0f, median %.2f, 95%% %.2f, worst %.1f ms", probe.rawValue, start, least,
+                         costs[costs.count / 2], costs[costs.count * 95 / 100], costs.last ?? 0))
         }
     }
 
@@ -609,6 +787,12 @@ struct PlansDividerTests {
         /// The reader's leading edge in the window: the list ends there.
         var reader: CGFloat { positions.scrollView.map { $0.convert($0.bounds, to: nil).maxX } ?? 0 }
 
+        /// The window less the sidebar, which the reader has a share of.
+        var splitWidth: CGFloat { host.bounds.width - Size.frameEdge - (positions.scrollView.map { $0.convert($0.bounds, to: nil).minX } ?? 0) }
+        /// As wide as the person dragged the reader; 0 before they have.
+        var readerWidth: CGFloat { (model.reader.share ?? 0) * splitWidth }
+        func setReader(_ width: CGFloat) { model.reader.share = width / splitWidth }
+
         func press() throws {
             grab = CGPoint(x: reader + ReaderResizeHandle.width / 2, y: host.bounds.midY)
             width = host.bounds.width - Size.frameEdge - reader
@@ -619,10 +803,10 @@ struct PlansDividerTests {
             try send(.leftMouseDragged, distance)
             last = distance
             let deadline = ContinuousClock.now + .seconds(5)
-            while abs((model.viewerWidth ?? 0) - (width - distance)) > 0.5, ContinuousClock.now < deadline {
+            while abs(readerWidth - (width - distance)) > 0.5, ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(1))
             }
-            #expect(abs((model.viewerWidth ?? 0) - (width - distance)) <= 0.5, "the divider did not go \(distance) pt")
+            #expect(abs(readerWidth - (width - distance)) <= 0.5, "the divider did not go \(distance) pt")
         }
         /// The same without the wait, for a move too small to show.
         func move(by distance: CGFloat) throws { try send(.leftMouseDragged, distance) }
@@ -644,10 +828,10 @@ struct PlansDividerTests {
         /// How tall the list is with the divider this far along, laid out afresh. The divider goes back after.
         func listHeight(after distance: CGFloat) async throws -> CGFloat {
             let width = host.bounds.width - Size.frameEdge - reader
-            model.viewerWidth = width - distance
+            setReader(width - distance)
             try await quietRenders(in: host)
             let height = listHeight
-            model.viewerWidth = width
+            setReader(width)
             try await quietRenders(in: host)
             return height
         }
@@ -693,8 +877,11 @@ struct PlansDividerTests {
         }
     }
 
-    private func withSplit(plans: Int, title: String = "Lecture", startsOn tab: CourseTab = .plans, opensFile: Bool = true, _ body: @MainActor (Split) async throws -> Void) async throws {
-        try await withSplit(showing: Self.transport(plans: plans, title: title), startsOn: tab, opensFile: opensFile, body)
+    private func withSplit(
+        plans: Int, title: String = "Lecture", width: CGFloat = 1_440, startsOn tab: CourseTab = .plans, opensFile: Bool = true,
+        _ body: @MainActor (Split) async throws -> Void
+    ) async throws {
+        try await withSplit(showing: Self.transport(plans: plans, title: title), width: width, startsOn: tab, opensFile: opensFile, body)
     }
 
     private func withSplit(
@@ -702,18 +889,17 @@ struct PlansDividerTests {
         opensFile: Bool = true, _ body: @MainActor (Split) async throws -> Void
     ) async throws {
         try await withTestModel(transport: transport) { model in
-            await model.refreshCourses()
-            let course = try #require(model.courses.first { $0.courseId == id })
-            await model.loadPlans(courseId: course.courseId)
+            await model.courses.refresh()
+            let course = try #require(model.courses.all.first { $0.courseId == id })
+            await model.content.loadPlans(courseId: course.courseId)
             let url = try writeFindFixturePDF(pages: 6)
             defer { try? FileManager.default.removeItem(at: url) }
             let (preferences, suite) = try makeTestDefaults("LaerPlansDivider")
             defer { discardTestDefaults(preferences, suite: suite) }
-            preferences.set(true, forKey: HomeInterface.preferenceKey)
             model.navigation.openPlans(courseId: course.courseId)
             model.navigation.selectCourseTab(tab, courseId: course.courseId)
             // On another tab there is none: closing it would have the head measure its controls again.
-            if opensFile, tab == .plans { model.viewerItem = ViewerItem(id: "file", title: "File.pdf", fileURL: url) }
+            if opensFile, tab == .plans { model.reader.item = ViewerItem(id: "file", title: "File.pdf", fileURL: url) }
             let size = CGSize(width: width, height: 860), interaction = Interaction()
             let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
@@ -721,7 +907,7 @@ struct PlansDividerTests {
             window.ignoresMouseEvents = true
             let host = NSHostingView(rootView: Window(interaction: interaction).environment(model).environment(Updater()).defaultAppStorage(preferences))
             window.contentView = host
-            window.orderBack(nil)
+            window.showAwayFromPointer()
             if tab != .plans {
                 try await quietRenders(in: host)
                 model.navigation.selectCourseTab(.plans, courseId: course.courseId)

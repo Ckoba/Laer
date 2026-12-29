@@ -12,15 +12,12 @@ extension ReaderChrome {
 struct FileViewerHost: View {
     @Environment(AppModel.self) private var model
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
     @AppStorage(LaerScenePreferences.showsReaderControlsKey) private var showsReaderControls = true
     var focusesDocument = false
-    let onToggleFull: (() -> Void)?
     @State private var find: ReaderFind
     @State private var front = ReaderInFront()
     @State private var findFocusRequest = 0
     @State private var leftPageForFind = false
-    @State private var findStart: LaerPDFView.FindStart?
     @State private var asksForPage = false
     @State private var pageEntry = ""
     @AppStorage(ReaderChrome.pagesPinnedKey) private var pagesPinned = false
@@ -38,10 +35,9 @@ struct FileViewerHost: View {
     /// The two files of a pair sit side by side, not one above the other.
     @State private var pairsSideways = false
 
-    init(focusesDocument: Bool = false, onToggleFull: (() -> Void)? = nil, find: ReaderFind = ReaderFind(),
+    init(focusesDocument: Bool = false, find: ReaderFind = ReaderFind(),
          initialDrawer: ReaderDrawerSection? = nil, initialMarkup: Bool = false) {
         self.focusesDocument = focusesDocument
-        self.onToggleFull = onToggleFull
         self.initialMarkup = initialMarkup
         _find = State(initialValue: find)
         _showsDrawer = State(initialValue: initialDrawer != nil)
@@ -49,11 +45,11 @@ struct FileViewerHost: View {
     }
 
     private func toggleFull() {
-        if let onToggleFull { onToggleFull() } else { model.setReaderFull(!model.viewerIsFull) }
+        model.reader.setFull(!model.reader.isFull)
     }
 
     private var activeFindTarget: ReaderFindTarget? {
-        guard front.target?.fileID == model.viewerItem?.id else { return nil }
+        guard front.target?.fileID == model.reader.item?.id else { return nil }
         return front.target
     }
 
@@ -61,7 +57,7 @@ struct FileViewerHost: View {
 
     /// The document the keys go to: the paired reading once it is clicked, and otherwise the open tab.
     private var keyedController: PDFController? {
-        if let reading = model.viewerTabs.first(where: { $0.id == model.pairedReadingID }), let url = model.shownURL(for: reading),
+        if let reading = model.reader.tabs.first(where: { $0.id == model.reader.pairedReadingID }), let url = model.shownURL(for: reading),
            let controller = PDFControllers.controller(for: url), controller.view.holdsKeys { return controller }
         return activeFindTarget?.controller
     }
@@ -85,10 +81,10 @@ struct FileViewerHost: View {
     /// While the page Find brought up is still in view, more typing goes on from where the search began.
     private func search(_ query: String, in target: ReaderFindTarget?) {
         var page = target?.controller.pageIndex ?? 0
-        if let shown = find.shownPage, let view = target?.view, findStart?.page.document === view.document, view.isShowing(page: shown) {
+        if let shown = find.shownPage, let view = target?.view, front.findStart?.page.document === view.document, view.isShowing(page: shown) {
             page = shown
         } else {
-            findStart = target?.view.findStart
+            front.findStart = target?.view.findStart
         }
         find.search(query, in: target?.document, from: page)
     }
@@ -102,14 +98,14 @@ struct FileViewerHost: View {
         view.findBarBottom = findBarBottom
         // The only match is stepped to again: someone may have scrolled away from it.
         view.showCurrentFindMatch(match, again: match === shown)
-        findStart = view.findStart
+        front.findStart = view.findStart
     }
 
     private func returnFromFind() {
-        guard find.foundNothing, let shown = find.shownPage, let findStart, let view = activeFindTarget?.view,
+        guard find.foundNothing, let shown = find.shownPage, let start = front.findStart, let view = activeFindTarget?.view,
               // Someone who has scrolled away since stays there.
               view.isShowing(page: shown) else { return }
-        view.returnFromFind(to: findStart)
+        view.returnFromFind(to: start)
     }
 
     var body: some View {
@@ -118,12 +114,12 @@ struct FileViewerHost: View {
             .background { tabKeyAlternates }
             // For Close Tab, Show Previous or Next Tab and the numbered tabs, in this window only.
             .fileTabActions(
-                isActive: model.viewerItem != nil,
-                hasOthers: model.viewerTabs.count > 1,
-                close: { if let item = model.viewerItem { model.closeTab(item) } },
-                previous: { model.showTab(offset: -1) },
-                next: { model.showTab(offset: 1) },
-                show: { model.showTab(number: $0) }
+                isActive: model.reader.item != nil,
+                hasOthers: model.reader.tabs.count > 1,
+                close: { if let item = model.reader.item { model.reader.closeTab(item) } },
+                previous: { model.reader.showTab(offset: -1) },
+                next: { model.reader.showTab(offset: 1) },
+                show: { model.reader.showTab(number: $0) }
             )
             .readerPageActions(
                 available: activeFindTarget != nil,
@@ -150,12 +146,12 @@ struct FileViewerHost: View {
     /// and ⇧⌘[, so these two are buttons of their own, hidden, and wrap round as the menu's do.
     private var tabKeyAlternates: some View {
         Group {
-            Button("Show Previous Tab") { model.showTab(offset: -1) }
+            Button("Show Previous Tab") { model.reader.showTab(offset: -1) }
                 .shortcut(.previousTabAlternate)
-            Button("Show Next Tab") { model.showTab(offset: 1) }
+            Button("Show Next Tab") { model.reader.showTab(offset: 1) }
                 .shortcut(.nextTabAlternate)
         }
-        .disabled(model.viewerTabs.count < 2)
+        .disabled(model.reader.tabs.count < 2)
         .opacity(0)
         .frame(width: 0, height: 0)
         .accessibilityHidden(true)
@@ -163,53 +159,48 @@ struct FileViewerHost: View {
     }
 
     private var readerWithTabs: some View {
-        readerLayout
+        readerDocuments
             .background { ReaderPaneProbe(handoff: focusHandoff) }
             .background { HiddenPDFTabs(shelf: tabControllers.shelf).frame(width: 0, height: 0) }
             .onChange(of: pageAppearance) { tabControllers.setHiddenPageAppearance(pageAppearance) }
             // Focus mode widens the reader as the maximise does. Pages keep their size, in hidden tabs too, whose
             // panels are not there to see it.
-            .onChange(of: model.readerIsFocused) { readerWidthChanged() }
-            .onChange(of: model.viewerIsFull) { _, full in
+            .onChange(of: model.reader.isFocused) { readerWidthChanged() }
+            .onChange(of: model.reader.isFull) { _, full in
                 readerWidthChanged()
                 if full { focusHandoff.maximise(document: activeFindTarget?.view) } else { focusHandoff.restore() }
             }
             .modifier(ReaderFocusLayer(find: find, isFullScreen: $isFullScreen, handoff: focusHandoff,
                                        markup: activeMarkup, controller: activeFindTarget?.controller))
-            .overlay(alignment: .topTrailing) { if !usesNewUI { findBar } }
-            .onChange(of: model.viewerTabs) { _, tabs in
+            .onChange(of: model.reader.tabs) { _, tabs in
                 // A closed reader slides out with its pages on it; they go once it has disappeared.
                 if !tabs.isEmpty { tabControllers.prune(keeping: tabs) }
             }
-            .onChange(of: model.viewerItem?.id) {
+            .onChange(of: model.reader.item?.id) {
                 if let window = focusHandoff.window, LaerPDFView.holdingKeys(in: window) != nil {
                     tabKeyFocus.window = window
                 }
-                if let item = model.viewerItem, item.isNewTab || item.websiteURL != nil {
+                if let item = model.reader.item, item.isNewTab || item.websiteURL != nil {
                     tabKeyFocus.window = nil
                 }
                 find.close()
+                // Its page keeps a closed file's pictures in memory.
+                front.findStart = nil
                 cancelCitationOpen()
             }
-            .onChange(of: model.pairedReadingID) { _, reading in
+            .onChange(of: model.reader.pairedReadingID) { _, reading in
                 if reading == nil { restoreKeyFocusIfNeeded(for: activeFindTarget?.view) }
             }
-            .onChange(of: model.viewerItem?.pagesRequest, initial: true) { _, request in
-                if usesNewUI, request != nil {
+            .onChange(of: model.reader.item?.pagesRequest, initial: true) { _, request in
+                if request != nil {
                     drawerSection = .pages
                     showsDrawer = true
-                }
-            }
-            .onChange(of: usesNewUI) {
-                if !usesNewUI {
-                    cancelCitationOpen()
-                    model.closeCitedReading()
                 }
             }
     }
 
     private func readerWidthChanged() {
-        tabControllers.readerWidthChanged(inSplit: !model.viewerIsFull && !model.readerIsFocused)
+        tabControllers.readerWidthChanged(inSplit: !model.reader.isFull && !model.reader.isFocused)
     }
 
     private var readerWithFind: some View {
@@ -238,7 +229,7 @@ struct FileViewerHost: View {
                 tabKeyFocus.window = nil
                 front.target = nil
                 // A closed window still has its file open, and may come back as the same view.
-                if model.viewerItem == nil { tabControllers.tearDownAll() }
+                if model.reader.item == nil { tabControllers.tearDownAll() }
             }
             .readerFindActions(
                 available: activeFindTarget != nil || find.isOpen, canStep: find.currentMatch != nil,
@@ -274,30 +265,14 @@ struct FileViewerHost: View {
         }
     }
 
-    @ViewBuilder private var readerLayout: some View {
-        if usesNewUI {
-            readerDocuments
-        } else {
-            VStack(spacing: 0) {
-                HStack(spacing: Space.s4) {
-                    FileTabStrip()
-                    readerActionItems
-                }
-                .padding(.horizontal, Space.s8)
-                .frame(height: 44)
-                readerDocuments
-            }
-        }
-    }
-
     private var readerDocuments: some View {
-        let currentID = model.viewerItem?.id
-        let readingID = usesNewUI ? model.pairedReadingID : nil
+        let currentID = model.reader.item?.id
+        let readingID = model.reader.pairedReadingID
         let slidesPane = ReaderPaneSlide(slide: readerSlide, pane: readingID == nil || !pairsSideways ? 0...1 : 0...0.5)
         return ReaderPairPaneLayout(paired: readingID != nil) {
             // Hidden tabs stay alive, so media, previews and the New tab keep their state. Only their PDF panel,
             // whose layout is slow, is taken out (`FileContent`); its PDF view waits on the shelf.
-            ForEach(model.viewerTabs) { item in
+            ForEach(model.reader.tabs) { item in
                 let current = item.id == currentID
                 let reading = item.id == readingID
                 document(item, current: current, reading: reading)
@@ -315,7 +290,7 @@ struct FileViewerHost: View {
                     .layoutValue(key: ReaderPaneRoleKey.self, value: .divider)
             }
             // One toolbar for whichever tab is in front. Building it anew with each tab took over a third of a switch.
-            if usesNewUI, showsReaderControls, currentID != nil, !model.readerIsFocused {
+            if showsReaderControls, currentID != nil, !model.reader.isFocused {
                 readerActions.padding(.trailing, ReaderChrome.trailingInset).frame(height: ReaderChrome.chromeHeight)
                     .followsReaderEdge(.trailing)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
@@ -329,15 +304,15 @@ struct FileViewerHost: View {
     }
 
     private func document(_ item: ViewerItem, current: Bool, reading: Bool) -> some View {
-        let focused = model.readerIsFocused
-        let showsActions = usesNewUI && showsReaderControls && current && !focused
+        let focused = model.reader.isFocused
+        let showsActions = showsReaderControls && current && !focused
         let topInset = focused ? ReaderFocusChrome.topInset(isFullScreen: isFullScreen)
             : showsActions || reading ? ReaderChrome.chromeHeight : 0
-        return FileContent(item: item, isCurrent: current, isVisible: current || reading, usesNewUI: usesNewUI,
+        return FileContent(item: item, isCurrent: current, isVisible: current || reading,
                            showsDrawer: current && showsDrawer, drawerSection: $drawerSection,
                            topInset: topInset,
-                           matchingPages: usesNewUI && current ? find.matchingPages : [],
-                           focusRequest: focusesDocument && current && !find.isOpen ? model.readerFocusRequest : nil,
+                           matchingPages: current ? find.matchingPages : [],
+                           focusRequest: focusesDocument && current && !find.isOpen ? model.reader.keyFocusRequest : nil,
                            tabControllers: tabControllers,
                            onDetachHoldingKeys: { window in
                                if let window { tabKeyFocus.window = window }
@@ -347,7 +322,7 @@ struct FileViewerHost: View {
                            },
                            openCitation: { openCitation($0, from: item) },
                            setFindTarget: { target, panel in
-                               if let target, item.id == model.viewerItem?.id {
+                               if let target, item.id == model.reader.item?.id {
                                    front.target = target
                                } else if front.target?.panel == panel {
                                    front.target = nil
@@ -357,12 +332,12 @@ struct FileViewerHost: View {
                 if reading && !focused {
                     ReaderActionButton(Symbol.close, label: "Close paired reading", help: "Close paired reading") {
                         let animation = NewHomeInput.pointerAnimation(
-                            .spring(duration: 0.28, bounce: 0), pointer: NewHomeInput.isPointer, reduceMotion: reduceMotion
+                            Motion.sidebarCollapse, pointer: NewHomeInput.isPointer, reduceMotion: reduceMotion
                         )
-                        NewHomeInput.animate(animation) { model.closeCitedReading() }
+                        NewHomeInput.animate(animation) { model.reader.closeCitedReading() }
                     }
                     .frame(width: ReaderChrome.actionHeight, height: ReaderChrome.actionHeight)
-                    .readerGlass()
+                    .readerSurface()
                     .padding(.trailing, ReaderChrome.trailingInset)
                     .frame(height: ReaderChrome.chromeHeight)
                     .followsReaderEdge(.trailing)
@@ -370,7 +345,7 @@ struct FileViewerHost: View {
             }
             .overlay(alignment: .topLeading) {
                 // The reading pane has no tab of its own, so its row names the file, clear of the close button.
-                if usesNewUI && reading && !focused {
+                if reading && !focused {
                     Text(NewMaterialFileRow.displayName(item.title))
                         .font(Type.t12.weight(.medium))
                         .foregroundStyle(Color.textMuted)
@@ -385,14 +360,14 @@ struct FileViewerHost: View {
                 }
             }
             .overlay(alignment: .topTrailing) {
-                if usesNewUI, current, focused || !showsReaderControls {
-                    ReaderCornerRevealButton(focused: focused, controlsShown: showsReaderControls) {
-                        if focused { model.setReaderFocused(false) } else { showsReaderControls = true }
+                if current, focused || !showsReaderControls {
+                    ReaderCornerRevealButton(focused: focused) {
+                        if focused { model.reader.setFocused(false) } else { showsReaderControls = true }
                     }
                     .followsReaderEdge(.trailing)
                 }
             }
-            .overlay(alignment: .topTrailing) { if usesNewUI, current { findBar.followsReaderEdge(.trailing) } }
+            .overlay(alignment: .topTrailing) { if current { findBar.followsReaderEdge(.trailing) } }
             .overlay(alignment: .bottom) {
                 if showsActions, let controller = activeFindTarget?.controller, controller.markup.isOpen {
                     ReaderMarkupToolbar(controller: controller, title: item.title)
@@ -418,19 +393,19 @@ struct FileViewerHost: View {
                 ReaderActionButton(Symbol.close, label: "Dismiss", help: "Dismiss") { citationFailed = false }
             }
             .padding(.horizontal, Space.s8)
-            .readerGlass()
+            .readerSurface()
             .padding(Space.s12)
             .transition(.offset(y: Space.s6).combined(with: .opacity))
         }
     }
 
     private func openCitation(_ citation: ReaderCitation, from source: ViewerItem) {
-        guard model.viewerItem == source else { return }
+        guard model.reader.item == source else { return }
         cancelCitationOpen()
         let pointer = NewHomeInput.isPointer
         let statusAnimation = NewHomeInput.pointerAnimation(Motion.base, pointer: pointer, reduceMotion: reduceMotion)
         let layoutAnimation = NewHomeInput.pointerAnimation(
-            .spring(duration: 0.28, bounce: 0), pointer: pointer, reduceMotion: reduceMotion
+            Motion.sidebarCollapse, pointer: pointer, reduceMotion: reduceMotion
         )
         NewHomeInput.animate(statusAnimation) {
             activeMarkup?.close()
@@ -455,18 +430,18 @@ struct FileViewerHost: View {
 
     @ViewBuilder private var findBar: some View {
         if find.isOpen {
-            ReaderFindBar(query: find.query, countText: find.countText, canStep: find.currentMatch != nil,
+            ReaderFindBar(query: find.query, countText: find.countText, countIsLong: find.hasNoText, canStep: find.currentMatch != nil,
                           focusRequest: findFocusRequest,
                           search: { search($0, in: activeFindTarget) },
                           step: step, close: closeFind)
-                .padding(.horizontal, usesNewUI ? ReaderChrome.trailingInset : Space.s8)
+                .padding(.horizontal, ReaderChrome.trailingInset)
                 .padding(.top, findBarTop)
         }
     }
 
     private var findBarTop: CGFloat {
-        model.readerIsFocused ? ReaderFocusChrome.topInset(isFullScreen: isFullScreen) + Space.s4
-            : usesNewUI && !showsReaderControls ? Space.s4 : ReaderChrome.findTop
+        model.reader.isFocused ? ReaderFocusChrome.topInset(isFullScreen: isFullScreen) + Space.s4
+            : !showsReaderControls ? Space.s4 : ReaderChrome.findTop
     }
 
     private var findBarBottom: CGFloat { find.isOpen ? findBarTop + ReaderChrome.findHeight : 0 }
@@ -475,26 +450,26 @@ struct FileViewerHost: View {
         HStack(spacing: Space.s4) { readerActionItems }
             .padding(.horizontal, Space.s4)
             .frame(height: ReaderChrome.actionHeight)
-            .readerGlass()
+            .readerSurface()
     }
 
     @ViewBuilder private var readerActionItems: some View {
-        if usesNewUI, let markup = activeMarkup, markup.isAvailable {
+        if let markup = activeMarkup, markup.isAvailable {
             readerAction(Symbol.markup, label: "Annotate PDF", help: "Show or hide annotation tools", selected: markup.isOpen) {
                 let animation = NewHomeInput.pointerAnimation(
-                    .spring(duration: 0.24, bounce: 0.1), pointer: NewHomeInput.isPointer, reduceMotion: reduceMotion
+                    Motion.pop, pointer: NewHomeInput.isPointer, reduceMotion: reduceMotion
                 )
                 NewHomeInput.animate(animation) { markup.toggle() }
             }
             .accessibilityIdentifier("viewer.markup")
         }
-        if usesNewUI, let item = model.viewerItem, let controller = activeFindTarget?.controller {
-            let courseId = item.courseId ?? model.recentFiles.first { $0.id == item.id }?.resource.courseId
-            let course = model.courses.first { $0.courseId == courseId }?.title
+        if let item = model.reader.item, let controller = activeFindTarget?.controller {
+            let courseId = item.courseId ?? model.account?.files.recent.first { $0.id == item.id }?.resource.courseId
+            let course = model.account?.courses.all.first { $0.courseId == courseId }?.title
             ReaderCopyButton(controller: controller, title: item.title, course: course)
                 .id(item.id)
         }
-        if usesNewUI, activeFindTarget != nil {
+        if activeFindTarget != nil {
             readerAction("sidebar.right", label: "Pages and Outline", help: "Show or hide Pages and Outline",
                          selected: showsDrawer || pagesPinned) {
                 if pagesPinned {
@@ -513,48 +488,42 @@ struct FileViewerHost: View {
             .accessibilityIdentifier("viewer.find")
         }
         readerAction(
-            model.viewerIsFull ? Symbol.readerContract : Symbol.readerExpand,
-            label: model.viewerIsFull ? "Restore split view" : "Expand reader",
-            help: model.viewerIsFull ? "Restore side-by-side view" : "Expand reader. You can also drag the divider left.",
+            model.reader.isFull ? Symbol.readerContract : Symbol.readerExpand,
+            label: model.reader.isFull ? "Restore split view" : "Expand reader",
+            help: model.reader.isFull ? "Restore side-by-side view" : "Expand reader. You can also drag the divider left.",
             action: toggleFull
         )
         .accessibilityIdentifier("viewer.toggleFull")
-        if usesNewUI {
-            readerAction(Symbol.readerFocus, label: "Enter Focus Mode", help: model.shortcuts.hint("Enter Focus Mode", .focusMode)) {
-                model.focusReaderFromControl()
-            }
-            .disabled(!model.canFocusReader)
-            .accessibilityIdentifier("viewer.focusMode")
+        readerAction(Symbol.readerFocus, label: "Enter Focus Mode", help: model.shortcuts.hint("Enter Focus Mode", .focusMode)) {
+            model.reader.focusFromControl()
         }
-        if let item = model.viewerItem, item.fileURL != nil {
-            FileMenu(item: item, onToggleFull: onToggleFull, usesNewUI: usesNewUI, controller: activeFindTarget?.controller)
-        } else if usesNewUI {
+        .disabled(!model.reader.canFocus)
+        .accessibilityIdentifier("viewer.focusMode")
+        if let item = model.reader.item, item.fileURL != nil {
+            FileMenu(item: item, controller: activeFindTarget?.controller)
+        } else {
             readerAction(Symbol.hide, label: "Hide Reader Controls", help: "Hide Reader Controls") {
                 showsReaderControls = false
             }
         }
         readerAction(Symbol.close, label: closesSeveral ? "Close all tabs" : "Close file",
-                     help: closesSeveral ? "Close all tabs" : "Close reader") { model.closeViewer() }
+                     help: closesSeveral ? "Close all tabs" : "Close reader") { model.reader.close() }
     }
 
-    private var closesSeveral: Bool { model.viewerTabs.count > 1 }
+    private var closesSeveral: Bool { model.reader.tabs.count > 1 }
 
-    @ViewBuilder private func readerAction(
+    private func readerAction(
         _ symbol: String, label: String, help: String, selected: Bool = false, action: @escaping () -> Void
     ) -> some View {
-        if usesNewUI {
-            ReaderActionButton(symbol, label: LocalizedStringKey(label), help: LocalizedStringKey(help),
-                               selected: selected, action: action)
-        } else {
-            IconButton(symbol, label: label, help: help, action: action)
-        }
+        ReaderActionButton(symbol, label: LocalizedStringKey(label), help: LocalizedStringKey(help),
+                           selected: selected, action: action)
     }
 
     private func openFind() {
         guard activeFindTarget != nil || find.isOpen else { return }
         if !find.isOpen {
             leftPageForFind = false
-            findStart = activeFindTarget?.view.findStart
+            front.findStart = activeFindTarget?.view.findStart
         }
         find.open(in: activeFindTarget?.document, from: activeFindTarget?.controller.pageIndex ?? 0)
         findFocusRequest += 1
@@ -587,7 +556,7 @@ private struct ReaderCopyButton: View {
             let confirmed = confirmation != nil
             ReaderActionButton(
                 confirmed ? Symbol.checkmark : Symbol.copy, label: label, help: label,
-                tint: confirmed ? Color.success : nil, animatesSymbolReplace: pointerCopy && !reduceMotion
+                tint: confirmed ? Color.readerChromeSuccess : nil, animatesSymbolReplace: pointerCopy && !reduceMotion
             ) {
                 let pointer = NewHomeInput.isPointer
                 let copied = copiesQuote
@@ -603,7 +572,7 @@ private struct ReaderCopyButton: View {
                 guard confirmation != nil else { return }
                 try? await Task.sleep(for: .seconds(1))
                 if !Task.isCancelled {
-                    let animation = NewHomeInput.pointerAnimation(.default, pointer: pointerCopy, reduceMotion: reduceMotion)
+                    let animation = NewHomeInput.pointerAnimation(Motion.fast, pointer: pointerCopy, reduceMotion: reduceMotion)
                     NewHomeInput.animate(animation) { confirmation = nil }
                 }
             }
@@ -630,11 +599,11 @@ struct ReaderFindTarget: Equatable {
     var view: LaerPDFView { controller.view }
     let document: PDFDocument
     let revision: Int
-    /// The panel that registered it. Switching the interface builds a new panel on the same view before the old one goes.
+    /// The panel that registered it. The next panel can be there, on the same view, before the old one goes.
     let panel: UUID
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.view === rhs.view && lhs.fileID == rhs.fileID && lhs.revision == rhs.revision && lhs.panel == rhs.panel
+        lhs.view === rhs.view && lhs.document === rhs.document && lhs.fileID == rhs.fileID && lhs.revision == rhs.revision && lhs.panel == rhs.panel
     }
 
     @MainActor
@@ -655,35 +624,28 @@ extension ReaderPageAppearance {
     }
 }
 
-/// When the small corner button stands in for the hidden reader controls: only while the controls are
-/// hidden (View ▸ Show Reader Controls off) or focus mode is on, and only while the pointer is near it.
 enum ReaderCornerReveal {
     /// The window's corner that shows the button: all of the button and some room around it.
     static let size = CGSize(width: ReaderChrome.trailingInset + ReaderChrome.actionHeight + Space.s24,
                              height: ReaderChrome.chromeHeight + Space.s16)
-
-    static func isVisible(controlsShown: Bool, focused: Bool, hovering: Bool) -> Bool {
-        (focused || !controlsShown) && hovering
-    }
 }
 
-/// The glass icon in the reader's top-right corner that brings the controls back. The corner's region
-/// takes the pointer; the rest of the page keeps its clicks. Focus mode's title bar leaves the region free.
+/// The floating icon in the reader's top-right corner that brings the controls back, there while they are hidden or
+/// focus mode is on, and seen while the pointer is near it. The corner's region takes the pointer; the rest of the page
+/// keeps its clicks. Focus mode's title bar leaves the region free.
 private struct ReaderCornerRevealButton: View {
     let focused: Bool
-    let controlsShown: Bool
     let reveal: () -> Void
     @State private var hovering = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let visible = ReaderCornerReveal.isVisible(controlsShown: controlsShown, focused: focused, hovering: hovering)
         let label: LocalizedStringKey = focused ? "Exit Focus Mode and show reader controls" : "Show Reader Controls"
         ZStack(alignment: .topTrailing) {
             Color.clear
-            if visible {
+            if hovering {
                 ReaderActionButton(Symbol.unhide, label: label, help: label, target: ReaderChrome.actionHeight, action: reveal)
-                    .readerGlass()
+                    .readerSurface()
                     .padding(.trailing, ReaderChrome.trailingInset)
                     .frame(height: ReaderChrome.chromeHeight)
                     .transition(.opacity)
@@ -693,7 +655,7 @@ private struct ReaderCornerRevealButton: View {
         .frame(width: ReaderCornerReveal.size.width, height: ReaderCornerReveal.size.height)
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
-        .animation(reduceMotion ? nil : Motion.fast, value: visible)
+        .animation(reduceMotion ? nil : Motion.fast, value: hovering)
     }
 }
 
@@ -719,7 +681,6 @@ private struct FileContent: View {
     let isCurrent: Bool
     /// The open tab, or the reading paired with it.
     let isVisible: Bool
-    let usesNewUI: Bool
     let showsDrawer: Bool
     @Binding var drawerSection: ReaderDrawerSection
     /// The height of floating controls over the top of the document; zero when nothing floats there. A PDF
@@ -738,7 +699,7 @@ private struct FileContent: View {
     @State private var mediaFailed = false
 
     private var displayURL: URL? { model.shownURL(for: item) }
-    private var isUnread: Bool { model.unreadTabs.contains(item.id) }
+    private var isUnread: Bool { model.reader.unread.contains(item.id) }
 
     private var officePreview: OfficePDFConverter? {
         guard let job = model.office.job(for: item.id, source: item.fileURL), job.hasPreview,
@@ -747,7 +708,9 @@ private struct FileContent: View {
     }
 
     var body: some View {
-        Group {
+        // One container for whatever the file shows. In a `Group` what lies over the file, Find's field among it, belonged
+        // to the panel inside and was built again with it.
+        ZStack {
             if isUnread {
                 Color.clear
             } else if item.isNewTab {
@@ -767,9 +730,9 @@ private struct FileContent: View {
                 // A hidden tab's controller keeps its document, page, scroll and zoom until the tab closes.
                 if isVisible {
                     PDFPanel(url: displayURL, fileId: item.id, startPage: item.startPage, pageRequest: item.pageRequest,
-                             searchMatch: item.searchMatch, isCurrent: isCurrent, isVisible: isVisible, office: officePreview,
+                             searchMatch: item.searchMatch, isCurrent: isCurrent, office: officePreview,
                              firstPDFPage: item.firstPDFPage, matchingPages: matchingPages, focusRequest: focusRequest,
-                             topInset: topInset, usesNewUI: usesNewUI, showsDrawer: showsDrawer, drawerSection: $drawerSection,
+                             topInset: topInset, showsDrawer: showsDrawer, drawerSection: $drawerSection,
                              citationReadings: item.planReadings,
                              isSlideDeck: OfficeConversions.isSlides(extension: item.fileURL?.pathExtension
                                                                      ?? (item.title as NSString).pathExtension),
@@ -785,6 +748,8 @@ private struct FileContent: View {
                       !model.office.showsOriginal(item.id), !conversionFailed {
                 loading("Preparing preview…")
                     .padding(.top, topInset)
+            } else if let displayURL, !DownloadStore.isKnownType(pathExtension: displayURL.pathExtension) {
+                unknownType(displayURL).padding(.top, topInset)
             } else if let displayURL {
                 // Images, media and Quick Look previews can't scroll under the controls, so they start below.
                 if !mediaFailed, CourseMedia.fileKind(extension: displayURL.pathExtension) != nil {
@@ -801,16 +766,43 @@ private struct FileContent: View {
         }
         .task(id: isUnread ? nil : item.fileURL) { await convertIfNeeded() }
         .onChange(of: displayURL) { mediaFailed = false }
+        // Plans may be read after the tab is there, as they are at launch, and the file may arrive after both.
+        .onChange(of: item.courseId.flatMap { model.account?.content.plans[$0] }, initial: true) { findPlanReadings() }
+        .onChange(of: item.fileURL) { findPlanReadings() }
+    }
+
+    private func findPlanReadings() {
+        guard item.fileURL != nil, item.planReadings.isEmpty else { return }
+        var found = item
+        found.planReadings = model.navigation.planReadings(for: item)
+        if !found.planReadings.isEmpty { model.reader.updateTab(found) }
     }
 
     private func websiteButton(_ url: URL) -> some View {
-        ReaderSolidButton(title: usesNewUI ? "Open on the website" : "Open on Website", symbol: Symbol.open) { openURL(url) }
+        ReaderSolidButton(title: "Open on the website", symbol: Symbol.open) { openURL(url) }
+    }
+
+    /// Quick Look shows a page with a question mark for a file nothing says the type of. As in the file's menu, one Laer
+    /// doesn't know is not opened from here but shown in Finder, where the person chooses the app.
+    private func unknownType(_ file: URL) -> some View {
+        VStack(spacing: Space.s12) {
+            VStack(spacing: Space.s4) {
+                Text("Laer can’t show this file").foregroundStyle(Color.text)
+                Text("Its type is unknown. You can open it in another app from Finder.").foregroundStyle(Color.textMuted)
+            }
+            .font(Type.t13)
+            .multilineTextAlignment(.center)
+            ReaderSolidButton(title: "Show in Finder", symbol: Symbol.showInFinder) {
+                NSWorkspace.shared.activateFileViewerSelecting([file])
+            }
+        }
+        .frame(maxWidth: 360)
+        .padding(Space.s24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func loading(_ label: LocalizedStringKey) -> some View {
-        Group {
-            if usesNewUI { ReaderLoadingStatus(label: label) } else { Spinner() }
-        }
+        ReaderLoadingStatus(label: label)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -820,7 +812,7 @@ private struct FileContent: View {
         let office = model.office
         let converted = try? await office.convert(source, id: item.id)
         guard !Task.isCancelled, converted == nil, office.failed.contains(item.id),
-              model.viewerTabs.contains(where: { $0.id == item.id && $0.fileURL == source }) else { return }
+              model.reader.tabs.contains(where: { $0.id == item.id && $0.fileURL == source }) else { return }
         conversionFailed = true
     }
 }
@@ -856,7 +848,7 @@ struct ReaderLoadingStatus: View {
         }
         .padding(.horizontal, Space.s12)
         .padding(.vertical, Space.s6)
-        .readerGlass()
+        .readerSurface()
         .accessibilityAddTraits(.updatesFrequently)
     }
 }
@@ -866,6 +858,8 @@ struct ReaderLoadingStatus: View {
 @MainActor @Observable
 private final class ReaderInFront {
     var target: ReaderFindTarget?
+    /// Where the pages were as the search began.
+    @ObservationIgnored var findStart: LaerPDFView.FindStart?
 }
 
 private struct HiddenPDFTabs: NSViewRepresentable {

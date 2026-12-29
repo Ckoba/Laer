@@ -62,14 +62,3 @@ final class MenuKeys {
         return shown.isValid ? shown : nil
     }
 }
-
-private extension ShortcutBinding.Modifiers {
-    var menuFlags: NSEvent.ModifierFlags {
-        var flags: NSEvent.ModifierFlags = []
-        if contains(.control) { flags.insert(.control) }
-        if contains(.option) { flags.insert(.option) }
-        if contains(.shift) { flags.insert(.shift) }
-        if contains(.command) { flags.insert(.command) }
-        return flags
-    }
-}

@@ -9,7 +9,6 @@ struct KeyboardShortcutsPane: View {
     private static let scrollSpace = "shortcutList"
 
     @Environment(\.colorScheme) private var scheme
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
     @State private var monitor = ShortcutKeyMonitor()
     @State private var editor: ShortcutEditor
     @State private var scrollEdges = NewPaletteScrollEdges.Visibility()
@@ -58,7 +57,7 @@ struct KeyboardShortcutsPane: View {
                                     if index > 0 { SettingsRule() }
                                     switch row {
                                     case .command(let command):
-                                        ShortcutRow(command: command, editor: editor, redesigned: usesNewUI, showsClear: command == revealed)
+                                        ShortcutRow(command: command, editor: editor, showsClear: command == revealed)
                                             .id(command.rawValue)
                                     case .fixed(let fixed):
                                         FixedShortcutRow(shortcut: fixed)
@@ -83,7 +82,7 @@ struct KeyboardShortcutsPane: View {
             // pane, and fades where rows are cut instead of ending in a hard line above blank margin. The pane's
             // own height stays `listHeight`, so the window does not grow.
             .frame(height: Self.listHeight + Space.pageEdge)
-            .modifier(NewPaletteScrollEdges(enabled: true, edges: scrollEdges))
+            .modifier(NewPaletteScrollEdges(edges: scrollEdges))
             .padding(.bottom, -Space.pageEdge)
             // The row being changed comes into view, so a clash's choices are never below the fold.
             .onChange(of: editor.recording, initial: true) { _, command in
@@ -129,7 +128,7 @@ struct KeyboardShortcutsPane: View {
 
     private var sections: [Section] {
         ShortcutGroup.allCases.compactMap { group in
-            let commands = ShortcutCommand.allCases.filter { $0.group == group && $0.isAvailable(redesigned: usesNewUI) }
+            let commands = ShortcutCommand.allCases.filter { $0.group == group }
             let fixed = FixedShortcut.all.filter { $0.group == group }
             let rows = commands.map(Section.Row.command) + fixed.map(Section.Row.fixed)
             return rows.isEmpty ? nil : Section(group: group, rows: rows)
@@ -142,7 +141,6 @@ private struct ShortcutRow: View {
     @Environment(\.colorScheme) private var scheme
     let command: ShortcutCommand
     let editor: ShortcutEditor
-    let redesigned: Bool
     /// Shows Clear as if the pointer were on the row.
     var showsClear = false
 
@@ -157,7 +155,7 @@ private struct ShortcutRow: View {
     /// crosses. It stays in the row's focus order and in VoiceOver's, and keeps its place when hidden.
     private var revealsClear: Bool { hovered || showsClear || keyFocused || clearFocused || resetFocused }
     private var isRecording: Bool { editor.recording == command }
-    private var title: String { command.title(redesigned: redesigned) }
+    private var title: String { command.title() }
     private var binding: ShortcutBinding? { store.binding(for: command) }
 
     private var clashes: [ShortcutCommand] { store.clashes(of: command) }
@@ -177,7 +175,7 @@ private struct ShortcutRow: View {
                 keyButton
                 iconSlot(
                     Symbol.close, label: "Clear shortcut for \(title)", shown: binding != nil && !isRecording,
-                    visible: !redesigned || revealsClear, focus: $clearFocused
+                    visible: revealsClear, focus: $clearFocused
                 ) {
                     editor.clear(command)
                 }
@@ -202,7 +200,7 @@ private struct ShortcutRow: View {
     /// The line under the name: what a clash is with.
     private var note: Text? {
         guard !isRecording, !clashes.isEmpty else { return nil }
-        let names = clashes.map { $0.qualifiedTitle(redesigned: redesigned) }.formatted(.list(type: .and))
+        let names = clashes.map { $0.qualifiedTitle() }.formatted(.list(type: .and))
         return Text("\(Image(systemName: Symbol.warning)) \(String(localized: "Also used by \(names)"))")
     }
 
@@ -269,7 +267,7 @@ private struct ShortcutRow: View {
         case .rejected(let attempted, let validation):
             messageLine(Self.rejection(attempted, validation))
         case .choosing(let attempted, let others):
-            let names = others.map { $0.qualifiedTitle(redesigned: redesigned) }.formatted(.list(type: .and))
+            let names = others.map { $0.qualifiedTitle() }.formatted(.list(type: .and))
             VStack(alignment: .leading, spacing: Space.s8) {
                 messageLine(String(localized: "\(attempted.glyphs) is already used by \(names)."))
                 HStack(spacing: Space.s6) {
@@ -298,12 +296,12 @@ private struct ShortcutRow: View {
         case .several:
             return String(localized: "Swap isn't offered: more than one command uses this shortcut.")
         case .blocked(let other, let binding, let validation):
-            let name = other.qualifiedTitle(redesigned: redesigned)
+            let name = other.qualifiedTitle()
             switch validation {
             case .system(let system):
                 return String(localized: "Swap isn't offered: \(name) can't take \(binding.glyphs), which is \(system.action) on a Mac.")
             case .laer(let clashing):
-                let names = clashing.map { $0.qualifiedTitle(redesigned: redesigned) }.formatted(.list(type: .and))
+                let names = clashing.map { $0.qualifiedTitle() }.formatted(.list(type: .and))
                 return String(localized: "Swap isn't offered: \(name) would share \(binding.glyphs) with \(names).")
             case .fixed, .needsModifier, .ok:
                 return String(localized: "Swap isn't offered: \(name) can't use \(binding.glyphs).")

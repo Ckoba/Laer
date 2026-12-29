@@ -138,31 +138,28 @@ struct ReaderPinchTests {
     }
 
     /// The room above the first page is the zoom's own after a double tap too, which posts no scale change; it kept the
-    /// old zoom's until the next one, with the page resting that much too low.
-    @Test func aDoubleTapGivesTheFirstPageItsRoomAtTheNewZoom() async throws {
-        try await withReader(landscape: false, scale: nil) { pdf, scroll, window in
-            window.orderBack(nil)
-            defer { window.orderOut(nil) }
-            let first = try #require(pdf.document?.page(at: 0))
+    /// old zoom's until the next one, with the page resting that much too low. AppKit zooms the scroll view itself for a
+    /// double tap, a step at a time; this takes those steps without its animation.
+    @Test func aZoomThatPostsNoScaleChangeGivesTheFirstPageItsRoom() async throws {
+        try await withReader(landscape: false, scale: nil) { pdf, scroll, _ in
+            let first = try #require(pdf.document?.page(at: 0)), fitted = scroll.magnification
             pdf.go(to: first)
-            HeldPointer.hold(at: CGPoint(x: 430, y: 420), in: window)
-            defer { HeldPointer.release() }
+            var scaleChanges = 0
+            let observer = NotificationCenter.default.addObserver(forName: .PDFViewScaleChanged, object: pdf, queue: nil) { _ in
+                MainActor.assumeIsolated { scaleChanges += 1 }
+            }
+            defer { NotificationCenter.default.removeObserver(observer) }
             // Into the text under the fingers, then back to the fitted width.
-            for _ in 0..<2 {
+            for step in [1.2, 1.5, 1.8, 1.4, 1] {
                 let before = pdf.scaleFactor
-                scroll.smartMagnify(with: DoubleTap(in: window, at: CGPoint(x: 430, y: 420)))
-                var last = before, still = 0
-                for _ in 0..<300 where still < 5 {
-                    try await Task.sleep(for: .milliseconds(20))
-                    still = pdf.scaleFactor == last && last != before ? still + 1 : 0
-                    last = pdf.scaleFactor
-                }
-                try #require(still == 5)
+                scroll.setMagnification(fitted * step, centeredAt: scroll.contentView.convert(CGPoint(x: 430, y: 420), from: nil))
+                try #require(pdf.scaleFactor != before)
                 let rest = ReaderFocusChrome.pageInset(atScale: pdf.scaleFactor)
                 #expect(abs(scroll.contentInsets.top - rest) < 0.5, "At \(pdf.scaleFactor) the room is \(scroll.contentInsets.top), not \(rest)")
                 let top = pdf.bounds.height - pdf.convert(first.bounds(for: .cropBox), from: first).maxY
                 #expect(top < rest + 1, "The first page's edge is \(top)pt down; its rest is \(rest)")
             }
+            #expect(scaleChanges == 0, "A scale change was posted, so this shows nothing")
         }
     }
 
@@ -314,21 +311,4 @@ struct ReaderPinchTests {
         for _ in 0..<300 where !isOver { try await Task.sleep(for: .milliseconds(10)) }
         try #require(isOver)
     }
-}
-
-/// Two fingers tapped twice on the trackpad.
-private final class DoubleTap: NSEvent {
-    private weak var target: NSWindow?
-    private let place: CGPoint
-    init(in window: NSWindow, at place: CGPoint) {
-        target = window
-        self.place = place
-        super.init()
-    }
-    required init?(coder: NSCoder) { nil }
-    override var type: NSEvent.EventType { .smartMagnify }
-    override var window: NSWindow? { target }
-    override var locationInWindow: NSPoint { place }
-    override var modifierFlags: NSEvent.ModifierFlags { [] }
-    override var timestamp: TimeInterval { ProcessInfo.processInfo.systemUptime }
 }

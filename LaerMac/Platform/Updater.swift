@@ -22,6 +22,8 @@ final class Updater {
 
     private(set) var phase: Phase = .idle
     private(set) var releaseNotes: String?
+    /// The sidebar's popover. Kept here, so Check for Updates… can open it with the window closed.
+    var isAnswerOpen = false
     /// Set while Sparkle waits for the person to choose the update it found.
     private var pendingChoice: ((SPUUserUpdateChoice) -> Void)?
     private(set) var expectedBytes: UInt64 = 0
@@ -85,7 +87,17 @@ final class Updater {
         }
     }
 
-    /// The menu command. A found update stays one click away on the rail.
+    /// The menu command: opens the answer in the sidebar, also when Laer is current.
+    func checkAndAnswer() {
+        isAnswerOpen = true
+        switch phase {
+        case .available, .checking: break
+        case .failed: update()
+        default: checkNow()
+        }
+    }
+
+    /// A found update stays one click away on the rail.
     func checkNow() {
         guard let updater, updater.canCheckForUpdates else { return }
         isUserCheck = true

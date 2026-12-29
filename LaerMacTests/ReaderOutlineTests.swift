@@ -8,11 +8,7 @@ import Testing
 struct ReaderOutlineTests {
     @Test func redesignedPDFContextMenuUsesOneClockwiseActionPerScope() throws {
         let view = LaerPDFView()
-        view.usesRedesignedRotationMenu = true
-        let event = try #require(NSEvent.mouseEvent(
-            with: .rightMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
-            windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 0
-        ))
+        let event = try NSEvent.mouse(.rightMouseDown)
         let menu = try #require(view.menu(for: event))
         let titles = menu.items.map(\.title).filter { $0.contains("Rotat") }
         #expect(titles == ["Rotate", "Rotate All", "Reset Rotation"])

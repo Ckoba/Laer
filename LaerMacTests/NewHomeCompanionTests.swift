@@ -89,21 +89,16 @@ import Testing
                 readingTitles: [], language: "en", generatedAt: Date(), summary: "Both readings follow the tide.",
                 keyQuestions: [], concepts: [BriefConcept(term: "Tidal range", definition: "The gap between high and low water.")]
             ))
-            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: width, height: 760),
-                                  styleMask: .titled, backing: .buffered, defer: false)
             let host = NSHostingView(rootView: NewHomeView(activity: NewHomeActivity(), showUpdates: {})
                 .environment(model).environment(model.navigation))
-            window.contentView = host
+            let window = unshownWindow(host, width, 760)
             defer { window.contentView = nil }
             try await body(model, window, host)
         }
     }
 
     private func settle(_ host: NSView) async throws {
-        for _ in 0..<6 {
-            host.layoutSubtreeIfNeeded()
-            try await Task.sleep(for: .milliseconds(40))
-        }
+        try await host.layOut(6, every: 40)
         host.layoutSubtreeIfNeeded()
     }
 
@@ -122,7 +117,7 @@ import Testing
             element = AccessibilityTree.first(in: host) { $0.accessibilityRole?() == .button && AccessibilityTree.label(of: $0).map(matches) == true }
             if element == nil { try await settle(host) }
         }
-        let found = try #require(element, "\(what) not found")
+        let found = try #require(element, "\(what) not found\n\(labels(in: host))")
         #expect(found.accessibilityPerformPress?() == true)
         try await settle(host)
     }

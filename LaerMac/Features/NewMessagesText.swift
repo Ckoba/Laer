@@ -36,10 +36,7 @@ enum NewMessagesText {
     static func isGroup(_ thread: MessageThread) -> Bool { (thread.participants?.count ?? 0) > 2 }
 
     private static func others(_ thread: MessageThread, me: Int?) -> [ParityPerson] {
-        (thread.participants ?? []).filter { person in
-            guard let me else { return true }
-            return person.personId != me
-        }
+        (thread.participants ?? []).filter { me == nil || $0.personId != me }
     }
 
     private static func name(of person: ParityPerson) -> String? {
@@ -151,14 +148,9 @@ enum NewMessagesText {
 
     private static func text(_ text: String, or message: InstantMessage) -> String {
         if !text.isEmpty { return text }
-        if let file = message.attachmentName, !file.isBlank { return attachmentTitle(file) }
+        if let file = message.attachmentName, !file.isBlank { return NewMaterialFileRow.displayName(file) }
         if let link = message.linkTitle, !link.isBlank { return link }
         return message.link ?? ""
-    }
-
-    /// A file's name without its extension: the icon says the kind.
-    static func attachmentTitle(_ name: String) -> String {
-        NewMaterialFileRow.displayName(name)
     }
 
     static func messages(of thread: MessageThread) -> [InstantMessage] {
@@ -182,8 +174,8 @@ enum NewMessagesText {
     ) -> [MessageThread] {
         let query = TextFold.fold(query.trimmingCharacters(in: .whitespacesAndNewlines))
         return threads.filter { thread in
-            if unreadOnly, !thread.hasUnread, thread.threadId != keptID { return false }
-            guard !query.isEmpty else { return true }
+            // A search looks through every conversation read so far, whether the filter is on or not.
+            guard !query.isEmpty else { return !unreadOnly || thread.hasUnread || thread.threadId == keptID }
             if TextFold.fold(title(thread, me: me, locale: locale)).contains(query) { return true }
             // Also the people in a named group, and one who wrote there and has left.
             let people = others(thread, me: me).compactMap(name(of:))
@@ -248,10 +240,9 @@ enum NewMessagesText {
             return (date.formatted(Date.FormatStyle(date: .omitted, time: .omitted, locale: locale, calendar: calendar,
                                                     timeZone: calendar.timeZone).weekday(.wide)), time)
         default:
-            var style = Date.FormatStyle(date: .omitted, time: .omitted, locale: locale, calendar: calendar,
-                                         timeZone: calendar.timeZone).day().month(.abbreviated)
-            if !calendar.isDate(date, equalTo: now, toGranularity: .year) { style = style.year() }
-            return (date.formatted(style), time)
+            return (date.formatted(Date.FormatStyle(date: .omitted, time: .omitted, locale: locale, calendar: calendar,
+                                                    timeZone: calendar.timeZone)
+                .day().month(.abbreviated).namingYear(of: date, now: now, calendar: calendar)), time)
         }
     }
 }

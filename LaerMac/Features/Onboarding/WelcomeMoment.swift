@@ -1,8 +1,8 @@
 import SwiftUI
 
 /// Welcome 2, "Centred moment": the sign-in moment carries on. Home stays dimmed and a little blurred
-/// (`OnboardingBackdrop`), and the sign-in's stack of glass sits where the school field was: Classic or New,
-/// which switches the window behind it, the two features, then the dark pill. One click ends it.
+/// (`OnboardingBackdrop`), and a stack of floating rows sits where the school field was:
+/// the two features, then the dark pill. One click ends it.
 struct WelcomeMoment: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
@@ -15,10 +15,6 @@ struct WelcomeMoment: View {
             // The sign-in field's anchor, so the moment arrives where the sign-in left off.
             let anchor = min(256, geometry.size.height * 0.29)
             VStack(spacing: 8) {
-                // One glass capsule: the picker's own track is dropped inside it.
-                InterfacePicker(height: 36, radius: 16, showsTrack: false)
-                    .padding(2)
-                    .background { OnboardingGlass(shape: Capsule()) }
                 VStack(spacing: 10) {
                     ForEach(WelcomeFeatures.offered(model: model), id: \.self) { feature in
                         FeatureSwitchRow(feature: feature, isOn: session.binding(feature), isLocked: session.isLocked(feature))
@@ -27,7 +23,7 @@ struct WelcomeMoment: View {
                 .padding(.leading, 16)
                 .padding(.trailing, 12)
                 .padding(.vertical, 12)
-                .background { OnboardingGlass() }
+                .floatingSurface(in: RoundedRectangle(cornerRadius: 18, style: .continuous), depth: .panel)
                 OnboardingPill(title: "Continue", bindsReturn: true, action: finish)
                     .accessibilityIdentifier("onboarding.done")
             }

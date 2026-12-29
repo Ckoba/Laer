@@ -269,8 +269,6 @@ extension SemesterFixtures {
                         "IsRead": isRead(notice, state), "Url": "\(host)/ContentArea/ContentArea.aspx?LocationID=\(notice.course)&LocationType=1",
                         "ContentUrl": "\(host)/\(link)"]
             })
-        case "notifications/unread/count/v1":
-            return String((folder.notifications ?? []).filter { !isRead($0, state) }.count)
         case "instantmessages/messagethreads/unread/count/v1":
             return String(threads(folder, state).filter(\.isUnread).count)
         case "instantmessages/messagethreads/v4":

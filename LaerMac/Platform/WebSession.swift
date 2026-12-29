@@ -20,27 +20,28 @@ final class OAuthPresentationContext: NSObject, ASWebAuthenticationPresentationC
     }
 }
 
-/// Owns the website session and the one web view used for sign-in and same-origin reads.
+/// Owns the website session and the one web view it reads the site through, which is never shown.
 @MainActor
 @Observable
 final class WebSession: NSObject {
     let site: Site
-    /// Created on first use for sign-in, same-origin reads, or preparing the file session.
+    /// Created on first use, for a same-origin read or to prepare the file session.
     @ObservationIgnored lazy var webView: WKWebView = {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = dataStore
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.navigationDelegate = self
-        view.uiDelegate = self
         #if DEBUG
         view.isInspectable = true
         #endif
         return view
     }()
     let dataStore = WKWebsiteDataStore.nonPersistent()
-    private var navigationWaiters: [(navigation: WKNavigation, continuation: CheckedContinuation<Void, Never>)] = []
+    private var navigationWaiters: [(navigation: WKNavigation, continuation: CheckedContinuation<Bool, Never>)] = []
     /// The preparation under way, shared by everyone who needs it: a second load would end the first.
     @ObservationIgnored private var preparation: (revision: Int, task: Task<Void, Never>)?
+    /// How long the page may take before files go on without it.
+    private static let preparationTimeout = Duration.seconds(15)
     @ObservationIgnored let fileLookup = FileAcquirer.Lookup()
     private(set) var hasFileSession = false
     private(set) var fileSessionRevision = 0
@@ -54,22 +55,24 @@ final class WebSession: NSObject {
         webView.url.map { ItslearningHosts.sameOrigin($0, site.baseURL) } ?? false
     }
 
-    /// Waits for this load to end. A load it replaced ends first and says nothing about this one.
-    private func wait(for navigation: WKNavigation?, timeout: Duration) async {
-        guard let navigation else { return }
+    /// Waits for this load to end, and says whether it finished: one that failed or took too long did not. A load it
+    /// replaced ends first and says nothing about this one.
+    private func wait(for navigation: WKNavigation?, timeout: Duration) async -> Bool {
+        guard let navigation else { return false }
         let timer = Task { [weak self] in
             try? await Task.sleep(for: timeout)
             if !Task.isCancelled { self?.releaseWaiters(of: navigation) }
         }
-        await withCheckedContinuation { navigationWaiters.append((navigation, $0)) }
+        let finished = await withCheckedContinuation { navigationWaiters.append((navigation, $0)) }
         timer.cancel()
+        return finished
     }
 
     /// Ends the waits for one load, or every wait.
-    private func releaseWaiters(of navigation: WKNavigation? = nil) {
+    private func releaseWaiters(of navigation: WKNavigation? = nil, finished: Bool = false) {
         let ended = navigationWaiters.filter { navigation == nil || $0.navigation === navigation }
         navigationWaiters.removeAll { navigation == nil || $0.navigation === navigation }
-        ended.forEach { $0.continuation.resume() }
+        ended.forEach { $0.continuation.resume(returning: finished) }
     }
 
     /// How one in-page GET is made. Each read keeps its own headers, redirect, timeout and size rules.
@@ -196,8 +199,8 @@ final class WebSession: NSObject {
         let page = site.baseURL.appending(path: "robots.txt")
         guard let link = try? await client.ssoURL(for: page), !Task.isCancelled,
               ItslearningHosts.sameOrigin(link, site.baseURL), revision == fileSessionRevision else { return }
-        await wait(for: webView.load(URLRequest(url: link)), timeout: .seconds(15))
-        if !Task.isCancelled, webView.url == page, revision == fileSessionRevision {
+        let finished = await wait(for: webView.load(URLRequest(url: link)), timeout: Self.preparationTimeout)
+        if finished, !Task.isCancelled, webView.url == page, revision == fileSessionRevision {
             hasFileSession = true
             Perf.mark("file site session ready")
         }
@@ -249,7 +252,7 @@ extension WebSession: WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        releaseWaiters(of: navigation)
+        releaseWaiters(of: navigation, finished: true)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -258,21 +261,6 @@ extension WebSession: WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         releaseWaiters(of: navigation)
-    }
-}
-
-extension WebSession: WKUIDelegate {
-    /// Sign-in pages may open pop-ups. Keep them in this view so the session stays together.
-    func webView(
-        _ webView: WKWebView,
-        createWebViewWith configuration: WKWebViewConfiguration,
-        for navigationAction: WKNavigationAction,
-        windowFeatures: WKWindowFeatures
-    ) -> WKWebView? {
-        if navigationAction.targetFrame == nil, Self.permitsNavigation(to: navigationAction.request.url) {
-            webView.load(navigationAction.request)
-        }
-        return nil
     }
 }
 

@@ -3,6 +3,7 @@ import Foundation
 /// Read-only parity routes.
 extension ItslearningClient {
     /// The signed-in person's calendar from `from` onward, optionally through `toDate`.
+    /// `calendar/events/v1` passes with `fromDate`, which the client always sends.
     public func calendarEvents(from: Date, toDate: Date? = nil) async throws -> PagedResult<CalendarEvent> {
         let fromDate = URLQueryItem(name: "fromDate", value: Self.queryDate(from))
         func fetch(_ index: Int) async throws -> Page<CalendarEvent> {
@@ -65,6 +66,7 @@ extension ItslearningClient {
         try await get(ReadRequest(path: "/restapi/personal/pages/\(elementId)/v1", routeTemplate: "pages/{id}/v1"), dates: .macZone)
     }
 
+    /// Passes for CustomActivity tasks; 403 means the task is not an assignment.
     public func assignment(elementId: Int) async throws -> Assignment {
         try await get(ReadRequest(path: "/restapi/personal/assignments/\(elementId)/v1", routeTemplate: "assignments/{id}/v1"), dates: profileZone)
     }
@@ -157,10 +159,6 @@ extension ItslearningClient {
         return page.items
     }
 
-    public func unreadNotificationCount() async throws -> Int {
-        try await get(ReadRequest(path: "/restapi/personal/notifications/unread/count/v1", routeTemplate: "notifications/unread/count/v1"), dates: .macZone)
-    }
-
     public func bulletins(courseId: Int) async throws -> PagedResult<Bulletin> {
         try await allPages(path: "/restapi/personal/courses/\(courseId)/bulletins/v1", routeTemplate: "courses/{id}/bulletins/v1", dates: .macZone)
     }
@@ -205,9 +203,5 @@ extension ItslearningClient {
 public enum ParityFilePaths {
     public static func assignmentFile(elementId: Int, fileId: Int) -> String {
         "/restapi/personal/assignments/\(elementId)/files/\(fileId)/v1"
-    }
-
-    public static func pageFile(elementId: Int, blockId: Int, fileId: Int) -> String {
-        "/restapi/personal/pages/\(elementId)/contentblocks/\(blockId)/files/\(fileId)/v1"
     }
 }

@@ -14,13 +14,12 @@ struct ReaderPagesHoverTests {
     private let trailingInside = CGPoint(x: 590, y: 378)
 
     private func hover(isCurrent: Bool = true, pageCount: Int = 5, matchingPages: Set<Int> = [],
-                       side: ReaderPagesSide = .trailing,
-                       target: ReaderPagesHover.ClosedTarget = .ticks) -> ReaderPagesHover {
+                       side: ReaderPagesSide = .trailing) -> ReaderPagesHover {
         let hover = ReaderPagesHover()
         hover.config = .init(isCurrent: isCurrent, isLocked: false, showsPages: false, topInset: 56,
                              frame: CGRect(x: 0, y: 0, width: 600, height: 700),
                              ticks: PageTicksLayout(pageCount: pageCount, currentPage: 0, matchingPages: matchingPages),
-                             side: side, target: target)
+                             side: side)
         return hover
     }
 
@@ -121,19 +120,6 @@ struct ReaderPagesHoverTests {
         // A slow approach onto the outermost blue ticks opens it.
         #expect(tab.action(at: CGPoint(x: 577, y: railTop + 1), at: 14.00, isOpen: false, closeScheduled: false) == .none)
         #expect(tab.action(at: CGPoint(x: 581, y: railTop + 1), at: 14.04, isOpen: false, closeScheduled: false) == .open)
-    }
-
-    @Test func theClassicInterfaceKeepsItsWholeEdgeStripSinceItHasNoPagesButton() {
-        let tab = hover(pageCount: 12, target: .fullEdge)
-        let strip = tab.closedTargetRegion
-        #expect(strip.maxX == 600 && strip.minY == 56 && strip.maxY == 700)
-        // Near the top of the edge, far from where ticks would be: a slow approach opens it.
-        #expect(tab.action(at: CGPoint(x: 570, y: 90), at: 15.00, isOpen: false, closeScheduled: false) == .none)
-        #expect(tab.action(at: CGPoint(x: 578, y: 90), at: 15.04, isOpen: false, closeScheduled: false) == .open)
-        // A fast pass through the strip still never opens it.
-        let fast = hover(pageCount: 12, target: .fullEdge)
-        #expect(fast.action(at: CGPoint(x: 500, y: 90), at: 16.000, isOpen: false, closeScheduled: false) == .none)
-        #expect(fast.action(at: CGPoint(x: 590, y: 90), at: 16.016, isOpen: false, closeScheduled: false) == .scheduleOpen)
     }
 
     @Test func leadingSideMirrorsAndExcludesResizeDivider() {

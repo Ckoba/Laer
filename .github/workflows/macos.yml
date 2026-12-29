@@ -1,19 +1,11 @@
+# The tests, in one place: a pull request runs them here, and the Release workflow calls this file for the commit it
+# is about to sign. A push to main starts nothing: in the public repository that is a release, which tests the same
+# commit itself.
+#
+# No job here gets a secret or a write right: tests run code from the packages.
 name: macOS
 
-# The public repository runs this on each release push (owner, 20 Dec 2026). The private repository
-# does not use GitHub Actions (owner, 19 Dec 2026): there the job is skipped unless started by hand.
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'LaerMac/**'
-      - 'LaerMacTests/**'
-      - 'LaerMacUITests/**'
-      - 'LaerQuickLookService/**'
-      - 'Packages/LaerCore/**'
-      - 'Laer.xcodeproj/**'
-      - 'Config/**'
-      - '.github/workflows/macos.yml'
   pull_request:
     branches: [main]
     paths:
@@ -26,26 +18,34 @@ on:
       - 'Config/**'
       - '.github/workflows/macos.yml'
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      sha:
+        description: The commit to test
+        required: true
+        type: string
+      runner:
+        description: Label of the Mac that tests
+        required: true
+        type: string
 
 permissions:
   contents: read
 
-# A newer push to the same branch or pull request replaces a run still in progress; main runs every commit.
+# A newer push to the same branch or pull request replaces a run still in progress. A release's tests are never replaced.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: macos-${{ inputs.sha && github.run_id || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 defaults:
   run:
     shell: bash
 
-# Three jobs side by side: none uses what another builds, and one after another they took 20 to 24 minutes,
-# half of it the Release build.
 jobs:
   release-build:
     name: Release build
-    # Expression string comparison ignores case.
-    if: github.repository == 'Ckoba/Laer' || github.event_name == 'workflow_dispatch'
+    # A release builds the app itself, for both kinds of Mac. Expression string comparison ignores case.
+    if: inputs.sha == '' && (github.repository == 'Ckoba/Laer' || github.event_name == 'workflow_dispatch')
     # Same Xcode major as development (27); the macos-26 image only has Xcode 26.
     runs-on: xcode-27
     timeout-minutes: 30
@@ -57,7 +57,6 @@ jobs:
       # Treat warnings from Laer's targets as errors. SwiftPM packages use their own settings.
       - name: Build unsigned Release app
         run: |
-          set -o pipefail
           xcodebuild -version
           xcodebuild -project Laer.xcodeproj -scheme Laer -configuration Release \
             -destination 'platform=macOS,arch=arm64' -derivedDataPath "$RUNNER_TEMP/Laer" \
@@ -71,52 +70,165 @@ jobs:
             }
           xcbeautify --renderer github-actions < "$RUNNER_TEMP/build.log"
 
-  core-tests:
-    name: LaerCore tests
-    if: github.repository == 'Ckoba/Laer' || github.event_name == 'workflow_dispatch'
-    runs-on: xcode-27
-    timeout-minutes: 30
+  # One Mac for all tests: GitHub's Macs are scarce, and a release waits for its own build about as long.
+  tests:
+    name: Tests
+    if: inputs.sha != '' || github.repository == 'Ckoba/Laer' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
+    timeout-minutes: 60
+    env:
+      PRODUCTS: dd-test/Build/Products
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.sha }}
           persist-credentials: false
 
-      - name: Test LaerCore with SwiftPM
+      - name: Test LaerCore
+        timeout-minutes: 20
         run: |
-          set -o pipefail
           swift --version
-          # Vision text recognition returns nothing on the hosted Xcode 27 VM; OCR specs run locally.
-          swift test --package-path Packages/LaerCore --scratch-path "$RUNNER_TEMP/spm" --skip DocumentOCRTests \
-            -Xswiftc -warnings-as-errors
+          swift test --package-path Packages/LaerCore --scratch-path "$RUNNER_TEMP/spm" -Xswiftc -warnings-as-errors \
+            > "$RUNNER_TEMP/core.log" 2>&1 || {
+              grep -E 'error:|✘|Fatal error|unexpected signal' "$RUNNER_TEMP/core.log" | cut -c1-400 | head -n 60 || true
+              echo "::error title=LaerCore tests::$(grep -E '✘|error:' "$RUNNER_TEMP/core.log" | head -n 1 | cut -c1-300)"
+              tail -n 20 "$RUNNER_TEMP/core.log"
+              exit 1
+            }
+          grep 'Test run with' "$RUNNER_TEMP/core.log"
 
-  app-tests:
-    name: App tests
-    if: github.repository == 'Ckoba/Laer' || github.event_name == 'workflow_dispatch'
-    runs-on: xcode-27
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Run headless tests
+      # One build for the app tests and the UI smoke tests.
+      - name: Build the tests
+        timeout-minutes: 30
         run: |
-          set -o pipefail
-          # Six specs cannot run on the hosted VM (they run locally): the reader split lays the Home pane out
-          # 17 pt wider than on a Mac; the main window with a PDF open crashes the test process in Apple's text
-          # recognition, which has no model on the VM; keyboard focus never returns to the Plans search field;
-          # the Plans index row is not found through accessibility; and, since the runner image of 16 Dec 2026
-          # (cause unknown; both passed there for 0.1.8 and still pass on a Mac), Home's schedule is not found at
-          # the Air full-screen size and the course head's ⋯ menu check fails at every width.
           xcodebuild -project Laer.xcodeproj -scheme Laer -configuration Debug \
-            -destination 'platform=macOS,arch=arm64' -derivedDataPath "$RUNNER_TEMP/Laer" \
-            -onlyUsePackageVersionsFromResolvedFile -only-testing:LaerMacTests \
-            '-skip-testing:LaerMacTests/NewHomeSpecTests/scheduleRevealsAnArrowSelectedEventBesideTheReader()' \
-            '-skip-testing:LaerMacTests/ReaderTitleBarTests' \
-            '-skip-testing:LaerMacTests/NewCoursePlansOpenTests/dismissingGlobalSearchOnlyReturnsFocusToAFieldThatGaveItUp()' \
-            '-skip-testing:LaerMacTests/NewCoursePlansOpenTests/expandingTheSemesterKeepsTheLectureInPlace()' \
-            '-skip-testing:LaerMacTests/NewHomeFitTests/shorterWindowsShrinkTheCardAndTheScheduleInEqualMeasure()' \
-            '-skip-testing:LaerMacTests/NewCourseHeadFitTests/theMoreMenuStaysReachableAndTheNameReadableAtEveryWidth(width:)' \
+            -destination 'platform=macOS,arch=arm64' -derivedDataPath "$RUNNER_TEMP/dd-test" \
+            -onlyUsePackageVersionsFromResolvedFile \
             COMPILER_INDEX_STORE_ENABLE=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= \
             LAER_SWIFT_TREAT_WARNINGS_AS_ERRORS=YES LAER_BUNDLE_SUFFIX=.tests \
-            test | xcbeautify --renderer github-actions
+            build-for-testing > "$RUNNER_TEMP/build.log" 2>&1 || {
+              grep -nE "error:|Stack dump|Segmentation|signal " "$RUNNER_TEMP/build.log" | head -80 || true
+              tail -60 "$RUNNER_TEMP/build.log"
+              exit 1
+            }
+
+      # The suites run in several copies of the test app at once. Each copy has a bundle id of its own, and so its own
+      # settings and container: the app and its tests write to `UserDefaults.standard`. The last copy runs everything the
+      # others do not name, so every suite runs exactly once.
+      - name: Run the app tests
+        timeout-minutes: 25
+        run: |
+          products="$RUNNER_TEMP/$PRODUCTS"
+          run=$(ls "$products"/*.xctestrun)
+          copies=3
+          [[ $(sysctl -n hw.ncpu) -ge 6 ]] || copies=2
+          test_app() { # <test run> <result name> <arguments>
+            local run=$1 name=$2; shift 2
+            xcodebuild test-without-building -xctestrun "$run" -destination 'platform=macOS,arch=arm64' \
+              -parallel-testing-enabled NO "$@" > "$RUNNER_TEMP/$name.log" 2>&1
+          }
+          test_app "$run" list -resultBundlePath "$RUNNER_TEMP/list.xcresult" -only-testing:LaerMacTests -enumerate-tests -test-enumeration-style flat \
+            -test-enumeration-format json -test-enumeration-output-path "$RUNNER_TEMP/tests.json" \
+            || { grep -m 20 -E 'error:|Fatal error|crashed' "$RUNNER_TEMP/list.log" || tail -n 30 "$RUNNER_TEMP/list.log"; exit 1; }
+          # The suites with the most tests first, dealt out in turn.
+          suites=$(jq -r '.values[].enabledTests[].identifier' "$RUNNER_TEMP/tests.json" | cut -d/ -f1,2 \
+            | sort | uniq -c | sort -k1,1nr -k2 | awk '{print $2}')
+          [[ $(wc -l <<<"$suites") -gt "$copies" ]] || { echo "::error::found no suites to share out"; exit 1; }
+
+          pids=()
+          named=()
+          for ((n = 1; n <= copies; n++)); do
+            own_run=$run
+            if ((n > 1)); then
+              copy="$RUNNER_TEMP/dd-test/Build/TestHosts/$n"
+              mkdir -p "$copy/Debug"
+              cp -Rc "$products/Debug/Laer.app" "$copy/Debug/"
+              [[ ! -e "$products/Debug/PackageFrameworks" ]] || cp -Rc "$products/Debug/PackageFrameworks" "$copy/Debug/"
+              own_run="$copy/$(basename "$run")"
+              sed "s/app\.laer\.Laer\.tests</app.laer.Laer.tests-$n</" "$run" > "$own_run"
+              app="$copy/Debug/Laer.app"
+              for bundle in "$app/Contents/XPCServices/LaerQuickLookService.xpc" "$app"; do # the inside is signed first
+                id=$(plutil -extract CFBundleIdentifier raw "$bundle/Contents/Info.plist")
+                plutil -replace CFBundleIdentifier -string "${id/.tests/.tests-$n}" "$bundle/Contents/Info.plist"
+                codesign --force --sign - --timestamp=none --preserve-metadata=entitlements,flags,runtime "$bundle"
+              done
+            fi
+            choice=()
+            # The tests this copy has to run, by name.
+            jq -r '.values[].enabledTests[].identifier' "$RUNNER_TEMP/tests.json" | awk -F/ -v n="$n" -v copies="$copies" \
+              'NR == FNR { copy[$0] = (FNR % copies) ? FNR % copies : copies; next } copy[$1 "/" $2] == n' <(echo "$suites") - \
+              | LC_ALL=C sort -u > "$RUNNER_TEMP/app-$n.listed"
+            if ((n < copies)); then
+              while IFS= read -r suite; do
+                choice+=("-only-testing:$suite")
+                named+=("-skip-testing:$suite")
+              done < <(awk -v n="$n" -v copies="$copies" 'NR % copies == n' <<<"$suites")
+            else
+              choice=(-only-testing:LaerMacTests "${named[@]}")
+            fi
+            test_app "$own_run" "app-$n" -resultBundlePath "$RUNNER_TEMP/app-$n.xcresult" "${choice[@]}" &
+            pids+=($!)
+          done
+          failed=0
+          for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+          total=0
+          for ((n = 1; n <= copies; n++)); do
+            result="$RUNNER_TEMP/app-$n.xcresult"
+            # An empty or half answer is a failure too: jq says nothing about empty input unless `-e` asks.
+            xcrun xcresulttool get test-results summary --path "$result" | jq -er --arg n "$n" \
+              'select(all(.passedTests, .failedTests, .skippedTests; type == "number")) | "Copy \($n): \(.passedTests) passed, "
+              + "\(.failedTests) failed, \(.skippedTests) skipped" + (if .finishTime and .startTime
+              then ", in \(.finishTime - .startTime | floor) s" else ", and it did not finish" end)' \
+              || { echo "::error title=Copy $n::its result could not be read"; failed=1; }
+            # By name, not by number: a test with several cases can count more than once and hide one that never ran.
+            xcrun xcresulttool get test-results tests --path "$result" | jq -r '.testNodes[] | recurse(.children[]?)
+              | select(.nodeType == "Test Case" and (.result | IN("Passed", "Failed", "Skipped", "Expected Failure")))
+              | "LaerMacTests/" + .nodeIdentifier' | LC_ALL=C sort -u > "$RUNNER_TEMP/app-$n.ran" || failed=1
+            missing=$(LC_ALL=C comm -23 "$RUNNER_TEMP/app-$n.listed" "$RUNNER_TEMP/app-$n.ran")
+            if [[ -n "$missing" ]]; then
+              echo "::error title=Copy $n did not run every test::$(wc -l <<<"$missing" | tr -d ' ') missing, first: $(head -n 5 <<<"$missing" | paste -sd ' ' -)"
+              echo "$missing"
+              failed=1
+            fi
+            total=$((total + $(wc -l < "$RUNNER_TEMP/app-$n.listed")))
+          done
+          expected=$(jq -r '.values[].enabledTests[].identifier' "$RUNNER_TEMP/tests.json" | sort -u | wc -l | tr -d ' ')
+          [[ "$total" == "$expected" ]] || { echo "::error::the copies share $total tests, but $expected are listed"; failed=1; }
+          exit "$failed"
+
+      # On a maintainer's own Mac the ad-hoc signed test runner keeps the hardened runtime of Apple's original, and then
+      # refuses our ad-hoc signed tests ("different Team IDs"). Signed again without it, it loads them there too.
+      - name: Run the UI smoke tests
+        if: inputs.sha != ''
+        timeout-minutes: 10
+        run: |
+          system_profiler SPDisplaysDataType | grep -E 'Resolution|UI Looks like' || true
+          runner="$RUNNER_TEMP/$PRODUCTS/Debug/LaerMacUITests-Runner.app"
+          codesign -d --entitlements "$RUNNER_TEMP/runner.plist" --xml "$runner"
+          codesign --force --sign - --entitlements "$RUNNER_TEMP/runner.plist" "$runner"
+          xcodebuild test-without-building -xctestrun "$(ls "$RUNNER_TEMP/$PRODUCTS"/*.xctestrun)" \
+            -destination 'platform=macOS,arch=arm64' -only-testing:LaerMacUITests/LaerSmokeUITests \
+            -parallel-testing-enabled NO -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 60 -maximum-test-execution-time-allowance 90 \
+            -resultBundlePath "$RUNNER_TEMP/ui.xcresult" > "$RUNNER_TEMP/ui.log" 2>&1
+          # xcodebuild also succeeds when it finds no test to run.
+          ran=$(xcrun xcresulttool get test-results summary --path "$RUNNER_TEMP/ui.xcresult" | jq '.passedTests + .failedTests')
+          echo "$ran UI smoke tests ran"
+          [[ "$ran" -gt 0 ]] || { echo "::error title=UI smoke tests::none ran"; exit 1; }
+
+      # Each failed test with what it expected, in the log and at the top of the run's page.
+      - name: Say what failed
+        if: failure()
+        run: |
+          for result in "$RUNNER_TEMP"/*.xcresult; do
+            [[ -d "$result" ]] || continue
+            xcrun xcresulttool get test-results tests --path "$result" | jq -r '
+              .testNodes[] | recurse(.children[]?) | select(.nodeType == "Test Case" and .result == "Failed")
+              | .nodeIdentifier as $test
+              | [recurse(.children[]?) | select(.nodeType == "Failure Message" or .nodeType == "Arguments") | .name[0:400]]
+              | "::error title=\($test)::\(join("\n") | gsub("%"; "%25") | gsub("\r"; "") | gsub("\n"; "%0A"))"' || true
+          done
+          for log in "$RUNNER_TEMP"/app-*.log "$RUNNER_TEMP/ui.log"; do
+            [[ -f "$log" ]] || continue
+            grep -hE '^xcodebuild: error:|Fatal error:|crashed|Testing failed|Restarting after' "$log" | sort -u | cut -c1-400 | head -n 30 || true
+          done

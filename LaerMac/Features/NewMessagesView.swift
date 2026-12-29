@@ -9,22 +9,35 @@ struct NewMessagesView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
     @Environment(\.locale) private var locale
+    @Environment(\.calendar) private var calendar
+    /// Set at midnight, so what the page calls today moves on with the date.
+    @State private var today: Date?
     @State private var loader = ConversationLoader()
     @State private var query = ""
     @State private var searchTexts = NewMessagesSearchTexts()
     @State private var unreadOnly = false
     /// The conversation being read stays in the unread filter until the person leaves it.
     @State private var keptID: Int?
-    @State private var searchThread: MessageThread?
-    @State private var searchSession: CollectionSession?
+    /// The conversation a search result opened, which the list may not have loaded.
+    @State private var searched: (session: CollectionSession, thread: MessageThread?)?
     @FocusState private var listFocused: Bool
     /// In one column, the conversation the arrow keys are on; Return opens it in the list's place.
     @State private var listedID: Int?
     /// The conversation the keyboard opened in the list's place: its reply field takes the keyboard, and the list
     /// gets it back.
     @State private var keyboardOpenedID: Int?
+    /// The conversation a new message just started, whose reply field takes the keyboard.
+    @State private var focusedReplyID: Int?
+    /// The request the arrow keys opened the new message with: the keyboard then stays in the list.
+    @State private var listedRequest: Int?
     /// Goes up when the person asks for what is new, so the open conversation is read too.
     @State private var refreshes = 0
+    @State private var sends = 0
+    /// A message was on its way when this page opened. The page it was sent from is gone, so this one reads what came of it.
+    @State private var awaitsSend = false
+
+    /// The time now; a test sets its own.
+    var clock: () -> Date = { Date() }
 
     private static let singleColumnBelow: CGFloat = 700
     private static let narrowBelow: CGFloat = 440
@@ -34,6 +47,7 @@ struct NewMessagesView: View {
     private var records: [MessageThread] { loader.session == session ? loader.records : [] }
     private var state: CollectionState { loader.session == session ? loader.state : CollectionState() }
     private var selectedID: Int? { navigation.selectedThread }
+    private var drafts: AccountDrafts? { model.account?.drafts }
     private var me: Int? {
         if case .ready(let person) = model.authState { return person.personId }
         return nil
@@ -45,7 +59,7 @@ struct NewMessagesView: View {
 
     private var selectedThread: MessageThread? {
         records.first { $0.threadId == selectedID }
-            ?? (searchSession == session ? searchThread.flatMap { $0.threadId == selectedID ? $0 : nil } : nil)
+            ?? searched.flatMap { $0.session == session && $0.thread?.threadId == selectedID ? $0.thread : nil }
     }
 
     private var writingNew: Bool { navigation.isWritingNewMessage }
@@ -55,38 +69,51 @@ struct NewMessagesView: View {
     /// instead of a list column holding only its search bar. A conversation opened from search still shows
     /// the usual two columns.
     private var isEmptyInbox: Bool {
-        records.isEmpty && state.lastSuccess != nil && selectedID == nil && (writingNew || !navigation.newMessage.hasContent)
+        records.isEmpty && state.lastSuccess != nil && selectedID == nil && (writingNew || drafts?.newMessage.hasContent != true)
     }
 
     var body: some View {
         GeometryReader { proxy in
             let single = proxy.size.width < Self.singleColumnBelow
             let narrow = proxy.size.width < Self.narrowBelow
+            let sideEdge = narrow && showsConversation ? Space.s8 : single ? Space.s16 : Space.pageEdge
+            let slides = single && !isEmptyInbox
             Group {
                 if isEmptyInbox {
                     conversation(single: single)
                         .overlay(alignment: .top) { if !writingNew { status } }
                 } else if single {
+                    // Each page carries its own margins, so the slide is cut at the window's edge and not at a shadow.
                     ZStack {
                         if showsConversation {
-                            conversation(single: true).transition(.move(edge: .trailing))
+                            conversation(single: true)
+                                .padding(.horizontal, sideEdge).padding(.top, Space.s16).padding(.bottom, Space.s12)
+                                .transition(.move(edge: .trailing))
                         } else {
-                            list(single: true).transition(.move(edge: .leading))
+                            list(single: true)
+                                .padding(.horizontal, sideEdge).padding(.top, Space.s16).padding(.bottom, Space.s12)
+                                .transition(.move(edge: .leading))
                         }
                     }
                     .clipped()
                 } else {
-                    HStack(alignment: .top, spacing: Space.s16) {
+                    HStack(alignment: .top, spacing: 0) {
                         list(single: false).frame(width: min(336, max(236, proxy.size.width * 0.30)))
+                        // From the page's top edge to its bottom, past the page's own top margin.
+                        Rectangle().fill(tokens.scheduleLine).frame(width: 0.5)
+                            .padding(.top, -Space.s16)
+                            .padding(.leading, Space.s16)
+                            .accessibilityHidden(true)
                         conversation(single: false)
                     }
                 }
             }
             .environment(\.messagesAreNarrow, narrow)
-            .padding(.leading, narrow && showsConversation ? Space.s8 : single ? Space.s16 : Space.pageEdge)
-            .padding(.trailing, narrow && showsConversation ? Space.s8 : single ? Space.s16 : 0)
-            .padding(.top, Space.s16)
-            .padding(.bottom, single ? Space.s12 : 0)
+            .environment(\.messagesToday, today ?? calendar.startOfDay(for: clock()))
+            .padding(.leading, slides ? 0 : sideEdge)
+            .padding(.trailing, slides || !single ? 0 : sideEdge)
+            .padding(.top, slides ? 0 : Space.s16)
+            .padding(.bottom, single && !slides ? Space.s12 : 0)
         }
         .background(tokens.canvas)
         .foregroundStyle(tokens.text)
@@ -100,8 +127,21 @@ struct NewMessagesView: View {
             if unreadOnly, let id { keptID = id } else if id == nil { keptID = nil }
             if id == nil, keyboardOpenedID != nil { Task { listFocused = true } }
             if id != keyboardOpenedID { keyboardOpenedID = nil }
+            if id != focusedReplyID { focusedReplyID = nil }
+        }
+        .onAppear { awaitsSend = drafts?.isSendingMessage == true }
+        .onChange(of: drafts?.messagesSent) {
+            guard awaitsSend else { return }
+            Task {
+                await refresh(afterSend: true)
+                sends += 1
+                awaitsSend = drafts?.isSendingMessage == true
+            }
         }
         .refreshAction { await refreshAll() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: RunLoop.main)) { _ in
+            today = calendar.startOfDay(for: clock())
+        }
         // The list only: reading the conversation marks it read on the site, so it does that itself when it is in front.
         .onChange(of: model.staleChecks) {
             if SnapshotFreshness.isDue(lastSuccess: state.lastSuccess) { Task { await refresh() } }
@@ -111,7 +151,6 @@ struct NewMessagesView: View {
                 .shortcut(.newMessage)
                 .opacity(0)
                 .accessibilityHidden(true)
-                .disabled(!ParityGate.writes)
         }
     }
 
@@ -132,7 +171,6 @@ struct NewMessagesView: View {
     }
 
     private func startNew() {
-        guard ParityGate.writes else { return }
         navigateConversation { navigation.writeNewMessage() }
     }
 
@@ -143,7 +181,7 @@ struct NewMessagesView: View {
 
     private func navigateConversation(_ change: () -> Void) {
         let animation = NewHomeInput.pointerAnimation(
-            .spring(duration: 0.28, bounce: 0), pointer: NewHomeInput.isPointer, reduceMotion: reduceMotion
+            Motion.sidebarCollapse, pointer: NewHomeInput.isPointer, reduceMotion: reduceMotion
         )
         NewHomeInput.animate(animation, change)
     }
@@ -151,29 +189,30 @@ struct NewMessagesView: View {
     private func openSearchTarget() async {
         guard case .thread(let id) = navigation.searchTarget?.destination else { return }
         let session = session
-        let thread = await model.savedSearchThread(id: id, session: session)
+        let thread = await model.account?.search.savedThread(id: id)
         guard session.isCurrent(model), case .thread(id) = navigation.searchTarget?.destination else { return }
-        searchSession = session
-        searchThread = thread
+        searched = (session, thread)
     }
 
     // MARK: Conversation side
 
     @ViewBuilder private func conversation(single: Bool) -> some View {
         let back: (() -> Void)? = single ? { navigateConversation { navigation.selectThread(nil) } } : nil
-        let draft = navigation.newMessage
         Group {
-            if writingNew {
+            if writingNew, let draft = drafts?.newMessage {
                 NewMessagesNewConversation(
-                    draft: draft, back: back, onClose: { navigateConversation { navigation.closeNewMessage() } }, settling: { await refresh(afterSend: true) }
-                ) { id in
+                    draft: draft, back: back, takesKeyboard: navigation.newMessageRequests != listedRequest,
+                    onClose: { navigateConversation { navigation.closeNewMessage() } }, settling: { await refresh(afterSend: true) }
+                ) { id, takesKeyboard in
                     // The person may have gone on to something else while it was being sent.
-                    guard navigation.newMessage === draft, navigation.isWritingNewMessage else { return }
+                    guard drafts?.newMessage === draft, navigation.isWritingNewMessage else { return }
+                    // The next message is typed on without a click.
+                    if takesKeyboard { focusedReplyID = id }
                     navigation.selectThread(id)
                 }
-            } else if let thread = selectedThread {
-                NewConversationView(thread: thread, me: me, focusesReply: keyboardOpenedID == thread.threadId,
-                                    refreshes: refreshes, back: back) { newest in
+            } else if let thread = selectedThread, let drafts {
+                NewConversationView(drafts: drafts, thread: thread, me: me, focusesReply: [keyboardOpenedID, focusedReplyID].contains(thread.threadId),
+                                    refreshes: refreshes, sends: sends, back: back) { newest in
                     loader.markRead(thread.threadId, through: newest)
                     await refresh(afterSend: true)
                 }
@@ -191,7 +230,7 @@ struct NewMessagesView: View {
                 Color.clear
             } else {
                 NewUIEmptyState(icon: Symbol.message, title: placeholderTitle) {
-                    if records.isEmpty, state.lastSuccess != nil, ParityGate.writes {
+                    if records.isEmpty, state.lastSuccess != nil {
                         NewUIEmptyAction(title: "New message", symbol: Symbol.compose, action: startNew)
                     }
                 }
@@ -211,12 +250,12 @@ struct NewMessagesView: View {
 
     private func list(single: Bool) -> some View {
         let rows = visible
-        let composeAction: (() -> Void)? = ParityGate.writes ? { startNew() } : nil
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 status
-                if query.isBlank, !unreadOnly {
-                    NewMessageDraftRow(draft: navigation.newMessage, me: me, selected: writingNew, listFocused: listFocused, action: startNew)
+                if query.isBlank, !unreadOnly, let draft = drafts?.newMessage {
+                    NewMessageDraftRow(draft: draft, me: me,
+                                       selected: single ? listFocused && listedID == NewMessageDraftRow.id : writingNew, listFocused: listFocused, action: startNew)
                 }
                 ForEach(rows) { thread in
                     NewMessageRow(
@@ -232,31 +271,35 @@ struct NewMessagesView: View {
             .focused($listFocused)
             .onChange(of: listFocused) { _, focused in
                 // Tab shows where the keyboard is at once, as in a course's files. Beside a conversation, a row is an open one.
-                guard focused, single, !NewHomeInput.isPointer, !rows.contains(where: { $0.threadId == listedID }) else { return }
-                listedID = rows.first?.threadId
+                guard focused, single, !NewHomeInput.isPointer, !listed(rows).contains(where: { $0 == listedID }) else { return }
+                listedID = listed(rows).first
             }
             .onMoveCommand { move($0, in: rows, single: single) }
             .onKeyPress(.return, phases: .down) { press in
-                guard single, listFocused, press.modifiers.isEmpty, let listedID, rows.contains(where: { $0.threadId == listedID })
+                guard single, listFocused, press.modifiers.isEmpty, let listedID, listed(rows).contains(listedID)
                 else { return .ignored }
+                if listedID == NewMessageDraftRow.id {
+                    startNew()
+                    return .handled
+                }
                 keyboardOpenedID = listedID
                 select(listedID)
                 return .handled
             }
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Conversations")
-            .padding(.top, 48)
+            .padding(.top, NewMessagesBackButton.barHeight + Space.s12)
             .padding(.bottom, Space.pageEdge)
         }
         .scrollIndicators(.never)
         .overlay(alignment: .top) {
-            NewMessagesListBar(query: $query, unreadOnly: unreadSelection, compose: composeAction)
+            NewMessagesListBar(query: $query, unreadOnly: unreadSelection, compose: { startNew() })
                 .frame(height: NewMessagesBackButton.barHeight)
         }
     }
 
     private func replyDraft(_ thread: MessageThread) -> String? {
-        navigation.redesignedReplyDrafts[thread.threadId]?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+        drafts?.redesignedReplyDrafts[thread.threadId]?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
     }
 
     private var unreadSelection: Binding<Bool> {
@@ -270,12 +313,27 @@ struct NewMessagesView: View {
     }
 
     private func move(_ direction: MoveCommandDirection, in rows: [MessageThread], single: Bool) {
-        guard direction == .up || direction == .down, !rows.isEmpty else { return }
-        let current = single ? listedID : selectedID
-        let index = rows.firstIndex { $0.threadId == current }
-        let next = index.map { $0 + (direction == .down ? 1 : -1) } ?? (direction == .down ? 0 : rows.count - 1)
-        guard rows.indices.contains(next) else { return }
-        if single { listedID = rows[next].threadId } else { select(rows[next].threadId) }
+        let ids = listed(rows)
+        guard direction == .up || direction == .down, !ids.isEmpty else { return }
+        let current = single ? listedID : writingNew ? NewMessageDraftRow.id : selectedID
+        let index = ids.firstIndex { $0 == current }
+        let next = index.map { $0 + (direction == .down ? 1 : -1) } ?? (direction == .down ? 0 : ids.count - 1)
+        guard ids.indices.contains(next) else { return }
+        if single {
+            listedID = ids[next]
+        } else if ids[next] == NewMessageDraftRow.id {
+            listedRequest = navigation.newMessageRequests + 1
+            startNew()
+        } else {
+            select(ids[next])
+        }
+    }
+
+    /// The rows the arrow keys go through, the unsent new message first. Read as a key is pressed, never by the list
+    /// itself: typing the message would draw it again.
+    private func listed(_ rows: [MessageThread]) -> [Int] {
+        let showsDraft = query.isBlank && !unreadOnly && drafts?.newMessage.hasContent == true
+        return (showsDraft ? [NewMessageDraftRow.id] : []) + rows.map(\.threadId)
     }
 
     @ViewBuilder private var status: some View {
@@ -350,14 +408,14 @@ struct NewMessagesView: View {
 
 // MARK: - List pieces
 
-/// The search field with its unread toggle, and the round New message button: two floating glass
+/// The search field with its unread toggle, and the round New message button: two floating
 /// controls the list scrolls under.
 private struct NewMessagesListBar: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
     @Binding var query: String
     @Binding var unreadOnly: Bool
-    let compose: (() -> Void)?
+    let compose: () -> Void
     @FocusState private var fieldFocused: Bool
 
     var body: some View {
@@ -368,7 +426,7 @@ private struct NewMessagesListBar: View {
                     .font(.system(size: GlyphSize.control, weight: .medium))
                     .foregroundStyle(tokens.muted)
                     .accessibilityHidden(true)
-                TextField("Search", text: $query)
+                TextField("Search Messages", text: $query, prompt: Text("Search Messages").foregroundStyle(tokens.muted))
                     .textFieldStyle(.plain)
                     .font(NewUITokens.font(.control))
                     .focused($fieldFocused)
@@ -385,9 +443,8 @@ private struct NewMessagesListBar: View {
                     }
                     .accessibilityLabel("Clear search")
                 }
-                NewHomeButton(selected: unreadOnly, radius: Size.controlGlass / 2, action: { unreadOnly.toggle() }) {
+                NewHomeButton(selected: unreadOnly, radius: Size.controlFloating / 2, action: { unreadOnly.toggle() }) {
                     Image(systemName: unreadOnly ? Symbol.filterFilled : Symbol.filter)
-                        .symbolRenderingMode(.hierarchical)
                         .font(.system(size: GlyphSize.row))
                         .foregroundStyle(unreadOnly ? tokens.unreadFilterBlue : tokens.muted)
                         .frame(width: Size.control, height: Size.control)
@@ -398,20 +455,19 @@ private struct NewMessagesListBar: View {
             }
             .padding(.leading, Space.s12)
             .padding(.trailing, Space.s2)
-            .frame(height: Size.controlGlass)
-            .newMessagesGlass(Capsule())
+            .frame(height: Size.controlFloating)
+            .floatingSurface(in: Capsule())
             .contentShape(Capsule())
             .onTapGesture { fieldFocused = true }
-            if let compose {
-                NewHomeButton(radius: Size.controlGlass / 2, pressScale: 0.97, action: compose) {
-                    Image(systemName: Symbol.compose)
-                        .font(.system(size: GlyphSize.row, weight: .medium))
-                        .frame(width: Size.controlGlass, height: Size.controlGlass)
-                }
-                .newMessagesGlass(Circle())
-                .help(model.shortcuts.hint("New message", .newMessage))
-                .accessibilityLabel("New message")
+            NewHomeButton(shaped: true, radius: Size.controlFloating / 2, pressScale: 0.97, action: compose) {
+                Image(systemName: Symbol.compose)
+                    .font(.system(size: GlyphSize.row, weight: .medium))
+                    .foregroundStyle(tokens.muted)
+                    .frame(width: Size.controlFloating, height: Size.controlFloating)
             }
+            .floatingSurface(in: Circle())
+            .help(model.shortcuts.hint("New message", .newMessage))
+            .accessibilityLabel("New message")
         }
     }
 }
@@ -419,6 +475,8 @@ private struct NewMessagesListBar: View {
 /// The unsent new message, first in the list, as Apple's Messages keeps one. A view of its own, so typing redraws this
 /// row and not the list.
 private struct NewMessageDraftRow: View {
+    /// No conversation of the site's has this one.
+    static let id = 0
     let draft: NewMessageDraft
     let me: Int?
     let selected: Bool
@@ -428,9 +486,10 @@ private struct NewMessageDraftRow: View {
     var body: some View {
         if draft.hasContent {
             let text = draft.text.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
-                ?? draft.compose.attachments.files.map(\.name).formatted(.list(type: .and))
+                ?? draft.compose.attachments.names.formatted(.list(type: .and)).nonEmpty
+                ?? String(localized: "No text yet")
             NewMessageRow(
-                thread: MessageThread(threadId: 0, participants: draft.recipients.map { ParityPerson(personId: $0.recipientId, fullName: $0.label) }
+                thread: MessageThread(threadId: Self.id, participants: draft.recipients.map { ParityPerson(personId: $0.recipientId, fullName: $0.label) }
                     + (draft.recipients.isEmpty ? [] : [ParityPerson(personId: me)])),
                 untitled: draft.recipients.isEmpty ? String(localized: "New message") : nil,
                 me: me, query: "", selected: selected, listFocused: listFocused,
@@ -452,6 +511,7 @@ private struct NewMessageRow: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.locale) private var locale
     @Environment(\.calendar) private var calendar
+    @Environment(\.messagesToday) private var today
     @FocusState private var focused: Bool
     let thread: MessageThread
     var untitled: String?
@@ -465,13 +525,17 @@ private struct NewMessageRow: View {
     let isLast: Bool
     let action: () -> Void
 
+    /// Room for the unread dot before the circle.
+    private static let leading: CGFloat = 20
+    private static let vertical: CGFloat = 10
+
     var body: some View {
         let tokens = NewUITokens(scheme: scheme)
         let title = untitled ?? NewMessagesText.title(thread, me: me, locale: locale)
         let preview = draft == nil ? NewMessagesText.preview(thread, me: me, matching: query, in: texts) : nil
         NewHomeButton(selected: selected, keyboardFocused: focused || (selected && listFocused), radius: Radius.m, action: action) {
-            HStack(alignment: .center, spacing: Space.s8) {
-                NewMessagesBadge(badge: NewMessagesText.badge(thread, me: me, locale: locale), colorSeed: thread.threadId, size: 32)
+            HStack(alignment: .center, spacing: Space.s12) {
+                NewMessagesBadge(badge: NewMessagesText.badge(thread, me: me, locale: locale), colorSeed: thread.threadId)
                 VStack(alignment: .leading, spacing: Space.s2) {
                     HStack(alignment: .firstTextBaseline, spacing: Space.s8) {
                         Text(title)
@@ -479,7 +543,7 @@ private struct NewMessageRow: View {
                             .lineLimit(1)
                         Spacer(minLength: Space.s4)
                         if let date = thread.lastMessage?.created {
-                            Text(NewMessagesText.listStamp(date, calendar: calendar, locale: locale))
+                            Text(NewMessagesText.listStamp(date, now: today ?? .now, calendar: calendar, locale: locale))
                                 .font(NewUITokens.font(.caption))
                                 .foregroundStyle(tokens.muted)
                                 .monospacedDigit()
@@ -502,13 +566,15 @@ private struct NewMessageRow: View {
                     }
                 }
             }
-            .padding(.leading, Space.s16)
+            .padding(.leading, Self.leading)
             .padding(.trailing, Space.s12)
-            .padding(.vertical, Space.s8)
+            .padding(.vertical, Self.vertical)
             .frame(maxWidth: .infinity, alignment: .leading)
             .overlay(alignment: .leading) {
                 if thread.hasUnread {
-                    Circle().fill(tokens.sentBubble).frame(width: 6, height: 6).padding(.leading, 5)
+                    Circle().fill(tokens.unreadFilterBlue).frame(width: 7, height: 7)
+                        // In the middle of the margin before the circle.
+                        .frame(width: Self.leading)
                         .accessibilityHidden(true)
                 }
             }
@@ -516,7 +582,7 @@ private struct NewMessageRow: View {
         .focused($focused)
         .overlay(alignment: .bottom) {
             if !isLast && !selected {
-                Rectangle().fill(tokens.hairline).frame(height: 0.5).padding(.leading, Space.s16 + 32 + Space.s8).padding(.trailing, Space.s12)
+                Rectangle().fill(tokens.hairline).frame(height: 0.5).padding(.leading, Self.leading + 32 + Space.s12).padding(.trailing, Space.s12)
             }
         }
         // Replacing the button's children with one label drops its press action, so VoiceOver
@@ -533,7 +599,7 @@ private struct NewMessageRow: View {
         var parts = [title]
         if thread.hasUnread { parts.insert(String(localized: "Unread"), at: 0) }
         if let preview { parts.append(preview) }
-        if let date = thread.lastMessage?.created { parts.append(NewMessagesText.listStamp(date, calendar: calendar, locale: locale)) }
+        if let date = thread.lastMessage?.created { parts.append(NewMessagesText.listStamp(date, now: today ?? .now, calendar: calendar, locale: locale)) }
         // A preview that ends a sentence already has its stop: "Send it as one file. Thursday".
         return parts.reduce("") { text, part in
             guard !text.isEmpty else { return part }

@@ -5,10 +5,51 @@ enum ViewerFiles {
     private static let root = URL.cachesDirectory.appending(path: "NamedFiles", directoryHint: .isDirectory)
     private static let focusRoot = root.appending(path: "Focus", directoryHint: .isDirectory)
 
-    /// Named copies hold course files, so they don't outlive the account's session.
+    static let editedCopiesName = "EditedCopies"
+
+    /// Named copies hold course files, so they don't outlive the account's session. One changed in another app may hold
+    /// the student's only edits: it moves to `account`, their own folder, where their saved files stay too. When Laer does
+    /// not know whose they are, as when the saved sign-in could not be read, a changed copy stays where it is.
     @MainActor
-    static func removeDerivedFiles() {
-        try? FileManager.default.removeItem(at: root)
+    static func removeDerivedFiles(in root: URL = root, keepingChangedIn account: URL?) {
+        let files = FileManager.default
+        func folders(in place: URL) -> [URL] { (try? files.contentsOfDirectory(at: place, includingPropertiesForKeys: nil)) ?? [] }
+        let kept = account?.appending(path: editedCopiesName, directoryHint: .isDirectory)
+        let focus = root.appending(path: "Focus", directoryHint: .isDirectory)
+        var isEverythingMoved = true
+        for folder in folders(in: root).filter({ $0.lastPathComponent != "Focus" }) + folders(in: focus) {
+            if wasChanged(folder) {
+                guard let kept else {
+                    isEverythingMoved = false
+                    continue
+                }
+                do {
+                    try files.createDirectory(at: kept, withIntermediateDirectories: true)
+                    try files.moveItem(at: folder, to: kept.appending(path: "\(folder.lastPathComponent)-\(UUID().uuidString.prefix(8))"))
+                } catch {
+                    isEverythingMoved = false
+                }
+            } else {
+                try? files.removeItem(at: folder)
+            }
+        }
+        if isEverythingMoved { try? files.removeItem(at: root) }
+    }
+
+    /// Every copy, edited or not: only for removing all local data.
+    static func removeEverything(in root: URL = root) { try? FileManager.default.removeItem(at: root) }
+
+    /// Whether another app has saved into a copy's folder since. A fresh copy keeps the date of its file, which is older
+    /// than the folder made for it. One that cannot be looked at counts as changed, and so does a file hidden in Finder;
+    /// what Finder and Office leave beside a file does not.
+    private static func wasChanged(_ folder: URL) -> Bool {
+        guard let made = (try? folder.resourceValues(forKeys: [.creationDateKey]))?.creationDate,
+              let files = try? FileManager.default.contentsOfDirectory(
+                at: folder, includingPropertiesForKeys: [.contentModificationDateKey]) else { return true }
+        return files.contains { file in
+            guard !file.lastPathComponent.hasPrefix("."), !file.lastPathComponent.hasPrefix("~$") else { return false }
+            return (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate.map { $0 > made } ?? true
+        }
     }
 
     /// Saved files have opaque names on disk. Anything leaving the app gets its real name. The copy is the app's
@@ -58,11 +99,11 @@ enum ViewerFiles {
         try? FileManager.default.removeItem(at: folder)
     }
 
-    /// A copy handed out stays while another app may hold it; a week on, with the caches it lives in, it goes.
+    /// A copy handed out stays while another app may hold it; a week on it goes, unless that app changed it.
     private static func purgeHandedOutFocusCopies(olderThan age: TimeInterval = 7 * 24 * 3600) {
         guard let folders = try? FileManager.default.contentsOfDirectory(
             at: focusRoot, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
-        for folder in folders where wasHandedOut(folder) {
+        for folder in folders where wasHandedOut(folder) && !wasChanged(folder) {
             let marked = (try? handedOutMarker(in: folder).resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
             if let marked, Date().timeIntervalSince(marked) > age { try? FileManager.default.removeItem(at: folder) }
         }
@@ -97,6 +138,11 @@ enum ViewerFiles {
         return name.deletingPathExtension
     }
 
+    /// `base` with the file's own extension, if it has one.
+    static func name(_ base: String, like file: URL) -> String {
+        file.pathExtension.isEmpty ? base : "\(base).\(file.pathExtension)"
+    }
+
     /// Each document gets its own folder, named for a hash of where it is saved (not for the account, course or
     /// file), so two files with one name never replace each other's copy.
     private static func copy(of source: URL, title: String, in root: URL, folderName: String) -> URL? {
@@ -124,6 +170,6 @@ enum ViewerFiles {
             guard short.utf16.count + character.utf16.count <= limit else { break }
             short.append(character)
         }
-        return folder.appending(path: "\(short.isEmpty ? "File" : short).\(source.pathExtension)")
+        return folder.appending(path: name(short.isEmpty ? "File" : short, like: source))
     }
 }

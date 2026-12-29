@@ -15,6 +15,7 @@ struct NewCourseResourcesView: View {
     private let keyboardAccess: () -> Bool
     /// Open until the person has opened or closed one themselves.
     private let initiallyOpen: Set<String>
+    private let initialFilter: NewCourseResourceFilter
     @State private var searchOverrides: [String: Bool] = [:]
     /// The walk through the folders a search has not read yet, while one runs. Only the walk that set it clears it.
     @State private var searchRead: UUID?
@@ -24,7 +25,6 @@ struct NewCourseResourcesView: View {
     @State private var revealsHidden = false
     @State private var sort: NewCourseResourceSort
     @State private var descending = false
-    @State private var filter: NewCourseResourceFilter
     /// The saved files still on disk, found when the list of saved files or the choice that uses it changes.
     @State private var savedKeys: Set<String> = []
     @State private var readingCachedFolders = false
@@ -48,7 +48,7 @@ struct NewCourseResourcesView: View {
         _keyboardNavigation = State(initialValue: keyboardAccess())
         self.endSearch = endSearch
         _sort = State(initialValue: sort)
-        _filter = State(initialValue: filter)
+        initialFilter = filter
         self.course = course
         self.query = query
         self.width = width
@@ -56,11 +56,16 @@ struct NewCourseResourcesView: View {
         _hiddenStored = AppStorage(wrappedValue: "", CoursePreference.hiddenResources.key(courseId: course.courseId, account: account))
     }
 
-    /// One chevron column: 16 pt chevron slot + 4 pt gap so root chevrons align cleanly on the course
-    /// name's leading edge (`Space.pageEdge`) while row hover fills bleed `Space.rowInset` to the box line.
-    static let chevronSlot: CGFloat = 16
-    static let iconColumn: CGFloat = chevronSlot + Space.s4
-    static let levelIndent: CGFloat = 20
+    /// The chevron turns in a slot of its own size, so its ink starts on the course name's leading edge
+    /// (`Space.pageEdge`) while row hover fills bleed `Space.rowInset` past it.
+    static let chevronSlot: CGFloat = 10
+    static let iconColumn: CGFloat = chevronSlot + Space.s8
+    /// From a save control to the end of its row's fill, so its words or symbol end under Save course's.
+    static let controlInset: CGFloat = Space.rowInset + Space.s2
+    /// A row of one line: a little more air than the other dense lists, as this one is long and all of one kind.
+    static let rowHeight: CGFloat = 32
+    /// A file's icon starts under the first letter of the folder it is in.
+    static let levelIndent: CGFloat = 24
 
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
     /// Kept with the window, not this view, which goes with its course.
@@ -68,19 +73,23 @@ struct NewCourseResourcesView: View {
         get { navigation.openResourceFolders[course.courseId] ?? initiallyOpen }
         nonmutating set { navigation.openResourceFolders[course.courseId] = newValue }
     }
+    private var filter: NewCourseResourceFilter {
+        get { navigation.resourceFilters[course.courseId] ?? initialFilter }
+        nonmutating set { navigation.resourceFilters[course.courseId] = newValue }
+    }
     private var rootKey: String { AppModel.folderKey(courseId: course.courseId, folderId: nil) }
     private var searching: Bool { !NewCourseText.words(query).isEmpty }
     private var filtering: Bool { searching || filter != .all }
     /// What the saved-file set depends on, read without touching the disk: nil when nothing uses it.
     private var savedCandidates: Set<String>? {
         guard sort == .savedFirst || filter == .saved else { return nil }
-        return Set(model.savedAssets.values.map(\.id))
+        return Set(model.account?.files.saved.values.map(\.id) ?? [])
     }
 
     private func scanSaved() {
-        guard savedCandidates != nil, let store = model.downloads else { savedKeys = []; return }
+        guard savedCandidates != nil, let files = model.account?.files else { savedKeys = []; return }
         NewCourseRenders.note(.savedScan)
-        savedKeys = Set(store.copiesOnDisk(Array(model.savedAssets.values)).map(\.id))
+        savedKeys = Set(files.store.copiesOnDisk(Array(files.saved.values)).map(\.id))
     }
 
     private var hidden: Set<String> { NewCourseHiddenResources.decode(hiddenStored) }
@@ -90,7 +99,7 @@ struct NewCourseResourcesView: View {
     private func listings(
         hidden: Set<String>
     ) -> (root: [Resource], children: [String: [Resource]], folders: [String: Resource]) {
-        let root = model.resources[rootKey] ?? []
+        let root = model.account?.content.resources[rootKey] ?? []
         var children: [String: [Resource]] = [:]
         var folders: [String: Resource] = [:]
         var queue = root.filter { $0.isFolder && !hidden.contains($0.id) }
@@ -98,7 +107,7 @@ struct NewCourseResourcesView: View {
             guard folders[folder.id] == nil else { continue }
             folders[folder.id] = folder
             let key = AppModel.folderKey(courseId: course.courseId, folderId: folder.elementId)
-            if let items = model.resources[key] {
+            if let items = model.account?.content.resources[key] {
                 children[folder.id] = items
                 queue.append(contentsOf: items.filter(\.isFolder))
             }
@@ -116,7 +125,7 @@ struct NewCourseResourcesView: View {
         )
         let hiddenCount = NewCourseOutline.hiddenCount(root: known.root, hidden: hidden)
         let unread = filtering ? known.folders.values.filter { failedListing(of: $0) != nil } : []
-        let state = model.resourcesState[rootKey] ?? CollectionState()
+        let state = model.account?.content.resourcesState[rootKey] ?? CollectionState()
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -126,9 +135,9 @@ struct NewCourseResourcesView: View {
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { optionsHeight = $0 }
                     if rows.isEmpty {
                         // Where every course tab puts its state: lifted past the options row and the narrower top
-                        // margin, and out of the rows' bleed. An offset, so nothing around it moves.
+                        // margin. An offset, so nothing around it moves.
                         emptyState(state: state, hasRoot: !known.root.isEmpty)
-                            .offset(x: stateShift, y: NewCourseHead.fade - Space.s4 - optionsHeight)
+                            .offset(y: NewCourseHead.fade - Space.s4 - optionsHeight)
                     }
                     ForEach(rows) { row in
                         outlineRow(row, folders: known.folders)
@@ -139,12 +148,13 @@ struct NewCourseResourcesView: View {
                         hiddenControl(count: hiddenCount)
                     }
                 }
-                .padding(.leading, max(NewCourseMetrics.edge(for: width) - Space.rowInset, 0))
-                .padding(.trailing, NewCourseMetrics.trailingInset(for: width))
+                .padding(.leading, Space.pageEdge - Space.rowInset)
+                .padding(.trailing, Space.pageEdge - Space.rowInset)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.bottom, Space.s48)
             }
             .contentMargins(.top, NewCourseHead.band + Space.s4, for: .scrollContent)
+            .newCourseFootFade(tokens)
             .modifier(NewCourseFileListKeys(
                 cursor: cursor, label: "Resources", items: { Self.items(rows) }, start: { $0.first?.id },
                 // A lazy list draws a row only near the window, so one just past its edge is brought there first.
@@ -171,19 +181,23 @@ struct NewCourseResourcesView: View {
             let enabled = keyboardAccess()
             if keyboardNavigation != enabled { keyboardNavigation = enabled }
         }
-        .onChange(of: query) { searchOverrides = [:] }
+        .onChange(of: query) {
+            searchOverrides = [:]
+            // Typing dismisses an open page. Keep the keys in the search field.
+            if searching { cursor.returnsFocus = false }
+        }
         // With nothing left to show, the next item hidden goes away as the first did.
         .onChange(of: hiddenCount) { if hiddenCount == 0 { revealsHidden = false } }
         .onChange(of: savedCandidates, initial: true) { scanSaved() }
-        .onChange(of: model.downloads.map(ObjectIdentifier.init)) { scanSaved() }
+        .onChange(of: (model.account?.files).map(ObjectIdentifier.init)) { scanSaved() }
         .onChange(of: filter) { searchOverrides = [:] }
         .task(id: CacheReadKey(filter: filter, root: known.root, hidden: hidden)) {
             guard filter != .all else { return }
             await readCachedFolders(root: known.root, hidden: hidden)
         }
-        .task { await model.loadFolder(courseId: course.courseId, folderId: nil) }
-        .task(id: model.downloads.map(ObjectIdentifier.init)) {
-            await model.offlineFileSaves.restore(courseId: course.courseId, using: model)
+        .task { await model.account?.content.loadFolder(courseId: course.courseId, folderId: nil) }
+        .task(id: (model.account?.files).map(ObjectIdentifier.init)) {
+            await model.account?.files.offline.restore(courseId: course.courseId, using: model)
         }
         .task(id: OpenKey(
             open: searching ? [] : open.sorted(), known: searching ? 0 : known.folders.count, searching: searching,
@@ -200,7 +214,7 @@ struct NewCourseResourcesView: View {
         }
         .onChange(of: model.staleChecks) {
             Task {
-                await model.loadFolder(courseId: course.courseId, folderId: nil)
+                await model.account?.content.loadFolder(courseId: course.courseId, folderId: nil)
                 if searching { searchedFolders = [] } else { await readOpenFolders(known.folders) }
             }
         }
@@ -208,21 +222,14 @@ struct NewCourseResourcesView: View {
             // The open ones, and any whose last read failed, hidden or not: the refresh button says so until it is read.
             let due = listings(hidden: []).folders.filter { id, folder in
                 if open.contains(id) { return true }
-                let state = model.resourcesState[AppModel.folderKey(courseId: courseId, folderId: folder.elementId)]
+                let state = model.account?.content.resourcesState[AppModel.folderKey(courseId: courseId, folderId: folder.elementId)]
                 if case .failed = state?.phase { return true }
                 return false
             }
-            await model.refreshFolder(courseId: courseId, folderId: nil)
+            await model.account?.content.refreshFolder(courseId: courseId, folderId: nil)
             await refresh(Array(due.values))
         }
         .accessibilityIdentifier("course.resources")
-    }
-
-    /// How far right the rows' column (which starts a row inset early) must move a centred state to centre it
-    /// in the other tabs' column, which has the same trailing edge: half the difference of their leading edges.
-    private var stateShift: CGFloat {
-        let edge = NewCourseMetrics.edge(for: width)
-        return (edge - max(edge - Space.rowInset, 0)) / 2
     }
 
     /// The rows the arrow keys stop at: not the lines that say a folder is empty or still loading.
@@ -259,34 +266,38 @@ struct NewCourseResourcesView: View {
             .accessibilityLabel("Sort resources")
             .accessibilityValue(sort.title)
             Menu {
-                Picker("Kind", selection: $filter) {
+                Picker("Kind", selection: Binding(get: { filter }, set: { filter = $0 })) {
                     ForEach(NewCourseResourceFilter.allCases, id: \.self) { Text($0.title).tag($0) }
                 }
                 .pickerStyle(.inline)
                 .labelsHidden()
             } label: {
-                optionsLabel(filter.title, symbol: Symbol.filter)
+                // Filled while it hides something: beside a file there is no room for its words.
+                optionsLabel(filter.title, symbol: filter == .all ? Symbol.filter : Symbol.filterFilled)
             }
             .help("Filter resources by kind")
             .accessibilityLabel("Filter resources by kind")
             .accessibilityValue(filter.title)
             Spacer(minLength: Space.s4)
             OfflineFilesControl(scope: .init(courseId: course.courseId))
-                .tint(tokens.text)
         }
         .menuStyle(.borderlessButton)
         // A borderless menu takes the accent by default: these are the page's least important controls.
         .tint(tokens.muted)
         .font(NewUITokens.font(.control, .medium))
         .frame(minHeight: Size.control)
-        .padding(.leading, Space.rowInset)
+        // A borderless menu insets its label: hung out, so its symbol starts on the rows' edge.
+        .padding(.leading, Space.rowInset - 3)
         // Save course carries its own inset: its words end where the head's ⋯ does.
-        .padding(.trailing, Space.s2)
-        .padding(.bottom, Space.s4)
+        .padding(.trailing, Self.controlInset)
+        .padding(.bottom, Space.s6)
     }
 
+    /// Too narrow for words beside the symbols of its controls.
+    private var isNarrow: Bool { width < 400 }
+
     @ViewBuilder private func optionsLabel(_ title: String, symbol: String) -> some View {
-        if width < 400 {
+        if isNarrow {
             Label(title, systemImage: symbol).labelStyle(.iconOnly)
         } else {
             Label(title, systemImage: symbol)
@@ -304,13 +315,13 @@ struct NewCourseResourcesView: View {
         readingCachedFolders = true
         defer { readingCachedFolders = false }
         func isShown(_ folder: Resource) -> Bool { !hidden.contains(folder.id) }
-        await model.restoreListings(
+        await model.account?.content.restoreListings(
             courseId: course.courseId, from: root.filter { $0.isFolder && isShown($0) }.map(\.elementId), isWanted: isShown
         )
     }
 
     private func refresh(_ folders: [Resource]) async {
-        for id in Set(folders.map(\.elementId)).sorted() { await model.refreshFolder(courseId: course.courseId, folderId: id) }
+        for id in Set(folders.map(\.elementId)).sorted() { await model.account?.content.refreshFolder(courseId: course.courseId, folderId: id) }
     }
 
     private struct OpenKey: Equatable {
@@ -323,7 +334,7 @@ struct NewCourseResourcesView: View {
 
     /// Opens a folder reached from search or a plan where it sits, with the folders around it, and brings it into view.
     private func reveal(_ folder: Int, opening: UUID?, proxy: ScrollViewProxy) async {
-        await model.loadFolder(courseId: course.courseId, folderId: nil)
+        await model.account?.content.loadFolder(courseId: course.courseId, folderId: nil)
         // The saved listings nearly always know the way. When they don't, folders never read are the likeliest to.
         var path: [Resource]?
         for reading in [FolderReading.none, .unread, .due] where path == nil {
@@ -339,7 +350,7 @@ struct NewCourseResourcesView: View {
         open.formUnion(path.map(\.id))
         await Task.yield()
         NewHomeInput.animate(nil) { proxy.scrollTo(path.map { "/\($0.id)" }.joined(), anchor: .top) }
-        await model.loadFolder(courseId: course.courseId, folderId: folder)
+        await model.account?.content.loadFolder(courseId: course.courseId, folderId: folder)
     }
 
     /// Which folders a search for one may ask the site for.
@@ -352,12 +363,12 @@ struct NewCourseResourcesView: View {
         while !queue.isEmpty {
             let (id, path) = queue.removeFirst()
             let key = AppModel.folderKey(courseId: course.courseId, folderId: id)
-            await model.restoreFolder(courseId: course.courseId, folderId: id)
-            if reading == .due || (reading == .unread && model.resources[key] == nil) {
-                await model.loadFolder(courseId: course.courseId, folderId: id)
+            await model.account?.content.restoreFolder(courseId: course.courseId, folderId: id)
+            if reading == .due || (reading == .unread && model.account?.content.resources[key] == nil) {
+                await model.account?.content.loadFolder(courseId: course.courseId, folderId: id)
             }
             guard !Task.isCancelled else { return nil }
-            for child in model.resources[key] ?? []
+            for child in model.account?.content.resources[key] ?? []
             where child.isFolder && seen.insert(child.elementId).inserted {
                 if child.elementId == folder { return path + [child] }
                 queue.append((child.elementId, path + [child]))
@@ -370,7 +381,7 @@ struct NewCourseResourcesView: View {
     private func readOpenFolders(_ folders: [String: Resource]) async {
         for folder in open.compactMap({ folders[$0] }).sorted(by: { $0.elementId < $1.elementId }) {
             guard !Task.isCancelled else { return }
-            await model.loadFolder(courseId: course.courseId, folderId: folder.elementId)
+            await model.account?.content.loadFolder(courseId: course.courseId, folderId: folder.elementId)
         }
     }
 
@@ -392,7 +403,7 @@ struct NewCourseResourcesView: View {
         let read = UUID()
         searchRead = read
         while let folder = nextUnreadFolder(in: listings(hidden: hidden)) {
-            await model.loadFolder(courseId: course.courseId, folderId: folder)
+            await model.account?.content.loadFolder(courseId: course.courseId, folderId: folder)
             // Cancelled: whatever comes next sets or clears the mark itself.
             guard !Task.isCancelled else { return }
             searchedFolders.insert(folder)
@@ -408,7 +419,7 @@ struct NewCourseResourcesView: View {
             retryIdentifier: "course.folders.retry"
         )
         .padding(.leading, Space.rowInset + Self.iconColumn)
-        .frame(minHeight: Size.listRowCompact, alignment: .leading)
+        .frame(minHeight: Self.rowHeight, alignment: .leading)
         .padding(.top, Space.s8)
     }
 
@@ -433,13 +444,13 @@ struct NewCourseResourcesView: View {
             Text(revealsHidden ? String(localized: "Hide hidden items") : String(localized: "Show hidden items (\(count))"))
                 .font(NewUITokens.font(.body))
                 .foregroundStyle(tokens.muted)
-                .padding(.leading, Space.rowInset + Self.iconColumn)
-                .padding(.trailing, Space.rowInset)
-                .padding(.vertical, Space.s2)
-                .frame(maxWidth: .infinity, minHeight: Size.listRowCompact, alignment: .leading)
+                .padding(.horizontal, Space.rowInset)
+                .frame(minHeight: Self.rowHeight)
         }
-        .padding(.top, Space.s8)
         .accessibilityIdentifier("course.resources.hidden")
+        .padding(.leading, Self.iconColumn)
+        .padding(.top, Space.s8)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// The Hide item of a top-level row's menu. Deeper rows cannot be hidden.
@@ -458,11 +469,17 @@ struct NewCourseResourcesView: View {
     @ViewBuilder private func emptyState(state: CollectionState, hasRoot: Bool) -> some View {
         let text = query.trimmingCharacters(in: .whitespaces)
         // Only a list that was read can have no matches; before that, its load (or its failure) shows instead.
-        if filtering, hasRoot || state.lastSuccess != nil {
+        if filtering, hasRoot || state.isWhole {
             if searchRead != nil || readingCachedFolders {
                 ProgressView().controlSize(.small).frame(maxWidth: .infinity).padding(.top, 60)
+            } else if state.isIncomplete {
+                // What is searched for may be in the rest of a list that stopped early.
+                unread(state)
             } else if searching {
-                NewCourseTabState(icon: Symbol.search, content: .message("No results for “\(text)”"))
+                // Names the kind it looked in, so a filter left on isn't taken for a missing file.
+                NewCourseTabState(icon: Symbol.search, content: .message(
+                    filter == .all ? "No results for “\(text)”" : "No results for “\(text)” in \(filter.title)"
+                ))
             } else {
                 NewCourseTabState(icon: Symbol.folder, content: .message("No matching resources"))
             }
@@ -470,12 +487,16 @@ struct NewCourseResourcesView: View {
             // The root is known, so this is a valid list with nothing shown, never a first load.
             NewCourseTabState(icon: Symbol.folder, content: .message("No resources"))
         } else {
-            NewCourseTabState(
-                icon: Symbol.folder,
-                content: .collection(state, empty: "No resources", failed: "Resources couldn’t be loaded")
-            ) { [courseId = course.courseId] in
-                await model.refreshFolder(courseId: courseId, folderId: nil)
-            }
+            unread(state)
+        }
+    }
+
+    private func unread(_ state: CollectionState) -> some View {
+        NewCourseTabState(
+            icon: Symbol.folder,
+            content: .collection(state, empty: "No resources", failed: "Resources couldn’t be loaded")
+        ) { [courseId = course.courseId] in
+            await model.account?.content.refreshFolder(courseId: courseId, folderId: nil)
         }
     }
 
@@ -504,7 +525,7 @@ struct NewCourseResourcesView: View {
                 .font(NewUITokens.font(.body))
                 .foregroundStyle(tokens.muted)
                 .padding(.leading, Space.rowInset + Self.iconColumn + indent + 26)
-                .frame(minHeight: Size.listRowCompact, alignment: .leading)
+                .frame(minHeight: Self.rowHeight, alignment: .leading)
         case .loading:
             Group {
                 if let folder = row.resource, failedListing(of: folder) != nil {
@@ -515,13 +536,13 @@ struct NewCourseResourcesView: View {
                 }
             }
             .padding(.leading, Space.rowInset + Self.iconColumn + indent + 26)
-            .frame(minHeight: Size.listRowCompact, alignment: .leading)
+            .frame(minHeight: Self.rowHeight, alignment: .leading)
         }
     }
 
     private func failedListing(of folder: Resource) -> String? {
         let key = AppModel.folderKey(courseId: course.courseId, folderId: folder.elementId)
-        guard model.resources[key] == nil, case .failed(let reason)? = model.resourcesState[key]?.phase else { return nil }
+        guard model.account?.content.resources[key] == nil, case .failed(let reason)? = model.account?.content.resourcesState[key]?.phase else { return nil }
         return reason
     }
 
@@ -529,26 +550,27 @@ struct NewCourseResourcesView: View {
         _ folder: Resource, isOpen: Bool, indent: CGFloat, rowID: String, hide: NewCourseHideAction?, dimmed: Bool
     ) -> some View {
         let scope = OfflineFileScope(courseId: course.courseId, folderId: folder.elementId)
-        return NewCourseFolderRow(scope: scope, isFocused: focusedRow == rowID, saveRequest: $savingFolder) {
-            folderDisclosure(folder, isOpen: isOpen, indent: indent, rowID: rowID)
+        return NewCourseFolderRow(scope: scope, isFocused: focusedRow == rowID, isNarrow: isNarrow, saveRequest: $savingFolder) { hover, trailing in
+            folderDisclosure(folder, isOpen: isOpen, indent: indent, rowID: rowID, hover: hover, trailing: trailing)
         }
         .opacity(dimmed ? 0.55 : 1)
         .contextMenu {
             Button { savingFolder = scope } label: { Label("Save folder", systemImage: Symbol.save) }
-                .disabled(model.offlineFileSaves.progress != nil)
+                .disabled(model.account?.files.offline.progress != nil)
             hide?.menuItem
         }
     }
 
-    private func folderDisclosure(_ folder: Resource, isOpen: Bool, indent: CGFloat, rowID: String) -> some View {
+    private func folderDisclosure(_ folder: Resource, isOpen: Bool, indent: CGFloat, rowID: String, hover: NewHoverFlag, trailing: CGFloat) -> some View {
         NewCourseMarkedRow(keys: (cursor, rowID)) { isOn in
-            NewHomeButton(keyboardFocused: isOn, radius: Radius.m, itemFocus: ($focusedRow, rowID)) {
+            NewHomeButton(keyboardFocused: isOn, radius: Radius.m, itemFocus: ($focusedRow, rowID), hoverFill: .clear) {
                 cursor.move(to: rowID, reveals: false)
                 toggle(folder, isOpen: isOpen)
             } label: {
                 HStack(spacing: 0) {
                     Image(systemName: Symbol.disclosure)
-                        .font(.system(size: GlyphSize.micro, weight: .semibold))
+                        // As in Plans: turned, a semibold one lands between pixels and blurs.
+                        .font(.system(size: GlyphSize.micro, weight: .medium))
                         .foregroundStyle(tokens.muted)
                         .rotationEffect(.degrees(isOpen ? 90 : 0))
                         .frame(width: Self.chevronSlot, height: 20)
@@ -557,10 +579,10 @@ struct NewCourseResourcesView: View {
                         .font(.system(size: GlyphSize.row))
                         .foregroundStyle(tokens.courseKindColor(.folder))
                         .frame(width: 18, height: 20)
-                        .padding(.leading, Space.s4)
+                        .padding(.leading, Space.s8)
                         .accessibilityHidden(true)
                     Text(folder.title)
-                        .font(NewUITokens.font(.body, .medium))
+                        .font(NewUITokens.font(.body))
                         .foregroundStyle(tokens.text)
                         .lineLimit(2)
                         .truncationMode(.middle)
@@ -569,10 +591,11 @@ struct NewCourseResourcesView: View {
                     Spacer(minLength: 0)
                 }
                 .padding(.leading, Space.rowInset + indent)
-                .padding(.trailing, Space.rowInset)
+                .padding(.trailing, trailing)
                 .padding(.vertical, Space.s2)
-                .frame(maxWidth: .infinity, minHeight: Size.listRowCompact, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: Self.rowHeight, alignment: .leading)
             }
+            .background { if !isOn, focusedRow != rowID { NewCourseRowHoverFill(hover: hover) } }
         }
         .accessibilityValue(isOpen ? Text("Expanded") : Text("Collapsed"))
         .accessibilityIdentifier("course.folder.\(folder.id)")
@@ -596,14 +619,19 @@ struct NewCourseResourcesView: View {
 private struct NewCourseFolderRow<Folder: View>: View {
     let scope: OfflineFileScope
     let isFocused: Bool
+    let isNarrow: Bool
     @Binding var saveRequest: OfflineFileScope?
-    @ViewBuilder let folder: Folder
+    /// The row, given its hover and the room to leave at its end for the control, which lies over it so that the
+    /// row's one fill runs past it.
+    @ViewBuilder let folder: (NewHoverFlag, CGFloat) -> Folder
     @StateObject private var hover = NewHoverHolder()
+    @State private var controlWidth: CGFloat = 0
 
     var body: some View {
-        HStack(spacing: 0) {
-            folder
-            ControlOnHover(scope: scope, isFocused: isFocused, hover: hover.flag, saveRequest: $saveRequest)
+        folder(hover.flag, NewCourseResourcesView.controlInset + controlWidth).overlay(alignment: .trailing) {
+            ControlOnHover(scope: scope, isFocused: isFocused, isNarrow: isNarrow, hover: hover.flag, saveRequest: $saveRequest)
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { controlWidth = $0 }
+                .padding(.trailing, NewCourseResourcesView.controlInset)
         }
         .onHover { hover.flag.isOn = $0 }
     }
@@ -611,11 +639,12 @@ private struct NewCourseFolderRow<Folder: View>: View {
     private struct ControlOnHover: View {
         let scope: OfflineFileScope
         let isFocused: Bool
+        let isNarrow: Bool
         let hover: NewHoverFlag
         @Binding var saveRequest: OfflineFileScope?
 
         var body: some View {
-            OfflineFilesControl(scope: scope, folderHovered: hover.isOn || isFocused, saveRequest: $saveRequest)
+            OfflineFilesControl(scope: scope, folderHovered: hover.isOn || isFocused, isIconOnly: isNarrow, saveRequest: $saveRequest)
         }
     }
 }

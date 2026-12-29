@@ -65,6 +65,8 @@ final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate
 
     static let playbackStagingDirectoryName = "LaerPlayback"
 
+    /// Apart from the page's own scripts.
+    private static let world = WKContentWorld.world(name: "LaerFileResolver")
     private static let script = """
     (function() {
         const find = () => {
@@ -102,9 +104,9 @@ final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     private let onPDFPage: PDFPageReady?
     private weak var resolverView: WKWebView?
     private var resolverNavigation: WKNavigation?
-    private var usingExistingSession = false
+    var usingExistingSession = false
     /// The resolver web view was sent to the website's sign-in page, so the session has ended.
-    private var sawSignInPage = false
+    private(set) var sawSignInPage = false
     private var waiting: CheckedContinuation<URL?, Never>?
     private static var blockList: WKContentRuleList?
 
@@ -335,15 +337,30 @@ final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate
 
     /// The resolver script runs in every frame, so only the page itself and itslearning's own frames
     /// may answer. A third-party frame (an LTI tool, an embed) can never name the file to fetch.
-    static func isTrustedFrame(_ frame: WKFrameInfo, site: URL) -> Bool {
+    ///
+    /// `nil` is a load Laer started itself, as WebKit reports those before Safari 18.4 (`safari-7620-branch`).
+    static func isTrustedFrame(_ frame: WKFrameInfo?, site: URL) -> Bool {
+        guard let frame else { return true }
         if frame.isMainFrame { return true }
         let origin = frame.securityOrigin
         return ItslearningHosts.isSessionOrigin(scheme: origin.protocol, host: origin.host, port: origin.port, site: site)
     }
 
+    /// WebKit declares that there always is one. Read by name, or the compiler may leave out the check for `nil`.
+    private static func sourceFrame(of action: WKNavigationAction) -> WKFrameInfo? {
+        action.value(forKey: #keyPath(WKNavigationAction.sourceFrame)) as? WKFrameInfo
+    }
+
     /// The PDF viewer's address names the file, so the viewer itself never needs to load.
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
         guard webView === resolverView, let url = action.request.url else { return .allow }
+        // The script answers for whatever page is loaded, so a third-party frame may not choose that page, and the page
+        // never leaves itslearning: a site it is sent on to could otherwise name the file.
+        if action.targetFrame?.isMainFrame == true,
+           !Self.isTrustedFrame(Self.sourceFrame(of: action), site: session.site.baseURL)
+            || !(url.scheme == "about" || ItslearningHosts.isHostedFile(url, site: session.site.baseURL)) {
+            return .cancel
+        }
         if usingExistingSession, action.targetFrame?.isMainFrame == true,
            ItslearningHosts.sameOrigin(url, session.site.baseURL),
            FileViewerPage.isSignInPage(url) {
@@ -351,14 +368,20 @@ final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate
             finish(with: nil)
             return .cancel
         }
-        // As for the script's answers: a third-party frame can name no file, by moving itself to an address that does.
-        guard action.targetFrame?.isMainFrame == true || Self.isTrustedFrame(action.sourceFrame, site: session.site.baseURL),
+        guard let file = Self.fileNamed(by: action, site: session.site.baseURL) else { return .allow }
+        finish(with: file)
+        return .cancel
+    }
+
+    /// As for the script's answers: a third-party frame can name no file, by moving itself to an address that does.
+    private static func fileNamed(by action: WKNavigationAction, site: URL) -> URL? {
+        guard let url = action.request.url,
+              isTrustedFrame(sourceFrame(of: action), site: site),
               let value = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
             .first(where: { $0.name == "FileDownloadUrl" })?.value,
               let file = URL(string: value, relativeTo: url)?.absoluteURL,
-              ItslearningHosts.isHostedFile(file, site: session.site.baseURL) else { return .allow }
-        finish(with: file)
-        return .cancel
+              ItslearningHosts.isHostedFile(file, site: site) else { return nil }
+        return file
     }
 
     private func finish(with url: URL?) {
@@ -416,23 +439,21 @@ final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         return await Self.makeResolverView(in: session.dataStore)
     }
 
-    private static func makeResolverView(in dataStore: WKWebsiteDataStore) async -> WKWebView {
-        let world = WKContentWorld.world(name: "LaerFileResolver")
+    static func makeResolverView(in dataStore: WKWebsiteDataStore) async -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = dataStore
         if let list = await Self.loadBlockList() {
             configuration.userContentController.add(list)
         }
-        configuration.userContentController.addUserScript(WKUserScript(source: Self.script, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: world))
+        configuration.userContentController.addUserScript(WKUserScript(source: Self.script, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Self.world))
         return WKWebView(frame: NSRect(x: 0, y: 0, width: 1000, height: 700), configuration: configuration)
     }
 
     /// Loads the viewer off screen in an isolated script world and waits for a file URL.
-    private func resolveFileURL(viewer: URL, in view: WKWebView, timeout: Duration) async throws -> URL? {
+    func resolveFileURL(viewer: URL, in view: WKWebView, timeout: Duration) async throws -> URL? {
         try Task.checkCancellation()
-        let world = WKContentWorld.world(name: "LaerFileResolver")
         let controller = view.configuration.userContentController
-        controller.add(self, contentWorld: world, name: "file")
+        controller.add(self, contentWorld: Self.world, name: "file")
         view.navigationDelegate = self
         resolverView = view
         let expiry = Task { [weak self] in
@@ -444,7 +465,7 @@ final class FileAcquirer: NSObject, WKScriptMessageHandler, WKNavigationDelegate
             view.navigationDelegate = nil
             resolverNavigation = nil
             view.stopLoading()
-            controller.removeScriptMessageHandler(forName: "file", contentWorld: world)
+            controller.removeScriptMessageHandler(forName: "file", contentWorld: Self.world)
         }
         let result = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in

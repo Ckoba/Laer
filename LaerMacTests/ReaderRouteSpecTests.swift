@@ -5,9 +5,8 @@ import SwiftUI
 import Testing
 @testable import Laer
 
-/// What the material reader shows for each kind of item and answer: the page natively, the
-/// institution's page in the Site view, or a way to the website. The fixture app has no website
-/// session, so the Site view shows its own "couldn't load" line here.
+/// What the material reader shows for each kind of item and answer: the page natively, or a way to the
+/// institution's website or another one, which it names.
 @MainActor
 @Suite(.serialized)
 struct ReaderRouteSpecTests {
@@ -28,14 +27,14 @@ struct ReaderRouteSpecTests {
         body: Data("<html><form><input type='password'></form></html>".utf8))
 
     private enum Shows: Equatable {
-        case page, emptyPage, siteView, websiteOnly, noLongerAvailable, nothing, ambiguous
+        case page, emptyPage, website, otherWebsite, noLongerAvailable, nothing, ambiguous
     }
 
     private static let markers: [(Shows, String)] = [
         (.page, "Bring the field notebook"),
         (.emptyPage, "This page is empty"),
-        (.siteView, "website view"),
-        (.websiteOnly, "needs an external website"),
+        (.website, "opens on the website"),
+        (.otherWebsite, "opens on tool.example.net"),
         (.noLongerAvailable, "no longer available"),
     ]
 
@@ -50,24 +49,24 @@ struct ReaderRouteSpecTests {
         Resource(elementId: 801, elementType: type, title: "Sample item", courseId: courseId, url: url)
     }
 
-    private static let onSite = "/Note/View_Note.aspx?NoteID=801"
-    private static let elsewhere = "https://tool.example.net/launch/801"
+    private nonisolated static let onSite = "/Note/View_Note.aspx?NoteID=801"
+    private nonisolated static let elsewhere = "https://tool.example.net/launch/801"
     private static let activityShell = "/ContentArea/ContentArea.aspx?LocationID=11&LocationType=1&TextURL=%2FCustomActivity%2FCustomActivityOverview.aspx%3FCustomActivityId%3D801"
 
     private static let cases: [Case] = [
         Case(name: "page", resource: item("Note", url: onSite), page: .json(pageBody), shows: .page),
         Case(name: "page without blocks", resource: item("Note", url: onSite), page: .json(emptyBody), shows: .emptyPage),
-        Case(name: "missing page on the site", resource: item("Note", url: onSite), page: .json("{}", status: 404), shows: .siteView),
-        Case(name: "forbidden page on the site", resource: item("Discussion", url: onSite), page: .json("{}", status: 403), shows: .siteView),
+        Case(name: "missing page on the site", resource: item("Note", url: onSite), page: .json("{}", status: 404), shows: .website),
+        Case(name: "forbidden page on the site", resource: item("Discussion", url: onSite), page: .json("{}", status: 403), shows: .website),
         Case(name: "not JSON on the site", resource: item("WebLink", url: onSite),
-             page: ReadResponse(status: 200, contentType: "text/plain", body: Data("x".utf8)), shows: .siteView),
-        Case(name: "missing page elsewhere", resource: item("WebLink", url: elsewhere), page: .json("{}", status: 404), shows: .websiteOnly),
+             page: ReadResponse(status: 200, contentType: "text/plain", body: Data("x".utf8)), shows: .website),
+        Case(name: "missing page elsewhere", resource: item("WebLink", url: elsewhere), page: .json("{}", status: 404), shows: .otherWebsite),
         Case(name: "login page on the site", resource: item("Note", url: onSite), page: loginPage, shows: .nothing),
         Case(name: "missing page with no link", resource: item("SomethingNew"), page: .json("{}", status: 404), shows: .noLongerAvailable),
-        Case(name: "activity in its course", resource: item("CustomActivity", url: activityShell), page: .json("{}", status: 404), shows: .siteView),
-        Case(name: "activity with no link", resource: item("CustomActivity"), page: .json("{}", status: 404), shows: .siteView),
-        Case(name: "activity outside a course", resource: item("CustomActivity", courseId: nil), page: .json("{}", status: 404), shows: .siteView),
-        Case(name: "activity elsewhere", resource: item("CustomActivity", url: elsewhere), page: .json("{}", status: 404), shows: .siteView),
+        Case(name: "activity in its course", resource: item("CustomActivity", url: activityShell), page: .json("{}", status: 404), shows: .website),
+        Case(name: "activity with no link", resource: item("CustomActivity"), page: .json("{}", status: 404), shows: .website),
+        Case(name: "activity outside a course", resource: item("CustomActivity", courseId: nil), page: .json("{}", status: 404), shows: .website),
+        Case(name: "activity elsewhere", resource: item("CustomActivity", url: elsewhere), page: .json("{}", status: 404), shows: .website),
         Case(name: "activity with a page", resource: item("CustomActivity", url: activityShell), page: .json(pageBody), shows: .page),
     ]
 
@@ -81,22 +80,39 @@ struct ReaderRouteSpecTests {
         }
     }
 
-    /// Media Laer can't play offers the Site view when the item has one, and the website otherwise.
-    @Test func unplayableMediaOffersTheSiteViewOrTheWebsite() async throws {
-        let onSite = try await reader(Self.item("Note", url: Self.onSite), page: .json(Self.unsupportedMediaBody)) {
+    /// Media Laer can't play offers the website, on the institution's site and elsewhere.
+    @Test(arguments: [("Note", onSite), ("WebLink", elsewhere)])
+    func unplayableMediaOffersTheWebsite(type: String, url: String) async throws {
+        let labels = try await reader(Self.item(type, url: url), page: .json(Self.unsupportedMediaBody)) {
             $0.contains { $0.contains("type of embedded media") }
         }
         // The header keeps its own "Open on the website" icon; what the note offers follows its line.
-        let onSiteNote = Self.note(onSite)
-        #expect(onSiteNote.contains { $0.contains("Open the site view in Laer") }, "\(onSite)")
-        #expect(!onSiteNote.contains { $0.contains("Open on the website") }, "\(onSite)")
+        #expect(Self.note(labels).contains { $0.contains("Open on the website") }, "\(labels)")
+    }
 
-        let elsewhere = try await reader(Self.item("WebLink", url: Self.elsewhere), page: .json(Self.unsupportedMediaBody)) {
-            $0.contains { $0.contains("type of embedded media") }
+    /// The student deletes the file in Finder and comes back to the page.
+    @Test func aPagesFileIsMarkedSavedOnlyWhileItsBytesAreThere() async throws {
+        let body = #"""
+            {"elementId": 801, "title": "Week page", "contentBlocks": [{"contentBlockId": 1, "type": "File", "order": 1, "files": [
+              {"name": "Tide table.pdf", "url": "https://example.itslearning.com/file/11?document=first-fixture"}
+            ]}]}
+            """#
+        let transport = RecordingTransport(fallback: FixtureWorld()) { $0.routeTemplate == "pages/{id}/v1" ? .json(body) : nil }
+        try await withTestModel(transport: transport) { model in
+            let page = try JSONDecoder().decode(PageContent.self, from: Data(body.utf8))
+            let file = try #require(page.orderedBlocks.first?.files?.first)
+            await model.files.openContentFile(file, blockId: 1)
+            let saved = try #require(model.files.localFileURL(for: AccountFiles.contentFileKey(file, blockId: 1)))
+            model.reader.close()
+            for isThere in [true, false] {
+                if !isThere { try FileManager.default.removeItem(at: saved) }
+                let labels = try await render(Self.item("Note", url: Self.onSite), model: model, transport: transport) {
+                    $0.contains { $0.contains("Tide table") }
+                }
+                #expect(labels.contains { $0.contains("Tide table") }, "\(labels)")
+                #expect(labels.contains { $0.contains("Saved") } == isThere, "\(labels)")
+            }
         }
-        let elsewhereNote = Self.note(elsewhere)
-        #expect(elsewhereNote.contains { $0.contains("Open on the website") }, "\(elsewhere)")
-        #expect(!elsewhereNote.contains { $0.contains("site view in Laer") }, "\(elsewhere)")
     }
 
     /// The media note's line and what follows it, in reading order.
@@ -120,17 +136,12 @@ struct ReaderRouteSpecTests {
             guard request.routeTemplate == "pages/{id}/v1" else { return nil }
             return page
         }
-        let model = await AppModel.forTesting(transport: transport)
-        do {
+        return try await withTestModel(transport: transport) { model in
             let labels = try await render(resource, model: model, transport: transport) { labels in
                 (!expectsSessionEnd || model.sessionNotice != nil) && settled(labels)
             }
             if expectsSessionEnd { try #require(model.sessionNotice != nil) }
-            await model.cleanupForTesting()
             return labels
-        } catch {
-            await model.cleanupForTesting()
-            throw error
         }
     }
 
@@ -141,9 +152,7 @@ struct ReaderRouteSpecTests {
             .environment(model)
             .environment(model.navigation)
             .transaction { $0.disablesAnimations = true })
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 700), styleMask: .borderless,
-                              backing: .buffered, defer: true)
-        window.contentView = host
+        let window = unshownWindow(host, 900, 700, .borderless, deferred: true)
         defer { window.contentView = nil }
         var labels: [String] = []
         for step in 0..<40 {

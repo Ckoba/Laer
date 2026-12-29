@@ -6,8 +6,8 @@ import SwiftUI
 /// `key` is a single lowercase character as the key produces it with no modifier held ("a", "1", "["), or the name
 /// of a key that has no character (`Named`). Shift is a modifier like any other, so ⇧⌘[ is "[" with shift and
 /// command.
-struct ShortcutBinding: Hashable, Codable, Sendable {
-    struct Modifiers: OptionSet, Hashable, Codable, Sendable {
+struct ShortcutBinding: Hashable, Sendable {
+    struct Modifiers: OptionSet, Hashable, Sendable {
         let rawValue: Int
         static let control = Modifiers(rawValue: 1 << 0)
         static let option = Modifiers(rawValue: 1 << 1)
@@ -16,23 +16,28 @@ struct ShortcutBinding: Hashable, Codable, Sendable {
 
         init(rawValue: Int) { self.rawValue = rawValue & 0b1111 }
 
-        init(_ flags: NSEvent.ModifierFlags) {
-            var result: Modifiers = []
-            if flags.contains(.control) { result.insert(.control) }
-            if flags.contains(.option) { result.insert(.option) }
-            if flags.contains(.shift) { result.insert(.shift) }
-            if flags.contains(.command) { result.insert(.command) }
-            self = result
+        private struct Key {
+            let modifier: Modifiers, flag: NSEvent.ModifierFlags, event: EventModifiers, glyph: String, name: String
         }
 
-        var eventModifiers: EventModifiers {
-            var result: EventModifiers = []
-            if contains(.control) { result.insert(.control) }
-            if contains(.option) { result.insert(.option) }
-            if contains(.shift) { result.insert(.shift) }
-            if contains(.command) { result.insert(.command) }
-            return result
+        /// Each modifier as AppKit, SwiftUI, a menu and VoiceOver have it, in the order macOS shows them: ⌃⌥⇧⌘.
+        private static let keys = [
+            Key(modifier: .control, flag: .control, event: .control, glyph: "⌃", name: String(localized: "Control")),
+            Key(modifier: .option, flag: .option, event: .option, glyph: "⌥", name: String(localized: "Option")),
+            Key(modifier: .shift, flag: .shift, event: .shift, glyph: "⇧", name: String(localized: "Shift")),
+            Key(modifier: .command, flag: .command, event: .command, glyph: "⌘", name: String(localized: "Command")),
+        ]
+
+        private var held: [Key] { Self.keys.filter { contains($0.modifier) } }
+
+        init(_ flags: NSEvent.ModifierFlags) {
+            self.init(Self.keys.filter { flags.contains($0.flag) }.map(\.modifier))
         }
+
+        var menuFlags: NSEvent.ModifierFlags { .init(held.map(\.flag)) }
+        var eventModifiers: EventModifiers { .init(held.map(\.event)) }
+        var glyphs: String { held.map(\.glyph).joined() }
+        var spokenNames: [String] { held.map(\.name) }
     }
 
     /// Keys with no printable character, named for storage.
@@ -176,34 +181,16 @@ struct ShortcutBinding: Hashable, Codable, Sendable {
         return key.uppercased()
     }
 
-    /// The modifier glyphs in the order macOS shows them: ⌃⌥⇧⌘.
-    var modifierGlyphs: String {
-        var text = ""
-        if modifiers.contains(.control) { text += "⌃" }
-        if modifiers.contains(.option) { text += "⌥" }
-        if modifiers.contains(.shift) { text += "⇧" }
-        if modifiers.contains(.command) { text += "⌘" }
-        return text
-    }
-
     /// "⇧⌘[" as a menu shows it on the keyboard in use: "⇧⌘Æ" on a Danish one.
     @MainActor var glyphs: String {
         let shown = MenuKeys.shared.shown(self)
-        return shown.modifierGlyphs + shown.keyGlyph
+        return shown.modifiers.glyphs + shown.keyGlyph
     }
 
     /// Spoken by VoiceOver: "Control Command 1", with the key the menu shows.
     @MainActor var spokenName: String { MenuKeys.shared.shown(self).ownSpokenName }
 
-    private var ownSpokenName: String {
-        var parts: [String] = []
-        if modifiers.contains(.control) { parts.append(String(localized: "Control")) }
-        if modifiers.contains(.option) { parts.append(String(localized: "Option")) }
-        if modifiers.contains(.shift) { parts.append(String(localized: "Shift")) }
-        if modifiers.contains(.command) { parts.append(String(localized: "Command")) }
-        parts.append(spokenKey)
-        return parts.joined(separator: " ")
-    }
+    private var ownSpokenName: String { (modifiers.spokenNames + [spokenKey]).joined(separator: " ") }
 
     private var spokenKey: String {
         guard let named else { return key.uppercased() }

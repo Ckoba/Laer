@@ -117,7 +117,7 @@ struct ReaderPageDrawer: View {
             if pinned {
                 shape.fill(tokens.canvas)
             } else {
-                shape.fill(.regularMaterial).floatShadow()
+                FloatingSurface(shape: shape, depth: .panel)
             }
         }
         .accessibilityElement(children: .contain)

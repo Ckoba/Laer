@@ -1,0 +1,16 @@
+{
+  "3145": "https://vlerick.limo.libis.be/discovery/search?vid=32KUL_VLER:VBS&pcAvailability=true&query=any,contains,{query}",
+  "3154": "https://discovery.ebsco.com/c/wkzttc/results?acr_values=guest&q={query}",
+  "3289": "https://kbdk-ucl.primo.exlibrisgroup.com/discovery/search?vid=45KBDK_UCL:UCL&pcAvailability=true&query=any,contains,{query}",
+  "3314": "https://kbdk-via.primo.exlibrisgroup.com/nde/search?vid=45KBDK_VUC:45KBDK_VUC_NDE&pcAvailability=true&query={query}",
+  "3315": "https://kbdk-kp.primo.exlibrisgroup.com/nde/search?vid=45METROPOL_INST:45KP_KPbibsearch&pcAvailability=true&query={query}",
+  "3322": "https://kbdk-ucsyd.primo.exlibrisgroup.com/discovery/search?vid=45KBDK_UCSD:UCSYD&pcAvailability=true&query=any,contains,{query}",
+  "3342": "https://research.ebsco.com/c/6eheoe/results?autocorrect=y&q={query}",
+  "3390": "https://kbdk-pha.primo.exlibrisgroup.com/discovery/search?vid=45KBDK_UCA:UCA&pcAvailability=true&query=any,contains,{query}",
+  "3563": "https://arts.reindex.net/DK/main/T.php?Ifm=Pz&ColSearch=node0_0&qe={query}",
+  "900180": "https://bibliotek.ek.dk/discovery/search?vid=45KBDK_KEA:45KBDK_EK&pcAvailability=true&query=any,contains,{query}",
+  "900253": "https://research.ebsco.com/c/zzvyzv/search/results?q={query}",
+  "900736": "https://soeg.kb.dk/discovery/search?vid=45KBDK_KGL:KGL&tab=Everything&search_scope=MyInst_and_CI&pcAvailability=true&query=any,contains,{query}",
+  "900856": "https://bibsys-uk.primo.exlibrisgroup.com/discovery/search?vid=47BIBSYS_UBA:UBA&tab=default_slot&search_scope=MyInst_and_CI&pcAvailability=true&query=any,contains,{query}",
+  "900937": "https://mimer.sdu.dk/nde/search?vid=45KBDK_SDUB:NDE&pcAvailability=true&query={query}"
+}

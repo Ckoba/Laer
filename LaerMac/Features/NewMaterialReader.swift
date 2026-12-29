@@ -70,13 +70,13 @@ struct NewMaterialReader<Content: View>: View {
         HStack {
             ReaderActionButton(Symbol.back, label: "Back", help: "Back", action: onBack)
                 .frame(width: ReaderChrome.actionHeight, height: ReaderChrome.actionHeight)
-                .readerGlass()
+                .readerSurface()
             Spacer(minLength: Space.s8)
             if showsReaderControls, !websiteOnly, let website {
                 // The website is a fallback, so it sits in a ⋯ menu rather than a button of its own.
                 ReaderActionMenu(label: "More") { OpenOnWebsiteItem(url: website) }
                 .frame(width: ReaderChrome.actionHeight, height: ReaderChrome.actionHeight)
-                .readerGlass()
+                .readerSurface()
             }
         }
         .frame(maxWidth: sheetWidth)
@@ -128,7 +128,6 @@ struct NewMaterialFileRow: View {
         NewHomeButton(action: action) {
             HStack(spacing: Space.s8) {
                 Image(systemName: symbol)
-                    .symbolRenderingMode(.hierarchical)
                     .font(NewUITokens.font(.content))
                     .foregroundStyle(tokens.fileKindColor(fileName: name))
                     .frame(width: Size.icon)
@@ -144,7 +143,6 @@ struct NewMaterialFileRow: View {
                     }
                     if let failure { ErrorLine(failure) }
                 }
-                Spacer(minLength: 0)
                 if downloading { Spinner() }
             }
             .foregroundStyle(tokens.text)
@@ -152,6 +150,7 @@ struct NewMaterialFileRow: View {
             .padding(.horizontal, Space.s8)
         }
         .padding(.horizontal, -Space.s8)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .help(size.map { name + " · " + $0.formatted(.byteCount(style: .file)) } ?? name)
     }
 }

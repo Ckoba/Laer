@@ -32,15 +32,13 @@ struct AssignmentPageTests {
 
     /// Opens the page, waits until `ready` is among its texts, and hands them over.
     private func texts(
-        _ transport: RecordingTransport, redesigned: Bool, allowsSubmission: Bool = true, until ready: String,
+        _ transport: RecordingTransport, allowsSubmission: Bool = true, until ready: String,
         _ check: (AppModel, NewMessagesLayoutTests.Hosted, [String]) async throws -> Void
     ) async throws {
-        let suite = "AssignmentPage-\(UUID())"
-        let preferences = try #require(UserDefaults(suiteName: suite))
+        let (preferences, suite) = try makeTestDefaults("AssignmentPage")
         defer { discardTestDefaults(preferences, suite: suite) }
-        preferences.set(redesigned, forKey: HomeInterface.preferenceKey)
         try await withTestModel(transport: transport) { model in
-            await model.loadTasks()
+            await model.tasks.load()
             let view = AssignmentView(elementId: 70, title: "Tide table", draft: AssignmentDraft(), allowsSubmission: allowsSubmission) {}
                 .environment(model).environment(model.navigation).defaultAppStorage(preferences)
             let page = NewMessagesLayoutTests.Hosted(view, width: 720)
@@ -50,10 +48,10 @@ struct AssignmentPageTests {
         }
     }
 
-    @Test(arguments: [true, false], [true, false])
-    func aFinishedTaskSaysDoneAndNothingAboutLateAnswers(redesigned: Bool, allowsSubmission: Bool) async throws {
+    @Test(arguments: [true, false])
+    func aFinishedTaskSaysDoneAndNothingAboutLateAnswers(allowsSubmission: Bool) async throws {
         let transport = Self.transport(status: "Completed", assignment: #", "IsSubmissionAfterDeadlineAllowed": false"#)
-        try await texts(transport, redesigned: redesigned, allowsSubmission: allowsSubmission, until: "Measure the harbour") { _, page, texts in
+        try await texts(transport, allowsSubmission: allowsSubmission, until: "Measure the harbour") { _, page, texts in
             #expect(texts.contains("Done"), "\(texts)")
             for claim in ["deadline has passed", "late answers", "anded in", "ubmitted"] {
                 #expect(!texts.contains { $0.contains(claim) }, "\(claim): \(texts)")
@@ -63,13 +61,11 @@ struct AssignmentPageTests {
     }
 
     /// Opened from the course's Resources the same task is a page. It says when it was due and that it is done, too.
-    @Test(arguments: [true, false]) func aTaskOpenedFromItsCourseSaysWhenItWasDueAndThatItIsDone(redesigned: Bool) async throws {
-        let suite = "AssignmentPage-\(UUID())"
-        let preferences = try #require(UserDefaults(suiteName: suite))
+    @Test func aTaskOpenedFromItsCourseSaysWhenItWasDueAndThatItIsDone() async throws {
+        let (preferences, suite) = try makeTestDefaults("AssignmentPage")
         defer { discardTestDefaults(preferences, suite: suite) }
-        preferences.set(redesigned, forKey: HomeInterface.preferenceKey)
         try await withTestModel(transport: Self.transport(status: "Completed")) { model in
-            await model.loadTasks()
+            await model.tasks.load()
             let resource = Resource(elementId: 70, elementType: "LearningToolElement", title: "Tide table", courseId: 11)
             let page = NewMessagesLayoutTests.Hosted(
                 PageReaderView(resource: resource) {}.environment(model).environment(model.navigation).defaultAppStorage(preferences),
@@ -84,7 +80,7 @@ struct AssignmentPageTests {
     @Test(arguments: [(nil, "The deadline has passed"), (false, "The deadline has passed and late answers are not accepted")] as [(Bool?, String)])
     func anUnfinishedTaskSaysOnlyWhatItslearningSaid(late: Bool?, reason: String) async throws {
         let transport = Self.transport(assignment: late.map { #", "IsSubmissionAfterDeadlineAllowed": \#($0)"# } ?? "")
-        try await texts(transport, redesigned: true, until: "The deadline has passed") { _, page, texts in
+        try await texts(transport, until: "The deadline has passed") { _, page, texts in
             #expect(texts.contains(reason), "\(texts)")
             #expect(!texts.contains("Done"))
             #expect(page.button("Submit") == nil)
@@ -100,11 +96,11 @@ struct AssignmentPageTests {
             """#)
     }
 
-    /// The course's own Tasks page has no form, and the classic interface has other rows: the answer is on all of them.
-    @Test(arguments: [true, false], [true, false])
-    func theAnswerShowsWhenItWasHandedInItsTextAndItsFiles(redesigned: Bool, allowsSubmission: Bool) async throws {
+    /// The course's own Tasks page has no form: the answer is on both.
+    @Test(arguments: [true, false])
+    func theAnswerShowsWhenItWasHandedInItsTextAndItsFiles(allowsSubmission: Bool) async throws {
         let transport = Self.transport(assignment: #", "AnswerId": 900"#, answer: Self.answer())
-        try await texts(transport, redesigned: redesigned, allowsSubmission: allowsSubmission, until: "High water at noon") { _, page, texts in
+        try await texts(transport, allowsSubmission: allowsSubmission, until: "High water at noon") { _, page, texts in
             #expect(texts.contains { $0.hasPrefix("Handed in ") }, "\(texts)")
             #expect(!texts.contains { $0.contains("on file") || $0 == "Draft" }, "\(texts)")
             #expect(page.element("Harbour depths") != nil)
@@ -115,7 +111,7 @@ struct AssignmentPageTests {
 
     @Test func aDraftIsCalledADraftAndNeverHandedIn() async throws {
         let transport = Self.transport(assignment: #", "AnswerId": 900"#, answer: Self.answer(isDraft: true))
-        try await texts(transport, redesigned: true, until: "High water at noon") { _, _, texts in
+        try await texts(transport, until: "High water at noon") { _, _, texts in
             #expect(texts.contains("Draft"), "\(texts)")
             #expect(!texts.contains { $0.contains("anded in") }, "\(texts)")
         }
@@ -125,7 +121,7 @@ struct AssignmentPageTests {
     @Test(arguments: [(404, "itslearning couldn’t find it"), (500, "The service had a problem")])
     func anAnswerThatCannotBeReadStaysOnFile(status: Int, reason: String) async throws {
         let transport = Self.transport(assignment: #", "AnswerId": 900"#, answer: .json("{}", status: status))
-        try await texts(transport, redesigned: true, until: reason) { _, page, texts in
+        try await texts(transport, until: reason) { _, page, texts in
             #expect(texts.contains { $0.hasPrefix("An answer is on file.") }, "\(texts)")
             #expect(!texts.contains { $0.contains("anded in") || $0.contains("ubmitted") }, "\(texts)")
             #expect((page.button("Retry") != nil) == (status == 500))
@@ -135,7 +131,7 @@ struct AssignmentPageTests {
     @Test(arguments: ["", #", "AnswerId": null"#, #", "AnswerId": 0"#])
     func withoutAnAnswerNothingIsAskedOrClaimed(extra: String) async throws {
         let transport = Self.transport(assignment: extra)
-        try await texts(transport, redesigned: true, until: "The deadline has passed") { _, _, texts in
+        try await texts(transport, until: "The deadline has passed") { _, _, texts in
             #expect(!texts.contains { $0.contains("on file") || $0.contains("ubmitted") || $0.contains("anded in") }, "\(texts)")
         }
         #expect(!transport.requests.contains { $0.routeTemplate == "assignments/{id}/answers/persons/{id}/v1" })
@@ -205,7 +201,7 @@ struct AssignmentPageTests {
     }
 
     private func settle(_ page: NewMessagesLayoutTests.Hosted) async throws -> String {
-        for _ in 0..<10 { page.host.layoutSubtreeIfNeeded(); try await Task.sleep(for: .milliseconds(20)) }
+        try await page.host.layOut(10)
         return AccessibilityTree.texts(in: page.host).joined(separator: " | ")
     }
 
@@ -216,7 +212,7 @@ struct AssignmentPageTests {
         let draft = AssignmentDraft()
         try await open(site, draft: draft) { model, page, _ in
             if let submitted { draft.submittedAnswer = submitted }
-            await waitUntil { await model.snapshots?.saved(.assignmentAnswer(elementId: 70, personId: 1001)) != nil }
+            await waitUntil { await model.account?.snapshots.saved(.assignmentAnswer(elementId: 70, personId: 1001)) != nil }
             let texts = try await settle(page)
             #expect(site.count(Self.answerRoute) > 0)
             #expect(texts.contains(line) && !texts.contains("Answer \(given)"), "\(texts)")
@@ -248,7 +244,7 @@ struct AssignmentPageTests {
             _ = page.button("Submit")?.accessibilityPerformPress?()
             _ = try await settle(page)
             #expect(site.state.withLock(\.writes) == 1)
-            #expect(!model.submittingAssignments.contains(70))
+            #expect(!draft.submit.isRunning)
         }
     }
 
@@ -293,7 +289,7 @@ struct AssignmentPageTests {
             await lateRead.value
             #expect(late.records.first?.answerId == 901)
             #expect(early.records.first?.answerId == 901)
-            #expect(await model.snapshots?.saved(collection)?.records.first?.answerId == 901)
+            #expect(await model.account?.snapshots.saved(collection)?.records.first?.answerId == 901)
         }
     }
 
@@ -301,17 +297,17 @@ struct AssignmentPageTests {
     @Test func theCoursesPageShowsAnAnswerJustHandedInElsewhere() async throws {
         let site = Site(.init(named: 901, answered: 901))
         try await withTestModel(transport: site) { model in
-            await model.refreshCourses()
-            await model.loadTasks()
-            let store = try #require(model.snapshots)
+            await model.courses.refresh()
+            await model.tasks.load()
+            let store = try #require(model.account?.snapshots)
             let before = try JSONDecoder().decode(Assignment.self, from: Data(#"{"ElementId": 70, "Text": "<p>Measure the harbour.</p>"}"#.utf8))
             _ = await store.commit(PagedResult(items: [before], isComplete: true), to: .assignment(elementId: 70), at: Date())
-            model.navigation.assignmentDraft(for: 70).submittedAnswer = 901
-            let course = try #require(model.courses.first { $0.courseId == 11 })
+            model.drafts.assignmentDraft(for: 70).submittedAnswer = 901
+            let course = try #require(model.courses.all.first { $0.courseId == 11 })
             model.navigation.show(.course(11), tab: .updates)
-            model.navigation.openTask(try #require(model.tasks.first { $0.elementId == 70 }))
+            model.navigation.openTask(try #require(model.tasks.all.first { $0.elementId == 70 }))
             let page = NewMessagesLayoutTests.Hosted(
-                NewCourseUpdatesView(course: course, width: 720).environment(model).environment(model.navigation), width: 720)
+                NewCourseUpdatesView(course: course).environment(model).environment(model.navigation), width: 720)
             defer { page.close() }
             try await page.wait("the assignment") { page.element("Measure the harbour") != nil }
             try await page.wait("the answer") { page.element("Answer 901") != nil }
@@ -323,28 +319,28 @@ struct AssignmentPageTests {
 
     /// No route for an answer's files has been seen, so none is guessed: the assignment's page on the website has them.
     /// An empty address is none, so the other one is used.
-    @Test(arguments: [true, false], [#""Url": "/assignment/70""#, #""Url": "", "ContentUrl": "/assignment/70""#])
-    func aFileOfTheAnswerOpensTheAssignmentOnTheWebsite(redesigned: Bool, links: String) async throws {
+    @Test(arguments: [#""Url": "/assignment/70""#, #""Url": "", "ContentUrl": "/assignment/70""#])
+    func aFileOfTheAnswerOpensTheAssignmentOnTheWebsite(links: String) async throws {
         let transport = Self.transport(assignment: #", "AnswerId": 900"#, answer: Self.answer(), links: links)
         let tell = WebsiteDown.tell
         defer { WebsiteDown.end(); WebsiteDown.tell = tell }
         var told = 0
         WebsiteDown.tell = { told += 1 }
         WebsiteDown.begin(host: "example.itslearning.com")
-        try await texts(transport, redesigned: redesigned, until: "High water at noon") { model, page, _ in
+        try await texts(transport, until: "High water at noon") { model, page, _ in
             #expect(page.element("Opens on the website") != nil)
             let row = try #require(page.button("Harbour depths"))
             _ = row.accessibilityPerformPress?()
             await waitUntil { told > 0 }
             #expect(told == 1)
-            #expect(model.viewerItem == nil)
+            #expect(model.reader.item == nil)
         }
         #expect(!transport.requests.contains { $0.routeTemplate == "assignments/{id}/files/{id}/v1" })
     }
 
     @Test func aRefusedAnswerSaysWhyAndStaysOnFile() async throws {
         let transport = Self.transport(assignment: #", "AnswerId": 900"#, answer: .json("{}", status: 403))
-        try await texts(transport, redesigned: true, until: "You don't have access to this.") { _, page, texts in
+        try await texts(transport, until: "You don't have access to this.") { _, page, texts in
             #expect(texts.contains { $0.hasPrefix("An answer is on file.") }, "\(texts)")
             #expect(page.button("Retry") != nil)
         }
@@ -353,12 +349,12 @@ struct AssignmentPageTests {
     @Test func aLoginPageIsAnEndedSessionAndNoAnswer() async throws {
         let login = ReadResponse(status: 200, contentType: "text/html", body: Data("<html><form>Log in here</form></html>".utf8))
         let transport = Self.transport(assignment: #", "AnswerId": 900"#, answer: login)
-        try await texts(transport, redesigned: true, until: "An answer is on file.") { model, page, _ in
+        try await texts(transport, until: "An answer is on file.") { model, page, _ in
             await waitUntil { model.sessionNotice != nil }
             #expect(model.sessionNotice != nil)
             let texts = try await settle(page)
             #expect(texts.contains("An answer is on file.") && !texts.contains("Log in here") && !texts.contains("anded in"), "\(texts)")
-            #expect(await model.snapshots?.saved(.assignmentAnswer(elementId: 70, personId: 1001)) == nil)
+            #expect(await model.account?.snapshots.saved(.assignmentAnswer(elementId: 70, personId: 1001)) == nil)
         }
     }
 
@@ -368,7 +364,7 @@ struct AssignmentPageTests {
             return nil
         }
         try await withTestModel(transport: transport) { model in
-            let store = try #require(model.snapshots)
+            let store = try #require(model.account?.snapshots)
             let hourAgo = Date(timeIntervalSinceNow: -3600)
             let assignment = try JSONDecoder().decode(Assignment.self, from: Data(#"{"ElementId": 70, "AnswerId": 900}"#.utf8))
             let answer = try JSONDecoder().decode(AssignmentAnswer.self, from: Data(#"{"AnswerId": 900, "Text": "<p>Noon</p>"}"#.utf8))

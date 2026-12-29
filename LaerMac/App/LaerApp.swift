@@ -7,19 +7,9 @@ enum LaerEntryPoint {
     static func main() {
         if NSClassFromString("XCTestCase") != nil {
             TestHostApp.main()
-        } else if let probe = debugProbeRequest {
-            probe()
         } else {
             LaerApp.main()
         }
-    }
-
-    /// A live probe the Debug app was launched to run instead of its windows. Release builds have none.
-    @MainActor private static var debugProbeRequest: (() -> Void)? {
-        #if DEBUG
-        if !LiveCopy.isBuild, let selection = ReaderPerfProbe.requested { return { ReaderPerfProbe.runAndQuit(selection) } }
-        #endif
-        return nil
     }
 }
 
@@ -30,11 +20,44 @@ private struct TestHostApp: App {
     }
 }
 
+/// Closing the window leaves Laer running, and a click in the Dock opens it where it was (owner, 29 Dec 2026).
+/// What is saved on the way out is saved here, since there may be no window by then.
+@MainActor
+final class LaerAppDelegate: NSObject, NSApplicationDelegate {
+    var model: AppModel?
+    /// Opens the main window. Set once it has been open.
+    var showWindow: (() -> Void)?
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    /// A click in the Dock. macOS opens the closed window only when no other window is open, and Settings may be.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        let isOpen = sender.windows.contains {
+            $0.identifier?.rawValue.hasPrefix("main") == true && ($0.isVisible || $0.isMiniaturized)
+        }
+        guard hasVisibleWindows, !isOpen, let showWindow else { return true }
+        showWindow()
+        return false
+    }
+
+    func applicationWillResignActive(_ notification: Notification) {
+        model?.account?.study.flush()
+        model?.account?.tabs.flush()
+        model?.account?.drafts.flush()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        model?.account?.study.flush()
+        model?.account?.tabs.settle()
+        model?.account?.drafts.flush()
+    }
+}
+
 struct LaerApp: App {
+    @NSApplicationDelegateAdaptor private var delegate: LaerAppDelegate
     @State private var model: AppModel
     @State private var newMenuBar: NewMenuBar
     @State private var updater = Updater()
-    private var menuBarInsertion = MenuBarInsertion()
 
     init() {
         #if DEBUG
@@ -44,14 +67,18 @@ struct LaerApp: App {
         #endif
         _model = State(initialValue: model)
         _newMenuBar = State(initialValue: NewMenuBar(model: model))
-        LaerScenePreferences.migrate()
+        delegate.model = model
     }
 
     var body: some Scene {
         Window("Laer", id: "main") {
-            LaerWindowContent(model: model, updater: updater)
-                .modifier(ConnectNewMenuBar(menuBar: newMenuBar))
-                .newUIAccessibility()
+            MainWindow(model: model) {
+                LaerWindowContent(model: model, updater: updater)
+                    .modifier(ConnectNewMenuBar(menuBar: newMenuBar, delegate: delegate))
+                    // Opened again from the Dock, after Laer became active without it.
+                    .onAppear { Task { await model.refreshIfStale() } }
+                    .newUIAccessibility()
+            }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1180, height: 760)
@@ -66,54 +93,44 @@ struct LaerApp: App {
                 .newUIAccessibility()
         }
 
-        MenuBarExtra(isInserted: menuBarInsertion.binding) {
-            MenuBarView(model: model)
-                .newUIAccessibility()
-        } label: {
-            Image(systemName: Symbol.course)
-                .accessibilityLabel("Laer")
-        }
-        .menuBarExtraStyle(.window)
+    }
+}
+
+/// SwiftUI keeps a closed window's views and shows the same ones when it opens again, but they have cleaned up after
+/// themselves by then: Plans came back empty. So each opening makes them anew. The model keeps the place.
+struct MadeForEachOpening<Content: View>: View {
+    @ViewBuilder let content: Content
+    @State private var openings = 0
+
+    var body: some View {
+        // Counted as it opens: a closed window takes no change. The first opening has the views it was made with.
+        ZStack { content.id(max(openings, 1)) }.onAppear { openings += 1 }
+    }
+}
+
+/// The main window: its content is made anew at each opening, and the app menu's questions stay outside that.
+struct MainWindow<Content: View>: View {
+    let model: AppModel
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        MadeForEachOpening { content }
+            .asksAccountQuestions(of: model)
+            .tint(Color.accent)
     }
 }
 
 struct LaerWindowContent: View {
     let model: AppModel
     let updater: Updater
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
-
-    static func minimumWidth(
-        usesNewUI: Bool, authState: AppModel.AuthState, showsSignInCompletion: Bool = false
-    ) -> CGFloat {
-        // The sign-in is the redesigned one in both interfaces, so the window stays narrow through its check.
-        switch authState {
-        case .choosingSite, .signingIn: return 640
-        case .ready where showsSignInCompletion: return 640
-        default: return usesNewUI ? 640 : 860
-        }
-    }
 
     var body: some View {
-        let minimumWidth = Self.minimumWidth(
-            usesNewUI: usesNewUI, authState: model.authState,
-            showsSignInCompletion: model.showsSignInCompletion
-        )
         RootView()
             .environment(model)
             .environment(updater)
-            .frame(minWidth: minimumWidth, minHeight: 520)
+            .frame(minWidth: 640, minHeight: 520)
             .background(UITestWindowSize())
             .modifier(RefreshOnActivation(refresh: model.refreshIfStale))
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
-                model.flushStudyLog()
-                model.settleOpenTabs()
-                model.navigation.flushReplyDrafts()
-            }
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in
-                model.flushStudyLog()
-                model.flushOpenTabs()
-                model.navigation.flushReplyDrafts()
-            }
     }
 }
 
@@ -134,30 +151,6 @@ struct RefreshOnActivation: ViewModifier {
 enum LaerScenePreferences {
     static let showsMenuBarKey = "showsMenuBarExtra"
     static let showsReaderControlsKey = "showsReaderControls"
-
-    /// Migrate the older dotted key once, before building the window.
-    @MainActor
-    static func migrate(in defaults: UserDefaults = .standard) {
-        guard defaults.object(forKey: PlansView.showsTopicsKey) == nil,
-              let legacy = defaults.object(forKey: PlansView.legacyShowsTopicsKey) else { return }
-        defaults.set(legacy, forKey: PlansView.showsTopicsKey)
-        defaults.removeObject(forKey: PlansView.legacyShowsTopicsKey)
-    }
-}
-
-@MainActor
-struct MenuBarInsertion: DynamicProperty {
-    @AppStorage(LaerScenePreferences.showsMenuBarKey) private var isInserted = true
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
-
-    // AppKit writes back through `isInserted` on scene and focus updates. An unchanged write
-    // would post UserDefaults.didChangeNotification and can cause another redraw.
-    var binding: Binding<Bool> {
-        Binding(
-            get: { !usesNewUI && isInserted },
-            set: { if !usesNewUI, isInserted != $0 { isInserted = $0 } }
-        )
-    }
 }
 
 /// UI tests only: `-LaerUITestWindowSize 1180x760` (with `-LaerUITestReset`) sets the window's

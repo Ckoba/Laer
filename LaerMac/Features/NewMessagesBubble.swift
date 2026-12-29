@@ -20,12 +20,17 @@ struct NewMessageBubble: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.messagesAreNarrow) private var narrow
     @Environment(\.locale) private var locale
+    @Environment(\.calendar) private var calendar
+    @Environment(\.messagesToday) private var today
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var starBounce = 0
     @State private var pointerStar = false
+    @State private var pointerQuestion = false
     @State private var hovering = false
     @FocusState private var focusedTool: Tool?
     let entry: NewMessagesTranscript.Entry
+    /// Its text, once a page has brought it.
+    let blocks: [RichBlock]?
     let threadId: Int
     let imageURL: String?
     let work: NewMessageWork
@@ -34,15 +39,13 @@ struct NewMessageBubble: View {
     let onChange: () async -> Void
 
     #if DEBUG
-    /// Told of each message made for the transcript and each one drawn, so a spec can count them.
-    static var worked: ((Work) -> Void)?
+    /// Told of each message drawn, so a spec can count them.
+    static var worked: ((Int64) -> Void)?
     #endif
 
-    enum Work { case made, drawn(Int64) }
-
-    static func note(_ work: Work) {
+    private static func noteDrawn(_ id: Int64) {
         #if DEBUG
-        worked?(work)
+        worked?(id)
         #endif
     }
 
@@ -60,7 +63,7 @@ struct NewMessageBubble: View {
     private var inkMuted: Color { isMine && !isDeleted ? tokens.sentInk.opacity(0.8) : tokens.muted }
     private var tone: RichTextTone { isMine && !isDeleted ? .sentMessage : .updates }
     private var senderName: String { isMine ? String(localized: "You") : (message.createdByName ?? String(localized: "Unknown sender")) }
-    private var showsTools: Bool { ParityGate.writes && !isDeleted }
+    private var showsTools: Bool { !isDeleted }
 
     private var attachment: (name: String, url: URL?)? {
         let url = model.absoluteURL(message.attachmentUrl)
@@ -78,18 +81,18 @@ struct NewMessageBubble: View {
     private var standaloneFile: Bool { !isDeleted && text == nil && link == nil && attachment != nil }
 
     var body: some View {
-        let _ = Self.note(.drawn(entry.id))
+        let _ = Self.noteDrawn(entry.id)
         VStack(alignment: isMine ? .trailing : .leading, spacing: 3) {
             if let label = entry.senderLabel {
                 Text(label).font(NewUITokens.font(.secondary)).foregroundStyle(tokens.muted)
-                    .padding(.leading, Self.avatarColumn).padding(.top, 8)
+                    .padding(.leading, Self.avatarColumn + Self.textInset).padding(.top, 8)
                     .accessibilityHidden(true)
             }
             HStack(alignment: .bottom, spacing: 8) {
                 if entry.inGroup, !isMine { avatar }
-                if isMine { Spacer(minLength: narrow ? Space.s8 : 56); if !narrow { tools }; star }
+                if isMine { Spacer(minLength: narrow ? Space.s8 : 56); if narrow { star } else { tools } }
                 bubble.overlay(alignment: isMine ? .topLeading : .topTrailing) { if narrow { floatingTools } }
-                if !isMine { star; if !narrow { tools }; Spacer(minLength: narrow ? Space.s8 : 56) }
+                if !isMine { if narrow { star } else { tools }; Spacer(minLength: narrow ? Space.s8 : 56) }
             }
             if message.isEdited == true, !isDeleted {
                 // Under the bubble's text edge: past the avatar column only where a group shows one.
@@ -98,7 +101,9 @@ struct NewMessageBubble: View {
                     .padding(.trailing, isMine ? Self.textInset : 0)
             }
             if confirmingDelete {
-                confirmation.transition(.opacity.combined(with: .scale(0.92)))
+                // Only the question moves in. Its room comes at once, or the list, which follows its end, stops short of it.
+                confirmation.transition(.opacity.combined(with: .scale(0.92))
+                    .animation(NewHomeInput.pointerAnimation(Motion.pop, pointer: pointerQuestion, reduceMotion: reduceMotion)))
             }
             if case .failed(let text) = action.phase {
                 Text(text).font(NewUITokens.font(.secondary)).foregroundStyle(tokens.muted)
@@ -116,7 +121,7 @@ struct NewMessageBubble: View {
     @ViewBuilder private var avatar: some View {
         if entry.showsAvatar {
             Avatar(name: message.createdByName, imageURL: imageURL, size: 28,
-                   colors: tokens.messageAvatar(for: Avatar.tintSeed(message.createdByName)))
+                   colors: tokens.messageAvatar(for: model.personColor(message.createdByName)))
                 .accessibilityHidden(true)
         } else {
             Color.clear.frame(width: 28, height: 1)
@@ -137,7 +142,7 @@ struct NewMessageBubble: View {
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     if let text {
-                        RichTextView(html: text, tone: tone, hugsWidth: true)
+                        RichTextView(html: text, ready: blocks, tone: tone, hugsWidth: true)
                             .accessibilityHidden(true)
                     }
                     if let link {
@@ -172,15 +177,14 @@ struct NewMessageBubble: View {
     // MARK: Files
 
     @ViewBuilder private func fileRow(_ file: (name: String, url: URL?), inBubble: Bool) -> some View {
-        let state = model.downloadStates[AppModel.messageAttachmentKey(message.messageId)]
+        let state = model.account?.files.states[AccountFiles.messageAttachmentKey(message.messageId)]
         let canOpen = if let url = file.url, let origin = model.site?.baseURL {
             ItslearningHosts.isHostedFile(url, site: origin)
         } else { false }
         let failed = if case .failed = state { true } else { state == .websiteOnly }
-        let name = NewMessagesText.attachmentTitle(file.name)
+        let name = NewMaterialFileRow.displayName(file.name)
         let content = HStack(spacing: Space.s8) {
             Image(systemName: Symbol.file(fileName: file.name))
-                .symbolRenderingMode(.hierarchical)
                 .font(.system(size: GlyphSize.row))
                 .foregroundStyle(isMine ? tokens.sentInk : tokens.fileKindColor(fileName: file.name))
                 .accessibilityHidden(true)
@@ -192,20 +196,22 @@ struct NewMessageBubble: View {
             }
         }
         .padding(.horizontal, inBubble ? Space.s8 : 0)
-        .frame(minHeight: inBubble ? Size.controlGlass : Size.controlSmall, alignment: .leading)
+        .frame(minHeight: inBubble ? Size.controlFloating : Size.controlSmall, alignment: .leading)
         VStack(alignment: .leading, spacing: Space.s4) {
             if canOpen || file.url != nil {
-                NewHomeButton(radius: Radius.m, action: {
-                    if canOpen { Task { await model.openMessageAttachment(message, threadId: threadId) } }
+                // The bubble or the lighter field in it is the button's shape; the press shows inside it.
+                NewHomeButton(shaped: true, radius: Radius.m, pressFill: isMine ? tokens.sentInk.opacity(0.14) : nil,
+                              chromeInset: inBubble ? 0 : -Space.s4, action: {
+                    if canOpen { Task { await model.account?.files.openMessageAttachment(message, threadId: threadId) } }
                     else if let url = file.url { NSWorkspace.shared.open(url) }
                 }) {
                     content
-                        .background {
-                            if inBubble {
-                                RoundedRectangle(cornerRadius: Radius.m, style: .continuous)
-                                    .fill(isMine ? Color.white.opacity(0.14) : tokens.card)
-                            }
-                        }
+                }
+                .background {
+                    if inBubble {
+                        RoundedRectangle(cornerRadius: Radius.m, style: .continuous)
+                            .fill(isMine ? Color.white.opacity(0.14) : tokens.card)
+                    }
                 }
                 .disabled(state == .downloading)
                 .help(canOpen ? String(localized: "Open in Laer") : String(localized: "Open on the website"))
@@ -231,7 +237,7 @@ struct NewMessageBubble: View {
     }
 
     /// Star and delete beside the bubble on its inner side. They stay in the accessibility tree and keep
-    /// their hit area at rest; they only appear on hover or keyboard focus.
+    /// their hit area at rest; they only appear on hover or keyboard focus, but for the star of a starred message.
     @ViewBuilder private var tools: some View {
         if showsTools {
             HStack(spacing: Space.s2) {
@@ -245,6 +251,8 @@ struct NewMessageBubble: View {
                         .frame(width: Size.controlSmall, height: Size.controlSmall)
                 }
                 .focused($focusedTool, equals: .star)
+                // Beside the bubble the star that says so is the button itself, always there. Floating, the tools come together.
+                .opacity(toolsShow || (isStarred && !narrow) ? 1 : 0)
                 .help(isStarred ? "Unstar" : "Star")
                 .accessibilityLabel(isStarred ? "Unstar" : "Star")
                 if message.canDelete != false {
@@ -253,13 +261,13 @@ struct NewMessageBubble: View {
                             .foregroundStyle(tokens.muted).frame(width: Size.controlSmall, height: Size.controlSmall)
                     }
                     .focused($focusedTool, equals: .delete)
+                    .opacity(toolsShow ? 1 : 0)
                     .help("Delete…")
                     .accessibilityLabel("Delete…")
                 }
             }
             .padding(.bottom, 2)
-            .opacity(toolsShow ? 1 : 0)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
+            .fadesOut(toolsShow)
         }
     }
 
@@ -268,8 +276,11 @@ struct NewMessageBubble: View {
         tools
             .padding(.top, 2).padding(.horizontal, 2)
             .background {
-                if showsTools, toolsShow { Color.clear.newMessagesGlass(RoundedRectangle(cornerRadius: Radius.m, style: .continuous)) }
+                if showsTools, toolsShow {
+                    FloatingSurface(shape: RoundedRectangle(cornerRadius: Radius.m, style: .continuous)).transition(.opacity)
+                }
             }
+            .fadesOut(toolsShow)
             .offset(y: -Space.s16)
     }
 
@@ -307,7 +318,8 @@ struct NewMessageBubble: View {
     }
 
     private func showConfirmation(_ show: Bool) {
-        NewHomeInput.animate(toolAnimation) { work.confirmingDelete = show }
+        pointerQuestion = NewHomeInput.isPointer
+        work.confirmingDelete = show
     }
 
     private func startStarToggle() {
@@ -343,7 +355,7 @@ struct NewMessageBubble: View {
 
     private var spokenLabel: String {
         var parts = [senderName]
-        if let date = message.created { parts.append(NewMessagesText.stamp(date, locale: locale)) }
+        if let date = message.created { parts.append(NewMessagesText.stamp(date, now: today ?? .now, calendar: calendar, locale: locale)) }
         let head = parts.joined(separator: ", ")
         var body = isDeleted ? String(localized: "Deleted") : RichTextCache.preview(message.text ?? "")
         if body.isEmpty, let name = message.attachmentName { body = name }

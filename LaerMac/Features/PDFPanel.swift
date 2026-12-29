@@ -6,183 +6,29 @@ import SwiftUI
 
 struct PDFPanel: View {
     let url: URL?
+    let fileId: String
     let startPage: Int?
     let pageRequest: UUID?
     let searchMatch: String?
     let isCurrent: Bool
-    let isVisible: Bool
     let office: OfficePDFConverter?
     let firstPDFPage: Data?
     let matchingPages: Set<Int>
     let focusRequest: UUID?
     /// Floating controls over the top of the panel. The pages scroll under them.
-    let topInset: CGFloat
-    let usesNewUI: Bool
-    let showsDrawer: Bool
-    @Binding var drawerSection: ReaderDrawerSection
-    let citationReadings: [Resource]
-    let isSlideDeck: Bool
-    let openCitation: (ReaderCitation) -> Void
-    let setFindTarget: (ReaderFindTarget?, UUID) -> Void
-    private let fileId: String
-    private let externalController: PDFController?
-    private let onDetachHoldingKeys: ((NSWindow?) -> Void)?
-    private let onAttachToWindow: ((LaerPDFView) -> Void)?
-
-    init(url: URL?, fileId: String, startPage: Int?, pageRequest: UUID?, searchMatch: String?, isCurrent: Bool, isVisible: Bool,
-         office: OfficePDFConverter?, firstPDFPage: Data?, matchingPages: Set<Int>, focusRequest: UUID?, topInset: CGFloat = 0,
-         usesNewUI: Bool, showsDrawer: Bool, drawerSection: Binding<ReaderDrawerSection>,
-         citationReadings: [Resource], isSlideDeck: Bool,
-         controller: PDFController? = nil,
-         onDetachHoldingKeys: ((NSWindow?) -> Void)? = nil,
-         onAttachToWindow: ((LaerPDFView) -> Void)? = nil,
-         openCitation: @escaping (ReaderCitation) -> Void,
-         setFindTarget: @escaping (ReaderFindTarget?, UUID) -> Void) {
-        self.url = url
-        self.topInset = topInset
-        self.usesNewUI = usesNewUI
-        self.showsDrawer = showsDrawer
-        _drawerSection = drawerSection
-        self.fileId = fileId
-        self.externalController = controller
-        self.onDetachHoldingKeys = onDetachHoldingKeys
-        self.onAttachToWindow = onAttachToWindow
-        self.setFindTarget = setFindTarget
-        self.startPage = startPage
-        self.pageRequest = pageRequest
-        self.citationReadings = citationReadings
-        self.isSlideDeck = isSlideDeck
-        self.openCitation = openCitation
-        self.searchMatch = searchMatch
-        self.isCurrent = isCurrent
-        self.isVisible = isVisible
-        self.office = office
-        self.firstPDFPage = firstPDFPage
-        self.matchingPages = matchingPages
-        self.focusRequest = focusRequest
-    }
-
-    var body: some View {
-        if let externalController {
-            PDFPanelBody(
-                url: url, fileId: fileId, startPage: startPage, pageRequest: pageRequest, searchMatch: searchMatch,
-                isCurrent: isCurrent, isVisible: isVisible, office: office, firstPDFPage: firstPDFPage,
-                matchingPages: matchingPages, focusRequest: focusRequest, topInset: topInset, usesNewUI: usesNewUI,
-                showsDrawer: showsDrawer, drawerSection: $drawerSection, citationReadings: citationReadings,
-                isSlideDeck: isSlideDeck, controller: externalController,
-                onDetachHoldingKeys: onDetachHoldingKeys, onAttachToWindow: onAttachToWindow,
-                openCitation: openCitation, setFindTarget: setFindTarget
-            )
-        } else {
-            OwnedPDFPanel(
-                url: url, fileId: fileId, startPage: startPage, pageRequest: pageRequest, searchMatch: searchMatch,
-                isCurrent: isCurrent, isVisible: isVisible, office: office, firstPDFPage: firstPDFPage,
-                matchingPages: matchingPages, focusRequest: focusRequest, topInset: topInset, usesNewUI: usesNewUI,
-                showsDrawer: showsDrawer, drawerSection: $drawerSection, citationReadings: citationReadings,
-                isSlideDeck: isSlideDeck,
-                onDetachHoldingKeys: onDetachHoldingKeys, onAttachToWindow: onAttachToWindow,
-                openCitation: openCitation, setFindTarget: setFindTarget
-            )
-        }
-    }
-}
-
-private struct OwnedPDFPanel: View {
-    let url: URL?
-    let fileId: String
-    let startPage: Int?
-    let pageRequest: UUID?
-    let searchMatch: String?
-    let isCurrent: Bool
-    let isVisible: Bool
-    let office: OfficePDFConverter?
-    let firstPDFPage: Data?
-    let matchingPages: Set<Int>
-    let focusRequest: UUID?
-    let topInset: CGFloat
-    let usesNewUI: Bool
-    let showsDrawer: Bool
-    @Binding var drawerSection: ReaderDrawerSection
-    let citationReadings: [Resource]
-    let isSlideDeck: Bool
-    let onDetachHoldingKeys: ((NSWindow?) -> Void)?
-    let onAttachToWindow: ((LaerPDFView) -> Void)?
-    let openCitation: (ReaderCitation) -> Void
-    let setFindTarget: (ReaderFindTarget?, UUID) -> Void
-    @StateObject private var controller: PDFController
-
-    init(url: URL?, fileId: String, startPage: Int?, pageRequest: UUID?, searchMatch: String?, isCurrent: Bool, isVisible: Bool,
-         office: OfficePDFConverter?, firstPDFPage: Data?, matchingPages: Set<Int>, focusRequest: UUID?, topInset: CGFloat,
-         usesNewUI: Bool, showsDrawer: Bool, drawerSection: Binding<ReaderDrawerSection>,
-         citationReadings: [Resource], isSlideDeck: Bool,
-         onDetachHoldingKeys: ((NSWindow?) -> Void)?,
-         onAttachToWindow: ((LaerPDFView) -> Void)?,
-         openCitation: @escaping (ReaderCitation) -> Void,
-         setFindTarget: @escaping (ReaderFindTarget?, UUID) -> Void) {
-        self.url = url
-        self.fileId = fileId
-        self.startPage = startPage
-        self.pageRequest = pageRequest
-        self.searchMatch = searchMatch
-        self.isCurrent = isCurrent
-        self.isVisible = isVisible
-        self.office = office
-        self.firstPDFPage = firstPDFPage
-        self.matchingPages = matchingPages
-        self.focusRequest = focusRequest
-        self.topInset = topInset
-        self.usesNewUI = usesNewUI
-        self.showsDrawer = showsDrawer
-        _drawerSection = drawerSection
-        self.citationReadings = citationReadings
-        self.isSlideDeck = isSlideDeck
-        self.onDetachHoldingKeys = onDetachHoldingKeys
-        self.onAttachToWindow = onAttachToWindow
-        self.openCitation = openCitation
-        self.setFindTarget = setFindTarget
-        _controller = StateObject(wrappedValue: PDFController(fileId: fileId))
-    }
-
-    var body: some View {
-        PDFPanelBody(
-            url: url, fileId: fileId, startPage: startPage, pageRequest: pageRequest, searchMatch: searchMatch,
-            isCurrent: isCurrent, isVisible: isVisible, office: office, firstPDFPage: firstPDFPage,
-            matchingPages: matchingPages, focusRequest: focusRequest, topInset: topInset, usesNewUI: usesNewUI,
-            showsDrawer: showsDrawer, drawerSection: $drawerSection, citationReadings: citationReadings,
-            isSlideDeck: isSlideDeck, controller: controller,
-            onDetachHoldingKeys: onDetachHoldingKeys, onAttachToWindow: onAttachToWindow,
-            openCitation: openCitation, setFindTarget: setFindTarget
-        )
-    }
-}
-
-private struct PDFPanelBody: View {
-    let url: URL?
-    let fileId: String
-    let startPage: Int?
-    let pageRequest: UUID?
-    let searchMatch: String?
-    let isCurrent: Bool
-    let isVisible: Bool
-    let office: OfficePDFConverter?
-    let firstPDFPage: Data?
-    let matchingPages: Set<Int>
-    let focusRequest: UUID?
-    let topInset: CGFloat
-    let usesNewUI: Bool
+    var topInset: CGFloat = 0
     let showsDrawer: Bool
     @Binding var drawerSection: ReaderDrawerSection
     let citationReadings: [Resource]
     let isSlideDeck: Bool
     @ObservedObject var controller: PDFController
-    let onDetachHoldingKeys: ((NSWindow?) -> Void)?
-    let onAttachToWindow: ((LaerPDFView) -> Void)?
+    var onDetachHoldingKeys: ((NSWindow?) -> Void)?
+    var onAttachToWindow: ((LaerPDFView) -> Void)?
     let openCitation: (ReaderCitation) -> Void
     let setFindTarget: (ReaderFindTarget?, UUID) -> Void
     @AppStorage(ReaderPageAppearance.key) private var pageAppearance = ReaderPageAppearance.matchAppearance
-    @AppStorage("viewerPagesLocked") private var classicPagesLocked = false
-    @AppStorage(ReaderChrome.pagesPinnedKey) private var redesignedPagesPinned = false
-    @AppStorage(ReaderPagesSide.preferenceKey) private var redesignedPagesSide: ReaderPagesSide = .trailing
+    @AppStorage(ReaderChrome.pagesPinnedKey) private var isLocked = false
+    @AppStorage(ReaderPagesSide.preferenceKey) private var pagesSide: ReaderPagesSide = .trailing
     @State private var isOpen = false
     /// The page ticks show only while the pointer is over the document.
     @State private var isHovering = false
@@ -201,21 +47,18 @@ private struct PDFPanelBody: View {
     @State private var showsPageLabel = false
     @State private var pageChangeTick = 0
 
-    private var pagesSide: ReaderPagesSide { usesNewUI ? redesignedPagesSide : .trailing }
-
     private var hoverConfig: ReaderPagesHover.Config {
         .init(isCurrent: isCurrent, isLocked: isLocked, showsPages: showsPages, topInset: topInset,
               frame: monitor.config.frame,
               ticks: PageTicksLayout(pageCount: controller.pageCount, currentPage: controller.pageIndex,
                                      matchingPages: matchingPages),
-              side: pagesSide, target: usesNewUI ? .ticks : .fullEdge)
+              side: pagesSide)
     }
 
     private var isLoading: Bool { url == nil || (office?.isFinished == false) || (office == nil && !controller.hasLoadedPDF) }
 
-    private var isLocked: Bool { usesNewUI ? redesignedPagesPinned : classicPagesLocked }
-    /// The new interface has nothing to list until the document has pages.
-    private var hasPagesPanel: Bool { !usesNewUI || controller.pageCount > 0 }
+    /// Nothing to list until the document has pages.
+    private var hasPagesPanel: Bool { controller.pageCount > 0 }
     private var showsPages: Bool { hasPagesPanel && (isOpen || showsDrawer) }
 
     var body: some View {
@@ -244,8 +87,8 @@ private struct PDFPanelBody: View {
             .onDisappear {
                 controller.saveViewport()
                 // Hidden before the reader had narrowed again.
-                if !model.viewerIsFull, !model.readerIsFocused { controller.releaseHiddenFit() }
-                controller.markup.close()
+                if !model.reader.isFull, !model.reader.isFocused { controller.releaseHiddenFit() }
+                controller.markup.leave()
                 stopWatching()
                 setFindTarget(nil, panel)
             }
@@ -262,28 +105,30 @@ private struct PDFPanelBody: View {
 
     private var configuredDocument: some View {
         documentLifecycle
-            .onChange(of: pageAppearance, initial: true) { controller.view.setPageAppearance(pageAppearance) }
+            .onChange(of: pageAppearance) { controller.view.setPageAppearance(pageAppearance) }
             .onChange(of: isLoading, initial: true) { configureCitations() }
             .onChange(of: citationReadings) { configureCitations() }
             .onChange(of: pageRequest) { reopenInitialPage() }
             .onChange(of: topInset, initial: true) { applyTopInset() }
-            .onChange(of: model.readerIsFocused) { applyTopInset() }
+            .onChange(of: model.reader.isFocused) { applyTopInset() }
             .onReceive(NotificationCenter.default.publisher(for: .PDFViewScaleChanged, object: controller.view)) { _ in
                 // In a pinch the inset has followed the zoom, and the page stays where the pinch left it.
-                if model.readerIsFocused, !controller.view.isPinching { applyTopInset() }
+                if model.reader.isFocused, !controller.view.isPinching { applyTopInset() }
             }
             .onChange(of: controller.markup.isOpen, initial: true) {
                 controller.view.bottomContentInset = controller.markup.isOpen ? ReaderChrome.actionHeight + Space.s12 : 0
             }
-            .onChange(of: usesNewUI, initial: true) {
-                controller.view.usesRedesignedRotationMenu = usesNewUI
+            .onAppear { configureMarkup() }
+            .onChange(of: controller.hasLoadedPDF) { configureMarkup() }
+            .onChange(of: controller.isLocked) {
+                guard !controller.isLocked else { return }
                 configureMarkup()
                 configureCitations()
+                reopenInitialPage()
             }
-            .onChange(of: controller.hasLoadedPDF) { configureMarkup() }
             .onChange(of: controller.pageIndex) {
                 notePage()
-                if isVisible, !isLoading, controller.pageIndex > 0 || controller.hasLeftFirstPage {
+                if !isLoading, controller.pageIndex > 0 || controller.hasLeftFirstPage {
                     controller.hasLeftFirstPage = true
                     pageChangeTick += 1
                 }
@@ -292,7 +137,7 @@ private struct PDFPanelBody: View {
             .onChange(of: isLoading) { if controller.pageIndex > 0 || startPage == 0 { notePage() } }
             // The page's number shows while moving through the pages, then leaves the page alone.
             .task(id: pageChangeTick) {
-                guard pageChangeTick > 0, isVisible, !isLoading else { return }
+                guard pageChangeTick > 0, !isLoading else { return }
                 if !showsPageLabel {
                     NewHomeInput.animate(reduceMotion ? nil : Motion.base) { showsPageLabel = true }
                 }
@@ -301,14 +146,13 @@ private struct PDFPanelBody: View {
                 NewHomeInput.animate(reduceMotion ? nil : Motion.base) { showsPageLabel = false }
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
-                controller.markup.commitNote()
+                controller.markup.leave(quitting: true)
             }
     }
 
     private var documentLifecycle: some View {
         panelLayout
             .task(id: url) {
-                controller.view.setPageAppearance(pageAppearance)
                 if let firstPDFPage { controller.showDownloadPreview(firstPDFPage) }
                 if office != nil {
                     updateOfficePages()
@@ -336,7 +180,7 @@ private struct PDFPanelBody: View {
             .onChange(of: startPage) { reopenInitialPage() }
             .onChange(of: searchMatch) { reopenInitialPage() }
             // Keep the starting page through rapid reversals and refit once the viewport settles.
-            .onChange(of: model.viewerIsFull) { beginSettlingPage() }
+            .onChange(of: model.reader.isFull) { beginSettlingPage() }
             .task(id: isCurrent && resizePage != nil ? resizeWidth : nil) {
                 guard isCurrent, let page = resizePage else { return }
                 try? await Task.sleep(for: .milliseconds(60))
@@ -348,8 +192,8 @@ private struct PDFPanelBody: View {
 
     /// Pages still arriving from a download or a conversion are no place the student stopped at.
     private func notePage() {
-        guard isVisible, !isLoading, office == nil else { return }
-        model.noteReaderPage(fileId, page: controller.pageIndex, of: controller.pageCount)
+        guard !isLoading, office == nil else { return }
+        model.account?.study.readPage(fileId, page: controller.pageIndex, of: controller.pageCount)
     }
 
     private func beginSettlingPage() {
@@ -361,7 +205,7 @@ private struct PDFPanelBody: View {
     private var panelLayout: some View {
         let leadingExclusion = ReaderResizeHandle.width
         // Focus mode closes the gutter, so the pages reach the window's edges as in Preview.
-        let gutter: CGFloat = model.readerIsFocused ? 0 : 1
+        let gutter: CGFloat = model.reader.isFocused ? 0 : 1
         let pageTop = topInset > 0 ? topInset + Space.s12 : 0
         return HStack(spacing: 0) {
             if isLocked && pagesSide == .leading && hasPagesPanel {
@@ -415,13 +259,8 @@ private struct PDFPanelBody: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("viewer.pdf")
         .overlay { if controller.loadFailed { damagedFile } }
-        .overlay(alignment: .topTrailing) {
-            if !usesNewUI, url == nil || office?.isFinished == false {
-                Spinner().padding(Space.s12).padding(.top, topInset)
-            }
-        }
         .overlay(alignment: .bottomLeading) {
-            Group { if usesNewUI, isLoading {
+            Group { if isLoading {
                 ReaderLoadingStatus(label: url == nil ? "Downloading file…" : "Preparing preview…")
                     .padding(Space.s12)
                     .allowsHitTesting(false)
@@ -431,7 +270,7 @@ private struct PDFPanelBody: View {
                     .font(Type.t11)
                     .padding(.horizontal, Space.s8)
                     .padding(.vertical, Space.s4)
-                    .newUIGlass(in: Capsule(), liquid: false)
+                    .floatingSurface(in: Capsule())
                     .padding(Space.s12)
                     .allowsHitTesting(false)
                     .transition(.opacity.combined(with: .offset(y: Space.s6)))
@@ -456,9 +295,9 @@ private struct PDFPanelBody: View {
                 Text("The saved copy may be damaged.").foregroundStyle(Color.textMuted)
             }
             .font(Type.t13)
-            if let resource = model.studyOpens.last(where: { $0.id == fileId })?.resource {
+            if let resource = model.account?.study.opens.last(where: { $0.id == fileId })?.resource {
                 ReaderSolidButton(title: "Download Again", symbol: Symbol.save) {
-                    Task { await model.download(resource, replaceExisting: true) }
+                    Task { await model.account?.files.download(resource, replaceExisting: true) }
                 }
             }
         }
@@ -476,7 +315,7 @@ private struct PDFPanelBody: View {
     private static func drawerWidth(panelWidth: CGFloat) -> CGFloat { max(124, min(156, panelWidth * 0.42)) }
 
     private func configureCitations() {
-        guard usesNewUI, !isLoading else {
+        guard !isLoading else {
             controller.citationLinks.remove()
             return
         }
@@ -485,9 +324,9 @@ private struct PDFPanelBody: View {
 
     private func configureMarkup() {
         // Slides and documents take marks on their converted PDF, whose pages stay as the file's own.
-        guard usesNewUI, controller.hasLoadedPDF, office == nil, let url, url.pathExtension.lowercased() == "pdf",
-              let item = model.viewerTabs.first(where: { $0.id == fileId }), model.shownURL(for: item) == url,
-              let account = model.snapshots?.accountDirectory,
+        guard controller.hasLoadedPDF, office == nil, let url, url.pathExtension.lowercased() == "pdf",
+              let item = model.reader.tabs.first(where: { $0.id == fileId }), model.shownURL(for: item) == url,
+              let account = model.account?.snapshots.accountDirectory,
               let document = controller.view.document, !document.isLocked, document.pageCount > 0 else {
             controller.markup.detach()
             controller.view.readerMarkup = nil
@@ -502,10 +341,9 @@ private struct PDFPanelBody: View {
             registerController()
             return
         }
-        controller.markup.close()
+        controller.markup.leave()
         resizePage = nil
         resetPointerTracking()
-        guard usesNewUI else { return }
         isOpen = false
         cancelPendingClose()
     }
@@ -516,22 +354,22 @@ private struct PDFPanelBody: View {
     }
 
     private func applyTopInset() {
+        let view = controller.view, isFocused = model.reader.isFocused
         // Focus mode starts the first page where Preview's does; the reader's own controls leave a little more.
         // Its first page has no margin above it, so its edge sits exactly where the inset puts it. PDFKit keeps the old
         // margin until it lays the pages out again, and the scroll view's top then stops the page lower than this rest.
-        let margin = model.readerIsFocused ? 0 : ReaderFocusChrome.pageBreakMargin
-        let margins = NSEdgeInsets(top: margin, left: 0, bottom: ReaderFocusChrome.pageBreakMargin, right: 0)
-        if controller.view.pageBreakMargins.top != margins.top || controller.view.pageBreakMargins.bottom != margins.bottom {
-            controller.view.pageBreakMargins = margins
-            controller.view.layoutDocumentView()
+        let margin = isFocused ? 0 : ReaderFocusChrome.pageBreakMargin
+        if view.pageBreakMargins.top != margin {
+            view.pageBreakMargins.top = margin
+            view.layoutDocumentView()
         }
-        let lead = model.readerIsFocused ? ReaderFocusChrome.pageInset(atScale: controller.view.scaleFactor) : topInset + Space.s12
-        controller.view.topInsetAtScale = topInset > 0 && model.readerIsFocused ? ReaderFocusChrome.pageInset(atScale:) : nil
-        controller.view.topContentInset = topInset > 0 ? lead : 0
-        if model.readerIsFocused {
-            controller.view.restFirstPage()
+        let lead = isFocused ? ReaderFocusChrome.pageInset(atScale: view.scaleFactor) : topInset + Space.s12
+        view.topInsetAtScale = topInset > 0 && isFocused ? ReaderFocusChrome.pageInset(atScale:) : nil
+        view.topContentInset = topInset > 0 ? lead : 0
+        if isFocused {
+            view.restFirstPage()
             // PDFKit lays the pages out again after a zoom or a resize, once this has run.
-            DispatchQueue.main.async { [weak view = controller.view] in view?.restFirstPage() }
+            DispatchQueue.main.async { [weak view] in view?.restFirstPage() }
         }
     }
 
@@ -550,13 +388,13 @@ private struct PDFPanelBody: View {
     }
 
     private func openInitialPageIfNeeded() {
-        if !controller.hasOpenedInitialPage || controller.appliedPageRequest != currentPageRequest {
+        if controller.appliedPageRequest != currentPageRequest {
             openInitialPage()
         }
     }
 
     private func reopenInitialPage() {
-        controller.hasOpenedInitialPage = false
+        controller.appliedPageRequest = nil
         openInitialPage()
     }
 
@@ -564,11 +402,10 @@ private struct PDFPanelBody: View {
         guard (startPage ?? 0) < controller.pageCount else { return }
         controller.clearSavedViewport()
         controller.showSearchMatch(searchMatch, onPage: startPage ?? 0)
-        controller.hasOpenedInitialPage = true
         controller.appliedPageRequest = currentPageRequest
         // A reader that opens wide (the Home column closed beside it) can finish its first layout with the page
         // 19 pt high; the expand used to be what put it right, so the page jumped. Settle it once as it opens.
-        if model.homeColumnIsEmpty { beginSettlingPage() }
+        if model.homeColumnIsEmpty, model.selection == .home { beginSettlingPage() }
     }
 
     /// The PDF view takes hover events for itself, so the panel listens to pointer moves directly.
@@ -664,40 +501,11 @@ private struct PDFPanelBody: View {
             .motion(Motion.fast, value: isHovering)
     }
 
-    @ViewBuilder private var pagesPanel: some View {
-        if usesNewUI {
-            ReaderPageDrawer(controller: controller, section: $drawerSection, pinned: $redesignedPagesPinned,
-                             side: $redesignedPagesSide, width: drawerWidth)
-        } else {
-            classicPagesPanel
-        }
+    private var pagesPanel: some View {
+        ReaderPageDrawer(controller: controller, section: $drawerSection, pinned: $isLocked,
+                         side: $pagesSide, width: drawerWidth)
     }
 
-    private var classicPagesPanel: some View {
-        VStack(spacing: Space.s6) {
-            HStack {
-                Text(controller.pageCountLabel)
-                    .font(Type.t12)
-                    .foregroundStyle(Color.textMuted)
-                Spacer(minLength: 0)
-                IconButton(Symbol.rotate, label: "Rotate page") { controller.rotateFromButton() }
-                .help("Rotate page. Hold ⌘ to rotate all pages.")
-                .accessibilityHint("Hold Command to rotate all pages")
-                .accessibilityIdentifier("viewer.rotate")
-                .disabled(!controller.allowsRotation)
-                IconButton(isLocked ? "lock" : "lock.open", label: isLocked ? "Unlock pages" : "Lock pages") {
-                    classicPagesLocked.toggle()
-                    isOpen = false
-                }
-            }
-            .padding(.horizontal, Space.s8)
-            .padding(.top, Space.s4)
-            ThumbnailContent(pdfView: controller.view, revision: controller.revision)
-        }
-        .frame(width: 148)
-        .background(Color.raised, in: RoundedRectangle(cornerRadius: Radius.panel, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: Radius.panel, style: .continuous))
-    }
 }
 
 /// A short tick per page along the edge, with the current page marked. Hovering opens the pages.
@@ -751,7 +559,7 @@ final class ReaderDocumentFocus {
         Task { @MainActor [weak self, weak view, weak model] in
             guard let self, self.request == request else { return }
             self.request = nil
-            guard let view, let window = view.window, model?.takeReaderFocusRequest(request) == true else { return }
+            guard let view, let window = view.window, model?.reader.takeKeyFocusRequest(request) == true else { return }
             if let editor = window.firstResponder as? NSTextView, editor.isEditable { return }
             window.makeFirstResponder(view)
         }
@@ -779,13 +587,9 @@ private final class PDFContentContainer: NSView {
 
     private static let isolatesConstraintUpdates: Bool = {
         guard let ours = class_getInstanceMethod(PDFContentContainer.self, #selector(isolateSubviewConstraintUpdate)),
-              let theirs = class_getInstanceMethod(NSView.self, informConstraintsSelector),
-              let ourEncoding = method_getTypeEncoding(ours),
-              let theirEncoding = method_getTypeEncoding(theirs),
-              String(cString: ourEncoding).filter({ !$0.isNumber }) == String(cString: theirEncoding).filter({ !$0.isNumber })
-        else { return false }
+              PrivateMethod.has(NSView.self, informConstraintsSelector, as: "v@:") else { return false }
         return class_addMethod(PDFContentContainer.self, informConstraintsSelector,
-                               method_getImplementation(ours), ourEncoding)
+                               method_getImplementation(ours), method_getTypeEncoding(ours))
     }()
 
     init(pdfView: LaerPDFView) {

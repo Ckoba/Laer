@@ -4,15 +4,13 @@ import Observation
 import os
 
 struct NewHomeNotification: Identifiable {
-    enum Kind: String {
-        case announcement, file, task, message
-
-        static let homeFilters: [Self] = [.announcement, .message, .task]
+    /// In the order of the filters.
+    enum Kind: String, CaseIterable {
+        case announcement, message, task
 
         func filterSymbol(selected: Bool) -> String {
             switch self {
             case .announcement: selected ? Symbol.announcementsFilled : Symbol.announcements
-            case .file: selected ? Symbol.materialFilled : Symbol.material
             case .task: Symbol.task
             case .message: selected ? Symbol.messageFilled : Symbol.message
             }
@@ -21,25 +19,16 @@ struct NewHomeNotification: Identifiable {
         var emptyLabel: String {
             switch self {
             case .announcement: String(localized: "No updates")
-            case .file: String(localized: "No files")
             case .task: String(localized: "Nothing due")
             case .message: String(localized: "No messages")
             }
         }
 
-        var symbol: String {
-            switch self {
-            case .announcement: Symbol.announcements
-            case .file: Symbol.material
-            case .task: Symbol.task
-            case .message: Symbol.message
-            }
-        }
+        var symbol: String { filterSymbol(selected: false) }
 
         var label: String {
             switch self {
             case .announcement: String(localized: "Updates")
-            case .file: String(localized: "Files")
             case .task: String(localized: "Tasks")
             case .message: String(localized: "Messages")
             }
@@ -56,6 +45,8 @@ struct NewHomeNotification: Identifiable {
     let id: String
     let kind: Kind
     let title: String
+    /// A closed post names its author alone: the badge beside it already says the course.
+    var closedTitle: String? = nil
     let body: String
     var date: Date? = nil
     var deadline: Date? = nil
@@ -68,15 +59,11 @@ struct NewHomeNotification: Identifiable {
     var destination: Destination? = nil
     var attachment: InstantMessage? = nil
 
-    var appearsOnHome: Bool { Self.Kind.homeFilters.contains(kind) }
-
     static func displayedStacks(_ items: [Self], filter: Kind?, query: String) -> [Stack] {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         // The open search field covers the filters, so a search looks through everything.
         let filter = query.isEmpty ? filter : nil
-        let matches = items.filter {
-            $0.appearsOnHome && (filter == nil || filter == $0.kind) && $0.matches(query)
-        }
+        let matches = items.filter { (filter == nil || filter == $0.kind) && $0.matches(query) }
         return query.isEmpty ? stacks(matches) : matches.map { Stack(items: [$0]) }
     }
 
@@ -115,8 +102,7 @@ struct NewHomeNotification: Identifiable {
         if calendar.isDate(deadline, equalTo: now, toGranularity: .weekOfYear) {
             return deadline.formatted(style.weekday(.abbreviated).hour().minute())
         }
-        let sameYear = calendar.isDate(deadline, equalTo: now, toGranularity: .year)
-        let dayStyle = sameYear ? style.day().month(.abbreviated) : style.day().month(.abbreviated).year()
+        let dayStyle = style.day().month(.abbreviated).namingYear(of: deadline, now: now, calendar: calendar)
         return "\(deadline.formatted(dayStyle)) \(deadline.formatted(style.hour().minute()))"
     }
 
@@ -133,7 +119,6 @@ struct NewHomeNotification: Identifiable {
             let count = items.count - 1
             return switch items[0].kind {
             case .announcement: count == 1 ? String(localized: "1 more update") : String(localized: "\(count) more updates")
-            case .file: count == 1 ? String(localized: "1 more file") : String(localized: "\(count) more files")
             case .task: count == 1 ? String(localized: "1 more task") : String(localized: "\(count) more tasks")
             case .message: count == 1 ? String(localized: "1 more message") : String(localized: "\(count) more messages")
             }
@@ -195,7 +180,7 @@ final class NewHomeActivity {
     @ObservationIgnored private var lastRefresh: ContinuousClock.Instant?
     @ObservationIgnored private var hasCompletedRefresh = false
 
-    private var threads = HomeContent.messageThreads()
+    private var threads = CollectionLoader<MessageThread>(.messageThreads)
     private var siteNotifications = CollectionLoader<ParityNotification>(.notifications)
     @ObservationIgnored private var listMemo = Memo<ListSource, [NewHomeNotification]>()
     #if DEBUG
@@ -233,8 +218,8 @@ final class NewHomeActivity {
 
     func loadProblem(in model: AppModel) -> String? {
         guard session?.matches(model) == true else { return nil }
-        let states = [model.tasksState, threads.state, siteNotifications.state]
-            + model.activeCourses.compactMap { model.updatesState[$0.id] }
+        let states = [model.account?.tasks.state ?? CollectionState(), threads.state, siteNotifications.state]
+            + (model.account?.courses.active ?? []).compactMap { model.account?.content.updatesState[$0.id] }
         for state in states {
             if case .failed(let message) = state.phase { return message }
         }
@@ -259,12 +244,11 @@ final class NewHomeActivity {
             self.session = current
             lastRefresh = nil
             hasCompletedRefresh = false
-            threads = HomeContent.messageThreads()
+            threads = CollectionLoader<MessageThread>(.messageThreads)
             siteNotifications = CollectionLoader(.notifications)
             (settled, settledFileProtected) = savedIDs(at: model.homeActivityURL)
             (seen, seenFileProtected) = savedIDs(at: model.homeSeenActivityURL)
-            undoIDs = []
-            undoDeadline = nil
+            expireUndo()
             saveFailed = false
             selectedID = nil
             openStacks = []
@@ -281,12 +265,10 @@ final class NewHomeActivity {
         pendingRefresh = false
         if refreshing { lastRefresh = .now }
         defer { if session == current { isLoading = false } }
-        async let updates: Void = model.loadActiveUpdates(refreshing: refreshing)
-        async let tasks: Void = refreshing ? model.refreshTasks() : model.loadTasks()
+        async let updates: Void? = model.account?.content.loadActiveUpdates(refreshing: refreshing)
+        async let tasks: Void? = refreshing ? model.account?.tasks.refresh() : model.account?.tasks.load()
         async let sites: Void = loadSiteNotifications(using: model, refreshing: refreshing)
-        if ParityGate.messages {
-            if refreshing { await threads.refresh(using: model) } else { await threads.load(using: model) }
-        }
+        if refreshing { await threads.refresh(using: model) } else { await threads.load(using: model) }
         await tasks
         await updates
         await sites
@@ -309,11 +291,11 @@ final class NewHomeActivity {
     /// course list comes in after Home has appeared. Courses already loaded are not read again.
     func coursesChanged(using model: AppModel) async {
         guard session?.matches(model) == true else { return }
-        await model.loadActiveUpdates()
+        await model.account?.content.loadActiveUpdates()
     }
 
     func unreadCount(in model: AppModel) -> Int {
-        items(in: model).count { $0.appearsOnHome && $0.isUnread }
+        items(in: model).count(where: \.isUnread)
     }
 
     /// "X added Y in Course" notices: a file (`LearningToolElement`) or any other resource whose
@@ -339,8 +321,8 @@ final class NewHomeActivity {
             return []
         }
         let source = ListSource(
-            session: session, site: model.site?.baseURL, locale: .current, courses: model.activeCourses, updates: model.updates,
-            tasks: model.tasks, taskFirstSeen: model.homeTaskFirstSeen, notices: siteNotifications.records,
+            session: session, site: model.site?.baseURL, locale: .current, courses: model.account?.courses.active ?? [], updates: model.account?.content.updates ?? [:],
+            tasks: model.account?.tasks.all ?? [], taskFirstSeen: model.account?.tasks.firstSeen ?? [:], notices: siteNotifications.records,
             threads: threads.records, previews: threads.records.map { RichTextCache.preview($0.lastMessage?.text ?? "") },
             seen: seen, settled: settled
         )
@@ -361,7 +343,7 @@ final class NewHomeActivity {
         }
         var matchedSite = Set<Int>()
         var shortTitles: [Int: String] = [:]
-        let updates = model.recentAnnouncements(limit: Int.max).compactMap { course, update -> NewHomeNotification? in
+        let updates = (model.account?.content.recentAnnouncements(limit: Int.max) ?? []).compactMap { course, update -> NewHomeNotification? in
             let shortTitle = shortTitles[course.id] ?? course.shortTitle
             shortTitles[course.id] = shortTitle
             let headline = update.text.map(PlainText.from)?.nonEmpty
@@ -371,7 +353,6 @@ final class NewHomeActivity {
             let author = update.publishedBy?.fullName?.trimmingCharacters(in: .whitespaces).nonEmpty
             let postTitle = details != nil ? author.map { String(localized: "\($0) in \(shortTitle)") } : nil
             guard let title = postTitle ?? headline ?? details else { return nil }
-            let isMaterial = Self.isMaterialNotice(update)
             let id = "update/\(course.id)/\(update.id)"
             var siteNotification: ParityNotification?
             if let published = update.published, let candidates = siteByPublished[published] {
@@ -381,9 +362,11 @@ final class NewHomeActivity {
                     siteNotification = siteRecords[match.offset]
                 }
             }
+            // Home leaves new material to the course. Its site notice is claimed above, so it isn't listed on its own either.
+            if Self.isMaterialNotice(update) { return nil }
             let notificationID = siteNotification.map { "notification/\($0.id)" }
             return NewHomeNotification(
-                id: id, kind: isMaterial ? .file : .announcement, title: title,
+                id: id, kind: .announcement, title: title, closedTitle: postTitle == nil ? nil : author,
                 body: details == title ? "" : details ?? "", date: update.published,
                 courseId: course.id, courseTitle: shortTitle,
                 isUnread: siteNotification?.isRead == false && !seen.contains(notificationID ?? id) && !seen.contains(id),
@@ -392,8 +375,8 @@ final class NewHomeActivity {
             )
         }
         let unmatchedNotifications = siteRecords.enumerated().filter { !matchedSite.contains($0.offset) }.map(\.element)
-        let courses = Dictionary(model.activeCourses.map { ($0.id, $0.shortTitle) }, uniquingKeysWith: { first, _ in first })
-        let eligibleTasks = model.tasks.filter { isEligible($0, courses: courses) }
+        let courses = Dictionary((model.account?.courses.active ?? []).map { ($0.id, $0.shortTitle) }, uniquingKeysWith: { first, _ in first })
+        let eligibleTasks = (model.account?.tasks.all ?? []).filter { isEligible($0, courses: courses) }
         var taskNotifications: [Int: ParityNotification] = [:]
         let site = siteItems(unmatchedNotifications, tasks: eligibleTasks, taskNotifications: &taskNotifications, in: model)
         let personID: Int? = if case .ready(let person) = model.authState { person.personId } else { nil }
@@ -418,7 +401,7 @@ final class NewHomeActivity {
             let siteID = site.map { "notification/\($0.id)" }
             return NewHomeNotification(
                 id: id, kind: .task,
-                title: task.title, body: "", deadline: deadline, firstSeen: model.homeTaskFirstSeen[task.id],
+                title: task.title, body: "", deadline: deadline, firstSeen: model.account?.tasks.firstSeen[task.id],
                 courseId: courseId, courseTitle: course,
                 isUnread: site?.isRead == false && !seen.contains(id) && !seen.contains(siteID ?? id),
                 siteReadID: siteID,
@@ -432,7 +415,6 @@ final class NewHomeActivity {
     }
 
     private func loadSiteNotifications(using model: AppModel, refreshing: Bool) async {
-        guard ParityGate.notifications else { return }
         if refreshing { await siteNotifications.refresh(using: model) } else { await siteNotifications.load(using: model) }
     }
 
@@ -451,10 +433,10 @@ final class NewHomeActivity {
         notifications.compactMap { item in
             let urls = [item.url, item.contentUrl].compactMap(model.absoluteURL)
             let type = item.type?.lowercased() ?? ""
+            if type.contains("file") { return nil }
             // Assessment feedback is an update, not a task.
             let isFeedback = type.contains("assess") || type.contains("feedback")
-            let kind: NewHomeNotification.Kind = if type.contains("file") { .file }
-                else if !isFeedback, type.contains("task") || type.contains("assignment") { .task }
+            let kind: NewHomeNotification.Kind = if !isFeedback, type.contains("task") || type.contains("assignment") { .task }
                 else if type.contains("message") { .message }
                 else { .announcement }
             if kind == .task {
@@ -509,8 +491,7 @@ final class NewHomeActivity {
         let updated = settled.subtracting(undoIDs)
         guard session?.matches(model) == true, !undoIDs.isEmpty, save(updated, to: model.homeActivityURL) else { return }
         settled = updated
-        undoIDs = []
-        undoDeadline = nil
+        expireUndo()
     }
 
     func expireUndo() {
@@ -578,6 +559,5 @@ final class NewHomeActivity {
 
 extension AppModel {
     fileprivate var homeActivityURL: URL? { accountFile("home.activity.json") }
-    var homeTaskFirstSeenURL: URL? { accountFile("home.activity-task-first-seen.json") }
     fileprivate var homeSeenActivityURL: URL? { accountFile("home.activity-seen.json") }
 }

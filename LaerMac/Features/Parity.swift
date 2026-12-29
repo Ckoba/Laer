@@ -3,34 +3,16 @@ import LaerCore
 import Observation
 import SwiftUI
 
-/// Which parity screens are in navigation.
-enum ParityGate {
-    static let messages = true
-    static let pages = true
-    static let courseCalendar = true
-    /// The route passes, but people found the list of no use. The screen and route stay for later, unreachable.
-    static let participants = false
-    /// `calendar/events/v1` passes with `fromDate`, which the client always sends.
-    static let personalCalendar = true
-    /// `assignments/{id}/v1` passes for CustomActivity tasks; 403 means the task is not an assignment.
-    static let assignments = true
-    static let notifications = true
-    static let bulletins = true
-    /// Assessment routes are role- and site-dependent. When on, the Grades tab still appears
-    /// only after a quiet probe succeeds; a refusal shows nothing. See `GradesAvailability`.
-    static let grades = true
-    /// Writes need `AppModel.write`, which a bearer or fixture transport backs. Each one is a single user action.
-    static let writes = true
-}
-
 /// The account and store a collection read started with.
 struct CollectionSession: Equatable {
     let store: SnapshotStore?
+    private let account: String?
     private let personId: Int?
     private let authGeneration: Int
 
     @MainActor init(_ model: AppModel) {
-        store = model.snapshots
+        store = model.account?.snapshots
+        account = model.account?.key
         if case .ready(let person) = model.authState {
             personId = person.personId
         } else {
@@ -47,6 +29,12 @@ struct CollectionSession: Equatable {
     @MainActor func matches(_ model: AppModel) -> Bool { self == Self(model) }
 
     @MainActor func isCurrent(_ model: AppModel) -> Bool { !Task.isCancelled && matches(model) }
+
+    /// Another account is signed in now. The same person signed in again is not another.
+    @MainActor func isLeftBehind(in model: AppModel) -> Bool {
+        guard let account, let now = model.account?.key else { return false }
+        return account != now
+    }
 }
 
 /// One cached collection for a feature screen: snapshot first, then a refresh when stale.
@@ -102,6 +90,7 @@ final class CollectionLoader<Record: Codable & Sendable> {
            let snapshot = await session.store?.saved(collection) {
             guard session.isCurrent(model), requestID == nil else { return session }
             if state.lastSuccess == nil {
+                model.meetPeople(in: snapshot.records)
                 records = snapshot.records
                 state.lastSuccess = snapshot.lastSuccess
                 state.isIncomplete = snapshot.coverage == .incomplete
@@ -110,9 +99,11 @@ final class CollectionLoader<Record: Codable & Sendable> {
         return session
     }
 
+    /// Reads again what it shows, so nothing once another account is signed in: what follows a write can come that late,
+    /// and would read the first account's things as the second. A page of the second account's begins with `load`.
     func refresh(using model: AppModel, since mark: UUID? = nil) async {
         hasReadAll = false
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, self.session?.isLeftBehind(in: model) != true else { return }
         let session = scope(to: model)
         let request = UUID()
         requestID = request
@@ -135,6 +126,7 @@ final class CollectionLoader<Record: Codable & Sendable> {
             // A partial read the store refused leaves the saved copy in place; show it if nothing is on screen yet.
             let shown = state.lastSuccess == nil ? await session.store?.saved(collection) : nil
             guard session.isCurrent(model), requestID == request, let saved = committed ?? shown else { return }
+            model.meetPeople(in: saved.records)
             records = saved.records
             state = CollectionState(saved)
             hasReadAll = committed != nil && result.isComplete
@@ -279,23 +271,24 @@ struct RichTextView: View {
     private var courseID: Int?
     private var mediaBase: URL?
     private var mediaWebsite: URL?
-    private var openSiteViewer: (() -> Void)?
     private var refreshSignedLink: ((String) async -> String?)?
+    private var ready: [RichBlock]?
     @State private var parsed: (key: String, blocks: [RichBlock])?
     @State private var cached = CachedText()
     @State private var linkRefreshFailed = false
     var tone: RichTextTone = .page
     var hugsWidth = false
 
-    init(html: String, tone: RichTextTone = .page, hugsWidth: Bool = false,
-         mediaBase: URL? = nil, mediaWebsite: URL? = nil, openSiteViewer: (() -> Void)? = nil,
+    /// `ready` is what `html` reads as, where the caller keeps it: the body then never waits for it.
+    init(html: String, ready: [RichBlock]? = nil, tone: RichTextTone = .page, hugsWidth: Bool = false,
+         mediaBase: URL? = nil, mediaWebsite: URL? = nil,
          refreshSignedLink: ((String) async -> String?)? = nil) {
         content = .html(html)
+        self.ready = ready
         self.tone = tone
         self.hugsWidth = hugsWidth
         self.mediaBase = mediaBase
         self.mediaWebsite = mediaWebsite
-        self.openSiteViewer = openSiteViewer
         self.refreshSignedLink = refreshSignedLink
     }
 
@@ -311,7 +304,7 @@ struct RichTextView: View {
             rendered(blocks)
         case .html(let html):
             let key = RichTextCache.key(for: html)
-            let read = parsed?.key == key ? parsed?.blocks : cached.blocks(key: key)
+            let read = ready ?? (parsed?.key == key ? parsed?.blocks : cached.blocks(key: key))
             rendered(read ?? [])
                 // Nothing is loaded, and nothing redrawn, for a text that is read already: a list builds many of these.
                 .task(id: read == nil ? key : nil) {
@@ -325,7 +318,7 @@ struct RichTextView: View {
 
     @ViewBuilder private func rendered(_ blocks: [RichBlock]) -> some View {
         CourseRichTextBody(blocks: blocks, tone: tone, hugsWidth: hugsWidth, site: model.site?.baseURL,
-                           mediaBase: mediaBase, mediaWebsite: mediaWebsite, openSiteViewer: openSiteViewer,
+                           mediaBase: mediaBase, mediaWebsite: mediaWebsite,
                            refreshSignedLink: refreshSignedLink, open: openLink)
         if linkRefreshFailed {
             ErrorLine("The link couldn’t be refreshed.")
@@ -365,7 +358,8 @@ struct RichTextView: View {
 
 // MARK: - Shared rows
 
-/// Whether this site lets the signed-in person read the gradebook. Learned from one quiet read per
+/// Whether this site lets the signed-in person read the gradebook; assessment routes are role- and site-dependent.
+/// Learned from one quiet read per
 /// launch; a refusal (403 or 404) hides the Grades tab and is never shown as an error.
 @MainActor
 @Observable
@@ -382,7 +376,7 @@ final class GradesAvailability {
     }
 
     func probe(courseId: Int, using model: AppModel) async {
-        guard ParityGate.grades, let key = Self.key(courseId, model), known[key] == nil, !probing.contains(key) else { return }
+        guard let key = Self.key(courseId, model), known[key] == nil, !probing.contains(key) else { return }
         let session = CollectionSession(model)
         probing.insert(key)
         defer { probing.remove(key) }

@@ -12,7 +12,7 @@ struct NewFileSaveActions: View {
 
     /// Whether a row has the control, and so its width. A row that is only measured asks too.
     static func isOffered(for resource: Resource, isSaved: Bool, model: AppModel) -> Bool {
-        model.fileSaves[resource.id] != nil || isSaved || model.canSaveOffline(resource)
+        model.account?.files.saving[resource.id] != nil || isSaved || model.account?.files.canSaveOffline(resource) == true
     }
 
     let resource: Resource
@@ -23,18 +23,65 @@ struct NewFileSaveActions: View {
     /// saved copy, so a long list does not carry a hidden drawn button (hover tracking, tooltip) per row. A
     /// bare keyboard stop stays in every row, so Tab and Shift-Tab reach the control from either side.
     var drawsOnHover = false
+    /// One small place: the file's state, and on hover what can be done about it.
+    var isCompact = false
+
+    /// Tells VoiceOver whose button it is: every row has one of the same name.
+    private var fileName: String { NewMaterialFileRow.displayName(resource.title) }
+
+    private var controlSize: CGSize {
+        isCompact ? CGSize(width: NewCoursePlanLook.slot, height: NewCoursePlanLook.slot) : CGSize(width: Size.control, height: Size.controlSmall)
+    }
 
     var body: some View {
-        let saving = model.fileSaves[resource.id] != nil
-        let saved = isSaved ?? (model.localFileURL(for: resource.id) != nil)
-        let failure = if case .failed(let reason) = model.downloadStates[resource.id] { reason } else { nil as String? }
+        if isCompact { compact } else { row }
+    }
+
+    @ViewBuilder private var compact: some View {
+        let saving = model.account?.files.saving[resource.id] != nil
+        let saved = isSaved ?? (model.account?.files.localFileURL(for: resource.id) != nil)
+        let failure = if case .failed(let reason) = model.account?.files.states[resource.id] { reason } else { nil as String? }
+        let isActive = showsHoverActions || focused || confirmsRemoval
+        if Self.isOffered(for: resource, isSaved: saved, model: model) || model.account?.files.states[resource.id] == .downloading {
+            ZStack {
+                if saving {
+                    if isActive { control(Symbol.stop, "Stop saving") { model.account?.files.stopFileSave(resource) } }
+                    else { ProgressView().controlSize(.mini).accessibilityLabel("Saving") }
+                } else if model.account?.files.states[resource.id] == .downloading {
+                    ProgressView().controlSize(.mini).accessibilityLabel("Downloading")
+                } else {
+                    keyStop(saved: saved, failure: failure)
+                    if isActive {
+                        control(saved: saved, failure: failure, takesFocus: false)
+                    } else if let failure, !saved {
+                        Image(systemName: Symbol.error)
+                            .font(.system(size: GlyphSize.micro))
+                            .foregroundStyle(NewUITokens(scheme: scheme).courseOverdue)
+                            .help(failure)
+                            .accessibilityLabel(failure)
+                    } else if saved {
+                        Image(systemName: Symbol.saved)
+                            .font(.system(size: GlyphSize.micro))
+                            .foregroundStyle(NewUITokens(scheme: scheme).muted)
+                            .accessibilityLabel("Saved")
+                    }
+                }
+            }
+            .frame(width: controlSize.width, height: controlSize.height)
+        }
+    }
+
+    @ViewBuilder private var row: some View {
+        let saving = model.account?.files.saving[resource.id] != nil
+        let saved = isSaved ?? (model.account?.files.localFileURL(for: resource.id) != nil)
+        let failure = if case .failed(let reason) = model.account?.files.states[resource.id] { reason } else { nil as String? }
         if Self.isOffered(for: resource, isSaved: saved, model: model) {
             HStack(spacing: 0) {
                 if saving {
                     ProgressView().controlSize(.mini)
                         .accessibilityLabel("Saving")
                         .frame(width: 20)
-                    control(Symbol.stop, "Stop saving") { model.stopFileSave(resource) }
+                    control(Symbol.stop, "Stop saving") { model.account?.files.stopFileSave(resource) }
                 } else {
                     if let failure, !saved {
                         Image(systemName: Symbol.error)
@@ -68,9 +115,9 @@ struct NewFileSaveActions: View {
     /// track or draw. The drawn control shows over it while it holds focus.
     private func keyStop(saved: Bool, failure: String?) -> some View {
         let label: LocalizedStringKey = saved ? "Remove saved copy" : failure == nil ? "Save" : "Retry save"
-        let action = { if saved { confirmsRemoval = true } else { model.startFileSave(resource) } }
+        let action = { if saved { confirmsRemoval = true } else { model.account?.files.startFileSave(resource) } }
         // Reached by Tab only with keyboard navigation on, as a button is.
-        return Color.clear.frame(width: Size.control, height: Size.controlSmall)
+        return Color.clear.frame(width: controlSize.width, height: controlSize.height)
             .background { KeyboardFocusWatch(isFocused: $focused) }
             .focusable(interactions: .activate)
             .focusEffectDisabled()
@@ -80,6 +127,7 @@ struct NewFileSaveActions: View {
             }
             .accessibilityElement()
             .accessibilityLabel(Text(label))
+            .accessibilityValue(fileName)
             .accessibilityAddTraits(.isButton)
             .accessibilityAction { action() }
     }
@@ -92,12 +140,12 @@ struct NewFileSaveActions: View {
             control(Symbol.trash, "Remove saved copy", takesFocus: takesFocus) { confirmsRemoval = true }
                 .confirmationDialog("Remove saved copy?", isPresented: $confirmsRemoval) {
                     Button("Remove saved copy", role: .destructive) {
-                        Task { await model.removeSavedFile(resource) }
+                        Task { await model.account?.files.removeSavedFile(resource) }
                     }
                 }
         } else {
             control(failure == nil ? Symbol.save : Symbol.refresh,
-                    failure == nil ? "Save" : "Retry save", takesFocus: takesFocus) { model.startFileSave(resource) }
+                    failure == nil ? "Save" : "Retry save", takesFocus: takesFocus) { model.account?.files.startFileSave(resource) }
         }
     }
 
@@ -106,13 +154,13 @@ struct NewFileSaveActions: View {
         let _ = NewCourseRenders.note(.saveControl)
         let button = NewHomeButton(keyboardFocused: focused, action: action) {
             Image(systemName: symbol)
-                .font(.system(size: GlyphSize.control, weight: .medium))
-                .frame(width: Size.control, height: Size.controlSmall)
+                .font(.system(size: isCompact ? GlyphSize.micro : GlyphSize.control, weight: .medium))
+                .frame(width: controlSize.width, height: controlSize.height)
                 .background { if takesFocus { KeyboardFocusWatch(isFocused: $focused) } }
         }
         .help(Text(label))
         if takesFocus {
-            button.accessibilityLabel(Text(label))
+            button.accessibilityLabel(Text(label)).accessibilityValue(fileName)
         } else {
             button.focusable(false).accessibilityHidden(true)
         }
@@ -126,17 +174,17 @@ struct NewFileSaveActions: View {
         var isSaved: Bool?
 
         var body: some View {
-            if model.fileSaves[resource.id] != nil {
+            if model.account?.files.saving[resource.id] != nil {
                 if separated { Divider() }
-                Button("Stop saving") { model.stopFileSave(resource) }
-            } else if isSaved ?? (model.localFileURL(for: resource.id) != nil) {
+                Button("Stop saving") { model.account?.files.stopFileSave(resource) }
+            } else if isSaved ?? (model.account?.files.localFileURL(for: resource.id) != nil) {
                 if separated { Divider() }
                 Button("Remove saved copy", role: .destructive) {
-                    Task { await model.removeSavedFile(resource) }
+                    Task { await model.account?.files.removeSavedFile(resource) }
                 }
-            } else if model.canSaveOffline(resource) {
+            } else if model.account?.files.canSaveOffline(resource) == true {
                 if separated { Divider() }
-                Button("Save") { model.startFileSave(resource) }
+                Button("Save") { model.account?.files.startFileSave(resource) }
             }
         }
     }

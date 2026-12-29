@@ -38,8 +38,7 @@ struct ReaderCopyTests {
     }
 
     private func inWindow(_ view: LaerPDFView, _ body: () throws -> Void) rethrows {
-        let window = NSWindow(contentRect: Self.frame, styleMask: .borderless, backing: .buffered, defer: true)
-        window.contentView = view
+        let window = unshownWindow(view, Self.frame.width, Self.frame.height, .borderless, deferred: true)
         defer { window.contentView = nil }
         try body()
     }
@@ -74,10 +73,7 @@ struct ReaderCopyTests {
             let edit = NSMenu()
             let copy = edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
             copy.target = view
-            let commandC = try #require(NSEvent.keyEvent(
-                with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: 0, context: nil,
-                characters: "c", charactersIgnoringModifiers: "c", isARepeat: false, keyCode: 8
-            ))
+            let commandC = try NSEvent.key("c", 8, .command)
             #expect(edit.performKeyEquivalent(with: commandC))
             #expect(explained == 1)
         }

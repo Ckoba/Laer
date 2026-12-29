@@ -5,6 +5,8 @@ struct ReaderFindBar: View {
     @Environment(AppModel.self) private var model
     let query: String
     let countText: String?
+    /// The count's place holds words longer than a count. There is nothing to type for then, so the field gives the room.
+    var countIsLong = false
     let canStep: Bool
     let focusRequest: Int
     let search: (String) -> Void
@@ -24,7 +26,8 @@ struct ReaderFindBar: View {
                 .foregroundStyle(Color.readerChromeSecondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
-                .frame(width: ReaderChrome.countWidth, alignment: .trailing)
+                .frame(minWidth: ReaderChrome.countWidth, maxWidth: countIsLong ? nil : ReaderChrome.countWidth, alignment: .trailing)
+                .layoutPriority(countIsLong ? 1 : 0)
                 .accessibilityHidden(countText == nil)
             ReaderActionButton(Symbol.collapse, label: "Previous match", help: LocalizedStringKey(model.shortcuts.hint("Previous match", .findPrevious, also: "⇧↩"))) {
                 step(.previous)
@@ -44,7 +47,7 @@ struct ReaderFindBar: View {
         .padding(.trailing, Space.s6)
         .frame(height: ReaderChrome.findHeight)
         .frame(maxWidth: ReaderChrome.findWidth)
-        .readerGlass()
+        .readerSurface()
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Find in document")
         .onExitCommand(perform: close)
@@ -87,7 +90,7 @@ struct ReaderActionButton: View {
             Image(systemName: symbol)
                 .symbolRenderingMode(.hierarchical)
                 .contentTransition(animateReplace ? .symbolEffect(.replace) : .identity)
-                .font(Type.t13)
+                .font(ReaderChrome.glyph(symbol))
                 .frame(width: target, height: target)
                 .contentShape(Rectangle())
         }
@@ -116,7 +119,7 @@ struct ReaderActionMenu<Items: View>: View {
         Menu(content: items) {
             Image(systemName: Symbol.actions)
                 .symbolRenderingMode(.hierarchical)
-                .font(Type.t13)
+                .font(ReaderChrome.glyph(Symbol.actions))
                 .foregroundStyle(hovered || focused ? Color.text : Color.readerChromeSecondary)
                 .frame(width: ReaderChrome.actionTarget, height: ReaderChrome.actionTarget)
                 .background { Capsule().fill(hovered || focused ? Color.hover : Color.clear) }
@@ -139,6 +142,7 @@ private struct ReaderActionStyle: ButtonStyle {
     var tint: Color? = nil
     @Environment(\.isFocused) private var focused
     @Environment(\.isEnabled) private var enabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovered = false
 
     func makeBody(configuration: Configuration) -> some View {
@@ -148,50 +152,21 @@ private struct ReaderActionStyle: ButtonStyle {
             .foregroundStyle(enabled ? ink : Color.readerChromeDisabled)
             .background {
                 Capsule().fill(configuration.isPressed ? Color.pressed : emphasized ? Color.hover : Color.clear)
+                    // The button stops every other animation, for its symbol; the hover leaves as the menus' beside it does.
+                    .transaction(value: hovered) {
+                        guard !hovered, !reduceMotion else { return }
+                        $0.disablesAnimations = false
+                        $0.animation = Motion.fast
+                    }
             }
             .onHover { hovered = $0 }
     }
 }
 
 extension View {
-    func readerGlass() -> some View {
-        modifier(ReaderGlassSurface())
-            .background {
-                Capsule().fill(Color.raised.opacity(0.90))
-                    .floatShadow()
-            }
-            .overlay {
-                ReaderGlassEdge().allowsHitTesting(false)
-            }
-    }
-}
-
-/// The reader controls' glass. The new interface edges it once, with `ReaderGlassEdge`; the classic one keeps its
-/// solid-glass hairline under Reduce Transparency, drawn on the edge as before, so it looks as it did.
-private struct ReaderGlassSurface: ViewModifier {
-    @Environment(\.colorScheme) private var scheme
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
-
-    func body(content: Content) -> some View {
-        content
-            .newUIGlass(in: Capsule(), edged: false)
-            .overlay {
-                if !usesNewUI, NewUIAccessibility.shared.reduceTransparency {
-                    Capsule().stroke(NewUITokens(scheme: scheme).glassHairline, lineWidth: 0.5).allowsHitTesting(false)
-                }
-            }
-    }
-}
-
-/// The reader controls' rim: the shared strong border, or the 3:1 glass hairline under Increase Contrast.
-private struct ReaderGlassEdge: View {
-    @Environment(\.colorScheme) private var scheme
-
-    var body: some View {
-        Capsule().strokeBorder(
-            NewUIAccessibility.shared.increaseContrast ? NewUITokens(scheme: scheme).glassHairline : Color.borderStrong,
-            lineWidth: 0.5
-        )
+    /// The surface of the reader's floating controls: a capsule of `FloatingSurface`.
+    func readerSurface() -> some View {
+        floatingSurface(in: Capsule())
     }
 }
 

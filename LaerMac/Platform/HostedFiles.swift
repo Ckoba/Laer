@@ -197,9 +197,11 @@ final class HostedRedirects: NSObject, URLSessionTaskDelegate, Sendable {
             next.setValue(carries ? CookieScope.header(for: destination, cookies: list) : nil, forHTTPHeaderField: "Cookie")
         case .store(let acrossOrigins):
             next.httpShouldHandleCookies = carries || acrossOrigins
-            if !carries || !next.httpShouldHandleCookies { next.setValue(nil, forHTTPHeaderField: "Cookie") }
         }
-        if !carries { next.setValue(nil, forHTTPHeaderField: "Authorization") }
+        if !carries {
+            next.setValue(nil, forHTTPHeaderField: "Cookie")
+            next.setValue(nil, forHTTPHeaderField: "Authorization")
+        }
         return next
     }
 

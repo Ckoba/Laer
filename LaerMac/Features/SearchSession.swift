@@ -11,15 +11,12 @@ import Observation
 @Observable
 final class SearchSession {
     /// Everywhere, or one course shown as a token in the field.
-    enum Scope: Hashable {
-        case everywhere
-        case course(Int)
-    }
+    typealias Scope = SearchScope
 
     /// What the results are for: the trimmed text and the filters.
     struct Query: Equatable {
         var text: String
-        var scope: SearchScope
+        var scope: Scope
         var kind: SearchKind?
         var fileType: String?
 
@@ -91,10 +88,7 @@ final class SearchSession {
 
     /// The kind tabs under the field, in order; `nil` is All. Courses and calendar entries appear under All only.
     static var tabs: [SearchKind?] {
-        var kinds: [SearchKind?] = [nil, .material, .plan, .task]
-        if ParityGate.messages { kinds.append(.message) }
-        kinds.append(.announcement)
-        return kinds
+        [nil, .material, .plan, .task, .message, .announcement]
     }
 
     private struct Input {
@@ -122,6 +116,9 @@ final class SearchSession {
     private var localQuery: Query?
     /// How many results the shown local lookup asked for, so Show more is not mistaken for an index write.
     private var localLimit = 0
+    /// When the pause after an index write ends. More writes don't put it off, or the list would stand still
+    /// until they stop.
+    @ObservationIgnored private var rerunAt: ContinuousClock.Instant?
     /// Back restored online results; the first online run keeps them instead of asking again.
     private var keepsRestoredOnline = false
     /// Restored from history, so opening inside a course keeps the scope it was left with.
@@ -137,6 +134,8 @@ final class SearchSession {
         var online: Duration = .milliseconds(400)
         /// Before the files not searched inside are counted again after an index write.
         var recount: Duration = .milliseconds(1_000)
+        /// Waits out the pause before an online search. Specs choose when it ends.
+        var waitOnline: @MainActor (Duration) async -> Void = { try? await Task.sleep(for: $0) }
     }
 
     private let pauses: Pauses
@@ -190,12 +189,8 @@ final class SearchSession {
     }
 
     var query: Query {
-        let scope: SearchScope = switch input.scope {
-        case .everywhere: .everywhere
-        case .course(let id): .course(id)
-        }
-        return Query(text: input.text.trimmingCharacters(in: .whitespacesAndNewlines), scope: scope,
-                     kind: input.kind, fileType: input.fileType)
+        Query(text: input.text.trimmingCharacters(in: .whitespacesAndNewlines), scope: input.scope,
+              kind: input.kind, fileType: input.fileType)
     }
 
     /// The shown local results are for the current query.
@@ -226,10 +221,10 @@ final class SearchSession {
     var allHits: [SearchHit] { SearchHit.unique(localHits + onlineHits) }
 
     /// Under All: the best match, then a few rows of each kind. Under a tab: every row.
-    func sections(courses: [Course], forNewPalette: Bool = false) -> [Section] {
+    func sections(courses: [Course]) -> [Section] {
         let matches = allHits
         // A newly selected scope applies immediately, while the local index catches up.
-        let scoped = if forNewPalette, let course = scopedCourse {
+        let scoped = if let course = scopedCourse {
             matches.filter { $0.courseId == course }
         } else {
             matches
@@ -238,9 +233,7 @@ final class SearchSession {
         let page = page(scoped, key: key)
         let visible = shownHits(page, key: key)
         func row(_ hit: SearchHit, document: DocumentMatches? = nil) -> Row {
-            Row(hit: hit, subtitle: subtitle(for: hit, courses: courses, includesDocumentPosition: !forNewPalette,
-                                             includesDeadline: !forNewPalette),
-                document: document)
+            Row(hit: hit, subtitle: subtitle(for: hit, courses: courses), document: document)
         }
         func singleSection() -> [Section] {
             let documents = Dictionary(grouping: page, by: key)
@@ -318,8 +311,7 @@ final class SearchSession {
     // MARK: Second lines
 
     /// A second line that adds to the title, or nothing.
-    func subtitle(for hit: SearchHit, courses: [Course], includesDocumentPosition: Bool = true,
-                  includesDeadline: Bool = true) -> String? {
+    func subtitle(for hit: SearchHit, courses: [Course]) -> String? {
         let courseTitle = hit.courseId.flatMap { id in courses.first { $0.courseId == id }?.shortTitle }
         var parts: [String] = []
         // With a course token in the field every result is in that course; it is not repeated.
@@ -335,14 +327,8 @@ final class SearchSession {
         case .task:
             // The detail is the course's full title with term and code; the short one names it everywhere else.
             if let name = courseTitle == nil ? detail : course, !name.isEmpty { parts.append(name) }
-            // The new palette's trailing column already holds the deadline.
-            if includesDeadline, let date = hit.date { parts.append(StudyDates.relative(date)) }
+            // The row's trailing column holds the deadline.
         case .material:
-            if includesDocumentPosition, let position = hit.document {
-                if let page = position.page { parts.append("Page \(page + 1)") }
-                parts.append("Saved copy")
-                if position.recognizedText == true { parts.append("OCR · may contain errors") }
-            }
             let path = materialPath(hit, in: courses.first { $0.courseId == hit.courseId })
             if !path.isEmpty { parts.append(path) }
         case .announcement:
@@ -411,25 +397,24 @@ final class SearchSession {
 
     // MARK: Status
 
-    func isSearching(_ model: AppModel) -> Bool { searchingOnline || model.isIndexing || model.searchOCRIsRunning }
+    func isSearching(_ model: AppModel) -> Bool { searchingOnline || model.account?.search.isIndexing == true || model.account?.search.ocrIsRunning == true }
 
     /// Work is still running for a typed query.
     func isBusy(_ model: AppModel) -> Bool { !query.text.isEmpty && isSearching(model) }
 
     /// A file type alone is still being looked up, with nothing to show yet.
     func showsSearchingSpinner(_ model: AppModel) -> Bool {
-        query.text.isEmpty && query.fileType != nil && !model.searchIndexFailed && isSearching(model)
+        query.text.isEmpty && query.fileType != nil && model.account?.search.indexFailed != true && isSearching(model)
     }
 
-    /// What the list says when it has no rows. The new interface names the query, as every other search there
-    /// does ("No results for “x”"; lead, 10 Dec 2026); the classic palette keeps its own words.
-    func emptyText(_ model: AppModel, quotingQuery: Bool = false) -> String {
+    /// What the list says when it has no rows. It names the query, as every other search does
+    /// ("No results for “x”"; lead, 10 Dec 2026).
+    func emptyText(_ model: AppModel) -> String {
         if query.isEmpty { return "Type to search" }
-        if model.searchIndexFailed { return "Local search is unavailable" }
+        if model.account?.search.indexFailed == true { return "Local search is unavailable" }
         if isSearching(model) || !hasSearched { return "" }
-        let partial = onlineSummary?.error != nil || model.searchCoverageIncomplete
-        guard quotingQuery else { return partial ? "No matches in the sources searched" : "Nothing matches" }
-        let text = query.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let partial = onlineSummary?.error != nil || model.account?.search.coverageIncomplete != false
+        let text = query.text
         // A file type alone has no text to quote.
         if text.isEmpty { return partial ? "No results in the sources searched" : "No results" }
         return partial ? String(localized: "No results for “\(text)” in the sources searched")
@@ -438,14 +423,14 @@ final class SearchSession {
 
     /// Only what changes how far to trust the list: a broken index, work still running, or partial coverage.
     func statusLines(_ model: AppModel, recognizesScans: Bool) -> [String] {
-        guard !query.isEmpty || model.searchIndexFailed else { return [] }
-        if model.searchIndexFailed { return ["The local index could not be read. Rebuild it in Settings."] }
+        guard !query.isEmpty || model.account?.search.indexFailed == true else { return [] }
+        if model.account?.search.indexFailed == true { return ["The local index could not be read. Rebuild it in Settings."] }
         var lines: [String] = []
-        if recognizesScans && model.searchOCRPowerPaused {
+        if recognizesScans && model.account?.search.ocrPowerPaused == true {
             lines.append("Text recognition paused in Low Power Mode")
-        } else if model.isIndexing || model.searchOCRIsRunning {
+        } else if model.account?.search.isIndexing == true || model.account?.search.ocrIsRunning == true {
             lines.append("Indexing in progress, more results may appear")
-        } else if model.searchCoverageIncomplete {
+        } else if model.account?.search.coverageIncomplete != false {
             lines.append("Some courses aren't fully indexed yet")
         }
         // The spinner already says a search is running; the line reports only how it ended.
@@ -465,26 +450,25 @@ final class SearchSession {
         var revision: Int
         var recognizesScans: Bool
         var courses: [Int]
-        var active: [Int]
     }
 
     func unsearchedRequest(_ model: AppModel, recognizesScans: Bool) -> UnsearchedRequest {
-        UnsearchedRequest(revision: model.searchRevision, recognizesScans: recognizesScans,
-                          courses: model.courses.map(\.courseId), active: model.activeCourses.map(\.courseId))
+        UnsearchedRequest(revision: model.account?.search.revision ?? 0, recognizesScans: recognizesScans,
+                          courses: (model.account?.courses.all ?? []).map(\.courseId))
     }
 
     func countUnsearched(_ model: AppModel, recognizesScans: Bool) async {
         // Files arriving one after another are counted once they pause.
         if unsearched != nil { try? await Task.sleep(for: pauses.recount) }
         guard !Task.isCancelled else { return }
-        let files = await model.unsearchedFiles(recognizesScans: recognizesScans)
+        let files = await model.account?.search.unsearchedFiles(recognizesScans: recognizesScans)
         guard !Task.isCancelled, let files else { return }
         if unsearched != files { unsearched = files }
     }
 
     /// How many files in the scope a typed query was not looked for inside. Only a search that shows files says so.
     func unsearchedCount(_ model: AppModel) -> Int {
-        guard !query.text.isEmpty, query.kind == nil || query.kind == .material, !model.searchIndexFailed else { return 0 }
+        guard !query.text.isEmpty, query.kind == nil || query.kind == .material, model.account?.search.indexFailed != true else { return 0 }
         return unsearched?.count(in: query.scope) ?? 0
     }
 
@@ -505,9 +489,8 @@ final class SearchSession {
     /// The courses itslearning is asked to search for the current scope.
     func onlineCourses(_ model: AppModel) -> [Course] {
         switch query.scope {
-        case .everywhere: model.activeCourses + model.archivedCourses
-        case .activeCourses: model.activeCourses
-        case .course(let id): model.courses.filter { $0.courseId == id }
+        case .everywhere: (model.account?.courses.active ?? []) + (model.account?.courses.archived ?? [])
+        case .course(let id): (model.account?.courses.all ?? []).filter { $0.courseId == id }
         }
     }
 
@@ -523,17 +506,21 @@ final class SearchSession {
         let limit = visibleCount
         // Show more asks the same query for a longer page: a click, so it runs at once.
         if current != localQuery {
+            rerunAt = nil
             try? await Task.sleep(for: pauses.newQuery)
         } else if limit <= localLimit {
             // A background index write re-runs the same query; wait longer so the list doesn't shuffle as it fills.
-            try? await Task.sleep(for: pauses.sameQuery)
+            let end = rerunAt ?? ContinuousClock.now + pauses.sameQuery
+            rerunAt = end
+            try? await Task.sleep(until: end, clock: .continuous)
         }
         guard !Task.isCancelled else { return nil }
         let kinds: Set<SearchKind> = current.kind.map { [$0] } ?? []
-        let found = await model.search(current.text, scope: current.scope, kinds: kinds,
-                                       fileExtension: current.fileType, limit: limit + 1)
+        let found = await model.account?.search.find(current.text, scope: current.scope, kinds: kinds,
+                                                      fileExtension: current.fileType, limit: limit + 1) ?? []
         guard !Task.isCancelled, current == query else { return nil }
         let arrival = Arrival(isNewQuery: localQuery != current, firstID: found.first?.id)
+        rerunAt = nil
         localHits = found
         localQuery = current
         localLimit = limit
@@ -543,7 +530,7 @@ final class SearchSession {
 
     func offersTryOnline(_ model: AppModel, enabled: Bool) -> Bool {
         !enabled && isCurrent && hasSearched && localHits.isEmpty && !isSearching(model)
-            && model.searchIndex != nil && !model.searchIndexFailed
+            && model.account?.search.index != nil && model.account?.search.indexFailed != true
             && canSearchOnline && !onlineCourses(model).isEmpty
     }
 
@@ -569,17 +556,18 @@ final class SearchSession {
     func runOnline(_ model: AppModel, enabled: Bool) async {
         if keepsRestoredOnline { keepsRestoredOnline = false; return }
         let current = query
-        let targets = onlineCourses(model)
+        // The courses and the account they belong to: another one may be there after the pause.
+        let targets = onlineCourses(model), search = model.account?.search
         guard enabled, canSearchOnline, !targets.isEmpty else {
             clearOnlineResults()
             return
         }
         searchingOnline = true
-        try? await Task.sleep(for: pauses.online)
+        await pauses.waitOnline(pauses.online)
         guard !Task.isCancelled, current == query else { return }
         // A rerun of the same query replaces its online rows with the first fresh batch.
         var replaced = false
-        let summary = await model.onlineSearch(current.text, courses: targets, fileExtension: current.fileType) { newHits in
+        let summary = await search?.findOnline(current.text, courses: targets, fileExtension: current.fileType) { newHits in
             guard !Task.isCancelled, onlineOverride != false, current == query else { return }
             onlineHits = replaced ? SearchHit.unique(onlineHits + newHits) : newHits
             replaced = true

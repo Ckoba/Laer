@@ -108,16 +108,24 @@ public enum APIError: Error, Equatable, Sendable {
 }
 
 extension ReadResponse {
+    /// What a status outside 200 to 399 means, for a read and a write alike.
+    var statusError: APIError {
+        switch status {
+        case 401: .signedOut
+        case 403: .forbidden
+        case 404: .notFound
+        case 429: .throttled(retryAfter: retryAfter)
+        case 500..<600: .server(status: status)
+        default: .unexpectedStatus(status)
+        }
+    }
+
     /// Validates status and content type. HTTP 200 alone is not success.
     public func validatedJSON() throws -> Data {
         switch status {
         case 200..<300: break
-        case 300..<400, 401: throw APIError.signedOut
-        case 403: throw APIError.forbidden
-        case 404: throw APIError.notFound
-        case 429: throw APIError.throttled(retryAfter: retryAfter)
-        case 500..<600: throw APIError.server(status: status)
-        default: throw APIError.unexpectedStatus(status)
+        case 300..<400: throw APIError.signedOut
+        default: throw statusError
         }
         let type = contentType.lowercased()
         if type.contains("text/html") { throw APIError.signedOut }

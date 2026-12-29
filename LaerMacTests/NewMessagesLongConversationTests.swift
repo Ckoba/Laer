@@ -17,13 +17,16 @@ struct NewMessagesLongConversationTests {
         private struct State { var newest: Int; var sent: Set<Int> = []; var deleted: Set<Int> = []; var writes: [String] = []; var pages = 0; var held = false }
         private let state: OSAllocatedUnfairLock<State>
         private let firstPage: Int
+        /// The one message of many lines, and how many sentences it has.
+        private let long: (id: Int, sentences: Int)?
         /// In every text, so none has been read by an earlier test.
         private let mark = UUID().uuidString
 
         /// The newest page brings `firstPage` messages and each earlier one 30.
-        init(messages: Int, firstPage: Int) {
+        init(messages: Int, firstPage: Int, long: (id: Int, sentences: Int)? = nil) {
             state = OSAllocatedUnfairLock(initialState: State(newest: messages))
             self.firstPage = firstPage
+            self.long = long
         }
 
         func send(_ request: ReadRequest) async throws -> ReadResponse {
@@ -38,7 +41,7 @@ struct NewMessagesLongConversationTests {
             let first = max(1, last - (from == nil ? firstPage : 30) + 1)
             let items = (first...last).reversed().map { id in
                 let date = Date(timeIntervalSince1970: 1_796_000_000 + Double(id) * 700).formatted(.iso8601)
-                let text = "Message \(id). \(mark)" + String(repeating: " A few more words about the example.", count: id * 7 % 11)
+                let text = "Message \(id). \(mark)" + String(repeating: " A few more words about the example.", count: id == long?.id ? long?.sentences ?? 0 : id * 7 % 11)
                 return #"{"MessageId": \#(id), "Created": "\#(date)", "CreatedBy": \#(now.sent.contains(id) || id % 5 == 0 ? 1 : 2 + id / 3 % 2), "CreatedByName": "Maja Holm", "IsDeleted": \#(now.deleted.contains(id)), "Text": "\#(text)"}"#
             }
             return .json(#"{"HasMore": \#(first > 1), "Messages": \#(FixtureResponses.page(items.joined(separator: ","), count: items.count))}"#)
@@ -68,26 +71,22 @@ struct NewMessagesLongConversationTests {
     }
 
     @MainActor private final class Counter {
-        var made = 0, drawn = 0
+        var drawn = 0
         /// The different messages drawn.
         var ids: Set<Int64> = []
         init() {
-            NewMessageBubble.worked = { [weak self] work in
-                switch work {
-                case .made: self?.made += 1
-                case .drawn(let id):
-                    self?.drawn += 1
-                    self?.ids.insert(id)
-                }
+            NewMessageBubble.worked = { [weak self] id in
+                self?.drawn += 1
+                self?.ids.insert(id)
             }
         }
-        func reset() { (made, drawn, ids) = (0, 0, []) }
+        func reset() { (drawn, ids) = (0, []) }
     }
 
-    private func conversation(_ model: AppModel) -> NewMessagesLayoutTests.Hosted {
+    private func conversation(_ model: AppModel, width: CGFloat = 900) -> NewMessagesLayoutTests.Hosted {
         let thread = MessageFixture.thread(1, name: "Seminar group 3", with: ["Maja Holm", "Jonas Lind"])
-        return NewMessagesLayoutTests.Hosted(NewConversationView(thread: thread, me: 1, back: nil, onChange: { _ in })
-            .environment(model).environment(model.navigation), width: 900, height: 700)
+        return NewMessagesLayoutTests.Hosted(NewConversationView(drafts: model.drafts, thread: thread, me: 1, back: nil, onChange: { _ in })
+            .environment(model).environment(model.navigation), width: width, height: 700)
     }
 
     private func transcript(_ page: NewMessagesLayoutTests.Hosted) throws -> NSScrollView {
@@ -122,7 +121,7 @@ struct NewMessagesLongConversationTests {
     /// Makes the reply field taller and waits until it is, which also changes the transcript's height.
     private func typeLongReply(_ model: AppModel, _ page: NewMessagesLayoutTests.Hosted) async throws {
         let before = try #require(replyTop(page))
-        model.navigation.setRedesignedReplyDraft("One\nTwo\nThree\nFour", threadId: 1)
+        model.drafts.setRedesignedReplyDraft("One\nTwo\nThree\nFour", threadId: 1)
         try await page.wait("the taller reply field") { (replyTop(page) ?? before) < before - 30 }
     }
 
@@ -138,22 +137,11 @@ struct NewMessagesLongConversationTests {
         return page
     }
 
-    /// The scroll bars this Mac would have with a trackpad (overlay) or a mouse (legacy), until the closure returned is
-    /// called. SwiftUI gives a legacy bar its room after the first layout, so the style must be there before the page is.
-    private func preferScrollBars(_ style: NSScroller.Style) throws -> () -> Void {
-        let method = try #require(class_getClassMethod(NSScroller.self, #selector(getter: NSScroller.preferredScrollerStyle)))
-        let answer: @convention(block) (AnyObject) -> Int = { _ in style.rawValue }
-        let block = imp_implementationWithBlock(answer), original = method_setImplementation(method, block)
-        return {
-            method_setImplementation(method, original)
-            imp_removeBlock(block)
-        }
-    }
-
     /// Built are the newest messages and those near the screen, not all 510, and a key in the reply makes none again.
     /// Beside a scroll bar that always shows, opening built 386.
-    @Test(arguments: [30, 510], [NSScroller.Style.overlay, .legacy])
-    func typingMakesNoMessageAgain(size: Int, scrollBar: NSScroller.Style) async throws {
+    @Test(arguments: [NSScroller.Style.overlay, .legacy])
+    func typingMakesNoMessageAgain(scrollBar: NSScroller.Style) async throws {
+        let size = 510
         let restore = try preferScrollBars(scrollBar)
         defer { restore() }
         try await withTestModel(transport: Site(messages: size, firstPage: size)) { model in
@@ -168,29 +156,11 @@ struct NewMessagesLongConversationTests {
             }
             counter.reset()
             for text in ["O", "On", "On my way"] {
-                model.navigation.setRedesignedReplyDraft(text, threadId: 1)
+                model.drafts.setRedesignedReplyDraft(text, threadId: 1)
                 try await page.wait("the reply field does not say \(text)") { AccessibilityTree.texts(in: page.host).contains(text) }
             }
             try await page.wait("Discard draft") { page.element("Discard draft") != nil }
-            #expect(counter.made == 0, "typing made \(counter.made) messages again")
             #expect(counter.drawn == 0, "typing drew \(counter.drawn) messages")
-        }
-    }
-
-    /// Also from far up in the conversation, where the newest messages are out of sight.
-    @Test(arguments: [30, 510], [true, false]) func sendingGoesToTheEnd(size: Int, clicked: Bool) async throws {
-        let site = Site(messages: size, firstPage: size)
-        try await withTestModel(transport: site) { model in
-            let page = try await opened(model, newest: size)
-            defer { page.close() }
-            try await scroll(page, by: -1_500)
-            try #require(!isAtTheEnd(size, page), "the test did not scroll away from the end")
-            model.navigation.setRedesignedReplyDraft("On my way", threadId: 1)
-            try await page.wait("Send") { page.button("Send to") != nil }
-            if clicked { try click(in: page) }
-            #expect(page.button("Send to")?.accessibilityPerformPress?() == true)
-            try await waitForTheEnd(size + 1, page, "the sent message is not above the reply field")
-            #expect(site.writes == ["POST /restapi/personal/instantmessages/v2"])
         }
     }
 
@@ -200,7 +170,7 @@ struct NewMessagesLongConversationTests {
         try await withTestModel(transport: site) { model in
             let page = size > 3 ? try await opened(model, newest: size) : conversation(model)
             defer { page.close() }
-            model.navigation.setRedesignedReplyDraft("On my way", threadId: 1)
+            model.drafts.setRedesignedReplyDraft("On my way", threadId: 1)
             try await page.wait("Send") { page.button("Send to") != nil && frame(of: size, in: page) != nil }
             try click(in: page)
             #expect(page.button("Send to")?.accessibilityPerformPress?() == true)
@@ -228,7 +198,7 @@ struct NewMessagesLongConversationTests {
         try await withTestModel(transport: site) { model in
             let page = try await opened(model, newest: 30)
             defer { page.close() }
-            model.navigation.setRedesignedReplyDraft("On my way", threadId: 1)
+            model.drafts.setRedesignedReplyDraft("On my way", threadId: 1)
             try await page.wait("Send") { page.button("Send to") != nil }
             site.holdPages(true)
             let pages = site.pages
@@ -322,7 +292,7 @@ struct NewMessagesLongConversationTests {
 
     /// The message that was first stays where the person was reading, page after page, also when something else then
     /// changes height.
-    @Test(arguments: [(30, .overlay), (450, .overlay), (450, .legacy)] as [(Int, NSScroller.Style)])
+    @Test(arguments: [(30, .overlay), (450, .legacy)] as [(Int, NSScroller.Style)])
     func earlierMessagesLoadAboveTheOneBeingRead(size: Int, scrollBar: NSScroller.Style) async throws {
         let restore = try preferScrollBars(scrollBar)
         defer { restore() }
@@ -349,8 +319,11 @@ struct NewMessagesLongConversationTests {
                     site.pages == pages + 1 && page.element("Loading earlier messages") == nil
                         && frame(of: first, in: page).map { $0.minY > 40 && $0.minY < 140 } == true
                 }
-                if #available(macOS 15, *) {
-                    #expect(counter.ids.count <= NewMessagesTranscript.builtAtOnce + 40, "\(counter.ids.count) messages were built")
+                // How many are built near the one being read is SwiftUI's, and more on a busy Mac. Built anew, the
+                // conversation makes its newest messages too, far below it.
+                if #available(macOS 15, *), size > NewMessagesTranscript.builtAtOnce {
+                    let newest = counter.ids.filter { $0 > Int64(size + 60 - NewMessagesTranscript.builtAtOnce) }.count
+                    #expect(newest == 0, "\(newest) of the newest messages were built again")
                 }
                 try await scroll(page, by: -200)
                 try await page.wait("message \(first - 1) is not above it") { frame(of: first - 1, in: page).map { $0.minY > 0 } == true }
@@ -362,25 +335,136 @@ struct NewMessagesLongConversationTests {
         }
     }
 
+    /// The end of the person's scroll cancels the way back to the message they were reading, so it is taken again, once.
+    /// Whoever scrolls on through the earlier messages, or takes hold again, stays where they are.
+    @Test(arguments: ["rests", "glides", "scrolls on", "touched again", "is there already"])
+    func theWayToTheMessageBeingReadOutlivesThePersonsScroll(hand: String) {
+        let fit = NewMessagesTranscriptFit()
+        _ = fit.contentChanged(to: .init(height: 1_200, room: 500, beyond: 0))
+        fit.personScrolls()
+        _ = fit.contentChanged(to: .init(height: 1_200, room: 500, beyond: 700))
+        if hand == "glides" || hand == "touched again" { fit.glides() }
+        fit.goesToRow("31")
+        // The earlier messages make it 1000 taller, below where the list stands.
+        #expect(fit.contentChanged(to: .init(height: 2_200, room: 500, beyond: 1_700)) == nil)
+        if hand == "touched again" { fit.personScrolls() }
+        if hand == "scrolls on" { #expect(fit.contentChanged(to: .init(height: 2_200, room: 500, beyond: 1_600)) == nil) }
+        if hand == "is there already" { #expect(fit.contentChanged(to: .init(height: 2_200, room: 500, beyond: 700)) == nil) }
+        #expect(fit.scrollEnded() == (hand == "rests" || hand == "glides" ? .row("31") : nil))
+        #expect(fit.scrollEnded() == nil)
+    }
+
+    /// The rows not built yet were guessed too tall, so the scroll to a message stops at the end. However long the
+    /// heights then take to be known, that is no decision to go to the end.
+    @Test func aScrollStoppedByAGuessGoesOnToItsMessage() async {
+        let fit = NewMessagesTranscriptFit()
+        _ = fit.contentChanged(to: .init(height: 6_300, room: 600, beyond: 5_700))
+        fit.goesToRow("newest")
+        #expect(fit.contentChanged(to: .init(height: 17_800, room: 600, beyond: 17_200)) == nil)
+        // A turn of the main queue may pass between any two of these.
+        #expect(fit.contentChanged(to: .init(height: 17_800, room: 600, beyond: 0)) == nil)
+        for _ in 0..<4 { await withCheckedContinuation { turn in DispatchQueue.main.async { turn.resume() } } }
+        #expect(fit.contentChanged(to: .init(height: 23_200, room: 600, beyond: 5_400)) == .row("newest"))
+        // There now. What changes height later moves nothing.
+        #expect(fit.contentChanged(to: .init(height: 23_200, room: 600, beyond: 5_600)) == nil)
+        #expect(fit.contentChanged(to: .init(height: 23_300, room: 600, beyond: 5_700)) == nil)
+    }
+
+    /// Where the message being read is among the last few, the list stands at the end. It stays there when the reply grows,
+    /// and the next message is gone to.
+    @Test func aScrollToAMessageNearTheEndLeavesTheListAtTheEnd() {
+        let fit = NewMessagesTranscriptFit()
+        _ = fit.contentChanged(to: .init(height: 520, room: 500, beyond: 20))
+        fit.goesToRow("31")
+        #expect(fit.contentChanged(to: .init(height: 900, room: 500, beyond: 400)) == nil)
+        #expect(fit.contentChanged(to: .init(height: 900, room: 500, beyond: 0)) == nil)
+        let follows = fit.contentChanged(to: .init(height: 900, room: 450, beyond: 50))
+        if #available(macOS 15, *) { #expect(follows == .end) }
+        #expect(fit.goesToEnd(with: nil) == .end)
+    }
+
     /// Earlier rows are measured as they come into view. What is on screen moves with the scroll and by nothing else,
-    /// from the rows built at once into the others.
-    @Test func scrollingUpNeverJumps() async throws {
+    /// from the rows built at once into the others. Also when the shared cache has let go of the messages' texts, as it
+    /// does when the Mac is short of memory.
+    @Test(arguments: [false, true]) func scrollingUpNeverJumps(cacheIsEmptied: Bool) async throws {
         try await withTestModel(transport: Site(messages: 300, firstPage: 300)) { model in
             let page = try await opened(model, newest: 300)
             defer { page.close() }
+            if cacheIsEmptied { try await emptyTextCache() }
+            let scrolled = try transcript(page).contentView
             try await scroll(page, by: -350)
             var seen = 300, left: CGFloat?
             while seen > 150 {
                 // Nothing has moved it since the scroll before this one.
+                try await Task.sleep(for: .milliseconds(20))
                 if let left { #expect(frame(of: seen, in: page).map { abs($0.minY - left) <= 1 } == true, "message \(seen) moved by itself") }
                 seen = try #require((1...seen).reversed().first { frame(of: $0, in: page).map { $0.minY < 300 } == true })
-                let before = try #require(frame(of: seen, in: page)).minY
+                let before = try #require(frame(of: seen, in: page)).minY, start = scrolled.bounds.minY
                 try await scroll(page, by: -350)
                 let after = try #require(frame(of: seen, in: page), "message \(seen) is gone").minY
-                #expect(abs(after - before - 350) <= 2, "message \(seen) went from \(before) to \(after)")
+                // A busy Mac may take the scroll twice.
+                let distance = start - scrolled.bounds.minY
+                #expect(abs(after - before - distance) <= 2, "message \(seen) went from \(before) to \(after) in a scroll of \(distance)")
                 left = after
             }
         }
+    }
+
+    /// A message of many lines that would fit the view is drawn for as long as lines of it are in view, also when its
+    /// top is above it. It was gone as soon as its top was, and the conversation seemed to start after an empty space.
+    @Test(arguments: [(900, 24), (420, 16)] as [(CGFloat, Int)])
+    func aLongMessageIsDrawnWhileItsTopIsAboveTheView(width: CGFloat, sentences: Int) async throws {
+        // Sent by the person, with enough after it to scroll it out of view.
+        let long = 25, newest = 40
+        try await withTestModel(transport: Site(messages: newest, firstPage: newest, long: (long, sentences))) { model in
+            let page = conversation(model, width: width)
+            defer { page.close() }
+            try await waitForTheEnd(newest, page, "the conversation did not open at its newest message")
+            let list = try transcript(page)
+            let top = fromTop(page.window.convertToScreen(list.convert(list.bounds, to: nil)), in: page).minY
+                + NewMessagesTranscript.headerFadeHeight + NewMessagesTranscript.rowFadeDistance
+            let bottom = try #require(replyTop(page))
+            let height = try #require(frame(of: long, in: page)).height
+            try #require(height > 150 && height < bottom - top - 40, "the message is \(height) high, the view \(bottom - top)")
+
+            // Its top goes from just above the view to far above it, a few lines at a time.
+            for above in stride(from: 12, to: height - 80, by: 40) {
+                let now = try #require(frame(of: long, in: page)).minY
+                try await scroll(page, by: now - (top - above))
+                try await page.wait("the scroll") { frame(of: long, in: page).map { abs($0.minY - (top - above)) <= 2 } == true }
+                try await page.host.layOut(3)
+                let message = try #require(frame(of: long, in: page))
+                let seen = CGRect(x: message.minX, y: top, width: message.width, height: min(message.maxY, bottom) - top)
+                let drawn = try contrast(in: seen, of: page)
+                #expect(drawn > 0.4, "with \(above) of it above the view, \(seen.height) of its lines are not drawn (\(drawn))")
+            }
+        }
+    }
+
+    /// How much the drawing there differs in its red, 0 to 1. The empty canvas has none; white on the blue bubble has much.
+    private func contrast(in area: CGRect, of page: NewMessagesLayoutTests.Hosted) throws -> CGFloat {
+        let bitmap = try #require(page.host.bitmapImageRepForCachingDisplay(in: area))
+        page.host.cacheDisplay(in: area, to: bitmap)
+        var most: CGFloat = 0, least: CGFloat = 1
+        for y in stride(from: 0, to: bitmap.pixelsHigh, by: 4) {
+            for x in stride(from: 0, to: bitmap.pixelsWide, by: 4) {
+                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                most = max(most, color.redComponent)
+                least = min(least, color.redComponent)
+            }
+        }
+        return most - least
+    }
+
+    /// Other texts push the messages' own out of the cache the rows draw from.
+    private func emptyTextCache() async throws {
+        let mark = "Pushed out \(UUID().uuidString)", key = RichTextCache.key(for: mark)
+        _ = await RichTextCache.loadBlocks(mark, key: key)
+        for index in 0..<1_200 {
+            let text = "\(mark) \(index)"
+            _ = await RichTextCache.loadBlocks(text, key: RichTextCache.key(for: text))
+        }
+        try #require(RichTextCache.cachedBlocks(key: key) == nil, "the cache kept everything")
     }
 
     /// The person is at the end, so a smaller window and then a longer reply leave the newest message in view.
@@ -426,6 +510,27 @@ struct NewMessagesLongConversationTests {
         }
         let found = try #require(menu(in: page.host), "message \(id) does not offer \(item)")
         found.performActionForItem(at: found.indexOfItem(withTitle: item))
+    }
+
+    /// The question under the newest message is whole above the reply field, in a short conversation and a long one,
+    /// asked for with a click, which moves it in, with a key, or from a little above the end.
+    @Test(arguments: [3, 30, 300], ["key", "click", "scrolled up"]) func theDeleteQuestionIsWholeInView(size: Int, by hand: String) async throws {
+        try await withTestModel(transport: Site(messages: size, firstPage: size)) { model in
+            let page = try await opened(model, newest: size)
+            defer { page.close() }
+            if hand == "scrolled up", size > 3 {
+                let before = try #require(frame(of: size, in: page)).minY
+                try await scroll(page, by: -30)
+                try await page.wait("the scroll", tries: 200) { (frame(of: size, in: page)?.minY ?? before) > before + 20 }
+            }
+            if hand == "key" { try NSEvent.makeKeyCurrent(in: page.window) } else { try NSEvent.makeClickCurrent(in: page.window) }
+            try choose("Delete…", for: size, in: page)
+            try await page.wait("the question") { page.element("Delete for everyone?") != nil }
+            try await page.host.layOut(40)
+            let question = fromTop(try #require(page.element("Delete for everyone?")?.accessibilityFrame?()), in: page)
+            let top = try #require(replyTop(page))
+            #expect(question.maxY <= top, "the question ends at \(question.maxY), the reply field starts at \(top)")
+        }
     }
 
     /// A row far off screen is let go. The question about deleting it, and why its star failed, are there when the

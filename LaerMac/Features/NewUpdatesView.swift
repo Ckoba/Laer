@@ -23,7 +23,7 @@ struct NewUpdatesView: View {
     }
 
     var body: some View {
-        let courses = model.activeCourses
+        let courses = model.account?.courses.active ?? []
         let ids = courses.map(\.id)
         let selection = ids.contains(where: { $0 == courseID }) ? courseID : nil
         let feed = loader.content(in: model, courseID: selection)
@@ -82,10 +82,11 @@ struct UpdatesFeedView: View {
     }
 
     var body: some View {
-        let initials = SidebarCourseInitials.make(for: model.courses, locale: locale)
+        let initials = SidebarCourseInitials.make(for: model.account?.courses.all ?? [], locale: locale)
         ScrollViewReader { scroll in
             ScrollView {
-                VStack(alignment: .leading, spacing: Space.section) {
+                // Each post brings its own room above it.
+                VStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: Space.s12) {
                         Text("Updates")
                             .font(NewUITokens.font(.title, .semibold))
@@ -207,20 +208,21 @@ private struct UpdatesPostView: View {
                                 .foregroundStyle(tokens.courseColors(for: post.course.id).hue)
                                 .accessibilityLabel("Pinned")
                         }
-                        Spacer(minLength: 0)
-                        if let date = post.bulletin.published {
-                            UpdatesPostTimestamp(date: date, fixedNow: now, calendar: calendar)
-                                .foregroundStyle(tokens.muted)
-                        }
                     }
                     let byline = [post.bulletin.publishedBy?.fullName?.nonEmpty,
                                   heading == nil ? nil : post.course.shortTitle]
                         .compactMap { $0 }.joined(separator: " · ")
-                    if !byline.isEmpty {
-                        Text(byline)
-                            .font(NewUITokens.font(.secondary))
-                            .foregroundStyle(tokens.muted)
+                    HStack(alignment: .firstTextBaseline, spacing: Space.s4) {
+                        if !byline.isEmpty {
+                            Text(byline)
+                            if post.bulletin.published != nil { Text(verbatim: "·").accessibilityHidden(true) }
+                        }
+                        if let date = post.bulletin.published {
+                            UpdatesPostTimestamp(date: date, fixedNow: now, calendar: calendar)
+                        }
                     }
+                    .font(NewUITokens.font(.secondary))
+                    .foregroundStyle(tokens.muted)
                 }
                 let body = remaining + post.bulletin.media(after: remaining)
                 if !body.isEmpty {
@@ -233,7 +235,7 @@ private struct UpdatesPostView: View {
                 }
             }
         }
-        .padding(.vertical, Space.s8)
+        .padding(.vertical, 20)
         .accessibilityElement(children: .contain)
         .task(id: key) {
             let blocks = await RichTextCache.loadBlocks(html, key: key)
@@ -256,14 +258,13 @@ private struct UpdatesPostView: View {
 extension Bulletin {
     /// The pictures and the embedded page posted with the text, but not in it.
     func media(after blocks: [RichBlock]) -> [RichBlock] {
-        let sources = Set(blocks.flatMap { block -> [String] in
+        var seen = Set(blocks.flatMap { block -> [String] in
             switch block {
             case .image(let source, _), .embed(let source): [source]
             case .paragraph(let runs): runs.compactMap(\.imageSource)
             default: []
             }
         })
-        var seen = sources
         var media: [RichBlock] = []
         for image in attachedImages ?? [] {
             let urls = [image.previewFileUrl?.nonEmpty, image.originalFileUrl?.nonEmpty].compactMap { $0 }
@@ -298,10 +299,7 @@ struct UpdatesPostTimestamp: View {
         .font(NewUITokens.font(.secondary))
         .monospacedDigit()
         .fixedSize()
-        .help(date.formatted(
-            Date.FormatStyle(date: .complete, time: .shortened, locale: calendar.locale ?? .current,
-                             calendar: calendar, timeZone: calendar.timeZone)
-        ))
+        .help(UpdatesFeedTime.exact(date, calendar: calendar, locale: calendar.locale ?? .current))
     }
 
     private func label(now: Date) -> some View {
@@ -333,19 +331,18 @@ struct UpdatesPostAttachments: View {
                 let title = resource.title
                 let hovered = hoveredFileID == resource.id
                 HStack(spacing: 0) {
-                    NewHomeButton(keyboardFocused: focusedFileID == resource.id,
+                    NewHomeButton(keyboardFocused: focusedFileID == resource.id, radius: Radius.m,
                                   itemFocus: ($focusedFileID, resource.id), hoverFill: .clear) {
                         openedFileID = resource.id
                         navigation.openFilesRow(resource, courseId: courseID)
                     } label: {
                         HStack(spacing: Space.s6) {
                             Image(systemName: Symbol.file(fileName: title))
-                                .symbolRenderingMode(.hierarchical)
                                 .foregroundStyle(tokens.fileKindColor(fileName: title))
                                 .accessibilityHidden(true)
                             // The name without its extension, as in Plans and Resources; the icon gives the kind.
                             Text(NewCourseRailPreview.fileName(title))
-                            if model.localFileURL(for: resource.id) != nil {
+                            if model.account?.files.localFileURL(for: resource.id) != nil {
                                 Image(systemName: Symbol.saved)
                                     .symbolRenderingMode(.hierarchical)
                                     .foregroundStyle(tokens.muted)
@@ -359,17 +356,17 @@ struct UpdatesPostAttachments: View {
                         .frame(minHeight: Size.control, alignment: .leading)
                     }
                     .contextMenu { NewFileSaveActions.MenuItems(resource: resource, separated: false) }
-                    .disabled(model.downloadStates[resource.id] == .downloading)
-                    NewFileSaveActions(resource: resource, showsHoverActions: hoveredFileID == resource.id)
+                    .disabled(model.account?.files.states[resource.id] == .downloading)
+                    NewFileSaveActions(resource: resource, showsHoverActions: hovered)
                 }
-                .background(hovered ? NewUITokens(scheme: scheme).hover : .clear,
+                .background(hovered ? tokens.hover : .clear,
                             in: RoundedRectangle(cornerRadius: Radius.m))
                 .highlightOnHover { over in
                     if over { hoveredFileID = resource.id }
                     else if hoveredFileID == resource.id { hoveredFileID = nil }
                 }
                 .padding(.leading, -Space.s6)
-                if case .failed(let reason) = model.downloadStates[resource.id] {
+                if case .failed(let reason) = model.account?.files.states[resource.id] {
                     ErrorLine(reason)
                 }
             }
@@ -387,7 +384,7 @@ struct UpdatesPostAttachments: View {
         .task { await feed.loadAttachments(for: bulletinID, using: model) }
         // The teacher added or removed one while the post was open.
         .onChange(of: count) { Task { await feed.retryAttachments(for: bulletinID, using: model) } }
-        .onChange(of: model.viewerItem?.id) { previous, current in
+        .onChange(of: model.reader.item?.id) { previous, current in
             if current == nil, let previous, previous == openedFileID {
                 focusedFileID = previous
                 openedFileID = nil
@@ -434,7 +431,7 @@ private struct UpdatesCourseFilter: View {
     var body: some View {
         let tokens = NewUITokens(scheme: scheme)
         let course = courses.first { $0.id == courseID }
-        let initials = SidebarCourseInitials.make(for: model.courses, locale: locale)
+        let initials = SidebarCourseInitials.make(for: model.account?.courses.all ?? [], locale: locale)
         let title = course?.shortTitle ?? String(localized: "All courses")
         NewHomeButton(selected: isOpen, keyboardFocused: focused, shaped: true, radius: Radius.m, action: toggle) {
             HStack(spacing: Space.s6) {
@@ -502,15 +499,15 @@ struct UpdatesCourseOptions: View {
     var body: some View {
         let tokens = NewUITokens(scheme: scheme)
         let choices = [.all] + courses.map { Choice.course($0.id) }
-        let initials = SidebarCourseInitials.make(for: model.courses, locale: locale)
+        let initials = SidebarCourseInitials.make(for: model.account?.courses.all ?? [], locale: locale)
         ScrollViewReader { scroll in
             ScrollView {
                 VStack(spacing: 1) {
-                    row(nil, initials: nil, tokens: tokens).id(Choice.all)
+                    row(nil, initials: nil).id(Choice.all)
                     Rectangle().fill(tokens.hairline).frame(height: 0.5)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                    ForEach(courses) { row($0, initials: initials[$0.id], tokens: tokens).id(Choice.course($0.id)) }
+                    ForEach(courses) { row($0, initials: initials[$0.id]).id(Choice.course($0.id)) }
                 }
                 .padding(5)
             }
@@ -520,8 +517,6 @@ struct UpdatesCourseOptions: View {
         }
         .frame(width: 248, height: min(320, CGFloat(choices.count * 27 + 17)))
         .foregroundStyle(tokens.text)
-        // The popover's own chrome is its edge.
-        .newUIGlass(in: Rectangle(), liquid: false, edged: false)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Show updates from")
         .onAppear { if focusOnAppear { focus = .all } }
@@ -533,7 +528,7 @@ struct UpdatesCourseOptions: View {
         }
     }
 
-    private func row(_ course: Course?, initials: SidebarCourseInitials?, tokens: NewUITokens) -> some View {
+    private func row(_ course: Course?, initials: SidebarCourseInitials?) -> some View {
         let choice = course.map { Choice.course($0.id) } ?? .all
         let selected = course?.id == courseID
         return NewHomeButton(selected: selected, keyboardFocused: focus == choice, radius: 6, action: { select(course?.id) }) {

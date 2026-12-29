@@ -5,7 +5,7 @@ import Testing
 @testable import Laer
 
 /// The redesigned reader's actions float over the document. The document fills the reader to its top
-/// edge and keeps the floating row's height clear above the first page at rest. The classic reader keeps its bar.
+/// edge and keeps the floating row's height clear above the first page at rest.
 @MainActor
 struct ReaderFloatingChromeTests {
     private let size = CGSize(width: 680, height: 760)
@@ -17,10 +17,8 @@ struct ReaderFloatingChromeTests {
         let inset = ReaderChrome.chromeHeight + Space.s12
         let controller = PDFController(fileId: "floating-\(UUID())")
         controller.view.topContentInset = inset
-        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless,
-                              backing: .buffered, defer: true)
         controller.view.frame = CGRect(origin: .zero, size: size)
-        window.contentView = controller.view
+        let window = unshownWindow(controller.view, size.width, size.height, .borderless, deferred: true)
         defer { window.contentView = nil }
 
         await controller.load(url)
@@ -50,49 +48,32 @@ struct ReaderFloatingChromeTests {
         #expect(hit.isDescendant(of: documentView))
     }
 
-    @Test func redesignedReaderFillsToTheTopWhileClassicKeepsItsBar() async throws {
+    @Test func theDocumentFillsToTheTopOfTheReader() async throws {
         try await withTestModel { model in
             let url = try writeFindFixturePDF(pages: 5)
             defer { try? FileManager.default.removeItem(at: url) }
-            model.viewerItem = ViewerItem(id: "floating-reader", title: "Estuary field notes.pdf", fileURL: url)
+            model.reader.item = ViewerItem(id: "floating-reader", title: "Estuary field notes.pdf", fileURL: url)
 
-            for usesNewUI in [true, false] {
-                let suite = "laer.floating-chrome.\(UUID())"
-                let preferences = try #require(UserDefaults(suiteName: suite))
-                defer { discardTestDefaults(preferences, suite: suite) }
-                preferences.set(usesNewUI, forKey: HomeInterface.preferenceKey)
-                if !usesNewUI { preferences.set(false, forKey: LaerScenePreferences.showsReaderControlsKey) }
+            let (preferences, suite) = try makeTestDefaults("laer.floating-chrome")
+            defer { discardTestDefaults(preferences, suite: suite) }
 
-                let host = NSHostingView(rootView: FileViewerHost(onToggleFull: {})
-                    .environment(model)
-                    .defaultAppStorage(preferences)
-                    .frame(width: size.width, height: size.height))
-                let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless,
-                                      backing: .buffered, defer: true)
-                window.contentView = host
-                defer { window.contentView = nil }
+            let host = NSHostingView(rootView: FileViewerHost()
+                .environment(model)
+                .defaultAppStorage(preferences)
+                .frame(width: size.width, height: size.height))
+            let window = unshownWindow(host, size.width, size.height, .borderless, deferred: true)
+            defer { window.contentView = nil }
 
-                var pdf: LaerPDFView?
-                for _ in 0..<300 {
-                    host.layoutSubtreeIfNeeded()
-                    pdf = firstPDFView(in: host)
-                    if let pdf, pdf.document != nil, pdf.documentScrollView != nil { break }
-                    try await Task.sleep(for: .milliseconds(10))
-                }
-                let view = try #require(pdf)
-                view.layoutSubtreeIfNeeded()
+            @MainActor func pdf() -> LaerPDFView? { host.views(LaerPDFView.self).first }
+            try await host.layOut(300, every: 10, until: pdf()?.document != nil && pdf()?.documentScrollView != nil)
+            let view = try #require(pdf())
+            view.layoutSubtreeIfNeeded()
 
-                let frame = host.convert(view.bounds, from: view)
-                let top = host.isFlipped ? frame.minY : size.height - frame.maxY
-                if usesNewUI {
-                    #expect(abs(top) < 0.5, "The document reaches the reader's top edge")
-                    #expect(view.documentScrollView?.contentInsets.top == ReaderChrome.chromeHeight + Space.s12)
-                    #expect(view.topContentInset == ReaderChrome.chromeHeight + Space.s12)
-                } else {
-                    #expect(abs(top - (44 + Space.s12)) < 0.5, "The classic reader's document starts below its 44pt bar and the gutter")
-                    #expect(view.documentScrollView?.contentInsets.top == 0)
-                }
-            }
+            let frame = host.convert(view.bounds, from: view)
+            let top = host.isFlipped ? frame.minY : size.height - frame.maxY
+            #expect(abs(top) < 0.5, "The document reaches the reader's top edge")
+            #expect(view.documentScrollView?.contentInsets.top == ReaderChrome.chromeHeight + Space.s12)
+            #expect(view.topContentInset == ReaderChrome.chromeHeight + Space.s12)
         }
     }
 
@@ -100,36 +81,27 @@ struct ReaderFloatingChromeTests {
         try await withTestModel { model in
             let url = try writeFindFixturePDF()
             defer { try? FileManager.default.removeItem(at: url) }
-            model.viewerItem = ViewerItem(id: "fixture-find", title: "Estuary.pdf", fileURL: url)
+            model.reader.item = ViewerItem(id: "fixture-find", title: "Estuary.pdf", fileURL: url)
 
-            let suite = "LaerReaderControls-\(UUID())"
-            let preferences = try #require(UserDefaults(suiteName: suite))
+            let (preferences, suite) = try makeTestDefaults("LaerReaderControls")
             defer { discardTestDefaults(preferences, suite: suite) }
-            preferences.set(true, forKey: HomeInterface.preferenceKey)
 
             let find = ReaderFind()
             let host = NSHostingView(rootView: ReaderControlsContent(
                 commands: LaerCommandContent(model: model, updater: Updater()), find: find
             ).environment(model).defaultAppStorage(preferences))
-            let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless,
-                                  backing: .buffered, defer: true)
-            window.contentView = host
+            let window = unshownWindow(host, size.width, size.height, .borderless, deferred: true)
             defer { window.contentView = nil }
 
             @MainActor func waitUntil(_ condition: () -> Bool) async throws {
-                for _ in 0..<200 {
-                    host.layoutSubtreeIfNeeded()
-                    if condition() { return }
-                    try await Task.sleep(for: .milliseconds(10))
-                }
-                try #require(condition(), "Reader state did not settle")
+                try #require(try await host.layOut(200, every: 10, until: condition()), "Reader state did not settle")
             }
 
             try await waitUntil {
-                guard let pdf = firstPDFView(in: host), pdf.document != nil else { return false }
+                guard let pdf = host.views(LaerPDFView.self).first, pdf.document != nil else { return false }
                 return pdf.documentScrollView?.contentInsets.top == ReaderChrome.chromeHeight + Space.s12
             }
-            let pdf = try #require(firstPDFView(in: host))
+            let pdf = try #require(host.views(LaerPDFView.self).first)
             try await waitUntil {
                 accessibilityElement("Expand reader", in: host) != nil
                     && accessibilityElement("Hide Reader Controls", in: host) != nil
@@ -144,7 +116,7 @@ struct ReaderFloatingChromeTests {
             try await waitUntil { pdf.documentScrollView?.contentInsets.top == 0 }
             #expect(preferences.object(forKey: LaerScenePreferences.showsReaderControlsKey) as? Bool == false)
             #expect(accessibilityElement("Expand reader", in: host) == nil)
-            #expect(firstPDFView(in: host) === pdf)
+            #expect(host.views(LaerPDFView.self).first === pdf)
             #expect(pdf.scaleFactor == zoom)
             #expect(window.firstResponder === pdf)
 
@@ -153,7 +125,7 @@ struct ReaderFloatingChromeTests {
             try await waitUntil { pdf.documentScrollView?.contentInsets.top == ReaderChrome.chromeHeight + Space.s12 }
             #expect(preferences.object(forKey: LaerScenePreferences.showsReaderControlsKey) as? Bool == true)
             #expect(accessibilityElement("Expand reader", in: host) != nil)
-            #expect(firstPDFView(in: host) === pdf)
+            #expect(host.views(LaerPDFView.self).first === pdf)
             #expect(pdf.scaleFactor == zoom)
             #expect(window.firstResponder === pdf)
 
@@ -173,10 +145,8 @@ struct ReaderFloatingChromeTests {
     @Test func viewMenuRegistersTheReaderControlsShortcut() async throws {
         guard #available(macOS 14.4, *) else { return }
         try await withTestModel { model in
-            let suite = "LaerReaderControlsShortcut-\(UUID())"
-            let preferences = try #require(UserDefaults(suiteName: suite))
+            let (preferences, suite) = try makeTestDefaults("LaerReaderControlsShortcut")
             defer { discardTestDefaults(preferences, suite: suite) }
-            preferences.set(true, forKey: HomeInterface.preferenceKey)
             let menu = NSHostingMenu(rootView: ReaderViewMenu(
                 commands: LaerCommandContent(model: model, updater: Updater())
             ).defaultAppStorage(preferences))
@@ -184,11 +154,7 @@ struct ReaderFloatingChromeTests {
             let item = try #require(menu.item(withTitle: "Hide Reader Controls"))
             #expect(item.keyEquivalent == "r")
             #expect(item.keyEquivalentModifierMask == [.control, .command])
-            let shortcut = try #require(NSEvent.keyEvent(
-                with: .keyDown, location: .zero, modifierFlags: [.control, .command], timestamp: 0,
-                windowNumber: 0, context: nil, characters: "r", charactersIgnoringModifiers: "r",
-                isARepeat: false, keyCode: 0x0F
-            ))
+            let shortcut = try NSEvent.key("r", 0x0F, [.control, .command])
             #expect(menu.performKeyEquivalent(with: shortcut))
             #expect(preferences.object(forKey: LaerScenePreferences.showsReaderControlsKey) as? Bool == false)
             menu.update()
@@ -208,11 +174,10 @@ struct ReaderFloatingChromeTests {
             let url = try writeFindFixturePDF()
             defer { try? FileManager.default.removeItem(at: url) }
             let file = ViewerItem(id: "fixture-file-menu", title: "Estuary.pdf", fileURL: url)
-            let suite = "LaerFileMenuHideAction-\(UUID())"
-            let preferences = try #require(UserDefaults(suiteName: suite))
+            let (preferences, suite) = try makeTestDefaults("LaerFileMenuHideAction")
             defer { discardTestDefaults(preferences, suite: suite) }
 
-            let menu = NSHostingMenu(rootView: FileMenu(item: file, onToggleFull: {}, usesNewUI: true, controller: nil)
+            let menu = NSHostingMenu(rootView: FileMenu(item: file, controller: nil)
                 .environment(model).defaultAppStorage(preferences))
             menu.update()
             let fileActions = try #require(menu.items.first?.submenu)
@@ -223,12 +188,44 @@ struct ReaderFloatingChromeTests {
         }
     }
 
+    /// The reader's bar is not drawn again when a page turns, so the menu kept Reset Rotation as it was when the tab opened.
+    @Test func resetRotationFollowsTheTurnedPages() async throws {
+        guard #available(macOS 14.4, *) else { return }
+        try await withTestModel { model in
+            let url = try writeFindFixturePDF()
+            defer { try? FileManager.default.removeItem(at: url) }
+            let file = ViewerItem(id: "fixture-rotation-\(UUID().uuidString)", title: "Estuary.pdf", fileURL: url)
+            let controller = PDFController(fileId: file.id)
+            defer { controller.resetRotation() }
+            await controller.load(url)
+            let menu = NSHostingMenu(rootView: FileMenu(item: file, controller: controller).environment(model))
+            menu.update()
+            let fileActions = try #require(menu.items.first?.submenu)
+            func press(_ title: String) throws {
+                fileActions.performActionForItem(at: fileActions.index(of: try #require(fileActions.item(withTitle: title))))
+            }
+            func canReset() -> Bool? {
+                fileActions.update()
+                return fileActions.item(withTitle: "Reset Rotation")?.isEnabled
+            }
+            #expect(canReset() == false)
+            for title in ["Rotate", "Rotate All"] {
+                try press(title)
+                try #require(controller.hasRotation)
+                await waitUntil(timeout: .seconds(2)) { canReset() == true }
+                #expect(canReset() == true, "after \(title)")
+                try press("Reset Rotation")
+                await waitUntil(timeout: .seconds(2)) { canReset() == false }
+                #expect(canReset() == false, "after resetting \(title)")
+            }
+        }
+    }
+
     @Test func viewMenuShowsPDFPageAppearancesInline() async throws {
         guard #available(macOS 14.4, *) else { return }
         try await withTestModel { model in
-            let suite = "LaerReaderPageAppearance-\(UUID())"
-            let preferences = try #require(UserDefaults(suiteName: suite))
-            defer { preferences.removePersistentDomain(forName: suite) }
+            let (preferences, suite) = try makeTestDefaults("LaerReaderPageAppearance")
+            defer { discardTestDefaults(preferences, suite: suite) }
             let commands = LaerCommandContent(model: model, updater: Updater())
             let menu = NSHostingMenu(rootView: ReaderViewMenu(commands: commands).defaultAppStorage(preferences))
             menu.update()
@@ -244,24 +241,18 @@ struct ReaderFloatingChromeTests {
     @Test func viewMenuTogglesReaderSizeWithControlsHiddenOrShown() async throws {
         guard #available(macOS 14.4, *) else { return }
         try await withTestModel { model in
-            let suite = "LaerReaderSizeShortcut-\(UUID())"
-            let preferences = try #require(UserDefaults(suiteName: suite))
+            let (preferences, suite) = try makeTestDefaults("LaerReaderSizeShortcut")
             defer { discardTestDefaults(preferences, suite: suite) }
-            preferences.set(true, forKey: HomeInterface.preferenceKey)
             let commands = LaerCommandContent(model: model, updater: Updater())
             func makeMenu() -> NSMenu {
                 let menu = NSHostingMenu(rootView: ReaderViewMenu(commands: commands).defaultAppStorage(preferences))
                 menu.update()
                 return menu
             }
-            let shortcut = try #require(NSEvent.keyEvent(
-                with: .keyDown, location: .zero, modifierFlags: [.shift, .command], timestamp: 0,
-                windowNumber: 0, context: nil, characters: "F", charactersIgnoringModifiers: "f",
-                isARepeat: false, keyCode: 0x03
-            ))
+            let shortcut = try NSEvent.key("F", 0x03, [.shift, .command], base: "f")
             let dimmed = try #require(makeMenu().item(withTitle: "Expand Reader"))
             #expect(!dimmed.isEnabled)
-            model.openNewTab()
+            model.reader.openNewTab()
             for showsControls in [true, false] {
                 preferences.set(showsControls, forKey: LaerScenePreferences.showsReaderControlsKey)
                 let menu = makeMenu()
@@ -269,11 +260,11 @@ struct ReaderFloatingChromeTests {
                 #expect(item.keyEquivalent.lowercased() == "f")
                 #expect(item.keyEquivalentModifierMask == [.shift, .command])
                 #expect(menu.performKeyEquivalent(with: shortcut))
-                #expect(model.viewerIsFull)
+                #expect(model.reader.isFull)
                 let restore = makeMenu()
                 #expect(restore.item(withTitle: "Restore Split View") != nil)
                 #expect(restore.performKeyEquivalent(with: shortcut))
-                #expect(!model.viewerIsFull)
+                #expect(!model.reader.isFull)
             }
         }
     }
@@ -292,18 +283,14 @@ struct ReaderFloatingChromeTests {
 
     @Test func readerCanHideItsControlsWhenNoFileIsLoaded() async throws {
         try await withTestModel { model in
-            model.openNewTab()
-            let suite = "LaerReaderHideAction-\(UUID())"
-            let preferences = try #require(UserDefaults(suiteName: suite))
+            model.reader.openNewTab()
+            let (preferences, suite) = try makeTestDefaults("LaerReaderHideAction")
             defer { discardTestDefaults(preferences, suite: suite) }
-            preferences.set(true, forKey: HomeInterface.preferenceKey)
-            let host = NSHostingView(rootView: FileViewerHost(onToggleFull: {})
+            let host = NSHostingView(rootView: FileViewerHost()
                 .environment(model)
                 .environment(model.navigation)
                 .defaultAppStorage(preferences))
-            let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless,
-                                  backing: .buffered, defer: true)
-            window.contentView = host
+            let window = unshownWindow(host, size.width, size.height, .borderless, deferred: true)
             defer { window.contentView = nil }
             host.layoutSubtreeIfNeeded()
 
@@ -330,10 +317,6 @@ struct ReaderFloatingChromeTests {
         return view.isFlipped ? rect.minY : view.bounds.height - rect.maxY
     }
 
-    private func firstPDFView(in view: NSView) -> LaerPDFView? {
-        if let pdf = view as? LaerPDFView { return pdf }
-        return view.subviews.lazy.compactMap { firstPDFView(in: $0) }.first
-    }
 }
 
 private struct ReaderControlsContent: View {
@@ -343,7 +326,7 @@ private struct ReaderControlsContent: View {
     var body: some View {
         VStack(spacing: 0) {
             commands.toolbar
-            FileViewerHost(onToggleFull: {}, find: find)
+            FileViewerHost(find: find)
         }
     }
 }

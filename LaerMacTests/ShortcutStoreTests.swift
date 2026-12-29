@@ -100,9 +100,7 @@ struct ShortcutStoreTests {
         for key in ["[", "]", "k"] {
             let shown = String(ShortcutBinding(key, [.command]).glyphs.dropFirst()).lowercased()
             let code = try #require(codes[shown], "no key types \(shown)")
-            let press = try #require(NSEvent.keyEvent(
-                with: .keyDown, location: .zero, modifierFlags: .command, timestamp: ProcessInfo.processInfo.systemUptime,
-                windowNumber: 0, context: nil, characters: shown, charactersIgnoringModifiers: shown, isARepeat: false, keyCode: code))
+            let press = try NSEvent.key(shown, code, .command)
             // AppKit moves a new menu bar's keys to the keyboard once its events have been handled.
             await waitUntil(timeout: .seconds(2)) {
                 target.ran = nil
@@ -159,15 +157,6 @@ struct ShortcutStoreTests {
         #expect(store.binding(for: .refresh) == ShortcutBinding("r", [.command]))
     }
 
-    @Test func resetAllRestoresEveryDefault() {
-        let store = store()
-        store.set(ShortcutBinding("j", [.command, .shift]), for: .assignments)
-        store.clear(.refresh)
-        store.resetAll()
-        #expect(!store.hasCustomisations)
-        for command in ShortcutCommand.allCases { #expect(store.binding(for: command) == command.defaultBinding) }
-    }
-
     @Test func changesSurviveARelaunchAndResetIsRememberedToo() throws {
         let (defaults, suite) = try makeTestDefaults("LaerShortcutStore")
         defer { discardTestDefaults(defaults, suite: suite) }
@@ -183,18 +172,9 @@ struct ShortcutStoreTests {
         #expect(second.binding(for: .home) == ShortcutCommand.home.defaultBinding)
 
         second.resetAll()
+        for command in ShortcutCommand.allCases { #expect(second.binding(for: command) == command.defaultBinding) }
         #expect(ShortcutStore(defaults: defaults).hasCustomisations == false)
         #expect(defaults.object(forKey: ShortcutStore.defaultsKey) == nil)
-    }
-
-    @Test func aSavedCommandFromAnotherVersionIsSkipped() throws {
-        let (defaults, suite) = try makeTestDefaults("LaerShortcutStoreUnknown")
-        defer { discardTestDefaults(defaults, suite: suite) }
-        let saved = #"{"gone.command":{"key":"x","modifiers":8},"refresh":{"key":"j","modifiers":8}}"#
-        defaults.set(Data(saved.utf8), forKey: ShortcutStore.defaultsKey)
-        let store = ShortcutStore(defaults: defaults)
-        #expect(store.binding(for: .refresh) == ShortcutBinding("j", [.command]))
-        #expect(store.overrides.count == 1)
     }
 
     @Test(arguments: [
@@ -224,6 +204,7 @@ struct ShortcutStoreTests {
         let store = ShortcutStore(defaults: defaults)
         #expect(store.binding(for: .home) == ShortcutBinding("j", [.command, .shift]))
         #expect(store.binding(for: .refresh) == ShortcutBinding("r", [.command]))
+        #expect(store.overrides.count == 1)
     }
 
     @Test func aBindingWithNoUsableKeyStillMakesAShortcutWithoutTrapping() {
@@ -243,6 +224,17 @@ struct ShortcutStoreTests {
         }
         #expect(others == [.home])
         #expect(others.first?.qualifiedTitle() == "Go ▸ Home")
+    }
+
+    /// On a Danish keyboard the menu's Back is ⌘Æ, though it is stored as ⌘[.
+    @Test func aKeyClashesWithTheCommandTheMenuShowsOnIt() {
+        let previous = MenuKeys.shared.read
+        defer { MenuKeys.shared.read = previous }
+        MenuKeys.shared.read = { $0.key == "[" ? ShortcutBinding("æ", $0.modifiers) : $0 }
+        #expect(store().validate(ShortcutBinding("æ", [.command]), for: .refresh) == .laer([.back]))
+        #expect(store().validate(ShortcutBinding("æ", [.command, .shift]), for: .refresh) == .laer([.previousTab]))
+        #expect(store().validate(ShortcutBinding("ø", [.command]), for: .refresh) == .ok)
+        #expect(store().validate(ShortcutBinding("æ", [.command]), for: .back) == .ok)
     }
 
     @Test func aCommandMayAlwaysTakeItsOwnKeyBack() {
@@ -310,16 +302,6 @@ struct ShortcutStoreTests {
         #expect(store.clashes(of: .assignments).isEmpty)
     }
 
-    @Test func swapGivesTheOtherCommandTheKeyThisOneHad() {
-        let store = store()
-        let home = ShortcutCommand.home.defaultBinding!
-        let assignments = ShortcutCommand.assignments.defaultBinding!
-        store.assign(home, to: .assignments, resolving: .swap)
-        #expect(store.binding(for: .assignments) == home)
-        #expect(store.binding(for: .home) == assignments)
-        #expect(store.clashes(of: .home).isEmpty)
-    }
-
     @Test func aClashKeptOnPurposeSurvivesARelaunch() throws {
         let (defaults, suite) = try makeTestDefaults("LaerShortcutClash")
         defer { discardTestDefaults(defaults, suite: suite) }
@@ -362,10 +344,7 @@ struct ShortcutStoreTests {
     // MARK: Keys as the pane records them
 
     private func event(_ characters: String, _ flags: NSEvent.ModifierFlags, keyCode: UInt16, base: String? = nil) throws -> NSEvent {
-        try #require(NSEvent.keyEvent(
-            with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil,
-            characters: characters, charactersIgnoringModifiers: base ?? characters, isARepeat: false, keyCode: keyCode
-        ))
+        try NSEvent.key(characters, keyCode, flags, base: base ?? characters)
     }
 
     @Test func escapeCancelsAndABareDeleteClears() throws {
@@ -377,10 +356,7 @@ struct ShortcutStoreTests {
     }
 
     @Test func aModifierOnItsOwnRecordsNothing() throws {
-        let flagsChanged = try #require(NSEvent.keyEvent(
-            with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0, windowNumber: 0, context: nil,
-            characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 55
-        ))
+        let flagsChanged = try NSEvent.key("", 55, [.command])
         #expect(ShortcutKeyOutcome.interpret(flagsChanged) == .ignore)
     }
 

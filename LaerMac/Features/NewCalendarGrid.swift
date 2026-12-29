@@ -28,8 +28,8 @@ struct NewCalendarEventPresentation {
 
     @MainActor init(_ block: ScheduleBlock, model: AppModel) {
         self.block = block
-        course = ScheduledEventText(event: block.event, courses: model.courses)
-        plan = Self.isLecture(block) ? model.plan(for: block.event, courseId: course.courseId) : nil
+        course = ScheduledEventText(event: block.event, courses: model.account?.courses.all ?? [])
+        plan = Self.isLecture(block) ? model.account?.content.plan(for: block.event, courseId: course.courseId) : nil
     }
 
     private static func eventKind(_ block: ScheduleBlock) -> String? {
@@ -114,8 +114,8 @@ struct NewCalendarDetailsModifier: ViewModifier {
 enum NewCalendarChipForm: Equatable {
     case name, initials
 
-    /// Dot, its gap, the gap before the time and the chip's own padding, plus a point of slack.
-    private static let chrome: CGFloat = 6 + 4 + 4 + 8 + 1
+    /// The bar, its gap, the gap before the time and the chip's own padding, plus a point of slack.
+    static let chrome: CGFloat = 3 + 4 + 4 + 8 + 1
     /// Letters a cut name keeps at the least: five ("Physi…") told the council no more than initials.
     static let readableLetters = 8
 
@@ -204,6 +204,7 @@ struct NewCalendarChip: View {
             let event = NewCalendarEventPresentation(block, model: model)
             let time = block.isAllDay ? nil : block.start.formatted(format.hour().minute())
             chip(event.heading, symbol: event.symbol, time: time, courseID: event.course.courseId,
+                 past: !showsFill && !block.isAllDay && block.end <= now,
                  spokenTime: OwnExamDay.isOwn(block.event) ? String(localized: "Added by you") : nil)
                 .modifier(NewCalendarDetailsModifier(showDetails: activate))
                 .popover(isPresented: showDetails, arrowEdge: .trailing) {
@@ -233,7 +234,7 @@ struct NewCalendarChip: View {
     }
 
     private func chip(
-        _ title: String, symbol: String?, time: String?, courseID: Int?, completed: Bool = false, overdue: Bool = false,
+        _ title: String, symbol: String?, time: String?, courseID: Int?, past: Bool = false, completed: Bool = false, overdue: Bool = false,
         keepsTitle: Bool = false, spokenTime: String? = nil
     ) -> some View {
         let colors = courseID.map { tokens.courseColors(for: $0) }
@@ -250,7 +251,7 @@ struct NewCalendarChip: View {
                         timeLabel(Self.overdueTime(time), overdue: true)
                     }
                 }
-                // The course's name, with a plain dot for its colour: the initials say the same thing twice.
+                // The course's name, with a plain bar for its colour: the initials say the same thing twice.
                 // Month decides once for every timed lecture (`lectureForm`), so a name never sits above initials;
                 // its name form is the one below, with every time on the trailing edge.
                 if initials == nil || lectureForm == nil {
@@ -271,21 +272,17 @@ struct NewCalendarChip: View {
                         timeLabel(time, overdue: overdue)
                     }
                 }
-                if showsFill || keepsTitle {
-                    HStack(spacing: 4) {
-                        marker(symbol, initials: initials, color: color)
+                HStack(spacing: 4) {
+                    marker(symbol, initials: initials, color: color)
+                    if showsFill || keepsTitle {
                         truncatedTitle(title)
+                    } else if showsTime, let time {
+                        timeLabel(time, overdue: overdue)
                     }
-                    // Too narrow for that, the marker alone stands for the title, as a timed block's
-                    // initials do; the label and tooltip still carry the title (lead, 10 Dec 2026).
-                    marker(symbol, initials: initials, color: color)
-                } else {
-                    HStack(spacing: 4) {
-                        marker(symbol, initials: initials, color: color)
-                        if showsTime, let time { timeLabel(time, overdue: overdue) }
-                    }
-                    marker(symbol, initials: initials, color: color)
                 }
+                // Too narrow for that, the marker alone stands for the title, as a timed block's
+                // initials do; the label and tooltip still carry the title (lead, 10 Dec 2026).
+                marker(symbol, initials: initials, color: color)
             }
             .font(NewUITokens.font(.secondary, .medium))
             .lineLimit(1)
@@ -294,10 +291,10 @@ struct NewCalendarChip: View {
         }
         .background {
             if showsFill {
-                RoundedRectangle(cornerRadius: 5).fill(tokens.eventBackground(.upcoming))
+                RoundedRectangle(cornerRadius: 5).fill(NewScheduleBlockLook(tokens: tokens, state: .upcoming).fill)
             }
         }
-        .foregroundStyle(completed ? tokens.cardMuted : tokens.text)
+        .foregroundStyle(completed || past ? tokens.cardMuted : tokens.text)
         .accessibilityLabel([title, spokenTime ?? time].compactMap { $0 }.joined(separator: ", "))
         .help([title, spokenTime ?? time].compactMap { $0 }.joined(separator: " · "))
     }
@@ -328,7 +325,6 @@ struct NewCalendarChip: View {
     @ViewBuilder private func marker(_ symbol: String?, initials: String?, color: Color) -> some View {
         if let symbol {
             Image(systemName: symbol)
-                .symbolRenderingMode(.hierarchical)
                 .font(.system(size: GlyphSize.micro, weight: .semibold))
                 .foregroundStyle(color)
                 .accessibilityHidden(true)
@@ -341,7 +337,8 @@ struct NewCalendarChip: View {
                 .background(color.opacity(0.18), in: .rect(cornerRadius: 4))
                 .accessibilityHidden(true)
         } else {
-            Circle().fill(color).frame(width: 6, height: 6).accessibilityHidden(true)
+            // The bar of a week's block, at a line's height.
+            Capsule().fill(color).frame(width: 3, height: 13).accessibilityHidden(true)
         }
     }
 }
@@ -361,25 +358,35 @@ struct NewCalendarDeadlineStrip: View {
     static let height = CGFloat(shownRows + 1) * rowHeight
 
     /// Week sizes the strip to the rows its days use (none when empty), so hours start right under the date
-    /// labels; Day keeps the full strip, which scrolls.
+    /// labels; Day takes up to the full strip, which scrolls.
     static func height(days: [ScheduleDay], deadlines: [Date: [StudyTask]]) -> CGFloat {
-        guard days.count > 1 else { return height }
+        if days.count == 1 {
+            let rows = days[0].blocks.count(where: \.isAllDay) + (deadlines[days[0].date]?.count ?? 0)
+            return CGFloat(min(rows, shownRows + 1)) * rowHeight
+        }
         let spans = ScheduleWeek.allDaySpans(in: days)
-        let rows = spans.map(\.row).max().map { $0 + 1 } ?? 0
-        let visible = min(shownRows, rows)
-        let shown = shownRows - visible
-        var needed = visible
+        let allDay = allDayRows(spans)
+        var needed = allDay
         for (index, day) in days.enumerated() {
             let tasks = deadlines[day.date]?.count ?? 0
-            let hidden = max(0, tasks - shown) + spans.count { $0.row >= shownRows && ($0.first...$0.last).contains(index) }
-            needed = max(needed, hidden > 0 ? shownRows + 1 : visible + tasks)
+            needed = max(needed, hidden(on: index, tasks: tasks, spans: spans) > 0 ? shownRows + 1 : allDay + tasks)
         }
         return CGFloat(needed) * rowHeight
     }
 
+    /// The shown rows that all-day events take in Week; deadlines get the rest.
+    private static func allDayRows(_ spans: [ScheduleWeek.AllDaySpan]) -> Int {
+        min(shownRows, spans.map { $0.row + 1 }.max() ?? 0)
+    }
+
+    /// How many of a day's deadlines and all-day events Week has no row for.
+    private static func hidden(on index: Int, tasks: Int, spans: [ScheduleWeek.AllDaySpan]) -> Int {
+        max(0, tasks - (shownRows - allDayRows(spans)))
+            + spans.count { $0.row >= shownRows && ($0.first...$0.last).contains(index) }
+    }
+
     var body: some View {
         let spans = ScheduleWeek.allDaySpans(in: days)
-        let rows = spans.map(\.row).max().map { $0 + 1 } ?? 0
         if let day = days.first, days.count == 1, let width = widths.first {
             ScrollViewReader { proxy in
                 ScrollView {
@@ -395,13 +402,13 @@ struct NewCalendarDeadlineStrip: View {
             }
             .frame(width: width)
             .padding(.leading, axis + 4)
-            .frame(height: Self.height)
+            .frame(height: Self.height(days: days, deadlines: deadlines))
         } else {
             ZStack(alignment: .topLeading) {
                 HStack(alignment: .top, spacing: 4) {
                     Color.clear.frame(width: axis)
                     ForEach(days.indices, id: \.self) { index in
-                        dayTasks(for: index, spans: spans, allDayRows: rows)
+                        dayTasks(for: index, spans: spans)
                             .frame(width: widths[index])
                     }
                 }
@@ -418,20 +425,18 @@ struct NewCalendarDeadlineStrip: View {
         }
     }
 
-    private func dayTasks(for index: Int, spans: [ScheduleWeek.AllDaySpan], allDayRows: Int) -> some View {
+    private func dayTasks(for index: Int, spans: [ScheduleWeek.AllDaySpan]) -> some View {
         let day = days[index]
         let tasks = deadlines[day.date] ?? []
-        let occupied = spans.filter { ($0.first...$0.last).contains(index) }
-        let visible = min(Self.shownRows, allDayRows)
-        let shown = Self.shownRows - visible
-        let hidden = max(0, tasks.count - shown) + occupied.count { $0.row >= Self.shownRows }
+        let allDay = Self.allDayRows(spans)
+        let hidden = Self.hidden(on: index, tasks: tasks.count, spans: spans)
         return VStack(spacing: 1) {
-            ForEach(tasks.prefix(shown)) { task in taskChip(task) }
+            ForEach(tasks.prefix(Self.shownRows - allDay)) { task in taskChip(task) }
             if hidden > 0 {
                 NewCalendarMore(count: hidden) { actions.openDay(day.date) }
             }
         }
-        .padding(.top, CGFloat(visible) * Self.rowHeight)
+        .padding(.top, CGFloat(allDay) * Self.rowHeight)
         .padding(.horizontal, 2)
     }
 
@@ -457,9 +462,10 @@ struct NewCalendarMore: View {
                 .font(NewUITokens.font(.secondary, .medium))
                 .foregroundStyle(NewUITokens(scheme: scheme).cardMuted)
                 .lineLimit(1)
-                .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
                 .padding(.horizontal, 4)
+                .frame(minHeight: 24)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

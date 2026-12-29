@@ -5,8 +5,6 @@ import Foundation
 /// writes any.
 enum OfficeSearchText {
     static let formats: Set<String> = ["docx", "pptx"]
-    /// Slides are mostly pictures, which are never read, so the file itself may be far larger than its text.
-    static let maxFileSize = 512 * 1024 * 1024
     static let maxPartSize = 16 * 1024 * 1024
     static let maxUnpackedSize = 64 * 1024 * 1024
     static let maxSlides = 400

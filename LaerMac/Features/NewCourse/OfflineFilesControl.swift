@@ -14,13 +14,15 @@ struct OfflineFilesControl: View {
 
     let scope: OfflineFileScope
     var folderHovered = false
+    /// In a narrow list its words would take the folder's name's room, also while they do not show.
+    var isIconOnly = false
     /// Set to this control's scope by the folder's menu, for whoever does not find the button that shows on hover.
     /// One binding for every row, which SwiftUI can compare, so hovering one folder does not redraw them all.
     var saveRequest: Binding<OfflineFileScope?>?
 
     private struct Removal: Identifiable {
         let id = UUID()
-        let store: DownloadStore
+        let files: AccountFiles
         let assets: [LocalAsset]
     }
 
@@ -28,56 +30,61 @@ struct OfflineFilesControl: View {
 
     var body: some View {
         let _ = NewCourseRenders.note(.offlineControl)
-        let progress = model.offlineFileSaves.progress
+        let offline = model.account?.files.offline
+        let progress = offline?.progress
         let saving = progress != nil
         HStack(spacing: Space.s4) {
-            if let progress, progress.scope == scope {
-                ProgressReadout(saves: model.offlineFileSaves, total: progress.total)
+            if let offline, let progress, progress.scope == scope {
+                ProgressReadout(saves: offline, total: progress.total)
                 NewHomeButton {
-                    model.offlineFileSaves.stop(scope)
+                    offline.stop(scope)
                 } label: {
                     Text("Stop").padding(.horizontal, Space.s6).frame(minHeight: Size.controlSmall)
                 }
                 .accessibilityLabel("Stop saving files")
             } else {
-                let record = model.offlineFileSaves.record(for: scope)
-                let assets = model.offlineFileSaves.savedCopies(for: scope, using: model)
+                let record = offline?.record(for: scope)
+                let assets = offline?.savedCopies(for: scope) ?? []
                 let saved = record?.isReady(with: assets) == true
-                let hasNewFiles = saved && model.offlineFileSaves.hasNewFiles(in: scope, using: model)
+                let hasNewFiles = saved && offline?.hasNewFiles(in: scope, using: model) == true
                 let ready = saved && !hasNewFiles
+                // As quiet as the controls beside it, until there is something new to save. During another save it is not to
+                // be clicked: quieter still, but readable.
+                let ink = saving || !isEnabled ? tokens.coursePastMuted : hasNewFiles ? tokens.text : tokens.muted
                 let shown = scope.folderId == nil || folderHovered || focused != nil || showsPlan || removal != nil
                 NewHomeButton {
                     showsPlan = true
                 } label: {
-                    Label {
+                    let label = Label {
                         Text(ready ? String(localized: "Offline ready") : hasNewFiles ? String(localized: "Save new files") : scope.saveTitle)
-                            .foregroundStyle(ready ? tokens.muted : tokens.text)
+                            .foregroundStyle(ink)
                     } icon: {
                         Image(systemName: ready ? Symbol.saved : Symbol.save)
-                            .foregroundStyle(ready ? Color.success : tokens.text)
+                            .foregroundStyle(ready ? Color.success : ink)
+                    }
+                    Group {
+                        if isIconOnly { label.labelStyle(.iconOnly) } else { label }
                     }
                     .padding(.horizontal, Space.s6)
                     .frame(minHeight: Size.controlSmall)
                 }
                 .help(ready ? String(localized: "Check for more files") : scope.saveTitle)
                 .focused($focused, equals: .save)
-                // Keep the saved status readable during another transfer, but dim unavailable save actions.
                 .opacity(shown || ready ? 1 : 0)
-                .opacity((saving && !ready) || !isEnabled ? 0.4 : 1)
                 .disabled(saving)
                 .popover(isPresented: $showsPlan, arrowEdge: .bottom) {
                     OfflineFilesPreview(scope: scope, started: { removalFailed = false }) { showsPlan = false }
                 }
                 if !assets.isEmpty {
                     NewHomeIcon(symbol: Symbol.trash, title: String(localized: "Remove saved files")) {
-                        guard let store = model.downloads else { return }
-                        removal = Removal(store: store, assets: assets)
+                        guard let files = model.account?.files else { return }
+                        removal = Removal(files: files, assets: assets)
                     }
                     .focused($focused, equals: .remove)
                     .opacity(shown ? 1 : 0)
                     .disabled(saving)
                 }
-                if removalFailed || (!ready && model.offlineFileSaves.incomplete.contains(scope)) {
+                if removalFailed || (!ready && offline?.incomplete.contains(scope) == true) {
                     Image(systemName: Symbol.error)
                         .foregroundStyle(tokens.courseOverdue)
                         .help(removalFailed ? "Some files couldn’t be removed." : "Some files couldn’t be saved.")
@@ -85,7 +92,7 @@ struct OfflineFilesControl: View {
                 }
             }
         }
-        .font(NewUITokens.font(.control, .medium))
+        .font(NewUITokens.font(.control))
         .foregroundStyle(tokens.text)
         .fixedSize(horizontal: true, vertical: false)
         .onChange(of: saveRequest?.wrappedValue == scope) { _, asks in
@@ -106,8 +113,8 @@ struct OfflineFilesControl: View {
                     Button("Remove", role: .destructive) {
                         removal = nil
                         Task {
-                            let removed = await model.removeSavedFiles(request.assets, in: request.store)
-                            if request.store === model.downloads { removalFailed = !removed }
+                            let removed = await request.files.removeSavedFiles(request.assets)
+                            if !request.files.isClosed { removalFailed = !removed }
                         }
                     }
                 }
@@ -182,11 +189,11 @@ struct OfflineFilesPreview: View {
                     .keyboardShortcut(.cancelAction)
                 Button("Save") {
                     guard let plan else { return }
-                    if model.offlineFileSaves.start(plan, using: model) != nil { started() }
+                    if model.account?.files.offline.start(plan, using: model) != nil { started() }
                     close()
                 }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(plan?.files.isEmpty != false || model.offlineFileSaves.progress != nil)
+                    .disabled(plan?.files.isEmpty != false || model.account?.files.offline.progress != nil)
             }
         }
         .padding(Space.s16)
@@ -194,9 +201,9 @@ struct OfflineFilesPreview: View {
         .task {
             // From the sidebar the course's Resources may never have been open. A save writes what is remembered of
             // all the course's saves, so the earlier ones are read first.
-            await model.offlineFileSaves.restore(courseId: scope.courseId, using: model)
+            await model.account?.files.offline.restore(courseId: scope.courseId, using: model)
             do {
-                let ready = try await model.prepareOfflineFiles(scope)
+                let ready = try await model.account?.files.offline.prepare(scope, using: model)
                 if !Task.isCancelled { plan = ready }
             } catch {
                 if !Task.isCancelled { failed = true }

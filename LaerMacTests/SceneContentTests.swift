@@ -53,6 +53,65 @@ struct SceneContentTests {
         #expect(!window.isVisible)
     }
 
+    /// A closed window's views have cleaned up after themselves, so one that opens again never shows the same ones.
+    @Test func aWindowOpenedAgainMakesItsContentAnew() async throws {
+        final class Views: ObservableObject {}
+        final class Shown { var views: [Views] = [] }
+        struct Content: View {
+            let shown: Shown
+            // Made once for each time SwiftUI makes the view.
+            @StateObject private var views = Views()
+            var body: some View { Color.clear.onAppear { shown.views.append(views) } }
+        }
+        let shown = Shown()
+        let host = NSHostingView(rootView: MadeForEachOpening { Content(shown: shown) })
+        let window = offscreenWindow(host)
+        defer { window.contentView = nil }
+        try await update(host)
+        try await update(host)
+        #expect(shown.views.count == 1, "the first opening made its views twice")
+        window.contentView = nil
+        try await update(host)
+        window.contentView = host
+        for _ in 0..<50 where shown.views.last === shown.views.first { try await update(host) }
+        #expect(shown.views.last !== shown.views.first, "the window still shows the views it closed with")
+    }
+
+    /// A click in the Dock opens the closed window where it was (owner, 29 Dec 2026), also where something was opened
+    /// from the menu bar meanwhile. SwiftUI shows the new views before it is done with the old ones.
+    @Test(arguments: [false, true])
+    func aWindowOpenedAgainIsWhereItWas(openedMeanwhile: Bool) async throws {
+        try await withTestModel(transport: specTransport { _ in nil }) { model in
+            await model.courses.refresh()
+            let (defaults, suite) = try makeTestDefaults("LaerWindowReopened")
+            defer { discardTestDefaults(defaults, suite: suite) }
+            let day = Date(timeIntervalSince1970: 1_800_000_000)
+            model.navigation.calendarPosition.date = day
+            if !openedMeanwhile { model.navigation.openThread(77) }
+            let host = NSHostingView(rootView: MadeForEachOpening { MainView() }
+                .environment(model).environment(Updater()).defaultAppStorage(defaults))
+            let window = offscreenWindow(host)
+            defer { window.contentView = nil }
+            for _ in 0..<3 { try await update(host) }
+
+            window.contentView = nil
+            try await update(host)
+            if openedMeanwhile { model.navigation.openThread(77) }
+            window.contentView = host
+            for _ in 0..<10 { try await update(host) }
+            #expect(model.navigation.selectedThread == 77)
+            #expect(model.navigation.calendarPosition.date == day)
+
+            model.navigation.show(.home)
+            try await update(host)
+            window.contentView = nil
+            try await update(host)
+            window.contentView = host
+            for _ in 0..<10 { try await update(host) }
+            #expect(model.reader.keyFocusForOpen != nil, "a file opened now does not take the keyboard")
+        }
+    }
+
     /// The window owns what Updates shows, so a page made anew on each visit has the posts of the last one.
     @Test func updatesFillsTheLoaderTheWindowKeeps() async throws {
         let transport = specTransport { request in
@@ -60,11 +119,9 @@ struct SceneContentTests {
             return .json(FixtureResponses.page(#"{"LightBulletinId": 7, "Text": "<p>Example announcement</p>"}"#, count: 1))
         }
         try await withTestModel(transport: transport) { model in
-            await model.refreshCourses()
-            let suite = "LaerUpdatesLoader-\(UUID())"
-            let defaults = try #require(UserDefaults(suiteName: suite))
+            await model.courses.refresh()
+            let (defaults, suite) = try makeTestDefaults("LaerUpdatesLoader")
             defer { discardTestDefaults(defaults, suite: suite) }
-            defaults.set(true, forKey: HomeInterface.preferenceKey)
             model.navigation.show(.updates)
             let feed = UpdatesFeedLoader()
             let host = NSHostingView(rootView: MainView(updatesLoader: feed)
@@ -89,11 +146,9 @@ struct SceneContentTests {
             return .json(FixtureResponses.page(#"{"LightBulletinId": 7, "Text": "<p>Example announcement</p>"}"#, count: 1))
         }
         try await withTestModel(transport: transport) { model in
-            await model.refreshCourses()
-            let suite = "LaerUpdatesVisit-\(UUID())"
-            let defaults = try #require(UserDefaults(suiteName: suite))
+            await model.courses.refresh()
+            let (defaults, suite) = try makeTestDefaults("LaerUpdatesVisit")
             defer { discardTestDefaults(defaults, suite: suite) }
-            defaults.set(true, forKey: HomeInterface.preferenceKey)
             model.navigation.show(.updates)
             let feed = UpdatesFeedLoader()
             let host = NSHostingView(rootView: MainView(updatesLoader: feed)
@@ -102,7 +157,7 @@ struct SceneContentTests {
             defer { window.contentView = nil }
             @MainActor func pageIsOpen() -> Bool {
                 host.layoutSubtreeIfNeeded()
-                return AccessibilityTree.first(in: host) { $0.accessibilityIdentifier?() == "updates.redesigned" } != nil
+                return AccessibilityTree.identified("updates.redesigned", in: host) != nil
             }
             @MainActor func status() -> UpdatesFeed.Status { feed.content(in: model, courseID: nil).status }
             await waitUntil { pageIsOpen() && status() == .current }
@@ -125,10 +180,8 @@ struct SceneContentTests {
     @Test func calendarLoadsTheSharedNotificationsBeforeTheBellOpens() async throws {
         let transport = specTransport { _ in nil }
         try await withTestModel(transport: transport) { model in
-            let suite = "LaerCalendarBell-\(UUID())"
-            let defaults = try #require(UserDefaults(suiteName: suite))
+            let (defaults, suite) = try makeTestDefaults("LaerCalendarBell")
             defer { discardTestDefaults(defaults, suite: suite) }
-            defaults.set(true, forKey: HomeInterface.preferenceKey)
             model.navigation.show(.calendar)
             let previousReads = transport.requests.count { $0.routeTemplate == "instantmessages/messagethreads/v4" }
             let host = NSHostingView(rootView: MainView()
@@ -147,6 +200,48 @@ struct SceneContentTests {
         }
     }
 
+    /// An empty list looks the same whether it was just read or could not be read again, so Refresh says which.
+    @Test(arguments: [CourseTab.plans, .materials]) func aFailedRefreshOfAnEmptyListIsSaid(tab: CourseTab) async throws {
+        let fails = OSAllocatedUnfairLock(initialState: false)
+        let transport = specTransport { request in
+            guard request.path.contains("/13/") else { return nil }
+            switch request.routeTemplate {
+            case "course/{id}/plans/all/v1", "courses/{id}/resources/v1":
+                if fails.withLock({ $0 }) { return .json("{}", status: 403) }
+                return tab == .plans ? .json(#"{"entityArray":[],"total":0,"currentPageIndex":0,"pageSize":100}"#) : nil
+            default: return nil
+            }
+        }
+        try await withTestModel(transport: transport) { model in
+            let (defaults, suite) = try makeTestDefaults("LaerStaleEmpty")
+            defer { discardTestDefaults(defaults, suite: suite) }
+            func read() async {
+                if tab == .plans { await model.content.loadPlans(courseId: 13, force: true) }
+                else { await model.content.refreshFolder(courseId: 13, folderId: nil) }
+            }
+            await read()
+            if tab == .plans { model.navigation.openPlans(courseId: 13) } else { model.navigation.openResources(courseId: 13) }
+            let host = NSHostingView(rootView: MainView()
+                .environment(model).environment(Updater()).defaultAppStorage(defaults))
+            let window = offscreenWindow(host)
+            defer { window.contentView = nil }
+            try await update(host)
+            @MainActor func help() -> String? {
+                host.layoutSubtreeIfNeeded()
+                return AccessibilityTree.elements(in: host)
+                    .first { $0.accessibilityIdentifier?() == "topbar.refresh" }?.accessibilityHelp?()
+            }
+            await waitUntil { help() == "Refresh" }
+            try #require(help() == "Refresh")
+
+            fails.withLock { $0 = true }
+            await read()
+            let words = tab == .plans ? "Plans couldn’t be refreshed" : "Resources couldn’t be refreshed"
+            await waitUntil { help()?.hasPrefix(words) == true }
+            #expect(help()?.hasPrefix(words) == true, "\(help() ?? "none")")
+        }
+    }
+
     @Test func returningToHomeRefreshesNotificationsOnceAndKeepsCachedRowsOnFailure() async throws {
         let firstRead = OSAllocatedUnfairLock(initialState: true)
         let transport = specTransport { request in
@@ -160,10 +255,8 @@ struct SceneContentTests {
             }
         }
         try await withTestModel(transport: transport) { model in
-            let suite = "LaerHomeBell-\(UUID())"
-            let defaults = try #require(UserDefaults(suiteName: suite))
+            let (defaults, suite) = try makeTestDefaults("LaerHomeBell")
             defer { discardTestDefaults(defaults, suite: suite) }
-            defaults.set(true, forKey: HomeInterface.preferenceKey)
             let activity = NewHomeActivity()
             let host = NSHostingView(rootView: MainView(homeActivity: activity)
                 .environment(model).environment(Updater()).defaultAppStorage(defaults))
@@ -193,17 +286,13 @@ struct SceneContentTests {
 
     @Test func missingCourseOffersAHomeButtonInTheNewInterface() async throws {
         try await withTestModel { model in
-            let suite = "LaerMissingCourse-\(UUID())"
-            let defaults = try #require(UserDefaults(suiteName: suite))
+            let (defaults, suite) = try makeTestDefaults("LaerMissingCourse")
             defer { discardTestDefaults(defaults, suite: suite) }
-            defaults.set(true, forKey: HomeInterface.preferenceKey)
             model.navigation.show(.course(9001))
 
             let host = NSHostingView(rootView: MainView()
                 .environment(model).environment(Updater()).defaultAppStorage(defaults))
-            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 900, height: 600),
-                                  styleMask: .titled, backing: .buffered, defer: false)
-            window.contentView = host
+            let window = unshownWindow(host, 900, 600)
             defer { window.contentView = nil }
             try await update(host)
 
@@ -219,33 +308,23 @@ struct SceneContentTests {
     }
 
     private func checkSceneContent(model: AppModel, renameCourse: () -> Void) async throws {
-        await model.refreshCourses()
-        await model.refreshStarred()
-        await model.loadActivePlans()
+        await model.courses.refresh()
+        await model.courses.refreshStarred()
+        await model.content.loadActivePlans()
         await model.waitForSearchReadyForTesting()
-        model.studyLinks = []
+        model.account?.school.links = []
         model.navigation.show(.course(12))
 
-        let suite = "LaerSceneContent.\(UUID())"
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        // The menu bar item checked below is the classic interface's.
-        defaults.set(false, forKey: HomeInterface.preferenceKey)
-        defaults.set(true, forKey: LaerScenePreferences.showsMenuBarKey)
+        let (defaults, suite) = try makeTestDefaults("LaerSceneContent")
         defer { discardTestDefaults(defaults, suite: suite) }
 
         let renders = SceneRenders()
-        let menuBarObserver = MenuBarBodyObserver { renders.menuBar += 1 }
         let updater = Updater()
         let host = NSHostingView(rootView:
             HStack {
                 LaerWindowContent(model: model, updater: updater)
-                VStack {
-                    MenuBarView(model: model)
-                        .environment(\.menuBarBodyEvaluated, menuBarObserver)
-                    CommandReader(content: LaerCommandContent(model: model, updater: updater), renders: renders)
-                }
+                CommandReader(content: LaerCommandContent(model: model, updater: updater), renders: renders)
             }
-            .background(MenuBarWriteBack(renders: renders))
             .defaultAppStorage(defaults)
             .transaction { $0.disablesAnimations = true }
         )
@@ -253,80 +332,26 @@ struct SceneContentTests {
         defer { window.contentView = nil }
         try await settle(host, renders: renders)
 
-        try await checkRenderedLectures(model: model)
-        #expect(renders.menuBar > 0)
         #expect(renders.commands > 0)
-
-        let insertion = try #require(renders.insertion)
-        insertion.wrappedValue = false
-        #expect(!defaults.bool(forKey: LaerScenePreferences.showsMenuBarKey))
-        try await settle(host, renders: renders)
-        let beforeUpdate = (menuBar: renders.menuBar, commands: renders.commands)
+        let beforeUpdate = renders.commands
         renameCourse()
-        await model.refreshCourses()
+        await model.courses.refresh()
         try await settle(host, renders: renders)
-        let menuUpdates = renders.menuBar - beforeUpdate.menuBar
-        let commandUpdates = renders.commands - beforeUpdate.commands
-        #expect((1...6).contains(menuUpdates))
-        #expect((1...6).contains(commandUpdates))
+        #expect((1...6).contains(renders.commands - beforeUpdate))
 
-        let beforeNoise = (menuBar: renders.menuBar, commands: renders.commands, writeBacks: renders.writeBacks)
+        let beforeNoise = renders.commands
         for step in 1...4 {
             defaults.set(step, forKey: "unrelatedPreference")
             try await settle(host, renders: renders)
         }
-
-        // AppKit echoes the current insertion value after scene updates. Replay that boundary
-        // in bounded steps so a feedback loop fails an assertion instead of hanging the host.
-        var previous = beforeNoise.writeBacks
-        for _ in 0..<8 {
-            guard renders.writeBacks > previous, let insertion = renders.insertion else { break }
-            previous = renders.writeBacks
-            insertion.wrappedValue = insertion.wrappedValue
-            try await settle(host, renders: renders)
-        }
-        let writeBackRedraws = renders.writeBacks - beforeNoise.writeBacks
-        #expect(writeBackRedraws == 0, "Unrelated preference writes must not redraw the menu bar content")
-        #expect(renders.menuBar - beforeNoise.menuBar == 0)
-        #expect(renders.commands - beforeNoise.commands == 0)
-
-        defaults.set(true, forKey: LaerScenePreferences.showsMenuBarKey)
-        defaults.set(true, forKey: HomeInterface.preferenceKey)
-        try await settle(host, renders: renders)
-        let hiddenClassic = try #require(renders.insertion)
-        #expect(!hiddenClassic.wrappedValue)
-        hiddenClassic.wrappedValue = false
-        #expect(defaults.bool(forKey: LaerScenePreferences.showsMenuBarKey))
-
-        defaults.set(false, forKey: HomeInterface.preferenceKey)
-        try await settle(host, renders: renders)
-        #expect(renders.insertion?.wrappedValue == true)
+        #expect(renders.commands == beforeNoise, "Unrelated preference writes must not redraw the commands")
         #expect(!window.isVisible)
         #expect(!window.isKeyWindow)
     }
 
-    private func checkRenderedLectures(model: AppModel) async throws {
-        try #require(model.upcomingLectures().compactMap(\.plan.name) == ["Map reading", "Field notes"])
-        let renders = SceneRenders()
-        let menuBarObserver = MenuBarBodyObserver { renders.menuBar += 1 }
-        let host = NSHostingView(rootView:
-            MenuBarView(model: model)
-                .environment(\.menuBarBodyEvaluated, menuBarObserver)
-        )
-        let window = offscreenWindow(host, size: NSSize(width: 340, height: 300))
-        defer { window.contentView = nil }
-        try await settle(host, renders: renders)
-        let labels = AccessibilityTree.texts(in: host)
-        for lecture in ["Map reading", "Field notes"] {
-            #expect(labels.contains { $0.localizedCaseInsensitiveContains(lecture) },
-                    "Missing lecture in the menu bar panel: \(lecture)")
-        }
-    }
-
     private func offscreenWindow(_ host: NSView, size: NSSize = NSSize(width: 1280, height: 760)) -> NSWindow {
         let frame = NSRect(origin: .zero, size: size)
-        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: true)
-        window.contentView = host
+        let window = unshownWindow(host, frame.width, frame.height, .borderless, deferred: true)
         window.setContentSize(size)
         return window
     }
@@ -351,11 +376,8 @@ struct SceneContentTests {
 
 @MainActor
 private final class SceneRenders {
-    var menuBar = 0 { didSet { checkRenderBudget() } }
     var commands = 0 { didSet { checkRenderBudget() } }
-    var writeBacks = 0 { didSet { checkRenderBudget() } }
-    var insertion: Binding<Bool>?
-    var total: Int { menuBar + commands + writeBacks }
+    var total: Int { commands }
 
     private func checkRenderBudget() {
         // SwiftUI can re-enter a body without returning from layout. Check inside the body probes.
@@ -383,22 +405,5 @@ private struct CommandReader: View {
                 content.updates
             }
         }
-    }
-}
-
-private struct MenuBarWriteBack: View {
-    @AppStorage(PlansView.showsTopicsKey) private var showsTopics = true
-    private var insertion = MenuBarInsertion()
-    let renders: SceneRenders
-
-    // Explicit, because Xcode 26's memberwise initializer is private when a stored property is.
-    init(renders: SceneRenders) {
-        self.renders = renders
-    }
-
-    var body: some View {
-        let _ = renders.writeBacks += 1
-        let _ = renders.insertion = insertion.binding
-        Color.clear.accessibilityHidden(showsTopics)
     }
 }

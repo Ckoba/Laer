@@ -1,4 +1,5 @@
 import Foundation
+import LaerFixtures
 import Testing
 @testable import LaerCore
 
@@ -54,6 +55,25 @@ func stageFile(in root: URL, bytes: Data) throws -> URL {
 
         let reopened = DownloadStore(rootDirectory: root, accountKey: "a")
         #expect(await reopened.asset(for: "r1") == asset)
+    }
+
+    @Test func aRetiredStoreChangesNothing() async throws {
+        let root = try makeTemporaryRoot()
+        let store = DownloadStore(rootDirectory: root, accountKey: "a")
+        let asset = try await store.commit(stagedFile: try stageFile(in: root, bytes: pdf), resourceKey: "r1", suggestedName: "Notes.pdf",
+                                           contentType: "application/pdf", at: date, isAutoPrefetched: true)
+        await store.retire()
+
+        let late = try stageFile(in: root, bytes: pdf)
+        await #expect(throws: CancellationError.self) {
+            try await store.commit(stagedFile: late, resourceKey: "r2", suggestedName: "Late.pdf", contentType: "application/pdf", at: date)
+        }
+        #expect(FileManager.default.fileExists(atPath: late.path))
+        #expect(try await store.rekey(asset, to: "r3") == nil)
+        try? await store.remove(resourceKey: "r1")
+        try? await store.markKept(resourceKey: "r1")
+        #expect(try await store.evictAutoPrefetchedIfNeeded(maxBytes: 0) == [])
+        #expect(await DownloadStore(rootDirectory: root, accountKey: "a").allAssets() == [asset])
     }
 
     @Test func removingAnAssetAfterRekeyRemovesTheFile() async throws {
@@ -151,6 +171,64 @@ func stageFile(in root: URL, bytes: Data) throws -> URL {
         #expect(DownloadStore.safeExtension(name: name, contentType: contentType) == expected)
     }
 
+    /// A reading named without an extension, sent as plain bytes, was saved without a type and could not be shown.
+    @Test(arguments: [
+        ("Tides and harbours", "application/octet-stream", Data("%PDF-1.7 synthetic".utf8), "pdf"),
+        ("Harbours, part 3.2", nil, Data("%PDF-1.7 synthetic".utf8), "pdf"),
+        ("Tides and harbours", nil, OfficeFileFixture.docx(["Tides"]), "docx"),
+        ("Tides and harbours", nil, OfficeFileFixture.pptx([.init("Tides")]), "pptx"),
+        ("Harbour", nil, Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0]), "png"),
+        ("Harbour", nil, Data([0, 0, 0, 0x18]) + Data("ftypmp42".utf8), "mp4"),
+        // A file's own name still counts, and a ZIP file is not taken for a document.
+        ("Tides.xlsx", nil, OfficeFileFixture.docx(["Tides"]), "xlsx"),
+        ("model.xyzqa", nil, Data("synthetic".utf8), "xyzqa"),
+        ("Harbour", nil, OfficeFileFixture.zip([("notes.txt", Data("Tides".utf8))]), ""),
+        ("Harbour", nil, OfficeFileFixture.zip([("word/document.xml", Data("x".utf8)), ("word/vbaProject.bin", Data("x".utf8))]), ""),
+    ] as [(String, String?, Data, String)])
+    func aFileWithoutATypeGetsTheOneItsBytesTell(name: String, contentType: String?, bytes: Data, expected: String) async throws {
+        let root = try makeTemporaryRoot()
+        let store = DownloadStore(rootDirectory: root, accountKey: "a")
+        let asset = try await store.commit(stagedFile: try stageFile(in: root, bytes: bytes), resourceKey: "r1", suggestedName: name,
+                                           contentType: contentType, at: date)
+        let url = await store.fileURL(for: asset)
+        #expect(url.pathExtension == expected)
+        #expect(try Data(contentsOf: url) == bytes)
+    }
+
+    @Test func aFileSavedWithoutItsTypeGetsItAtTheNextLaunch() async throws {
+        let root = try makeTemporaryRoot()
+        let store = DownloadStore(rootDirectory: root, accountKey: "a")
+        for (key, bytes) in [("typed", pdf), ("untyped", Data("synthetic".utf8))] {
+            _ = try await store.commit(stagedFile: try stageFile(in: root, bytes: bytes), resourceKey: key, suggestedName: "Tides",
+                                       contentType: "application/pdf", at: date)
+        }
+        // As an earlier version saved them.
+        let downloads = try #require(await store.allAssets().first.map { store.fileURLIfPresent(for: $0)?.deletingLastPathComponent() } ?? nil)
+        let manifest = downloads.deletingLastPathComponent().appendingPathComponent("download-manifest.json")
+        var list = try String(contentsOf: manifest, encoding: .utf8)
+        for asset in await store.allAssets() {
+            let old = await store.fileURL(for: asset), bare = old.deletingPathExtension()
+            try FileManager.default.moveItem(at: old, to: bare)
+            list = list.replacing(asset.relativePath, with: bare.lastPathComponent)
+        }
+        try Data(list.utf8).write(to: manifest)
+
+        // That version is still open: it would write its list back with the old names, so the files keep them.
+        let beside = DownloadStore(rootDirectory: root, accountKey: "a", mayRename: { false })
+        #expect(await beside.allAssets().count == 2)
+        try Data(list.utf8).write(to: manifest)
+        #expect(await DownloadStore(rootDirectory: root, accountKey: "a", mayRename: { false }).allAssets().count == 2)
+
+        for _ in 0..<2 {
+            let next = DownloadStore(rootDirectory: root, accountKey: "a")
+            let typed = try #require(await next.asset(for: "typed")), untyped = try #require(await next.asset(for: "untyped"))
+            #expect(typed.relativePath.hasSuffix(".pdf"))
+            #expect(try Data(contentsOf: await next.fileURL(for: typed)) == pdf)
+            #expect(!untyped.relativePath.contains("."))
+            #expect(try FileManager.default.contentsOfDirectory(atPath: downloads.path).count == 2)
+        }
+    }
+
     @Test func manifestEntryWithUnsafePathIsIgnored() async throws {
         let root = try makeTemporaryRoot()
         let store = DownloadStore(rootDirectory: root, accountKey: "a")
@@ -235,6 +313,38 @@ func stageFile(in root: URL, bytes: Data) throws -> URL {
         let names = try FileManager.default.contentsOfDirectory(atPath: accountDirectory.path)
         let aside = try #require(names.first { $0.hasPrefix("download-manifest.unreadable-") })
         #expect(try Data(contentsOf: accountDirectory.appendingPathComponent(aside)) == garbage)
+    }
+
+    /// The list is intact, only refused for a while, as when macOS withholds a file. It stays where it is, nothing is
+    /// written over it, and the same store reads it once it can.
+    @Test func aManifestThatCannotBeReadIsLeftAloneAndReadLater() async throws {
+        let root = try makeTemporaryRoot()
+        let asset = try await DownloadStore(rootDirectory: root, accountKey: "a").commit(
+            stagedFile: try stageFile(in: root, bytes: pdf), resourceKey: "r1", suggestedName: "a.pdf", contentType: nil, at: date)
+        let accountDirectory = AccountDirectory.url(root: root, accountKey: "a")
+        let manifest = accountDirectory.appendingPathComponent("download-manifest.json")
+        let list = try Data(contentsOf: manifest)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: manifest.path)
+
+        let store = DownloadStore(rootDirectory: root, accountKey: "a")
+        #expect(await store.allAssets().isEmpty)
+        #expect(await store.listWasUnreadable)
+        let staged = try stageFile(in: root, bytes: pdf)
+        await #expect(throws: DownloadError.writeFailed) {
+            try await store.commit(stagedFile: staged, resourceKey: "r2", suggestedName: "b.pdf", contentType: nil, at: date)
+        }
+        #expect(FileManager.default.fileExists(atPath: staged.path))
+        // Not "already gone": the file may well be in the list.
+        await #expect(throws: DownloadError.writeFailed) { try await store.remove(resourceKey: "r1") }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: accountDirectory.path).filter { $0.hasPrefix("download-manifest") }
+            == ["download-manifest.json"])
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: manifest.path)
+        #expect(try Data(contentsOf: manifest) == list)
+        #expect(await store.asset(for: "r1") == asset)
+        #expect(await !store.listWasUnreadable)
+        _ = try await store.commit(stagedFile: staged, resourceKey: "r2", suggestedName: "b.pdf", contentType: nil, at: date)
+        #expect(await DownloadStore(rootDirectory: root, accountKey: "a").allAssets().count == 2)
     }
 
     @Test func removeDeletesFileAndEntry() async throws {

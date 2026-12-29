@@ -34,11 +34,10 @@ struct RedesignedSettingsView: View {
 
     @AppStorage(Appearance.key) private var appearance = Appearance.system
     @AppStorage(LaerScenePreferences.showsMenuBarKey) private var showsMenuBarExtra = true
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
     @AppStorage(AppModel.fetchesAheadKey) private var fetchesAhead = false
     @AppStorage("LaerSearchOnline") private var onlineEnabled = false
-    @AppStorage("LaerIndexArchivedCourses") private var indexArchived = false
-    @AppStorage(AppModel.searchOCRPreference) private var recognizesScans = false
+    @AppStorage(AccountSearch.archivedPreference) private var indexArchived = false
+    @AppStorage(AccountSearch.ocrPreference) private var recognizesScans = false
 
     @State private var pane: Pane
     @State private var confirmation: SettingsConfirmation?
@@ -87,8 +86,8 @@ struct RedesignedSettingsView: View {
         .background { SettingsWindowReader(fit: windowFit) }
         .navigationTitle(pane.title)
         .onChange(of: fetchesAhead) { model.setFetchesAhead(fetchesAhead) }
-        .onChange(of: indexArchived) { Task { await model.changeSearchCoverage() } }
-        .onChange(of: recognizesScans) { model.updateSearchOCR() }
+        .onChange(of: indexArchived) { Task { await model.account?.search.changeCoverage() } }
+        .onChange(of: recognizesScans) { model.account?.search.updateOCR() }
         .sheet(item: $confirmation) { request in
             SettingsConfirmationSheet(request: request) {
                 confirmation = nil
@@ -105,7 +104,7 @@ struct RedesignedSettingsView: View {
                 let selected = item == pane
                 SettingsButton(
                     fill: selected ? colors.ui.press : .clear, radius: Radius.m,
-                    groupFocused: selected && tabsFocused, selected: selected, usesGroupFocus: true
+                    group: .init(selected: selected, focused: tabsFocused)
                 ) {
                     let animation = NewHomeInput.pointerAnimation(
                         Motion.base, pointer: NewHomeInput.isPointer, reduceMotion: reduceMotion
@@ -142,9 +141,14 @@ struct RedesignedSettingsView: View {
     }
 
     private func stepPane(_ step: Int) {
-        let panes = Pane.allCases
-        guard let current = panes.firstIndex(of: pane) else { return }
-        pane = panes[(current + step + panes.count) % panes.count]
+        pane = Self.neighbour(of: pane, step)
+    }
+
+    /// The choice `step` places on, going round at the ends.
+    private static func neighbour<Choice: CaseIterable & Equatable>(of choice: Choice, _ step: Int) -> Choice {
+        let all = Array(Choice.allCases)
+        guard let current = all.firstIndex(of: choice) else { return choice }
+        return all[(current + step + all.count) % all.count]
     }
 
     @ViewBuilder private var generalPane: some View {
@@ -152,8 +156,6 @@ struct RedesignedSettingsView: View {
             SettingsRow(title: String(localized: "Appearance")) { appearancePicker }
             SettingsRule()
             toggleRow("Show Laer in the menu bar", isOn: $showsMenuBarExtra)
-            SettingsRule()
-            toggleRow("Use new UI", isOn: $usesNewUI)
         }
         if model.briefs.isAvailable {
             SettingsGroup {
@@ -177,7 +179,7 @@ struct RedesignedSettingsView: View {
                 let selected = choice == appearance
                 SettingsButton(
                     radius: Radius.small,
-                    groupFocused: selected && appearanceFocused, selected: selected, usesGroupFocus: true
+                    group: .init(selected: selected, focused: appearanceFocused), shaped: true
                 ) {
                     SegmentSlide.change(reduceMotion: reduceMotion) { appearance = choice }
                 } label: {
@@ -208,9 +210,7 @@ struct RedesignedSettingsView: View {
     }
 
     private func stepAppearance(_ step: Int) {
-        let choices = Appearance.allCases
-        guard let current = choices.firstIndex(of: appearance) else { return }
-        appearance = choices[(current + step + choices.count) % choices.count]
+        appearance = Self.neighbour(of: appearance, step)
     }
 
     @ViewBuilder private var filesPane: some View {
@@ -259,37 +259,33 @@ struct RedesignedSettingsView: View {
                 SettingsRule()
                 toggleRow("Index archived courses", isOn: $indexArchived)
             }
+            if let site = model.site, let account = model.accountKey {
+                SettingsLibraryRow(customerId: site.customerId, account: account).id(account)
+            }
             SettingsGroup {
                 toggleRow(
                     "Recognize text in scans and images",
-                    subtitle: recognizesScans && model.searchOCRPowerPaused ? "Paused in Low Power Mode" : nil,
+                    subtitle: recognizesScans && model.account?.search.ocrPowerPaused == true ? "Paused in Low Power Mode" : nil,
                     isOn: $recognizesScans
                 )
-                .disabled(model.searchOCRIsClearing)
+                .disabled(model.account?.search.ocrIsClearing == true)
                 SettingsRule()
                 SettingsRow(title: String(localized: "Recognized text")) {
                     SettingsTextButton(title: "Remove…") { confirmation = .recognizedText }
                         .accessibilityLabel("Remove recognized text")
-                        .disabled(model.searchOCRIsClearing || model.searchIndex == nil)
+                        .disabled(model.account?.search.ocrIsClearing == true || model.account?.search.index == nil)
                 }
             }
             SettingsGroup {
                 SettingsRow(title: String(localized: "Search index")) {
-                    if model.isIndexing {
+                    if model.account?.search.isIndexing == true {
                         ProgressView().controlSize(.small)
                             .accessibilityLabel("Indexing")
-                    } else if model.searchIndexFailed {
-                        HStack(spacing: Space.s4) {
-                            Image(systemName: Symbol.error)
-                                .symbolRenderingMode(.hierarchical)
-                                .foregroundStyle(colors.ui.courseOverdue)
-                                .accessibilityHidden(true)
-                            Text("Can’t be read")
-                        }
-                        .font(.system(size: TypeScale.caption))
+                    } else if model.account?.search.indexFailed == true {
+                        problem(Text("Can’t be read"))
                     }
-                    SettingsTextButton(title: "Rebuild") { Task { await model.rebuildSearchIndex() } }
-                        .disabled(model.isIndexing || model.searchOCRIsClearing || model.snapshots == nil)
+                    SettingsTextButton(title: "Rebuild") { Task { await model.account?.search.rebuild() } }
+                        .disabled(model.account?.search.isIndexing != false || model.account?.search.ocrIsClearing != false)
                 }
             }
         }
@@ -345,17 +341,21 @@ struct RedesignedSettingsView: View {
             }
         }
         if let status = model.signInStatus {
-            HStack(spacing: Space.s4) {
-                Image(systemName: Symbol.error)
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(colors.ui.courseOverdue)
-                    .accessibilityHidden(true)
-                Text(status)
-            }
-            .font(.system(size: TypeScale.caption))
+            problem(Text(status))
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, SettingsMetrics.inset)
         }
+    }
+
+    private func problem(_ text: Text) -> some View {
+        HStack(spacing: Space.s4) {
+            Image(systemName: Symbol.error)
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(colors.ui.courseOverdue)
+                .accessibilityHidden(true)
+            text
+        }
+        .font(.system(size: TypeScale.caption))
     }
 
     private static let identityMark: CGFloat = 32
@@ -366,7 +366,7 @@ struct RedesignedSettingsView: View {
         title: String, subtitle: String? = nil, symbol: String, round: Bool = true, initials: Bool = true,
         tinted: Bool = true, @ViewBuilder control: () -> some View
     ) -> some View {
-        let avatar = tinted ? colors.ui.messageAvatar(for: Avatar.tintSeed(title)) : nil
+        let avatar = tinted ? colors.ui.messageAvatar(for: model.personColor(title)) : nil
         return HStack(spacing: Space.s12) {
             let monogram = title.split(whereSeparator: \.isWhitespace).prefix(2).compactMap(\.first)
             Group {
@@ -406,7 +406,7 @@ struct RedesignedSettingsView: View {
         case .briefs: Task { await model.setOnDeviceBriefs(false) }
         case .recognizedText:
             recognizesScans = false
-            Task { await model.removeRecognizedSearchText() }
+            Task { await model.account?.search.removeRecognizedText(forgetHits: model.navigation.forgetRecognizedText) }
         case .localData: Task { await model.signOut(removeLocalData: true) }
         case .institution: changeInstitution()
         }

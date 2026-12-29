@@ -2,8 +2,7 @@ import Foundation
 
 // Briefs generated on the Mac from a lecture's saved readings. The model runs in the app;
 // this file holds what can be tested without it: splitting text into chunks that fit the
-// model's small context, grouping chunk notes for combining, merging their lists, and turning
-// the result into the `LectureNote` shape the cards already show. See decision 0013.
+// model's small context, grouping chunk notes for combining, and merging their lists. See decision 0014.
 
 /// The text of one saved reading.
 public struct ReadingText: Sendable, Hashable {
@@ -207,6 +206,13 @@ public enum BriefChunker {
 
 /// Merges what the model wrote without asking it again.
 public enum BriefMerger {
+    /// Case, accents, punctuation and spacing ignored.
+    private static func normalized(_ text: String) -> String {
+        let folded = text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+        let kept = folded.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? Character($0) : " " }
+        return String(kept).split(separator: " ").joined(separator: " ")
+    }
+
     /// The first definition of each term, in first-seen order, ignoring case, accents and punctuation.
     /// A second term with the same definition is a synonym and is dropped too.
     public static func concepts(_ lists: [[BriefConcept]], limit: Int = 8) -> [BriefConcept] {
@@ -216,9 +222,9 @@ public enum BriefMerger {
         for concept in lists.flatMap({ $0 }) {
             let term = concept.term.trimmingCharacters(in: .whitespacesAndNewlines)
             let definition = concept.definition.trimmingCharacters(in: .whitespacesAndNewlines)
-            let key = LectureNoteMatcher.normalizedTitle(term)
+            let key = normalized(term)
             guard !key.isEmpty, !definition.isEmpty, seen.insert(key).inserted,
-                  definitions.insert(LectureNoteMatcher.normalizedTitle(definition)).inserted else { continue }
+                  definitions.insert(normalized(definition)).inserted else { continue }
             result.append(BriefConcept(term: term, definition: definition))
             if result.count == limit { break }
         }
@@ -231,7 +237,7 @@ public enum BriefMerger {
         var result: [String] = []
         for line in lists.flatMap({ $0 }) {
             let text = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            let key = LectureNoteMatcher.normalizedTitle(text)
+            let key = normalized(text)
             guard !key.isEmpty, seen.insert(key).inserted else { continue }
             result.append(text)
             if result.count == limit { break }
@@ -291,93 +297,5 @@ public struct GeneratedBrief: Codable, Sendable, Hashable, Identifiable {
     public static func sourceKey(_ assets: [LocalAsset]) -> String {
         let parts = assets.sorted { $0.id < $1.id }.map { "\($0.id)|\($0.byteCount)|\(Int($0.downloadedAt.timeIntervalSince1970))" }
         return StableHash.hex(parts.joined(separator: "\n"), length: 32)
-    }
-
-    var isDanish: Bool { language == "da" }
-
-    /// Headings in the brief contract's vocabulary, so the parser and the cards treat them alike.
-    var headings: (lead: String, summary: String, concepts: String, questions: String) {
-        isDanish
-            ? ("Forberedelse før forelæsning", "Hvis du kun har 15 minutter", "Nøglebegreber", "Spørgsmål til timen")
-            : ("Pre-lecture brief", "If you only have 15 minutes", "Key concepts", "Questions for class")
-    }
-
-    var leadText: String {
-        let count = readingTitles.count
-        if isDanish {
-            return "Lavet på denne Mac ud fra \(count == 1 ? "1 læsning" : "\(count) læsninger"). Tjek op mod læsningerne."
-        }
-        return "Made on this Mac from \(count == 1 ? "1 reading" : "\(count) readings"). Check it against the readings."
-    }
-
-    var sections: [BriefSection] {
-        let names = headings
-        var result = [
-            BriefSection(kind: .lead, title: nil, body: "> " + leadText),
-            BriefSection(kind: .fifteenMinutes, title: names.summary, body: summary.trimmingCharacters(in: .whitespacesAndNewlines)),
-        ]
-        if !concepts.isEmpty {
-            let body = concepts.map { "* **\(Self.inline($0.term))** – \(Self.inline($0.definition))" }.joined(separator: "\n")
-            result.append(BriefSection(kind: .keyConcepts, title: names.concepts, body: body))
-        }
-        if !keyQuestions.isEmpty {
-            let body = keyQuestions.map { "* " + Self.inline($0) }.joined(separator: "\n")
-            result.append(BriefSection(kind: .questionForClass, title: names.questions, body: body))
-        }
-        return result
-    }
-
-    /// The brief as a note the cards show like one from the notes folder. The path is not a file.
-    public var lectureNote: LectureNote {
-        var note = LectureNote(path: "laer-generated/\(planId)")
-        note.version = LectureNoteParser.supportedVersion
-        note.courseId = courseId
-        note.title = lectureTitle
-        note.language = language
-        note.briefFlag = true
-        note.briefUpdated = generatedAt
-        note.brief = LectureBrief(sections: sections)
-        return note
-    }
-
-    /// A note in the brief contract's format, for the opt-in copy in the notes folder. Model text
-    /// is kept on one line per item and wikilink brackets are removed, so it cannot add headings,
-    /// frontmatter or links.
-    public func markdown(start: Date?, timeZone: TimeZone = .current) -> String {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = timeZone
-        var front = ["---", "type: lecture-prep", "laer: \(LectureNoteParser.supportedVersion)", "generator: laer-on-device"]
-        if let start {
-            let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: start)
-            if let year = parts.year, let month = parts.month, let day = parts.day {
-                front.append(String(format: "date: %04d-%02d-%02d", year, month, day))
-            }
-            if let hour = parts.hour, let minute = parts.minute {
-                front.append(String(format: "start: \"%02d:%02d\"", hour, minute))
-            }
-            front.append("timezone: \(timeZone.identifier)")
-        }
-        if let courseId { front.append("itslearning_course_id: \(courseId)") }
-        if let lectureTitle { front.append("title: \"\(Self.inline(lectureTitle).replacingOccurrences(of: "\"", with: "'"))\"") }
-        if let language { front.append("lang: \(language)") }
-        front.append("brief: true")
-        front.append("brief_updated: \(generatedAt.formatted(Date.ISO8601FormatStyle()))")
-        front.append("---")
-        var lines = front + ["", "## " + headings.lead, ""]
-        for section in sections {
-            if let title = section.title { lines += ["### " + title, ""] }
-            lines += [section.kind == .fifteenMinutes ? Self.inline(section.body) : section.body, ""]
-        }
-        return lines.joined(separator: "\n")
-    }
-
-    /// Model text on one line, without Markdown headings, fences or wikilinks.
-    static func inline(_ text: String) -> String {
-        text.replacingOccurrences(of: "[[", with: "").replacingOccurrences(of: "]]", with: "")
-            .replacingOccurrences(of: "```", with: "")
-            .split(whereSeparator: { $0.isNewline }).map { $0.trimmingCharacters(in: .whitespaces) }
-            .map { line in String(line.drop { $0 == "#" }).trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty && $0 != "---" }
-            .joined(separator: " ")
     }
 }

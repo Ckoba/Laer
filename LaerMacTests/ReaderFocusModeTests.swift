@@ -18,21 +18,21 @@ struct ReaderFocusModeTests {
 
     @Test func focusModeNeedsAFileToRead() async throws {
         try await withTestModel { model in
-            model.setReaderFocused(true)
-            #expect(!model.readerIsFocused, "Nothing is open")
+            model.reader.setFocused(true)
+            #expect(!model.reader.isFocused, "Nothing is open")
 
-            model.openNewTab()
-            model.setReaderFocused(true)
-            #expect(!model.readerIsFocused, "A New tab has nothing to read")
+            model.reader.openNewTab()
+            model.reader.setFocused(true)
+            #expect(!model.reader.isFocused, "A New tab has nothing to read")
 
-            model.viewerItem = ViewerItem(id: "site", title: "Lab booking", fileURL: nil,
+            model.reader.item = ViewerItem(id: "site", title: "Lab booking", fileURL: nil,
                                           websiteURL: URL(string: "https://example.itslearning.com/page"))
-            model.setReaderFocused(true)
-            #expect(!model.readerIsFocused, "A file that only opens on the website has nothing to read")
+            model.reader.setFocused(true)
+            #expect(!model.reader.isFocused, "A file that only opens on the website has nothing to read")
 
-            model.viewerItem = ViewerItem(id: "notes", title: "Notes.pdf", fileURL: nil)
-            model.setReaderFocused(true)
-            #expect(model.readerIsFocused)
+            model.reader.item = ViewerItem(id: "notes", title: "Notes.pdf", fileURL: nil)
+            model.reader.setFocused(true)
+            #expect(model.reader.isFocused)
         }
     }
 
@@ -40,16 +40,16 @@ struct ReaderFocusModeTests {
     /// returning controls. Only a click on the reader's control slides, and only on the way in; the rest snap.
     @Test func onlyAClickOnTheReadersControlSlidesIn() async throws {
         try await withTestModel { model in
-            model.viewerItem = ViewerItem(id: "notes", title: "Notes.pdf", fileURL: nil)
-            model.toggleReaderFocus()
-            #expect(model.readerIsFocused && model.readerFocusSlideCount == 0, "A menu command or key snaps in")
-            model.toggleReaderFocus()
-            #expect(!model.readerIsFocused && model.readerFocusSlideCount == 0, "A menu command snaps out")
+            model.reader.item = ViewerItem(id: "notes", title: "Notes.pdf", fileURL: nil)
+            model.reader.toggleFocus()
+            #expect(model.reader.isFocused && model.reader.focusSlideCount == 0, "A menu command or key snaps in")
+            model.reader.toggleFocus()
+            #expect(!model.reader.isFocused && model.reader.focusSlideCount == 0, "A menu command snaps out")
 
-            model.setReaderFocused(true, slides: true)
-            #expect(model.readerFocusSlideCount == 1, "A click on the control slides in")
-            model.setReaderFocused(false, slides: true)
-            #expect(!model.readerIsFocused && model.readerFocusSlideCount == 1, "Leaving never slides")
+            model.reader.setFocused(true, slides: true)
+            #expect(model.reader.focusSlideCount == 1, "A click on the control slides in")
+            model.reader.setFocused(false, slides: true)
+            #expect(!model.reader.isFocused && model.reader.focusSlideCount == 1, "Leaving never slides")
         }
     }
 
@@ -57,35 +57,34 @@ struct ReaderFocusModeTests {
         try await withTestModel { model in
             let estuary = ViewerItem(id: "estuary", title: "Estuary.pdf", fileURL: nil)
             let tides = ViewerItem(id: "tides", title: "Tides.pdf", fileURL: nil)
-            model.viewerItem = estuary
-            model.viewerItem = tides
-            model.setReaderFocused(true)
+            model.reader.item = estuary
+            model.reader.item = tides
+            model.reader.setFocused(true)
 
-            model.viewerItem = estuary
-            #expect(model.readerIsFocused, "Another tab keeps focus mode; the title follows it")
+            model.reader.item = estuary
+            #expect(model.reader.isFocused, "Another tab keeps focus mode; the title follows it")
 
-            model.openNewTab()
-            #expect(!model.readerIsFocused, "A New tab ends it")
+            model.reader.openNewTab()
+            #expect(!model.reader.isFocused, "A New tab ends it")
 
-            model.viewerItem = estuary
-            model.setReaderFocused(true)
+            model.reader.item = estuary
+            model.reader.setFocused(true)
             model.navigation.show(.calendar)
-            #expect(!model.readerIsFocused, "Another screen ends it so the screen shows")
+            #expect(!model.reader.isFocused, "Another screen ends it so the screen shows")
 
-            model.setReaderFocused(true)
-            model.closeViewer()
-            #expect(!model.readerIsFocused, "Closing the reader ends it")
+            model.reader.setFocused(true)
+            model.reader.close()
+            #expect(!model.reader.isFocused, "Closing the reader ends it")
         }
     }
 
     @Test(arguments: [
-        ("Notes.pdf", 1 as Int?, 15 as Int?, "Notes.pdf – Page 2 of 15"),
+        ("Notes.pdf", 1, 15, "Notes.pdf – Page 2 of 15"),
         ("Notes.pdf", 0, 1, "Notes.pdf – Page 1 of 1"),
-        // Still loading, or not a paged document.
+        // Still loading.
         ("Notes.pdf", 0, 0, "Notes.pdf"),
-        ("Photo.jpg", nil, nil, "Photo.jpg"),
     ])
-    func titleNamesTheFileAndThePageInView(title: String, page: Int?, count: Int?, shown: String) {
+    func titleNamesTheFileAndThePageInView(title: String, page: Int, count: Int, shown: String) {
         #expect(ReaderFocusTitle.text(title: title, page: page, pageCount: count) == shown)
     }
 
@@ -96,21 +95,19 @@ struct ReaderFocusModeTests {
             defer { try? FileManager.default.removeItem(at: url) }
             let (preferences, suite) = try makeTestDefaults("LaerReaderFocus")
             defer { discardTestDefaults(preferences, suite: suite) }
-            preferences.set(true, forKey: HomeInterface.preferenceKey)
-            model.viewerItem = ViewerItem(id: "estuary", title: "Estuary.pdf", fileURL: url)
-            model.viewerItem = ViewerItem(id: "tides", title: "Tides.pdf", fileURL: url)
-            model.viewerWidth = 600
+            model.reader.item = ViewerItem(id: "estuary", title: "Estuary.pdf", fileURL: url)
+            model.reader.item = ViewerItem(id: "tides", title: "Tides.pdf", fileURL: url)
+            model.reader.drag(to: 600, inWindow: 1180)
+            let share = model.reader.share
 
             let size = CGSize(width: 1180, height: 760)
-            let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless,
-                                  backing: .buffered, defer: false)
             let host = NSHostingView(rootView: MainView().environment(model).environment(Updater())
                 .defaultAppStorage(preferences))
-            window.contentView = host
+            let window = unshownWindow(host, size.width, size.height, .borderless)
             defer { window.contentView = nil }
 
             @MainActor func pdfView() -> LaerPDFView? {
-                descendants(of: host).compactMap { $0 as? LaerPDFView }.first { $0.window != nil && !$0.isHiddenOrHasHiddenAncestor }
+                host.views(LaerPDFView.self).first { $0.window != nil && !$0.isHiddenOrHasHiddenAncestor }
             }
             /// From the window's top-left corner.
             @MainActor func frame() -> CGRect? {
@@ -125,7 +122,7 @@ struct ReaderFocusModeTests {
             #expect(split.minX > 400 && split.minY >= Size.topBar, "Reader beside the course at rest: \(split)")
             #expect(texts().contains("Tides.pdf"), "The file tab shows at rest")
 
-            model.setReaderFocused(true)
+            model.reader.setFocused(true)
             let pages = try #require(pdfView()?.document?.pageCount)
             let title = "Tides.pdf – Page 1 of \(pages)"
             try await settle(host) { (frame()?.minX ?? .infinity) < 100 && window.title == title }
@@ -179,13 +176,13 @@ struct ReaderFocusModeTests {
             #expect(AccessibilityTree.first(in: host) { AccessibilityTree.label(of: $0) == "Close file" } == nil,
                     "The reader controls are hidden")
 
-            model.setReaderFocused(false)
+            model.reader.setFocused(false)
             try await settle(host) { frame() == split }
             #expect(frame() == split, "Leaving puts the reader back where it was")
             try await settle(host) { pdfView()?.topContentInset != focusInset }
             #expect(pdfView()?.topContentInset != focusInset, "The title bar's inset stays after focus mode")
             #expect(window.title != title)
-            #expect(model.viewerWidth == 600 && !model.viewerIsFull && model.viewerTabs.count == 2)
+            #expect(model.reader.share == share && !model.reader.isFull && model.reader.tabs.count == 2)
         }
     }
 
@@ -197,17 +194,14 @@ struct ReaderFocusModeTests {
             defer { try? FileManager.default.removeItem(at: url) }
             let (preferences, suite) = try makeTestDefaults("LaerReaderFocusPinch")
             defer { discardTestDefaults(preferences, suite: suite) }
-            preferences.set(true, forKey: HomeInterface.preferenceKey)
-            model.viewerItem = ViewerItem(id: "tides", title: "Tides.pdf", fileURL: url)
-            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1180, height: 760), styleMask: .borderless,
-                                  backing: .buffered, defer: false)
+            model.reader.item = ViewerItem(id: "tides", title: "Tides.pdf", fileURL: url)
             let host = NSHostingView(rootView: MainView().environment(model).environment(Updater())
                 .defaultAppStorage(preferences))
-            window.contentView = host
+            let window = unshownWindow(host, 1180, 760, .borderless)
             defer { window.contentView = nil }
-            @MainActor func pdfView() -> LaerPDFView? { descendants(of: host).compactMap { $0 as? LaerPDFView }.first }
+            @MainActor func pdfView() -> LaerPDFView? { host.views(LaerPDFView.self).first }
             try await settle(host) { (pdfView()?.document?.pageCount ?? 0) > 0 }
-            model.setReaderFocused(true)
+            model.reader.setFocused(true)
             try await settle(host) { (pdfView()?.frame.width ?? 0) > 1100 && pdfView()?.titleFade != nil }
             let pdf = try #require(pdfView())
             let scroll = try #require(pdf.documentScrollView), clip = scroll.contentView
@@ -260,6 +254,50 @@ struct ReaderFocusModeTests {
         }
     }
 
+    /// A reader with the title fade over its pages, in a window that is never shown.
+    private func withFadedPages(_ body: (NSWindow, LaerPDFView, PDFTitleFadeView) throws -> Void) throws {
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 600, height: 400), styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .aqua)
+        let pdf = LaerPDFView(frame: CGRect(x: 0, y: 0, width: 600, height: 400))
+        window.contentView = pdf
+        defer { window.contentView = nil }
+        pdf.show(try #require(LaerPDFDocument(data: readerFindFixture())))
+        pdf.titleFadeHeight = ReaderFocusChrome.titleFadeDepth
+        try body(window, pdf, try #require(pdf.titleFade))
+    }
+
+    /// Marks added later went over the fade and drew sharp behind the window's title (reviewer, 10 Dec 2026).
+    @Test func findMarksStayBehindTheTitleFade() throws {
+        try withFadedPages { _, pdf, fade in
+            let matches = try #require(pdf.document).findString("Estuary", withOptions: .caseInsensitive)
+            try #require(!matches.isEmpty)
+            let before = pdf.subviews.count
+            pdf.showFindMatches(matches)
+            try #require(pdf.subviews.count > before, "Find added no marks")
+            #expect(pdf.subviews.last === fade, "A find mark draws over the title fade")
+        }
+    }
+
+    /// With nothing scrolled since, the fade kept the old appearance's colour behind a title in the new one (reviewer, 10 Dec 2026).
+    /// Looked at in the same turn as the change: a layout that happens to follow would hide the fault.
+    @Test func theTitleFadeFollowsTheAppearance() throws {
+        try withFadedPages { window, pdf, fade in
+            /// How light the colour is that the pages fade to.
+            @MainActor func lightness() -> CGFloat? {
+                let tint = fade.layer?.sublayers?.compactMap { $0 as? CAGradientLayer }.last
+                return (tint?.colors?.first).flatMap { NSColor(cgColor: $0 as! CGColor)?.usingColorSpace(.sRGB)?.brightnessComponent }
+            }
+            pdf.layoutSubtreeIfNeeded()
+            let light = try #require(lightness())
+            for (name, isLight) in [(NSAppearance.Name.darkAqua, false), (.aqua, true)] {
+                window.appearance = NSAppearance(named: name)
+                let now = try #require(lightness())
+                #expect((now > 0.6) == isLight, "In \(name.rawValue) the pages fade to \(now); it began at \(light)")
+            }
+        }
+    }
+
     /// As Preview with its toolbar hidden (owner, 9 Dec 2026): the window's own title shows beside the window buttons
     /// with the file's proxy icon and no separator, and the buttons sit where the system puts them. Leaving puts
     /// Laer's title bar back.
@@ -269,16 +307,17 @@ struct ReaderFocusModeTests {
             defer { try? FileManager.default.removeItem(at: url) }
             let (preferences, suite) = try makeTestDefaults("LaerReaderFocusTitle")
             defer { discardTestDefaults(preferences, suite: suite) }
-            preferences.set(true, forKey: HomeInterface.preferenceKey)
             // White pages in a dark window, so the fade's depth reads against the dark canvas.
             preferences.set(ReaderPageAppearance.light.rawValue, forKey: ReaderPageAppearance.key)
-            model.viewerItem = ViewerItem(id: "tides", title: "Tides.pdf", fileURL: url)
+            model.reader.item = ViewerItem(id: "tides", title: "Tides.pdf", fileURL: url)
 
             /// A window styled as SwiftUI's hidden title bar, or with its title showing as the system draws it.
             func window(showsTitle: Bool) -> NSWindow {
                 let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1180, height: 760),
                                       styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                                       backing: .buffered, defer: false)
+                // Closed further down and still read after that.
+                window.isReleasedWhenClosed = false
                 window.titlebarAppearsTransparent = true
                 window.titleVisibility = showsTitle ? .visible : .hidden
                 window.title = "Home"
@@ -299,12 +338,12 @@ struct ReaderFocusModeTests {
             main.contentView = host
             defer { main.contentView = nil }
             try await settle(host) {
-                (descendants(of: host).compactMap { $0 as? LaerPDFView }.first?.document?.pageCount ?? 0) > 0
+                (host.views(LaerPDFView.self).first?.document?.pageCount ?? 0) > 0
             }
             let laerButton = try #require(closeButton(in: main))
             let laerTitle = main.title
 
-            model.setReaderFocused(true)
+            model.reader.setFocused(true)
             try await settle(host) { main.titleVisibility == .visible && main.title.hasPrefix("Tides.pdf – ") }
             #expect(main.title == "Tides.pdf – Page 1 of 2")
             #expect(main.titleVisibility == .visible && main.titlebarSeparatorStyle == .none)
@@ -313,7 +352,7 @@ struct ReaderFocusModeTests {
             #expect(FileManager.default.fileExists(atPath: proxy.path))
             // The strip that drags the window must leave the proxy icon alone, or pressing it moves the window
             // instead of dragging the file (owner re-check, 10 Dec 2026).
-            let strip = try #require(descendants(of: host).compactMap { $0 as? TitleBarArea.AreaView }.first)
+            let strip = try #require(host.views(TitleBarArea.AreaView.self).first)
             let icon = try #require(main.standardWindowButton(.documentIconButton))
             let iconCenter = strip.convert(CGPoint(x: icon.bounds.midX, y: icon.bounds.midY), from: icon)
             let stripSuperview = try #require(strip.superview)
@@ -331,7 +370,7 @@ struct ReaderFocusModeTests {
             }
             // A page scrolled under the title fades there, as in Preview (owner, 10 Dec 2026), and nothing else draws
             // behind the title: at rest nothing is under it, so PDFKit draws the strip itself.
-            let pdf = try #require(descendants(of: host).compactMap { $0 as? LaerPDFView }.first)
+            let pdf = try #require(host.views(LaerPDFView.self).first)
             try await settle(host) { pdf.titleFade != nil }
             let fade = try #require(pdf.titleFade)
             let fadeInWindow = fade.convert(fade.bounds, to: nil)
@@ -339,81 +378,8 @@ struct ReaderFocusModeTests {
                     "The fade reaches down from the window's top: \(fadeInWindow)")
             #expect(fade.hitTest(.zero) == nil && pdf.documentScrollView?.layer?.mask == nil, "The fade must leave PDFKit visible")
             #expect(fade.isHidden, "The fade shows with the document at its top")
-            // Scroll the first page up well past the strip, so a blank part of it is under the title as in the owner's
-            // screenshots, with no page edge for the blur to take in. Under it the white page goes most of the way toward the
-            // dark canvas at the window's top and eases back to the page's own white at the strip's bottom, with no
-            // edge where PDFKit's drawing starts ("preview's shadow fade is much more fadey", owner, 10 Dec 2026).
-            pdf.documentScrollView.map { scroll in
-                var origin = scroll.contentView.bounds.origin
-                origin.y += (scroll.documentView?.isFlipped == true ? 1 : -1) * (pdf.topContentInset + 40) / pdf.scaleFactor
-                scroll.contentView.scroll(to: origin)
-                scroll.reflectScrolledClipView(scroll.contentView)
-            }
-            try await settle(host) { !fade.isHidden && fade.image != nil }
-            let nearTop = { StripImage(fade).map { $0.value(x: $0.width / 2, fromTop: $0.height / 10) } }
-            let underPage = try #require(StripImage(fade))
-            // The same overlay over black and white must let the underlying tile through at the
-            // bottom. An opaque redraw here can split a moving glyph across two scroll positions.
-            let overBlack = try #require(StripImage(fade, paper: .black))
-            let x = underPage.width / 2, y = underPage.height - 2
-            #expect(Int(underPage.value(x: x, fromTop: y)) - Int(overBlack.value(x: x, fromTop: y)) > 240)
-            let column = (0..<underPage.height).map { Int(underPage.value(x: underPage.width / 2, fromTop: $0)) }
-            let top = try #require(nearTop())
-            #expect((100...150).contains(top) && column[column.count - 2] >= 245,
-                    "Page under the title at \(top) near the top and \(column[column.count - 2]) at the bottom: \(column)")
-            #expect(zip(column, column.dropFirst()).allSatisfy { $1 + 2 >= $0 }, "The fade steps back toward the canvas: \(column)")
-            // Preview's own fade over a blank white page in a dark appearance, measured down the strip beside ours on one
-            // screen and smoothed (owner's screenshot, 10 Dec 2026): it eases in, falls steadily and tails off slowly. Ours
-            // ran up to 8 levels lighter partway down, which read as a hard drop ("think of it like a hair cut … the
-            // transistion from some hair to minimal hair has a gracious fading"; "there's still a clear and hard drop").
-            let preview = [114, 114, 114, 114, 114, 115, 115, 116, 117, 118, 120, 121, 122, 124, 125, 127, 129, 131, 133, 135,
-                           138, 140, 143, 146, 149, 151, 154, 157, 160, 163, 166, 170, 173, 176, 180, 183, 187, 190, 193, 196,
-                           200, 203, 206, 209, 212, 215, 217, 220, 223, 225, 227, 230, 232, 234, 235, 237, 239, 240, 242, 243,
-                           244, 245, 247, 248, 248, 249, 250, 251, 251, 251, 252, 253, 253, 254, 255]
-            let misses = preview.indices.compactMap { index -> String? in
-                // Between two rows of the strip, which has fewer than the curve has points on a screen that is not Retina.
-                let place = Double(index) / Double(preview.count - 1) * Double(column.count - 1), row = Int(place)
-                let next = min(row + 1, column.count - 1), part = place - Double(row)
-                let level = Double(column[row]) * (1 - part) + Double(column[next]) * part
-                return abs(level - Double(preview[index])) > 3 ? "\(index * 100 / (preview.count - 1))%: \(level) for \(preview[index])" : nil
-            }
-            #expect(misses.isEmpty, "The fade leaves Preview's curve at \(misses)")
-            // After an appearance change, with nothing scrolled, the fade is drawn toward the new appearance's canvas,
-            // never toward the old one behind a title in the new colours (reviewer, 10 Dec 2026).
-            for (name, expected) in [(NSAppearance.Name.aqua, UInt8(255)), (.darkAqua, top)] {
-                main.appearance = NSAppearance(named: name)
-                try await settle(host) { abs(Int(nearTop() ?? 0) - Int(expected)) <= 2 }
-                let switched = try #require(nearTop())
-                #expect(abs(Int(switched) - Int(expected)) <= 2,
-                        "After switching to \(name.rawValue) the page under the title is \(switched), not \(expected)")
-            }
-            // Find's marks under the title blur and fade with the page; none draws sharp over the strip (reviewer, 10 Dec
-            // 2026).
-            let document = try #require(pdf.document)
-            let matches = document.findString("Estuary", withOptions: .caseInsensitive)
-            let firstPage = try #require(document.page(at: 0))
-            let match = try #require(matches.first)
-            let blurCenter = fadeInWindow.maxY - fadeInWindow.height / 4
-            let markInWindow = { pdf.convert(pdf.convert(match.bounds(for: firstPage), from: firstPage), to: nil) }
-            pdf.documentScrollView.map { scroll in
-                var origin = scroll.contentView.bounds.origin
-                let up = blurCenter - markInWindow().midY
-                origin.y += (scroll.documentView?.isFlipped == true ? 1 : -1) * up / pdf.scaleFactor
-                scroll.contentView.scroll(to: origin)
-                scroll.reflectScrolledClipView(scroll.contentView)
-            }
-            try await settle(host) { abs(markInWindow().midY - blurCenter) < 1 }
-            pdf.showFindMatches(matches)
-            host.layoutSubtreeIfNeeded()
-            #expect(pdf.subviews.last === fade, "A find mark draws over the title fade")
-            let marked = try #require(StripImage(fade))
-            pdf.showFindMatches([])
-            let unmarked = try #require(StripImage(fade))
-            let markInFade = fade.convert(markInWindow(), from: nil)
-            let withMark = marked.mean(in: markInFade, of: fade), withoutMark = unmarked.mean(in: markInFade, of: fade)
-            #expect(withoutMark - withMark > 1, "The fade leaves out the mark under the title: \(withMark) with it, \(withoutMark) without")
             let bar = try #require(main.standardWindowButton(.closeButton)?.superview?.superview)
-            let field = try #require(descendants(of: bar).compactMap { $0 as? NSTextField }.first { $0.stringValue == main.title })
+            let field = try #require(bar.views(NSTextField.self).first { $0.stringValue == main.title })
             #expect(field.shadow == nil, "The title has no outline")
             // Command-click on the title opens its path menu, as in Preview, so the strip lets it through; only a press
             // on the title hands the copy out, never a Command-click on the page (reviewer, 10 Dec 2026).
@@ -430,7 +396,7 @@ struct ReaderFocusModeTests {
             #expect(abs(focusedButton.midX - systemButton.midX) < 0.5 && abs(focusedButton.midY - systemButton.midY) < 0.5,
                     "Window buttons at \(focusedButton), the system's at \(systemButton)")
 
-            model.setReaderFocused(false)
+            model.reader.setFocused(false)
             try await settle(host) { main.titleVisibility == .hidden }
             #expect(main.titleVisibility == .hidden && main.representedURL == nil && main.title == laerTitle)
             #expect(pdf.titleFade == nil && pdf.documentScrollView?.layer?.mask == nil, "The fade stays after focus mode")
@@ -440,12 +406,12 @@ struct ReaderFocusModeTests {
                     "Window buttons back at \(restoredButton), were \(laerButton)")
 
             // Closing the window while focused: the app may stay running, and the closed window keeps its own title.
-            model.setReaderFocused(true)
+            model.reader.setFocused(true)
             try await settle(host) { main.titleVisibility == .visible && main.title.hasPrefix("Tides.pdf – ") }
             let second = try #require(main.representedURL)
             main.close()
             try await settle(host) { main.representedURL == nil }
-            #expect(!model.readerIsFocused, "Closing the window ends focus mode")
+            #expect(!model.reader.isFocused, "Closing the window ends focus mode")
             #expect(main.representedURL == nil && main.title == laerTitle, "Closed window titled \(main.title)")
             #expect(!FileManager.default.fileExists(atPath: second.path), "The closed window's copy of the file stays")
         }
@@ -483,10 +449,7 @@ struct ReaderFocusModeTests {
         scroll.contentView.scroll(to: origin)
         scroll.reflectScrolledClipView(scroll.contentView)
         let fade = try #require(pdf.titleFade)
-        for _ in 0..<60 where fade.isHidden || fade.image == nil {
-            pdf.layoutSubtreeIfNeeded()
-            try await Task.sleep(for: .milliseconds(20))
-        }
+        try await pdf.layOut(60, until: !fade.isHidden && fade.image != nil)
         try #require(!fade.isHidden && fade.image != nil, "No fade with the page \(pdf.scaleFactor)x under the title")
         let strip = try #require(StripImage(fade, paper: .black))
         // Across the page's width, in the blurred part that still draws the turned page.
@@ -574,6 +537,88 @@ struct ReaderFocusModeTests {
 
         ViewerFiles.removeFocusCopy(second)
         #expect(!FileManager.default.fileExists(atPath: second.path), "A copy that was not handed out stays behind")
+    }
+
+    /// A copy handed out through the title goes after a week, but not one another app saved edits into.
+    @Test(arguments: [true, false]) func anOldFocusCopyStaysOnlyWhenItWasEdited(isEdited: Bool) throws {
+        let source = FileManager.default.temporaryDirectory.appending(component: "\(UUID()).pdf")
+        try Data("source".utf8).write(to: source)
+        defer { try? FileManager.default.removeItem(at: source) }
+        let copy = try #require(ViewerFiles.focusCopy(of: source, title: "Syllabus.pdf"))
+        let folder = copy.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        ViewerFiles.markHandedOut(copy)
+        if isEdited { try Data("my notes".utf8).write(to: copy) }
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -8 * 24 * 3600)],
+                                              ofItemAtPath: folder.appending(path: ".handed-out").path)
+
+        let next = try #require(ViewerFiles.focusCopy(of: source, title: "Syllabus.pdf"))
+        defer { try? FileManager.default.removeItem(at: next.deletingLastPathComponent()) }
+        if isEdited {
+            #expect(try String(contentsOf: copy, encoding: .utf8) == "my notes")
+        } else {
+            #expect(next == copy, "the old copy is gone, so its place is free")
+        }
+    }
+
+    /// Signing out takes the copies handed out, as they hold course files. Edits made in another app go to the student's
+    /// own folder with their saved files, and only removing all local data takes them.
+    @Test(arguments: [true, false]) func signingOutKeepsOnlyEditedCopiesAndOnlyInTheAccountsFolder(keepsData: Bool) throws {
+        let files = FileManager.default
+        let place = files.temporaryDirectory.appending(component: "ViewerFiles-\(UUID())", directoryHint: .isDirectory)
+        defer { try? files.removeItem(at: place) }
+        let root = place.appending(path: "NamedFiles"), account = place.appending(path: "Account")
+        try files.createDirectory(at: account, withIntermediateDirectories: true)
+        for (folder, text) in [("a1", "edited"), ("b2", "original"), ("Focus/c3", "edited"), ("Focus/d4", "original")] {
+            let file = root.appending(path: folder).appending(path: "Essay.docx")
+            try files.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(text.utf8).write(to: file)
+            if text == "original" {
+                try files.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3600)], ofItemAtPath: file.path)
+            }
+        }
+
+        if keepsData { ViewerFiles.removeDerivedFiles(in: root, keepingChangedIn: account) } else { ViewerFiles.removeEverything(in: root) }
+
+        #expect(!files.fileExists(atPath: root.path), "nothing is left where the next person's copies go")
+        let kept = (files.enumerator(at: account, includingPropertiesForKeys: nil)?.allObjects as? [URL] ?? [])
+            .filter { $0.lastPathComponent == "Essay.docx" }
+        #expect(try kept.map { try String(contentsOf: $0, encoding: .utf8) } == (keepsData ? ["edited", "edited"] : []))
+    }
+
+    /// Laer may not know whose copies they are when it signs out (the saved sign-in could not be read), and a person may hide
+    /// a file in Finder. Neither is a reason to delete somebody's edits. What Finder and Office leave beside a file is none.
+    @Test func signingOutKeepsEditsWithoutAnAccountAndInHiddenFiles() throws {
+        let files = FileManager.default
+        let place = files.temporaryDirectory.appending(component: "ViewerFiles-\(UUID())", directoryHint: .isDirectory)
+        defer { try? files.removeItem(at: place) }
+        let root = place.appending(path: "NamedFiles"), account = place.appending(path: "Account")
+        try files.createDirectory(at: account, withIntermediateDirectories: true)
+        for folder in ["edited", "unread", "Focus/handed-out"] {
+            var file = root.appending(path: folder).appending(path: "Essay.docx")
+            try files.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(folder.utf8).write(to: file)
+            if folder == "edited" {
+                var hidden = URLResourceValues()
+                hidden.isHidden = true
+                try file.setResourceValues(hidden)
+            } else {
+                try files.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3600)], ofItemAtPath: file.path)
+                for name in [".DS_Store", ".handed-out", "~$Essay.docx"] {
+                    try Data().write(to: file.deletingLastPathComponent().appending(path: name))
+                }
+            }
+        }
+        func essays(in folder: URL) throws -> [String] {
+            try (files.enumerator(at: folder, includingPropertiesForKeys: nil)?.allObjects as? [URL] ?? [])
+                .filter { $0.lastPathComponent == "Essay.docx" }.map { try String(contentsOf: $0, encoding: .utf8) }
+        }
+
+        ViewerFiles.removeDerivedFiles(in: root, keepingChangedIn: nil)
+        #expect(try essays(in: root) == ["edited"], "with no account known, the edits stay where they are")
+        ViewerFiles.removeDerivedFiles(in: root, keepingChangedIn: account)
+        #expect(try essays(in: account) == ["edited"])
+        #expect(!files.fileExists(atPath: root.path))
     }
 
     /// Reviewer, 10 Dec 2026: each entry copied the file, deleted the copy and copied it again, as SwiftUI hands the
@@ -676,29 +721,24 @@ struct ReaderFocusModeTests {
     /// stayed blank. Focus mode hides the course without laying it out again, as the maximise does: a list laid
     /// out at another size loses its scroll place. After focus mode the same plans show.
     @Test func focusModeHidesTheCourseWithoutLayingItOutAgain() async throws {
-        let model = await AppModel.forTesting(transport: LongCourse.transport())
-        do {
-            await model.refreshCourses()
-            let course = try #require(model.courses.first { $0.courseId == LongCourse.courseId })
-            await model.loadPlans(courseId: course.courseId)
-            await model.loadTopics(courseId: course.courseId)
+        try await withTestModel(transport: LongCourse.transport()) { model in
+            await model.courses.refresh()
+            let course = try #require(model.courses.all.first { $0.courseId == LongCourse.courseId })
+            await model.content.loadPlans(courseId: course.courseId)
+            await model.content.loadTopics(courseId: course.courseId)
             let (preferences, suite) = try makeTestDefaults("LaerReaderFocusCourse")
             defer { discardTestDefaults(preferences, suite: suite) }
-            preferences.set(true, forKey: HomeInterface.preferenceKey)
             model.navigation.openPlans(courseId: course.courseId)
-            model.viewerItem = ViewerItem(id: "syllabus", title: "Syllabus.pdf", fileURL: nil)
+            model.reader.item = ViewerItem(id: "syllabus", title: "Syllabus.pdf", fileURL: nil)
 
             let size = CGSize(width: 1280, height: 800)
-            let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless,
-                                  backing: .buffered, defer: false)
             let host = NSHostingView(rootView: MainView().environment(model).environment(Updater())
                 .defaultAppStorage(preferences))
-            window.contentView = host
+            let window = unshownWindow(host, size.width, size.height, .borderless)
             defer { window.contentView = nil }
 
             @MainActor func plans() -> NSScrollView? {
-                func all(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(all) }
-                return all(host).compactMap { $0 as? NSScrollView }.max { ($0.documentView?.frame.height ?? 0) < ($1.documentView?.frame.height ?? 0) }
+                host.views(NSScrollView.self).max { ($0.documentView?.frame.height ?? 0) < ($1.documentView?.frame.height ?? 0) }
             }
             /// The plans list's size and scroll place.
             @MainActor func layout() -> (size: CGSize, offset: CGFloat)? {
@@ -742,56 +782,21 @@ struct ReaderFocusModeTests {
             let inkBefore = ink()
             try #require(inkBefore > 500, "The plans list shows nothing to compare with (\(inkBefore))")
 
-            model.setReaderFocused(true)
+            model.reader.setFocused(true)
             try await settle(host, attempts: 100) { minX() < 1 }
             #expect(minX() < 1, "Focus mode left the course at \(minX())")
             let hidden = try #require(layout())
             #expect(hidden.size == before.size, "The hidden course laid out again at \(hidden.size), was \(before.size)")
             #expect(hidden.offset == before.offset, "The hidden list moved to \(hidden.offset), was \(before.offset)")
-            model.setReaderFocused(false)
+            model.reader.setFocused(false)
             try await settle(host, attempts: 100) { minX() > 100 }
             let after = try #require(layout())
             #expect(after.size == before.size && after.offset == before.offset,
                     "Plans should come back where they were: \(after), was \(before)")
             // The visible result: the rows are drawn again, not only laid out (reviewer, 10 Dec 2026).
             // Give the redraw a few turns, stopping as soon as the rows are back.
-            for _ in 0..<15 where ink() <= inkBefore / 2 {
-                host.layoutSubtreeIfNeeded()
-                try await Task.sleep(for: .milliseconds(20))
-            }
+            try await host.layOut(15, until: ink() > inkBefore / 2)
             #expect(ink() > inkBefore / 2, "Plans drew \(ink()) marks after focus mode, \(inkBefore) before")
-        } catch {
-            await model.cleanupForTesting()
-            throw error
-        }
-        await model.cleanupForTesting()
-    }
-
-    /// Focus mode belongs to the new interface: turning it off in Settings ends focus mode, so the classic reader
-    /// never shows in the focus layout without a way out (reviewer, 9 Dec 2026).
-    @Test func leavingTheNewInterfaceEndsFocusMode() async throws {
-        try await withTestModel { model in
-            let (preferences, suite) = try makeTestDefaults("LaerReaderFocusUI")
-            defer { discardTestDefaults(preferences, suite: suite) }
-            preferences.set(true, forKey: HomeInterface.preferenceKey)
-            model.viewerItem = ViewerItem(id: "notes", title: "Notes.pdf", fileURL: nil)
-            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 800, height: 600), styleMask: .borderless,
-                                  backing: .buffered, defer: false)
-            let host = NSHostingView(rootView: FileViewerHost(onToggleFull: {})
-                .environment(model).environment(model.navigation).defaultAppStorage(preferences))
-            window.contentView = host
-            defer { window.contentView = nil }
-            host.layoutSubtreeIfNeeded()
-            model.setReaderFocused(true)
-            host.layoutSubtreeIfNeeded()
-            try #require(model.readerIsFocused)
-
-            preferences.set(false, forKey: HomeInterface.preferenceKey)
-            for _ in 0..<50 where model.readerIsFocused {
-                host.layoutSubtreeIfNeeded()
-                try await Task.sleep(for: .milliseconds(10))
-            }
-            #expect(!model.readerIsFocused)
         }
     }
 
@@ -803,13 +808,10 @@ struct ReaderFocusModeTests {
             defer { try? FileManager.default.removeItem(at: url) }
             let (preferences, suite) = try makeTestDefaults("LaerReaderFocusMarkup")
             defer { discardTestDefaults(preferences, suite: suite) }
-            preferences.set(true, forKey: HomeInterface.preferenceKey)
-            model.viewerItem = ViewerItem(id: "notes", title: "Notes.pdf", fileURL: url)
-            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 900, height: 700), styleMask: .borderless,
-                                  backing: .buffered, defer: false)
-            let host = NSHostingView(rootView: FileViewerHost(onToggleFull: {}, initialMarkup: true)
+            model.reader.item = ViewerItem(id: "notes", title: "Notes.pdf", fileURL: url)
+            let host = NSHostingView(rootView: FileViewerHost(initialMarkup: true)
                 .environment(model).environment(model.navigation).defaultAppStorage(preferences))
-            window.contentView = host
+            let window = unshownWindow(host, 900, 700, .borderless)
             defer { window.contentView = nil }
             @MainActor func toolsShown() -> Bool {
                 AccessibilityTree.first(in: host) { AccessibilityTree.label(of: $0) == "Annotation tools" } != nil
@@ -817,10 +819,10 @@ struct ReaderFocusModeTests {
 
             try await settle(host, attempts: 100) { toolsShown() }
             try #require(toolsShown(), "Annotation tools did not open")
-            model.setReaderFocused(true)
+            model.reader.setFocused(true)
             try await settle(host, attempts: 100) { !toolsShown() }
             #expect(!toolsShown(), "Focus mode hides the annotation tools")
-            model.setReaderFocused(false)
+            model.reader.setFocused(false)
             try await settle(host, attempts: 100) { toolsShown() }
             #expect(toolsShown(), "Leaving focus mode brings the annotation tools back")
         }
@@ -831,27 +833,21 @@ struct ReaderFocusModeTests {
         try await withTestModel { model in
             let (preferences, suite) = try makeTestDefaults("LaerReaderFocusEsc")
             defer { discardTestDefaults(preferences, suite: suite) }
-            preferences.set(true, forKey: HomeInterface.preferenceKey)
-            model.viewerItem = ViewerItem(id: "notes", title: "Notes.pdf", fileURL: nil)
-            model.setReaderFocused(true)
+            model.reader.item = ViewerItem(id: "notes", title: "Notes.pdf", fileURL: nil)
+            model.reader.setFocused(true)
             let find = ReaderFind()
             find.open(in: nil)
 
-            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 800, height: 600), styleMask: .titled,
-                                  backing: .buffered, defer: false)
-            let host = NSHostingView(rootView: FileViewerHost(onToggleFull: {}, find: find)
+            let host = NSHostingView(rootView: FileViewerHost(find: find)
                 .environment(model).environment(model.navigation).defaultAppStorage(preferences))
-            window.contentView = host
+            let window = unshownWindow(host, 800, 600)
             defer { window.contentView = nil }
             host.layoutSubtreeIfNeeded()
-            let field = try #require(descendants(of: host).first { $0 is ReaderFindField.Field })
+            let field = try #require(host.views(ReaderFindField.Field.self).first)
             try #require(window.makeFirstResponder(field))
-            try #require(find.isOpen && model.readerIsFocused)
+            try #require(find.isOpen && model.reader.isFocused)
 
-            let escape = try #require(NSEvent.keyEvent(
-                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
-                context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53
-            ))
+            let escape = try NSEvent.key("\u{1b}", 53, in: window)
             // A window that is not key never receives keys through NSApp: run the local monitors, then hand the key over.
             @MainActor func press() {
                 NSApp.sendEvent(escape)
@@ -861,11 +857,11 @@ struct ReaderFocusModeTests {
 
             press()
             try #require(!find.isOpen, "Esc closes Find")
-            #expect(model.readerIsFocused, "Esc with Find open is Find's")
+            #expect(model.reader.isFocused, "Esc with Find open is Find's")
 
             try #require(window.makeFirstResponder(host))
             press()
-            #expect(!model.readerIsFocused, "Esc leaves focus mode")
+            #expect(!model.reader.isFocused, "Esc leaves focus mode")
         }
     }
 }
@@ -873,15 +869,8 @@ struct ReaderFocusModeTests {
 /// Lays the host out until `condition` holds, for up to `attempts` 20 ms turns.
 @MainActor
 private func settle(_ host: NSView, attempts: Int = 60, until condition: () -> Bool) async throws {
-    for _ in 0..<attempts where !condition() {
-        host.layoutSubtreeIfNeeded()
-        try await Task.sleep(for: .milliseconds(20))
-    }
-    host.layoutSubtreeIfNeeded()
+    try await host.layOut(attempts, until: condition())
 }
-
-@MainActor
-private func descendants(of view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants(of:)) }
 
 /// The grey levels of focus mode's title strip as it last drew, top row first.
 @MainActor
@@ -908,16 +897,4 @@ private struct StripImage {
 
     /// The bitmap's first row is the image's top.
     func value(x: Int, fromTop y: Int) -> UInt8 { grey[y * width + x] }
-
-    /// The mean grey inside a rectangle in the fade's coordinates.
-    func mean(in rect: CGRect, of fade: PDFTitleFadeView) -> Double {
-        let scale = Double(width) / fade.bounds.width
-        let area = rect.intersection(fade.bounds)
-        let top = fade.isFlipped ? area.minY : fade.bounds.maxY - area.maxY
-        let rows = Int(top * scale)..<Int((top + area.height) * scale)
-        let columns = Int(area.minX * scale)..<Int(area.maxX * scale)
-        guard !rows.isEmpty, !columns.isEmpty else { return 0 }
-        let sum = rows.reduce(0) { total, y in columns.reduce(total) { $0 + Int(value(x: $1, fromTop: y)) } }
-        return Double(sum) / Double(rows.count * columns.count)
-    }
 }

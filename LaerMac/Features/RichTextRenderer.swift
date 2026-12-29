@@ -47,8 +47,6 @@ struct ParsedRichText: Sendable {
 enum RichTextTone: Hashable {
     /// The page or a neutral card.
     case page
-    /// The accent fill of a message the signed-in person sent.
-    case onAccent
     case updates
     /// The redesigned material reader.
     case reader
@@ -94,23 +92,8 @@ enum RichTextLayout {
                 muted = NSColor.white.withAlphaComponent(0.8)
                 fill = NSColor.white.withAlphaComponent(0.14)
                 rule = NSColor.white.withAlphaComponent(0.45)
-            case .onAccent:
-                let ink = accentInkIsDark ? NSColor(white: 0.08, alpha: 1) : NSColor.white
-                text = ink
-                muted = ink.withAlphaComponent(0.8)
-                fill = ink.withAlphaComponent(0.14)
-                rule = ink.withAlphaComponent(0.45)
             }
         }
-    }
-
-    /// True when the person's accent is light enough (yellow, orange, green) that white text on it
-    /// would be hard to read, so text on the accent fill turns near-black instead.
-    nonisolated static var accentInkIsDark: Bool {
-        guard let accent = NSColor.controlAccentColor.usingColorSpace(.sRGB) else { return false }
-        func linear(_ c: CGFloat) -> CGFloat { c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }
-        let luminance = 0.2126 * linear(accent.redComponent) + 0.7152 * linear(accent.greenComponent) + 0.0722 * linear(accent.blueComponent)
-        return luminance > 0.3
     }
 
     static func attributed(_ blocks: [RichBlock], tone: RichTextTone, images: [String: RichImagePresentation] = [:]) -> NSAttributedString {
@@ -352,7 +335,7 @@ final class RichImageAttachmentCell: NSTextAttachmentCell {
     /// look pasted on. The placeholder symbol has none.
     private let border: NSColor?
 
-    init(_ image: NSImage, label: String, border: NSColor? = nil) {
+    init(_ image: NSImage, label: String, border: NSColor?) {
         intrinsicSize = image.size
         self.label = label
         self.border = border
@@ -523,7 +506,6 @@ struct CourseRichTextBody: View {
     let site: URL?
     let mediaBase: URL?
     let mediaWebsite: URL?
-    let openSiteViewer: (() -> Void)?
     var refreshSignedLink: ((String) async -> String?)? = nil
     let open: (String) -> Void
 
@@ -570,8 +552,7 @@ struct CourseRichTextBody: View {
                             .environment(\.pageTextOrder, pageTextOrder + [offset])
                             .transformEnvironment(\.foldClick) { if offset > 0 { $0 = nil } }
                     case .media(let media, let website, let title):
-                        CourseMediaView(media: media, website: website, title: title, openSiteViewer: openSiteViewer,
-                                        refreshSignedLink: refreshSignedLink)
+                        CourseMediaView(media: media, website: website, title: title, refreshSignedLink: refreshSignedLink)
                             .id(media)
                     }
                 }
@@ -706,7 +687,7 @@ struct RichTextBody: NSViewRepresentable {
         let coordinator = context.coordinator
         coordinator.open = open
         view.fold = foldClick
-        let key = Coordinator.Key(blocks: blocks, images: images, tone: tone, darkInk: tone == .onAccent && RichTextLayout.accentInkIsDark)
+        let key = Coordinator.Key(blocks: blocks, images: images, tone: tone)
         if coordinator.key != key || coordinator.find !== pageTextFind || coordinator.findOrder != pageTextOrder {
             coordinator.updateFind(pageTextFind, order: pageTextOrder, view: view)
         }
@@ -727,11 +708,11 @@ struct RichTextBody: NSViewRepresentable {
             .underlineStyle: NSUnderlineStyle.single.rawValue,
             .cursor: NSCursor.pointingHand,
         ]
-        // The system highlight would vanish on the accent fill.
+        // The system highlight would vanish on the message's blue.
         switch tone {
         case .page:
             view.selectedTextAttributes = [.backgroundColor: NSColor.selectedTextBackgroundColor]
-        case .onAccent, .sentMessage:
+        case .sentMessage:
             view.selectedTextAttributes = [.backgroundColor: colors.text.withAlphaComponent(0.3)]
         case .updates, .reader:
             view.selectedTextAttributes = [.backgroundColor: colors.text.withAlphaComponent(0.18)]
@@ -774,7 +755,6 @@ struct RichTextBody: NSViewRepresentable {
             var blocks: [RichBlock]
             var images: [String: RichImagePresentation]
             var tone: RichTextTone
-            var darkInk: Bool
         }
 
         var key: Key?

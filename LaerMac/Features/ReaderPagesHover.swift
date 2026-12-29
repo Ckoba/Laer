@@ -80,12 +80,7 @@ final class ReaderPagesHover {
         var frame: CGRect = .zero
         var ticks = PageTicksLayout(pageCount: 0, currentPage: 0, matchingPages: [])
         var side: ReaderPagesSide = .trailing
-        var target: ClosedTarget = .ticks
     }
-
-    /// What reveals the closed drawer: the new interface's small area around the ticks, or the classic
-    /// interface's strip down the whole edge (it has no toolbar button for Pages).
-    enum ClosedTarget: Equatable { case ticks, fullEdge }
 
     enum Action: Equatable {
         case none
@@ -100,8 +95,6 @@ final class ReaderPagesHover {
     enum Thresholds {
         /// Margin added around the drawn ticks to form the closed hover target.
         static let targetMargin: CGFloat = 10
-        /// Width of the classic interface's closed strip down the trailing edge.
-        static let classicEdgeWidth: CGFloat = 26
         /// Minimum vertical height of the closed target so short documents stay easy to hit.
         static let minTargetHeight: CGFloat = 24
         /// Width of the leading resize divider excluded from leading targets.
@@ -136,11 +129,6 @@ final class ReaderPagesHover {
     /// The closed hover target around the drawn page ticks, in window top-left coordinates.
     var closedTargetRegion: CGRect {
         guard config.frame.width > 0, config.frame.height > config.topInset else { return .null }
-        if config.target == .fullEdge {
-            let width = Thresholds.classicEdgeWidth
-            return CGRect(x: config.frame.maxX - width, y: config.frame.minY + config.topInset, width: width,
-                          height: config.frame.height - config.topInset)
-        }
         let columnHeight = config.ticks.columnHeight
         guard columnHeight > 0 else { return .null }
 

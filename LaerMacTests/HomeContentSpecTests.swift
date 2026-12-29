@@ -1,97 +1,14 @@
+import AppKit
 import Foundation
 import LaerCore
 import LaerFixtures
+import SwiftUI
 import Testing
 @testable import Laer
 
 @Suite(.serialized)
 @MainActor
 struct HomeContentSpecTests {
-    private let content = HomeContent()
-
-    @Test func dueShowsOnlyDatedWorkFromActiveCoursesInTheHomeWindow() async throws {
-        try await withTestModel(transport: HomeFixtures(.stress)) { model in
-            await model.refreshCourses()
-            await model.refreshStarred()
-            await model.loadTasks()
-            let now = Calendar.current.startOfDay(for: Date()).addingTimeInterval(12 * 3600)
-            let tiles = content.tiles(in: model, days: [], threads: HomeContent.messageThreads(), now: now, hasLoaded: true)
-
-            #expect(tiles.due.overdue.map(\.taskId) == [803])
-            #expect(tiles.dueItems.map(\.taskId) == [803])
-            #expect(tiles.shows(.due))
-        }
-    }
-
-    @Test func schedulePreviewKeepsOngoingAndFutureTimedBlocksInStartOrder() async throws {
-        let now = Calendar.current.startOfDay(for: Date()).addingTimeInterval(12 * 3600)
-        try await withTestModel(transport: HomeFixtures(.empty, scheduleAt: now)) { model in
-            let result = await model.loadWeekEvents(weekContaining: now)
-            guard case .loaded(let events, true) = result else {
-                Issue.record("Expected a complete fixture week")
-                return
-            }
-            let days = WeekSchedule.days(events: events, weekContaining: now, calendar: .current)
-            let tiles = content.tiles(in: model, days: days, threads: HomeContent.messageThreads(), now: now, hasLoaded: true)
-
-            #expect(tiles.schedule.map(\.event.eventId) == [3, 2])
-            #expect(ScheduleWeek.preview(from: tiles.schedule, now: now).map(\.event.eventId) == [3, 2])
-            #expect(tiles.shows(.schedule))
-        }
-    }
-
-    @Test func messagesUseTheFirstTenThreadsAndTheServerUnreadTotal() async throws {
-        try await withTestModel(transport: HomeFixtures(.stress)) { model in
-            await model.refreshUnreadThreadCount()
-            let threads = HomeContent.messageThreads()
-            await threads.load(using: model)
-            let tiles = content.tiles(in: model, days: [], threads: threads, now: Date(), hasLoaded: true)
-
-            #expect(threads.records.count == 30)
-            #expect(tiles.messages.map(\.threadId) == Array(400..<410))
-            #expect(tiles.messages.filter(\.isUnread).map(\.threadId) == [400, 403, 406, 409])
-            #expect(tiles.messages.first?.place.hasPrefix("A conversation with a very long name") == true)
-            #expect(tiles.messages.first?.senderName == "Robin Example")
-            #expect(tiles.unreadCount == 10)
-            #expect(tiles.latestMessage?.threadId == 400)
-            #expect(tiles.messageColumns.left.map(\.threadId) == [400, 403, 406, 409])
-            #expect(tiles.messageColumns.right.map(\.threadId) == [401, 402, 404, 405])
-            #expect(tiles.shows(.messages))
-        }
-    }
-
-    @Test func updatesKeepTheSixNewestAcrossActiveCourses() async throws {
-        try await withTestModel(transport: HomeFixtures(.showcase)) { model in
-            await model.refreshCourses()
-            await model.refreshStarred()
-            await model.loadActiveUpdates()
-            let tiles = content.tiles(in: model, days: [], threads: HomeContent.messageThreads(), now: Date(), hasLoaded: true)
-
-            #expect(tiles.updates.count == 6)
-            #expect(tiles.updates.allSatisfy { $0.update.notificationId == $0.course.courseId * 100 + 1 })
-            #expect(Set(tiles.updates.map(\.course.courseId)).count == 6)
-            #expect(tiles.shows(.updates))
-        }
-    }
-
-    @Test func plansExcludeEndedLecturesAndKeepTheNextTwentyFourInOrder() async throws {
-        try await withTestModel(transport: HomeFixtures(.showcase)) { model in
-            await model.refreshCourses()
-            await model.refreshStarred()
-            await model.loadActivePlans()
-            let tiles = content.tiles(in: model, days: [], threads: HomeContent.messageThreads(), now: Date(), hasLoaded: true)
-
-            #expect(tiles.lectures.count == 24)
-            #expect(tiles.lectures.map { $0.plan.planId % 10 } == Array(repeating: 1, count: 8)
-                + Array(repeating: 2, count: 8) + Array(repeating: 5, count: 8))
-            #expect(tiles.lectures.first?.readings.count == 2)
-            #expect(tiles.lecturesThisWeek.map { $0.plan.planId % 10 } == [1, 1, 1])
-            #expect(tiles.secondaryLectures == tiles.lecturesThisWeek)
-            #expect(tiles.emptyLectures == nil)
-            #expect(tiles.shows(.plans))
-        }
-    }
-
     @Test func nextLecturesRankAcrossCoursesAndKeepSourceOrderForTies() async throws {
         let now = try Date("2030-03-14T14:00:00Z", strategy: .iso8601)
         let earlier = now.addingTimeInterval(-3600)
@@ -117,20 +34,20 @@ struct HomeContentSpecTests {
             return records[String(course)].map { .json($0) }
         }
         try await withTestModel(transport: transport) { model in
-            await model.refreshCourses()
-            model.starredIds = [11, 12]
-            await model.loadActivePlans()
-            await model.loadPlans(courseId: 13)
-            #expect(model.plans[13]?.map(\.planId) == [7])
-            let next = model.upcomingLectures(now: now)
+            await model.courses.refresh()
+            model.courses.starred = [11, 12]
+            await model.content.loadActivePlans()
+            await model.content.loadPlans(courseId: 13)
+            #expect(model.content.plans[13]?.map(\.planId) == [7])
+            let next = model.content.upcomingLectures(now: now)
             #expect(next.map(\.id) == [5, 3])
             #expect(next.map { $0.course.courseId } == [12, 11])
             #expect(next.map(\.start) == [earlier, later])
             #expect(next.first?.readings.map(\.title) == ["Reading.pdf"])
-            #expect(model.upcomingLectures(limit: 4, now: now).map(\.id) == [5, 3, 4, 6])
-            #expect(model.upcomingLectures(limit: 0, now: now).isEmpty)
+            #expect(model.content.upcomingLectures(limit: 4, now: now).map(\.id) == [5, 3, 4, 6])
+            #expect(model.content.upcomingLectures(limit: 0, now: now).isEmpty)
 
-            let plans = try #require(model.plans[11])
+            let plans = try #require(model.content.plans[11])
             let undated = try #require(plans.first { $0.planId == 1 })
             let ended = try #require(plans.first { $0.planId == 2 })
             let stopOnly = try #require(plans.first { $0.planId == 3 })
@@ -160,10 +77,10 @@ struct HomeContentSpecTests {
             request.routeTemplate == "course/{id}/plans/all/v1" && request.path.contains("/11/") ? .json(body) : nil
         }
         try await withTestModel(transport: transport) { model in
-            await model.refreshCourses()
-            model.starredIds = [11]
-            await model.loadPlans(courseId: 11)
-            let next = model.upcomingLectures(now: here.addingTimeInterval(-2 * 3600))
+            await model.courses.refresh()
+            model.courses.starred = [11]
+            await model.content.loadPlans(courseId: 11)
+            let next = model.content.upcomingLectures(now: here.addingTimeInterval(-2 * 3600))
             #expect(next.map(\.id) == [2, 1])
             #expect(next.last?.start == here)
         }
@@ -207,153 +124,110 @@ struct HomeContentSpecTests {
         #expect(StudyDates.lecture(timedAtProfileMidnight, now: now, timeZone: zone) == StudyDates.relative(midnight, now: now))
     }
 
-    @Test func examsRequireAnAddressAndShowMatchesLoadingOrFailure() async throws {
-        try await withTestModel(transport: HomeFixtures(.empty)) { model in
-            let defaults = UserDefaults.standard
-            let domain = UserDefaults.argumentDomain
-            let original = defaults.volatileDomain(forName: domain)
-            defaults.removeVolatileDomain(forName: domain)
-            defer {
-                defaults.removeVolatileDomain(forName: domain)
-                defaults.setVolatileDomain(original, forName: domain)
-            }
-            let threads = HomeContent.messageThreads()
-            @MainActor func tiles() -> HomeContent.Tiles {
-                content.tiles(in: model, days: [], threads: threads, now: Date(), hasLoaded: true)
-            }
-
-            let match = ExamPlanMatch(courseId: 21, courseTitle: "Example Course", pages: [0, 2])
-            model.examPlan.matches = [match]
-            #expect(!tiles().shows(.exams), "No exam plan address, no Exams tile")
-            var arguments = original
-            arguments["examPlanAddress"] = "https://example.itslearning.com/exams.pdf"
-            defaults.setVolatileDomain(arguments, forName: domain)
-
-            #expect(tiles().shows(.exams))
-            #expect(tiles().exams.matches == [match])
-            model.examPlan = ExamPlanState()
-            #expect(tiles().shows(.exams))
-            model.examPlan.phase = .loading
-            #expect(tiles().shows(.exams))
-            model.examPlan.fileURL = URL(filePath: "ExamPlan.pdf")
-            #expect(tiles().shows(.exams), "A placed Exams tile with no matches says so rather than disappearing")
-            model.examPlan.phase = .failed("Fixture failed")
-            #expect(tiles().shows(.exams))
-            #expect(tiles().exams.phase == .failed("Fixture failed"))
-        }
-    }
-
-    /// "No courses matched" is only true once the plan's pages have been searched.
-    @Test func examsSayNothingMatchedOnlyAfterLooking() async throws {
-        try await withTestModel(transport: HomeFixtures(.empty)) { model in
-            let defaults = UserDefaults.standard
-            let domain = UserDefaults.argumentDomain
-            let original = defaults.volatileDomain(forName: domain)
-            defer {
-                defaults.removeVolatileDomain(forName: domain)
-                defaults.setVolatileDomain(original, forName: domain)
-            }
-            @MainActor func use(_ address: String) {
-                var arguments = original
-                arguments["examPlanAddress"] = address
-                defaults.removeVolatileDomain(forName: domain)
-                defaults.setVolatileDomain(arguments, forName: domain)
-            }
-            let threads = HomeContent.messageThreads()
-            @MainActor func tiles() -> HomeContent.Tiles {
-                content.tiles(in: model, days: [], threads: threads, now: Date(), hasLoaded: true)
-            }
-
-            use("ftp://example.itslearning.com/exams.pdf")
-            await model.loadExamPlan()
-            #expect(tiles().examFailure != nil, "The saved address opens nothing, and the tile says no courses matched")
-
-            // A copy saved just now is not fetched again, so nothing here uses the network.
-            use("https://example.itslearning.com/exams.pdf")
-            let file = model.localDataRoot.appending(path: "ExamPlan.pdf")
-            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try readerFindFixture(pages: 5).write(to: file)
-            model.examPlan = ExamPlanState()
-            let load = Task { await model.loadExamPlan() }
-            while model.examPlan.fileURL == nil { await Task.yield() }
-            #expect(tiles().isLoadingExam, "The pages are still being searched")
-            await load.value
-            #expect(!tiles().isLoadingExam)
-            #expect(tiles().examFailure == nil)
-        }
-    }
-
-    @Test func emptyAndExpiredSessionsHaveDifferentTileVisibility() async throws {
-        try await withTestModel(transport: HomeFixtures(.empty)) { model in
-            await model.refreshCourses()
-            await model.loadTasks()
-            let threads = HomeContent.messageThreads()
-            await threads.load(using: model)
-            let tiles = content.tiles(in: model, days: [], threads: threads, now: Date(), hasLoaded: true)
-
-            #expect(!tiles.hasSessionNotice)
-            #expect(tiles.dueItems.isEmpty && tiles.schedule.isEmpty && tiles.messages.isEmpty)
-            #expect(tiles.updates.isEmpty && tiles.lectures.isEmpty && tiles.exams.matches.isEmpty)
-            // Every placed tile shows, empty or not, so edit mode never adds one.
-            #expect(HomeBlock.allCases.filter { tiles.shows($0) } == [.due, .schedule, .updates, .messages, .plans])
-            #expect(tiles.emptyLectures?.message == "No active courses")
-            #expect(tiles.emptyLectures?.state.lastSuccess != nil)
-            #expect(tiles.messagesState.lastSuccess != nil)
-            #expect(tiles.dueState.lastSuccess != nil)
-        }
-
-        try await withTestModel(transport: FixtureTransport(isSignedOut: { true })) { model in
-            await model.refreshCourses()
-            let tiles = content.tiles(in: model, days: [], threads: HomeContent.messageThreads(), now: Date(), hasLoaded: true)
-
-            #expect(model.sessionNotice == "Your session has ended.")
-            #expect(tiles.hasSessionNotice)
-            // Nothing saved and nothing to read: no tile shows, in or out of edit mode.
-            #expect(HomeBlock.allCases.allSatisfy { !tiles.shows($0) })
-        }
-    }
-
     /// Home asks for the exam plan while the first course list is still on its way.
     @Test func aSavedExamPlanIsMatchedAgainWhenTheCoursesChange() async throws {
-        let defaults = UserDefaults.standard
-        let original = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
-        defer { defaults.setVolatileDomain(original, forName: UserDefaults.argumentDomain) }
-        var arguments = original
-        arguments["examPlanAddress"] = "https://example.itslearning.com/exams.pdf"
-        defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
         let courses = try await ItslearningClient(transport: FixtureTransport()).allCourses().items
         let named = courses.filter { [11, 12].contains($0.courseId) }.map(\.shortTitle)
         try #require(named.count == 2)
 
         try await withTestModel { model in
-            try FileManager.default.createDirectory(at: model.localDataRoot, withIntermediateDirectories: true)
-            try readerFindFixture(pages: 2, landscape: true, slideCitations: named)
-                .write(to: model.localDataRoot.appending(path: "ExamPlan.pdf"))
-            try #require(model.courses.isEmpty)
-            await model.loadExamPlan()
-            try #require(model.examPlan.fileURL != nil)
-            #expect(model.examPlan.matches.isEmpty)
+            let school = try #require(model.account?.school)
+            school.examPlanAddress = "https://example.itslearning.com/exams.pdf"
+            try readerFindFixture(pages: 2, landscape: true, slideCitations: named).write(to: school.examPlanFile)
+            try #require(model.courses.all.isEmpty)
+            await school.loadExamPlan(using: model)
+            try #require(school.examPlan.fileURL != nil)
+            #expect(school.examPlan.matches.isEmpty)
 
-            await model.refreshCourses()
-            model.starredIds = [11]
-            await model.loadExamPlan()
-            #expect(model.examPlan.matches.map(\.courseId) == [11])
-            #expect(model.examPlan.matches.first?.pages == [0])
+            await model.courses.refresh()
+            model.courses.starred = [11]
+            await school.loadExamPlan(using: model)
+            #expect(school.examPlan.matches.map(\.courseId) == [11])
+            #expect(school.examPlan.matches.first?.pages == [0])
 
-            model.starredIds = [11, 12]
-            await model.loadExamPlan()
-            #expect(Set(model.examPlan.matches.map(\.courseId)) == [11, 12])
+            model.courses.starred = [11, 12]
+            await school.loadExamPlan(using: model)
+            #expect(Set(school.examPlan.matches.map(\.courseId)) == [11, 12])
+        }
+    }
+
+    /// A reply can be cut off on the way, or be a PDF in name only.
+    @Test func aBrokenExamPlanNeverReplacesTheSavedOne() async throws {
+        let address = "https://example.itslearning.com/exams.pdf"
+        StubNetwork.reset()
+        URLProtocol.registerClass(StubNetwork.self)
+        defer { URLProtocol.unregisterClass(StubNetwork.self) }
+
+        try await withTestModel { model in
+            let school = try #require(model.account?.school)
+            school.examPlanAddress = address
+            let saved = readerFindFixture(pages: 2)
+            try saved.write(to: school.examPlanFile)
+            StubNetwork.route(address, .file(Data("%PDF-1.7 cut off".utf8), type: "application/pdf"))
+            await school.loadExamPlan(using: model, force: true)
+            #expect(try Data(contentsOf: school.examPlanFile) == saved)
+            #expect(school.examPlan.phase == .failed("Showing the saved copy. The update failed."))
+
+            let newer = readerFindFixture(pages: 3)
+            StubNetwork.route(address, .file(newer, type: "application/pdf"))
+            await school.loadExamPlan(using: model, force: true)
+            #expect(try Data(contentsOf: school.examPlanFile) == newer)
+            #expect(school.examPlan.phase == .idle)
+        }
+    }
+
+    /// The new plan is saved at the old one's address on disk, so nothing told the open tab.
+    @Test func anOpenExamPlanShowsTheNewOneOnTheSamePage() async throws {
+        let address = "https://example.itslearning.com/exams.pdf"
+        StubNetwork.reset()
+        URLProtocol.registerClass(StubNetwork.self)
+        defer { URLProtocol.unregisterClass(StubNetwork.self) }
+
+        try await withTestModel { model in
+            let school = try #require(model.account?.school)
+            school.examPlanAddress = address
+            @MainActor func fetch(_ plan: Data) async {
+                StubNetwork.route(address, .file(plan, type: "application/pdf"))
+                await school.loadExamPlan(using: model, force: true)
+            }
+            await fetch(readerFindFixture(pages: 4))
+            model.openExamPlan()
+            let host = NSHostingView(rootView: FileViewerHost().environment(model).environment(model.navigation))
+            let window = unshownWindow(host, 600, 500, .borderless)
+            defer { window.contentView = nil }
+            @MainActor func shown() -> PDFController? {
+                host.layoutSubtreeIfNeeded()
+                return PDFControllers.controller(for: school.examPlanFile)
+            }
+            await waitUntil { shown()?.pageCount == 4 }
+            let first = try #require(shown())
+            first.go(toPage: 2)
+            await waitUntil { shown()?.pageIndex == 2 }
+            try #require(first.pageIndex == 2)
+
+            let newer = readerFindFixture(pages: 6)
+            await fetch(newer)
+            await waitUntil { shown()?.pageCount == 6 && shown()?.pageIndex == 2 }
+            #expect(shown()?.pageCount == 6 && shown()?.pageIndex == 2)
+            #expect(model.reader.tabs.count == 1)
+
+            // Asked for again, and fetched again without a change, it stays as it is.
+            let second = shown()
+            model.openExamPlan()
+            await fetch(newer)
+            for _ in 0..<20 { _ = shown(); await Task.yield() }
+            #expect(shown() === second && second?.pageIndex == 2)
         }
     }
 
     @Test func choosingTheSameExamPageAgainAsksForItAgain() async throws {
         try await withTestModel { model in
-            model.examPlan.fileURL = URL(filePath: "ExamPlan.pdf")
+            model.account?.school.examPlan.fileURL = URL(filePath: "ExamPlan.pdf")
             model.openExamPlan(page: 5)
-            let first = try #require(model.viewerItem)
+            let first = try #require(model.reader.item)
             model.openExamPlan(page: 5)
-            #expect(model.viewerItem?.startPage == 5)
-            #expect(model.viewerItem?.pageRequest != first.pageRequest)
+            #expect(model.reader.item?.startPage == 5)
+            #expect(model.reader.item?.pageRequest != first.pageRequest)
         }
     }
 
@@ -375,54 +249,5 @@ struct HomeContentSpecTests {
         let now = start.addingTimeInterval(-3 * 24 * 3600)
         let expected = StudyDates.weekRange(try day(5, 0, 0, in: .current), try day(9, 23, 59, in: .current), now: now)
         #expect(StudyDates.lecture(plan, now: now, timeZone: zone) == expected)
-    }
-}
-
-private struct HomeFixtures: ReadTransport {
-    enum Account { case empty, showcase, stress }
-
-    let account: Account
-    let scheduleAt: Date?
-
-    init(_ account: Account, scheduleAt: Date? = nil) {
-        self.account = account
-        self.scheduleAt = scheduleAt
-    }
-
-    func send(_ request: ReadRequest) async throws -> ReadResponse {
-        let body: String?
-        if account == .empty {
-            switch request.routeTemplate {
-            case "calendar/events/v1":
-                body = scheduleAt.map(Self.schedule) ?? FixtureResponses.page("", count: 0)
-            case "courses/v4", "courses/cards/starred/v1", "tasks/v1":
-                body = FixtureResponses.page("", count: 0)
-            case "instantmessages/messagethreads/v4":
-                body = #"{"Threads":{"EntityArray":[],"Total":0},"HasMore":false}"#
-            case "instantmessages/messagethreads/unread/count/v1":
-                body = "0"
-            default:
-                body = nil
-            }
-        } else {
-            let responses = FixtureResponses(showcase: account == .showcase, stress: account == .stress)
-            body = responses.readBody(for: request)
-        }
-        guard let body else { return try await FixtureTransport().send(request) }
-        return ReadResponse(status: 200, contentType: "application/json", body: Data(body.utf8))
-    }
-
-    private static func schedule(at now: Date) -> String {
-        let day = Calendar.current.dateInterval(of: .day, for: now)!
-        let events: [(Int, Date, Date)] = [
-            (1, day.start, day.end),
-            (2, now.addingTimeInterval(3600), now.addingTimeInterval(7200)),
-            (3, now.addingTimeInterval(-1800), now.addingTimeInterval(1800)),
-            (4, now.addingTimeInterval(-7200), now),
-        ]
-        let rows = events.map { id, start, end in
-            #"{"EventId":\#(id),"EventTitle":"Example event","FromDate":"\#(start.ISO8601Format())","ToDate":"\#(end.ISO8601Format())"}"#
-        }
-        return FixtureResponses.page(rows.joined(separator: ","), count: rows.count)
     }
 }

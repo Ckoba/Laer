@@ -57,13 +57,13 @@ struct NewHomeNotifications: View {
     private var barTop: CGFloat { inPopover ? 10 : 0 }
 
     var body: some View {
-        let all = (items ?? activity.items(in: model)).filter(\.appearsOnHome)
+        let all = items ?? activity.items(in: model)
         let stacks = NewHomeNotification.displayedStacks(all, filter: activity.filter, query: activity.query)
         let entries = activity.visibleItems(in: stacks)
         let visibleIDs = entries.map(\.id)
         let limit = Self.rowLimit(builtRows, cursor: cursor.flatMap(visibleIDs.firstIndex(of:)))
         let built = Self.built(stacks, open: activity.openStacks, limit: limit)
-        let initials = SidebarCourseInitials.make(for: model.courses, locale: locale)
+        let initials = SidebarCourseInitials.make(for: model.account?.courses.all ?? [], locale: locale)
         ScrollViewReader { scroll in
             ScrollView {
                 // Overlaid, so the outgoing and incoming lists crossfade in place instead of stacking.
@@ -114,12 +114,6 @@ struct NewHomeNotifications: View {
             .scrollTargetBehavior(NotificationRowEndScroll(rowEnds: inPopover ? rowEnds.map { $0 + headerHeight } : [], openEnd: openEnd.map { $0 + headerHeight }, topInset: headerHeight, bottomInset: 8))
             .mask {
                 VStack(spacing: 0) {
-                    HStack(spacing: 0) {
-                        Rectangle().opacity(tokens.notificationRowUnderBar)
-                        // The popover's scroll bar runs past the filter bar and keeps its strength.
-                        if inPopover { Rectangle().frame(width: 10) }
-                    }
-                    .frame(height: barTop + Self.barHeight)
                     Rectangle()
                     if !inPopover, moreBelow {
                         LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
@@ -230,7 +224,7 @@ struct NewHomeNotifications: View {
         .onChange(of: activity.undoIDs) {
             if activity.undoIDs.isEmpty { undoHovered = false }
         }
-        .onChange(of: model.viewerItem?.id) { _, id in
+        .onChange(of: model.reader.item?.id) { _, id in
             if inPopover, id != nil { activity.popoverIsOpen = false }
         }
         .onAppear {
@@ -351,7 +345,7 @@ struct NewHomeNotifications: View {
             let searchOpen = activity.searchIsOpen
             ZStack(alignment: .leading) {
                 HStack(spacing: 0) {
-                    ForEach([nil] + NewHomeNotification.Kind.homeFilters.map(Optional.some), id: \.self) { kind in
+                    ForEach([nil] + NewHomeNotification.Kind.allCases.map(Optional.some), id: \.self) { kind in
                         filterButton(kind, all: all)
                             .frame(width: segment)
                             .opacity(searchOpen ? 0 : 1)
@@ -374,7 +368,7 @@ struct NewHomeNotifications: View {
                     .help("Search notifications")
                     .disabled(searchOpen)
                     .accessibilityHidden(searchOpen)
-                    .modifier(NotificationFindShortcut(enabled: !searchOpen && model.viewerItem == nil))
+                    .modifier(NotificationFindShortcut(enabled: !searchOpen && model.reader.item == nil))
                 }
                 .segmentPill(selection: activity.filter) {
                     FilterSegmentPill(tokens: tokens, focused: focus == .filter(activity.filter))
@@ -402,7 +396,7 @@ struct NewHomeNotifications: View {
                             Image(systemName: Symbol.clearField)
                                 .symbolRenderingMode(.hierarchical)
                                 .font(.system(size: 14))
-                                .foregroundStyle(tokens.notificationSearchClearFill(focused: focus == .searchClear))
+                                .foregroundStyle(tokens.notificationSearchClearFill(focused: focus == .searchClear, inPopover: inPopover))
                                 .frame(width: 24, height: 24)
                         }
                         .focused($focus, equals: .searchClear)
@@ -424,7 +418,7 @@ struct NewHomeNotifications: View {
         .frame(height: Self.barHeight)
         .clipShape(Capsule())
 
-        controls.newUIGlass(in: Capsule())
+        controls.floatingSurface(in: Capsule(), inPopover: inPopover)
     }
 
     /// One change: the list crossfades and the shared pill slides, both only for a click.
@@ -561,7 +555,7 @@ struct NewHomeNotifications: View {
 
     private func select(_ item: NewHomeNotification, animate: Bool) {
         cursor = item.id
-        NewHomeInput.animate(animate && !reduceMotion ? .easeOut(duration: 0.20) : nil) {
+        NewHomeInput.animate(animate && !reduceMotion ? Motion.base : nil) {
             activity.select(item, using: model)
         }
         focusList(fromPointer: animate)
@@ -581,7 +575,7 @@ struct NewHomeNotifications: View {
 
     private func setStack(_ stack: NewHomeNotification.Stack, expanded: Bool, animate: Bool) {
         cursor = stack.items[0].id
-        NewHomeInput.animate(animate && !reduceMotion ? .easeOut(duration: 0.18) : nil) {
+        NewHomeInput.animate(animate && !reduceMotion ? Motion.base : nil) {
             if expanded { activity.openStacks.insert(stack.id) } else { activity.openStacks.remove(stack.id) }
             if !expanded, stack.items.dropFirst().contains(where: { $0.id == activity.selectedID }) {
                 activity.selectedID = nil
@@ -591,11 +585,11 @@ struct NewHomeNotifications: View {
     }
 
     private func settle(_ items: [NewHomeNotification], animate: Bool) {
-        let hadItems = activity.items(in: model).contains(where: \.appearsOnHome)
-        NewHomeInput.animate(animate && !reduceMotion ? .smooth(duration: 0.24) : nil) {
+        let hadItems = !activity.items(in: model).isEmpty
+        NewHomeInput.animate(animate && !reduceMotion ? Motion.base : nil) {
             activity.settle(Set(items.map(\.id)), using: model)
         }
-        if hadItems, animate, !reduceMotion, !activity.items(in: model).contains(where: \.appearsOnHome) {
+        if hadItems, animate, !reduceMotion, activity.items(in: model).isEmpty {
             clearedPending = true
         }
         focusList(fromPointer: animate)
@@ -608,7 +602,7 @@ struct NewHomeNotifications: View {
     }
 
     private func undo(animate: Bool) {
-        let animation = NewHomeInput.pointerAnimation(.easeOut(duration: 0.18), pointer: animate, reduceMotion: reduceMotion)
+        let animation = NewHomeInput.pointerAnimation(Motion.base, pointer: animate, reduceMotion: reduceMotion)
         NewHomeInput.animate(animation) {
             activity.undo(using: model)
         }
@@ -788,12 +782,16 @@ private struct NewHomeNotificationRow: View {
 
     private var tokens: NewUITokens { model.newUITokens(scheme: scheme) }
     private var muted: Color { tokens.notificationRowSecondary(inPopover: inPopover) }
+    /// The preview and the time stand a step behind the title. An open row's fill is darker, so its text keeps the full ink.
+    private var quiet: Color {
+        inPopover || selected || tokens.increaseContrast ? muted : tokens.color(scheme == .dark ? 0xA2A2A8 : 0x606065)
+    }
     private var active: Bool {
         NewHomeInput.rowShowsKeyboardFill(
             listCursor: focused, rowOrClearFocused: rowFocused || clearFocused, isCursor: isCursor, searchEditing: searchEditing)
     }
     private var actionFocus: NewUITokens.FocusAppearance { tokens.notificationActionFocus(inPopover: inPopover) }
-    private var textInset: CGFloat { rowInset + 44 }
+    private var textInset: CGFloat { rowInset + 46 }
     private var radius: CGFloat { inPopover ? 15 : 10 }
 
     var body: some View {
@@ -835,13 +833,13 @@ private struct NewHomeNotificationRow: View {
         }
         .background {
             NewHomeNotificationSwipe(isEnabled: canSwipe, move: { dx in
-                trackpadDrag = dx >= 0 ? dx : dx * 0.2
+                trackpadDrag = Self.pulled(dx)
             }, finish: { dx, velocity in
                 if dx > width * 0.4 || (dx > 12 && velocity > 540) {
                     settle(true)
                     trackpadDrag = 0
                 } else {
-                    NewHomeInput.animate(reduceMotion ? nil : .spring(duration: 0.23, bounce: 0.12)) {
+                    NewHomeInput.animate(reduceMotion ? nil : Motion.pop) {
                         trackpadDrag = 0
                     }
                 }
@@ -852,6 +850,9 @@ private struct NewHomeNotificationRow: View {
         .transition(reduceMotion ? .identity : .offset(x: 32).combined(with: .opacity))
     }
 
+    /// The row follows the pointer to the right, where it clears, and gives only a little to the left.
+    private static func pulled(_ dx: CGFloat) -> CGFloat { dx >= 0 ? dx : dx * 0.2 }
+
     private var fill: Color {
         tokens.notificationRowFill(expanded: selected, focused: active, hovered: hovered, inPopover: inPopover)
     }
@@ -860,22 +861,27 @@ private struct NewHomeNotificationRow: View {
         Button(action: open) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(item.title)
+                    // Opened, a post names its course on the button that leads there, so its text stays where it was.
+                    Text(item.closedTitle ?? item.title)
                         .font(NewUITokens.font(.content, item.isUnread ? .semibold : .regular))
                         .foregroundStyle(tokens.text)
-                        .lineLimit(selected ? nil : 3)
+                        .lineLimit(selected ? nil : item.closedTitle == nil ? 3 : 1)
+                        .accessibilityLabel(item.title)
                         .lineSpacing(1)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if let arrival = item.arrival(now: now, calendar: calendar, locale: locale) {
-                        Text(arrival).font(NewUITokens.font(.secondary)).foregroundStyle(muted).fixedSize()
+                        Text(arrival).font(NewUITokens.font(.micro)).monospacedDigit().foregroundStyle(quiet).fixedSize()
+                            .help(item.date.map { UpdatesFeedTime.exact($0, calendar: calendar, locale: locale) } ?? "")
                     }
                 }
                 if !selected, let preview {
-                    preview.lineLimit(2)
-                        .lineSpacing(1)
-                        .font(NewUITokens.font(.content))
-                        .fixedSize(horizontal: false, vertical: true)
+                    Group {
+                        if due == nil { WholeWordText(text: previewBody, native: NewUITokens.nativeFont(.menu), lines: 2).foregroundStyle(quiet) } else { preview.lineLimit(2) }
+                    }
+                    .lineSpacing(1)
+                    .font(NewUITokens.font(.menu))
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .multilineTextAlignment(.leading)
@@ -888,6 +894,7 @@ private struct NewHomeNotificationRow: View {
             fill: tokens.notificationRowPress(expanded: selected, focused: active, hovered: hovered, inPopover: inPopover),
             radius: radius
         ))
+        .help(item.closedTitle == nil ? "" : item.title)
         // Rows are keyboard stops whatever the Full Keyboard Access setting is, as Home schedule events are.
         .focusable()
         .focusEffectDisabled()
@@ -899,8 +906,7 @@ private struct NewHomeNotificationRow: View {
             DragGesture(minimumDistance: 12)
                 .updating($drag) { value, offset, _ in
                     guard abs(value.translation.width) > abs(value.translation.height) else { return }
-                    let dx = value.translation.width
-                    offset = dx >= 0 ? dx : dx * 0.2
+                    offset = Self.pulled(value.translation.width)
                 }
                 .onEnded { value in
                     let dx = value.translation.width
@@ -934,18 +940,18 @@ private struct NewHomeNotificationRow: View {
     }
 
     private func stackActions(_ stack: NewHomeNotification.Stack) -> some View {
-        HStack(spacing: 4) {
-            NewHomeButton(shaped: true, radius: 12, focusAppearance: actionFocus, action: toggleStack) {
-                Label(stack.label, systemImage: Symbol.expand)
-                    .labelStyle(NotificationStackLabelStyle(flipped: stackIsOpen))
-                    .padding(.horizontal, 9)
-                    .frame(minHeight: 24)
-                    .background(tokens.tint, in: Capsule())
-            }
-            .accessibilityValue(stackIsOpen ? "Expanded" : "Collapsed")
+        NewHomeButton(shaped: true, radius: 12, focusAppearance: actionFocus, action: toggleStack) {
+            Label(stack.label, systemImage: Symbol.expand)
+                .labelStyle(NotificationStackLabelStyle(flipped: stackIsOpen))
+                .padding(.horizontal, 9)
+                .frame(minHeight: 24)
+                .background(tokens.tint, in: Capsule())
         }
+        .accessibilityValue(stackIsOpen ? "Expanded" : "Collapsed")
         .font(NewUITokens.font(.secondary, .medium))
-        .padding(.top, 2)
+        // Quieter than the names over it, and clear of the badge.
+        .foregroundStyle(muted)
+        .padding(.top, 5)
     }
 
     private var expanded: some View {
@@ -954,7 +960,7 @@ private struct NewHomeNotificationRow: View {
             if let due { Text(due).foregroundStyle(dueColor) }
             if !item.body.isEmpty { NewHomeSelectableText(text: item.body) }
             if case .task(let task) = item.destination, task.opensAssignment,
-               let elementId = task.elementId, elementId > 0, ParityGate.assignments {
+               let elementId = task.elementId, elementId > 0 {
                 NewHomeAssignmentContent(task: task, elementId: elementId)
             }
             messageAttachment
@@ -963,9 +969,12 @@ private struct NewHomeNotificationRow: View {
                     NewHomeButton(radius: 12, focusAppearance: actionFocus, action: openDestination) {
                         Label(title, systemImage: Symbol.disclosure)
                             .labelStyle(NotificationStackLabelStyle())
-                            .padding(.horizontal, 2)
+                            .lineLimit(1)
+                            .padding(.horizontal, Space.s8)
                             .frame(minHeight: 24)
                     }
+                    // The words keep the text's edge; the fill reaches past them.
+                    .padding(.leading, -Space.s8)
                 }
                 Spacer(minLength: 0)
                 NewHomeButton(shaped: true, radius: 12, focusAppearance: actionFocus, action: { settle(NewHomeInput.isPointer) }) {
@@ -986,8 +995,8 @@ private struct NewHomeNotificationRow: View {
 
     @ViewBuilder private var messageAttachment: some View {
         if case .message(let threadId) = item.destination, let message = item.attachment {
-            let state = model.downloadStates[AppModel.messageAttachmentKey(message.messageId)]
-            let url = model.messageAttachmentWebsiteURL(message)
+            let state = model.account?.files.states[AccountFiles.messageAttachmentKey(message.messageId)]
+            let url = model.account?.files.messageAttachmentWebsiteURL(message)
             let websiteOnly = state == .websiteOnly || url.map { address in
                 model.site.map { !ItslearningHosts.isHostedFile(address, site: $0.baseURL) } ?? true
             } == true
@@ -997,13 +1006,14 @@ private struct NewHomeNotificationRow: View {
                 HStack(spacing: 4) {
                     NewHomeButton(action: {
                         Task {
-                            if let address = await model.openMessageAttachment(message, threadId: threadId, fromNotification: true) {
+                            if let address = await model.account?.files.openMessageAttachment(message, threadId: threadId, fromNotification: true) {
                                 NSWorkspace.shared.open(address)
                             }
                         }
                     }) {
                         NotificationFileLabel(title: title, websiteOnly: websiteOnly && url != nil)
                     }
+                    .padding(.leading, -Space.s8)
                     .disabled(state == .downloading)
                     .help(websiteOnly && url != nil ? "Open attachment on the website" : "Open file")
                     if state == .downloading { ProgressView().controlSize(.small) }
@@ -1021,7 +1031,7 @@ private struct NewHomeNotificationRow: View {
 
     private var destinationLabel: String? {
         switch item.destination {
-        case .update: String(localized: "Updates")
+        case .update: item.closedTitle == nil ? String(localized: "Updates") : item.courseTitle ?? String(localized: "Updates")
         case .site: String(localized: "Open")
         case .message: String(localized: "Messages")
         case .task: String(localized: "Assignment")
@@ -1038,13 +1048,15 @@ private struct NewHomeNotificationRow: View {
         item.isOverdue(now: now) ? tokens.courseOverdue : muted
     }
 
+    private var previewBody: String { item.body.split(whereSeparator: \.isNewline).joined(separator: " ") }
+
     private var preview: Text? {
         // Two lines of preview read on past a greeting on its own line ("Dear all,").
-        let body = item.body.nonEmpty.map { Text($0.split(whereSeparator: \.isNewline).joined(separator: " ")).foregroundColor(muted) }
+        let body = item.body.isEmpty ? nil : Text(previewBody).foregroundColor(quiet)
         guard let due else { return body }
         let deadline = Text(due).foregroundColor(dueColor)
         guard let body else { return deadline }
-        return Text("\(deadline) · \(body)").foregroundColor(muted)
+        return Text("\(deadline) · \(body)").foregroundColor(quiet)
     }
 
     private var badge: some View {
@@ -1052,10 +1064,7 @@ private struct NewHomeNotificationRow: View {
         let name = course ?? item.person
         let courseTint = item.courseId.map { tokens.courseColors(for: $0).tint }
         let courseInk = item.courseId.map { tokens.sidebarCourseBadgeInk(for: $0) }
-        let personAvatar = course == nil ? item.person.map { tokens.messageAvatar(for: Avatar.tintSeed($0)) } : nil
-        let background = inPopover
-            ? (scheme == .dark ? tokens.notificationPopoverSurface : Color(white: 0.92))
-            : tokens.canvas
+        let personAvatar = course == nil ? item.person.map { tokens.messageAvatar(for: model.personColor($0)) } : nil
         return Group {
             if let name {
                 Text((course == nil ? nil : courseInitials) ?? NewHomeNames.initials(name, locale: locale))
@@ -1070,17 +1079,31 @@ private struct NewHomeNotificationRow: View {
         }
         .frame(width: 32, height: 32)
         .background(courseTint ?? personAvatar?.fill ?? tokens.notificationNeutralAvatar,
-                    in: RoundedRectangle(cornerRadius: course == nil ? 16 : 9))
+                    in: RoundedRectangle(cornerRadius: course == nil ? 16 : 9, style: .continuous))
+        // The kind sits in a bite cut out of the badge, so what is under the row shows round it on every fill.
+        .mask { NotificationBadgeBite().fill(style: FillStyle(eoFill: true)) }
         .overlay(alignment: .bottomTrailing) {
             Image(systemName: item.kind.symbol)
-                .font(.system(size: 11, weight: .medium))
+                .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(muted)
-                .frame(width: 16, height: 16)
-                .background(background, in: Circle())
-                .offset(x: 6, y: 6)
+                .frame(width: NotificationBadgeBite.size, height: NotificationBadgeBite.size)
+                .offset(x: NotificationBadgeBite.offset, y: NotificationBadgeBite.offset)
         }
         .help(course ?? item.person ?? item.kind.label)
         .accessibilityHidden(true)
+    }
+}
+
+/// The badge's square with a round bite at its lower trailing corner, where the kind's symbol sits.
+private struct NotificationBadgeBite: Shape {
+    static let size: CGFloat = 18
+    static let offset: CGFloat = 6
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path(rect)
+        path.addEllipse(in: CGRect(x: rect.maxX + Self.offset - Self.size, y: rect.maxY + Self.offset - Self.size,
+                                   width: Self.size, height: Self.size))
+        return path
     }
 }
 
@@ -1109,11 +1132,11 @@ private struct NewHomeAssignmentContent: View {
                     VStack(spacing: 0) {
                         ForEach(files) { file in
                             let title = file.name?.nonEmpty ?? String(localized: "Attachment")
-                            let state = model.downloadStates[AppModel.assignmentAttachmentKey(file, elementId: elementId)]
+                            let state = model.account?.files.states[AccountFiles.assignmentAttachmentKey(file, elementId: elementId)]
                             HStack(spacing: 4) {
                                 NewHomeButton {
                                     Task {
-                                        if let address = await model.openHomeAssignmentAttachment(file, task: task) {
+                                        if let address = await model.account?.files.openHomeAssignmentAttachment(file, task: task) {
                                             NSWorkspace.shared.open(address)
                                         }
                                     }
@@ -1159,11 +1182,11 @@ private struct NotificationFileLabel: View {
             }
         } icon: {
             Image(systemName: Symbol.file(fileName: title))
-                .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(tokens.fileKindColor(fileName: title))
                 .frame(width: 18)
         }
-        .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+        .padding(.horizontal, Space.s8)
+        .frame(minHeight: 30, alignment: .leading)
     }
 }
 
@@ -1201,6 +1224,14 @@ enum NewHomeInput {
         guard let event = NSApp.currentEvent else { return false }
         return event.type == .leftMouseUp || event.type == .leftMouseDown
     }
+
+    /// The second click of a double-click. The first may have moved the page, and what is under the pointer now is not what
+    /// the person clicked.
+    @MainActor static var isRepeatedClick: Bool { isPointer && (NSApp.currentEvent?.clickCount ?? 0) > 1 }
+
+    /// A key is being handled. Not the opposite of `isPointer`: work that began with a click may run on after it.
+    /// Return presses a button on its way down, Space on its way up.
+    @MainActor static var isKeyPress: Bool { [.keyDown, .keyUp].contains(NSApp.currentEvent?.type) }
 
     /// A row is keyboard-filled when the list's cursor is on it. Real focus left on a row the arrow keys have moved off fills nothing.
     /// While the search field holds the keyboard no row is filled, whatever SwiftUI's focus state says.
@@ -1243,12 +1274,12 @@ struct NewHomeBell: View {
         if !hidesForWideHome || !activity.isWide {
             let tokens = NewUITokens(scheme: scheme)
             let items = activity.items(in: model)
-            let unread = items.count { $0.appearsOnHome && $0.isUnread }
+            let unread = items.count(where: \.isUnread)
             let count = unread.formatted()
             let badgeWidth: CGFloat = switch count.count {
-            case 1: 15
-            case 2: 19
-            default: max(25, 7 * CGFloat(count.count) + 4)
+            case 1: Self.badgeHeight
+            case 2: 17
+            default: max(23, 6 * CGFloat(count.count) + 5)
             }
             let title = unread == 0 ? String(localized: "Notifications") : String(localized: "Notifications, \(unread) unread")
             NewHomeButton(selected: activity.popoverIsOpen, keyboardFocused: focused, radius: 7, action: togglePopover) {
@@ -1257,19 +1288,28 @@ struct NewHomeBell: View {
                     .symbolEffect(.bounce, value: activity.bellBounceCount)
                     .symbolEffectsRemoved(reduceMotion)
                     .font(.system(size: 14))
-                    .foregroundStyle(tokens.muted)
+                    .foregroundStyle(Color.textMuted)
                     .frame(width: 28, height: 28)
-                    .frame(width: unread > 0 ? 18 + badgeWidth : 28, alignment: .leading)
+                    .overlay(alignment: .topLeading) {
+                        // Cut out of the bell itself, so the gap round the count is right on every fill behind it.
+                        if unread > 0 {
+                            Capsule().frame(width: badgeWidth + 3, height: Self.badgeHeight + 3)
+                                .offset(x: Self.badgeOrigin.x - 1.5, y: Self.badgeOrigin.y - 1.5)
+                                .blendMode(.destinationOut)
+                        }
+                    }
+                    .compositingGroup()
+                    .frame(width: unread > 0 ? max(Self.badgeOrigin.x + badgeWidth, 28) : 28, alignment: .leading)
                     .overlay(alignment: .topLeading) {
                         if unread > 0 {
                             Text(count)
                                 .contentTransition(.numericText(value: Double(unread)))
                                 .transition(.opacity.combined(with: .scale(0.85)))
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.system(size: 9, weight: .bold))
                                 .foregroundStyle(tokens.bellBadgeInk)
-                                .frame(width: badgeWidth, height: 15)
+                                .frame(width: badgeWidth, height: Self.badgeHeight)
                                 .background(tokens.text, in: Capsule())
-                                .offset(x: 18)
+                                .offset(x: Self.badgeOrigin.x, y: Self.badgeOrigin.y)
                                 .allowsHitTesting(false)
                         }
                     }
@@ -1288,10 +1328,14 @@ struct NewHomeBell: View {
                 }
             }
             // Reserve the same trailing space when the count changes.
-            .frame(width: max(43, 18 + badgeWidth), alignment: .leading)
-            .motion(.smooth(duration: 0.22), value: unread)
+            .frame(width: Self.badgeOrigin.x + max(23, badgeWidth), alignment: .leading)
+            .motion(Motion.base, value: unread)
         }
     }
+
+    /// The count sits on the bell's shoulder, smaller than the bell, so the two read as one.
+    private static let badgeHeight: CGFloat = 12
+    private static let badgeOrigin = CGPoint(x: 16, y: 3)
 
     static func popoverSurface(_ scheme: ColorScheme) -> Color {
         NewUITokens(scheme: scheme).notificationPopoverSurface

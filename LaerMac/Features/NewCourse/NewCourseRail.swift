@@ -1,19 +1,18 @@
 import SwiftUI
 
-/// The collapsed Plans overview: a thin rail of ticks, one per plan, at the far left of the course content
-/// (owner, 7 Dec 2026). The tick under the pointer grows like a Dock icon, its neighbours a little less, and a
-/// small preview of the plan floats beside it, over the content. A click on a
-/// tick jumps to that plan; the button at the top of the content opens the overview panel (`NewCourseOverview`).
+/// A thin rail of ticks, one per plan, at the far left of the course content (owner, 7 Dec 2026): where in the course the
+/// list stands, and a click from any other place in it. The plans on screen have full ink and the next one is longer. The
+/// tick under the pointer grows like a Dock icon, its neighbours a little less, and a small preview of the plan floats
+/// beside it, over the content.
 ///
 /// The rail keeps its own state, so the pointer moving along it redraws the rail and nothing else: the
 /// list of plans does not read it.
 struct NewCourseRail: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    let courseId: Int
     let layout: NewCoursePlansLayout
+    let marks: [NewCourseRailMark]
     /// Read here, not passed in, so the plan in view changing redraws the rail alone.
     let positions: NewCoursePlanPositions
     let hue: NewUITokens.CourseColors
@@ -24,11 +23,11 @@ struct NewCourseRail: View {
     @State private var hovered: Int?
 
     init(
-        courseId: Int, layout: NewCoursePlansLayout, positions: NewCoursePlanPositions, hue: NewUITokens.CourseColors,
+        layout: NewCoursePlansLayout, marks: [NewCourseRailMark], positions: NewCoursePlanPositions, hue: NewUITokens.CourseColors,
         availableHeight: CGFloat, select: @escaping (Int) -> Void
     ) {
-        self.courseId = courseId
         self.layout = layout
+        self.marks = marks
         self.positions = positions
         self.hue = hue
         self.availableHeight = availableHeight
@@ -46,42 +45,39 @@ struct NewCourseRail: View {
     private typealias Geometry = NewCourseRailGeometry
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
     private var current: Int? {
-        layout.markedPlanID(openFile: model.viewerItem?.id, inView: positions.current)
+        layout.markedPlanID(openFile: model.reader.item?.id, inView: positions.current)
     }
 
     var body: some View {
-        let marks = layout.railMarks
-        // The ticks are centred in their room, clear of the overview button at its top.
+        // The ticks are centred in their room.
         let top = Geometry.railTop(ticksHeight: Geometry.contentHeight(of: marks, spacing: spacing(for: marks)), room: availableHeight)
-        VStack(alignment: .leading, spacing: 0) {
-            Color.clear.frame(height: Geometry.headerHeight)
-            ticks(marks)
-        }
+        ticks(marks)
         .padding(.top, top)
-        .frame(width: NewCourseMetrics.railWidth)
+        .frame(width: Geometry.railWidth)
         .overlay(alignment: .topLeading) { preview(marks, railTop: top) }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered == nil)
+        .motion(Motion.fast, value: hovered == nil)
     }
 
     // MARK: Ticks
 
     /// A long course's ticks close up to fit under the header instead of running off the window.
     private func spacing(for marks: [NewCourseRailMark]) -> CGFloat {
-        Geometry.spacing(for: marks, fitting: max(availableHeight - Geometry.headerHeight, 0))
+        Geometry.spacing(for: marks, fitting: max(availableHeight, 0))
     }
 
     private func ticks(_ marks: [NewCourseRailMark]) -> some View {
         let spacing = spacing(for: marks)
         let falloffs = Geometry.falloffs(of: marks, hovered: hovered, spacing: spacing)
-        let marked = current
+        let marked = current, shown = positions.onScreen
         return VStack(alignment: .leading, spacing: spacing) {
             ForEach(Array(marks.enumerated()), id: \.offset) { index, mark in
-                tick(mark, falloff: falloffs[index], current: marked)
+                tick(mark, falloff: falloffs[index], current: marked, onScreen: shown)
             }
         }
         .padding(.vertical, Geometry.inset)
         // Ticks grow towards the content, past the rail's own width.
-        .frame(width: NewCourseMetrics.railWidth, alignment: .leading)
+        .padding(.leading, Geometry.leadingInset)
+        .frame(width: Geometry.railWidth, alignment: .leading)
         .contentShape(Rectangle())
         .onContinuousHover { phase in
             switch phase {
@@ -95,28 +91,25 @@ struct NewCourseRail: View {
         .gesture(SpatialTapGesture().onEnded { tap in
             if let id = Geometry.planID(atY: tap.location.y, marks: marks, spacing: spacing) { select(id) }
         })
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
+        .motion(Motion.fast, value: hovered)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Jump to plan")
-        .accessibilityValue(planTitle(marked) ?? "")
+        .accessibilityValue(planTitle(positions.current) ?? "")
         .accessibilityAdjustableAction { direction in step(direction, marks: marks) }
-        .accessibilityIdentifier("course.overview.ticks")
+        .accessibilityIdentifier("course.plans.ticks")
     }
 
-    @ViewBuilder private func tick(_ mark: NewCourseRailMark, falloff: CGFloat, current: Int?) -> some View {
+    @ViewBuilder private func tick(_ mark: NewCourseRailMark, falloff: CGFloat, current: Int?, onScreen: Set<Int>) -> some View {
         switch mark {
-        case .tick(let id, let isPast):
-            let isCurrent = id == current
-            let _ = isCurrent ? NewCourseRenders.note(.currentMark) : ()
-            let fill = isCurrent ? hue.hue : id == hovered ? tokens.text : isPast ? tokens.coursePastMuted : tokens.muted
+        case .tick(let id, let folded, let isNext):
+            // The open file's plan is the one looked at, wherever the list stands.
+            let isOpen = model.reader.item != nil && (current == id || current.map(folded.contains) == true)
+            let isShown = onScreen.contains(id) || folded.contains(where: onScreen.contains)
+            let _ = isShown ? NewCourseRenders.note(.currentMark) : ()
             Capsule()
-                .fill(fill)
-                .frame(width: Geometry.width(isCurrent: isCurrent, falloff: falloff), height: Geometry.thickness(falloff: falloff))
+                .fill(isOpen ? hue.hue : isNext || id == hovered ? tokens.text : isShown ? tokens.muted : tokens.railTick)
+                .frame(width: Geometry.width(isNext: isNext, falloff: falloff), height: Geometry.thickness(falloff: falloff))
                 .frame(height: Geometry.tickHeight)
-        case .now:
-            Capsule().fill(tokens.now)
-                .frame(width: Geometry.nowWidth, height: Geometry.drawnThickness(of: mark))
-                .frame(height: Geometry.height(of: mark))
         case .gap:
             Color.clear.frame(height: Geometry.gapHeight)
         }
@@ -130,15 +123,24 @@ struct NewCourseRail: View {
            let centre = Geometry.center(of: hovered, marks: marks, spacing: spacing(for: marks)) {
             NewCourseRailPreviewPlacement(tickCenter: centre, railTop: railTop, available: availableHeight) {
                 NewCourseRailPreviewCard(
-                    content: NewCourseRailPreview(entry: entry),
-                    isCancelled: entry.isCancelled
+                    content: preview(of: entry, marks: marks), isCancelled: entry.isCancelled
                 )
             }
-            .padding(.leading, Geometry.widest + 8)
+            .padding(.leading, Geometry.widest + Space.s8)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
             .transition(.opacity)
         }
+    }
+
+    /// A folded topic's tick says which topic it is.
+    private func preview(of entry: NewCoursePlanEntry, marks: [NewCourseRailMark]) -> NewCourseRailPreview {
+        let folded = marks.lazy.compactMap { if case .tick(entry.id, let folded, _) = $0 { folded } else { nil } }.first ?? []
+        guard !folded.isEmpty else { return NewCourseRailPreview(entry: entry) }
+        guard let section = layout.section(containing: entry.id) else {
+            return NewCourseRailPreview(topic: String(localized: "Undated"), range: nil, plans: layout.undated)
+        }
+        return NewCourseRailPreview(topic: section.name ?? entry.oneLineTitle, range: section.range, plans: section.entries)
     }
 
     // MARK: Accessibility
@@ -148,13 +150,17 @@ struct NewCourseRail: View {
         return layout.entriesInOrder.first { $0.id == id }?.displayTitle
     }
 
-    /// VoiceOver's adjust gesture moves through the plans and jumps to each.
+    /// VoiceOver's adjust gesture moves through the plans and jumps to each, from the one in view: an open file's plan
+    /// stays the marked one wherever the list goes.
     private func step(_ direction: AccessibilityAdjustmentDirection, marks: [NewCourseRailMark]) {
         let ids = marks.compactMap { mark -> Int? in
-            if case .tick(let id, _) = mark { id } else { nil }
+            if case .tick(let id, _, _) = mark { id } else { nil }
         }
         guard !ids.isEmpty else { return }
-        let index = current.flatMap(ids.firstIndex(of:))
+        let inView = positions.current
+        let index = marks.filter { $0 != .gap }.firstIndex { mark in
+            if case .tick(let id, let folded, _) = mark { id == inView || inView.map(folded.contains) == true } else { false }
+        }
         switch direction {
         case .increment: select(ids[min((index ?? -1) + 1, ids.count - 1)])
         case .decrement: select(ids[max((index ?? ids.count) - 1, 0)])
@@ -164,7 +170,7 @@ struct NewCourseRail: View {
 }
 
 /// The floating preview beside a hovered tick: the plan's title in bold, when it takes place and two or
-/// three lines of what it holds. Glass, as everything that floats over the cards.
+/// three lines of what it holds.
 struct NewCourseRailPreviewCard: View {
     @Environment(\.colorScheme) private var scheme
 
@@ -205,11 +211,7 @@ struct NewCourseRailPreviewCard: View {
         .padding(.horizontal, Space.cardPad)
         .padding(.vertical, Space.s8)
         .frame(width: Self.width, alignment: .leading)
-        // A light tint under the glass keeps the text legible over the plans scrolling beneath.
-        .background(shape.fill(tokens.glassPanelTint))
-        .newUIGlass(in: shape, edged: false)
-        .overlay { shape.strokeBorder(tokens.glassHairline, lineWidth: 0.5) }
-        .shadow(color: .black.opacity(scheme == .dark ? 0.35 : 0.12), radius: 14, y: 6)
+        .floatingSurface(in: shape, depth: .panel)
     }
 }
 

@@ -1,7 +1,7 @@
 import LaerCore
 import SwiftUI
 
-/// The reply and new-message field: an attach button, the field and Send, each a separate glass
+/// The reply and new-message field: an attach button, the field and Send, each a separate floating
 /// control floating over the conversation with nothing solid behind them.
 struct NewMessagesComposer: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -12,19 +12,22 @@ struct NewMessagesComposer: View {
     let placeholder: String
     /// Who gets the message, for the Send button's spoken label.
     let sendLabel: String
-    var recipients: Int = 0
-    var needsRecipient = false
+    /// How many people a new message is for; nil in a reply.
+    var recipients: Int?
     var draftSaveFailed = false
     /// Files the draft had before Laer quit, which are not kept.
     var missingFiles: [String] = []
     var focusesOnAppear = false
+    /// Given by a page that asks where the keyboard went.
+    var pageKeyboard: MessageKeyboard?
     let send: (Animation?) async -> Void
     /// The clicking send's animation, kept only for the run it started (its start and finish are async).
     @State private var sendAnimation: Animation?
-    @State private var keyboard = MessageKeyboard()
+    @State private var ownKeyboard = MessageKeyboard()
     @FocusState private var focused: Bool
 
-    private var canSend: Bool { compose.canSend(text: text, recipients: recipients, needsRecipient: needsRecipient) }
+    private var keyboard: MessageKeyboard { pageKeyboard ?? ownKeyboard }
+    private var canSend: Bool { compose.canSend(text: text, recipients: recipients) }
 
     var body: some View {
         let tokens = NewUITokens(scheme: scheme)
@@ -40,16 +43,16 @@ struct NewMessagesComposer: View {
             }
             if draftSaveFailed { note(String(localized: "The draft couldn’t be saved on this Mac."), tokens) }
             HStack(alignment: .bottom, spacing: Space.s8) {
-                NewHomeButton(radius: Size.controlGlass / 2, pressScale: 0.97, action: pickAttachment) {
+                NewHomeButton(shaped: true, radius: Size.controlFloating / 2, pressScale: 0.97, action: pickAttachment) {
                     Image(systemName: Symbol.attach).font(.system(size: GlyphSize.row)).foregroundStyle(tokens.muted)
-                        .frame(width: Size.controlGlass, height: Size.controlGlass)
+                        .frame(width: Size.controlFloating, height: Size.controlFloating)
                 }
-                .newMessagesGlass(Circle())
+                .floatingSurface(in: Circle())
                 .disabled(compose.action.isRunning || compose.attachments.isLoading)
                 .help("Attach files")
                 .accessibilityLabel("Attach files")
 
-                TextField(placeholder, text: $text, axis: .vertical)
+                TextField(placeholder, text: $text, prompt: Text(placeholder).foregroundStyle(tokens.muted), axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(NewUITokens.font(.body))
                     .lineLimit(1...6)
@@ -59,9 +62,9 @@ struct NewMessagesComposer: View {
                     .focusEffectDisabled()
                     .padding(.horizontal, narrow ? Space.s12 : Space.s16)
                     .padding(.vertical, Space.s8)
-                    .frame(maxWidth: .infinity, minHeight: Size.controlGlass, alignment: .leading)
-                    .newMessagesGlass(RoundedRectangle(cornerRadius: Size.controlGlass / 2, style: .continuous))
-                    .contentShape(RoundedRectangle(cornerRadius: Size.controlGlass / 2, style: .continuous))
+                    .frame(maxWidth: .infinity, minHeight: Size.controlFloating, alignment: .leading)
+                    .floatingSurface(in: RoundedRectangle(cornerRadius: Size.controlFloating / 2, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: Size.controlFloating / 2, style: .continuous))
                     .onTapGesture { focused = true }
                     .disabled(compose.action.isRunning)
                     .accessibilityLabel(placeholder)
@@ -75,7 +78,7 @@ struct NewMessagesComposer: View {
 
     private func sendButton(_ tokens: NewUITokens) -> some View {
         let enabled = canSend || compose.action.isRunning
-        return NewHomeButton(shaped: true, radius: Size.controlGlass / 2, pressScale: 0.94, action: startSend) {
+        return NewHomeButton(shaped: true, radius: Size.controlFloating / 2, pressScale: 0.94, action: startSend) {
             Group {
                 if compose.action.isRunning {
                     ProgressView().controlSize(.small).tint(tokens.sentInk)
@@ -85,11 +88,11 @@ struct NewMessagesComposer: View {
                         .transition(.opacity.combined(with: .scale(0.9)))
                 }
             }
-            .frame(width: Size.controlGlass, height: Size.controlGlass)
-            .foregroundStyle(enabled ? tokens.sentInk : tokens.muted)
+            .frame(width: Size.controlFloating, height: Size.controlFloating)
+            .foregroundStyle(enabled ? tokens.sentInk : Color.disabledLabel)
         }
         .background(enabled ? tokens.sentBubble : .clear, in: Circle())
-        .newMessagesGlass(Circle())
+        .floatingSurface(in: Circle())
         .animation(reduceMotion ? nil : sendAnimation, value: compose.action.isRunning)
         .onChange(of: compose.action.isRunning) { _, running in if !running { sendAnimation = nil } }
         .disabled(!canSend)
@@ -105,11 +108,10 @@ struct NewMessagesComposer: View {
             ForEach(compose.attachments.files) { file in
                 HStack(spacing: Space.s6) {
                     Image(systemName: Symbol.file(fileName: file.name))
-                        .symbolRenderingMode(.hierarchical)
                         .font(.system(size: GlyphSize.control))
                         .foregroundStyle(tokens.fileKindColor(fileName: file.name))
                         .accessibilityHidden(true)
-                    Text(NewMessagesText.attachmentTitle(file.name)).font(NewUITokens.font(.caption, .medium)).lineLimit(1)
+                    Text(NewMaterialFileRow.displayName(file.name)).font(NewUITokens.font(.caption, .medium)).lineLimit(1)
                         .truncationMode(.middle)
                     Text(Int64(file.data.count).formatted(.byteCount(style: .file)))
                         .font(NewUITokens.font(.caption)).foregroundStyle(tokens.muted)
@@ -122,7 +124,7 @@ struct NewMessagesComposer: View {
                 }
                 .padding(.leading, Space.s8).padding(.trailing, Space.s2)
                 .frame(height: Size.control)
-                .newMessagesGlass(RoundedRectangle(cornerRadius: Radius.m, style: .continuous))
+                .floatingSurface(in: RoundedRectangle(cornerRadius: Radius.m, style: .continuous))
                 .transition(.opacity.combined(with: .scale(0.92)))
             }
             if compose.attachments.isLoading {
@@ -131,20 +133,20 @@ struct NewMessagesComposer: View {
                     Text("Reading attachments…").font(NewUITokens.font(.caption)).foregroundStyle(tokens.muted)
                 }
                 .padding(.horizontal, Space.s8).frame(height: Size.control)
-                .newMessagesGlass(RoundedRectangle(cornerRadius: Radius.m, style: .continuous))
+                .floatingSurface(in: RoundedRectangle(cornerRadius: Radius.m, style: .continuous))
             }
         }
-        .padding(.leading, narrow ? 0 : Size.controlGlass + Space.s8)
+        .padding(.leading, narrow ? 0 : Size.controlFloating + Space.s8)
     }
 
     private func startSend() {
         keyboard.willSend()
         let pointer = NewHomeInput.isPointer
         sendAnimation = NewHomeInput.pointerAnimation(
-            .spring(duration: 0.2, bounce: 0.15), pointer: pointer, reduceMotion: reduceMotion
+            Motion.pop, pointer: pointer, reduceMotion: reduceMotion
         )
         let transcriptAnimation = NewHomeInput.pointerAnimation(
-            .spring(duration: 0.35, bounce: 0.15), pointer: pointer, reduceMotion: reduceMotion
+            Motion.sent, pointer: pointer, reduceMotion: reduceMotion
         )
         Task { await send(transcriptAnimation) }
     }
@@ -169,7 +171,7 @@ struct NewMessagesComposer: View {
         }
         .font(NewUITokens.font(.caption))
         .padding(.horizontal, Space.s12).padding(.vertical, Space.s4)
-        .newMessagesGlass(RoundedRectangle(cornerRadius: Radius.popover, style: .continuous))
-        .padding(.leading, narrow ? 0 : Size.controlGlass + Space.s8)
+        .floatingSurface(in: RoundedRectangle(cornerRadius: Radius.popover, style: .continuous))
+        .padding(.leading, narrow ? 0 : Size.controlFloating + Space.s8)
     }
 }

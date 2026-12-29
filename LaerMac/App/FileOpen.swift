@@ -47,10 +47,6 @@ enum FileOpen {
         case unavailable
     }
 
-    static var currentInterface: HomeInterface {
-        HomeInterface(usesNewUI: HomeInterface.usesNewUI())
-    }
-
     /// A fetcher hands over a temporary file, which is removed if it cannot be committed.
     typealias Fetch = @MainActor (Resource, FileAcquirer.PDFPageReady?) async throws -> FileAcquirer.Staged
 }
@@ -58,110 +54,111 @@ enum FileOpen {
 extension AppModel {
     /// The page reading stopped on, for a file opened again; nil for one left on its first page.
     func pageStopped(in id: String) -> Int? {
-        studyLog.positions[id].flatMap { $0.page > 0 ? $0.page : nil }
+        account?.study.log.positions[id].flatMap { $0.page > 0 ? $0.page : nil }
     }
 
     /// Shows a file at once, in a tab that fills in when the bytes arrive.
     @discardableResult
     func open(
         _ resource: Resource,
-        interface: HomeInterface = FileOpen.currentInterface,
         planReadings: [Resource] = []
     ) async -> FileOpen.Outcome {
         Perf.mark("file open requested")
-        let store = snapshots
-        let focusSession = readerFocusForOpen
+        let store = account?.snapshots
+        let focusSession = reader.keyFocusForOpen
+        let choice = reader.beginChoice()
         let startPage = pageStopped(in: resource.id)
-        if let url = await savedFileURL(for: resource, keep: true) {
-            guard !Task.isCancelled, store === snapshots else { return .unavailable }
-            let tab = viewerTabs.first { $0.id == resource.id && ($0.fileURL == nil || $0.fileURL == url) }
+        if let url = await account?.files.savedFileURL(for: resource, keep: true) {
+            guard !Task.isCancelled, store === account?.snapshots, reader.choice == choice else { return .unavailable }
+            let tab = reader.tabs.first { $0.id == resource.id && ($0.fileURL == nil || $0.fileURL == url) }
             // A file already open in a tab stays on the page it shows.
             var item = tab.flatMap { $0.fileURL == nil ? nil : $0 }
                 ?? ViewerItem(id: resource.id, title: resource.title, fileURL: url, startPage: startPage, openingID: tab?.openingID)
             item.courseId = resource.courseId
-            item.planReadings = planReadings
-            showOpenedFile(item, focusSession: focusSession)
-            if let asset = savedAssets[resource.id] { queueDocumentSearch(asset, resource: resource) }
+            // Opened again from Home, Search or Resources, which know no plan, it keeps its citation links.
+            if !planReadings.isEmpty { item.planReadings = planReadings }
+            reader.showOpened(item, focusSession: focusSession)
+            if let asset = account?.files.saved[resource.id] { account?.search.queueDocument(asset, resource: resource) }
             noteRecent(resource)
             Perf.mark("saved file shown")
             return .opened(url)
         }
-        guard !Task.isCancelled, store === snapshots else { return .unavailable }
+        guard !Task.isCancelled, store === account?.snapshots, reader.choice == choice else { return .unavailable }
         let classification = FileOpen.Classification(resource)
-        let websiteURL = interface == .redesigned && classification.opensAsFile && classification.showsFileActions
+        let websiteURL = classification.opensAsFile && classification.showsFileActions
             ? absoluteURL(resource.url) ?? absoluteURL(resource.contentUrl)
             : nil
         let websiteTab = websiteURL.map {
             ViewerItem(id: resource.id, title: resource.title, fileURL: nil, websiteURL: $0, courseId: resource.courseId)
         }
-        if let websiteTab, downloadStates[resource.id] == .websiteOnly {
-            showOpenedFile(websiteTab, focusSession: focusSession)
+        if let websiteTab, account?.files.states[resource.id] == .websiteOnly {
+            reader.showOpened(websiteTab, focusSession: focusSession)
             return .openedWebsite
         }
-        let pending = viewerTabs.first { $0.id == resource.id && $0.fileURL == nil && $0.openingID != nil }
+        let pending = reader.tabs.first { $0.id == resource.id && $0.fileURL == nil && $0.openingID != nil }
         let openingID = pending?.openingID ?? (classification.canAcquire ? UUID() : nil)
         let onPDFPage: FileAcquirer.PDFPageReady?
         if let openingID {
-            beginPendingFileOpen(openingID, replacingNewTab: pending == nil)
+            reader.beginPendingOpen(openingID, replacingNewTab: pending == nil)
             var opening = pending ?? ViewerItem(id: resource.id, title: resource.title, fileURL: nil, openingID: openingID)
             opening.courseId = resource.courseId
-            opening.planReadings = planReadings
+            if !planReadings.isEmpty { opening.planReadings = planReadings }
             opening.startPage = startPage
-            showOpenedFile(opening, focusSession: focusSession)
+            reader.showOpened(opening, focusSession: focusSession)
             if OfficeConversions.converts(named: resource.title) {
                 onPDFPage = nil
                 Task(priority: .utility) {
-                    guard store === snapshots, viewerTabs.contains(where: { $0.id == resource.id && $0.fileURL == nil }) else { return }
+                    guard store === account?.snapshots, reader.tabs.contains(where: { $0.id == resource.id && $0.fileURL == nil }) else { return }
                     office.prepare()
                 }
             } else {
                 onPDFPage = { [weak self] page in
-                    guard let self, store === self.snapshots else { return }
-                    self.showFirstPDFPage(page, openingID: openingID)
+                    guard let self, store === self.account?.snapshots else { return }
+                    self.reader.showFirstPDFPage(page, openingID: openingID)
                 }
             }
         } else {
             onPDFPage = nil
         }
         defer {
-            if let openingID { finishPendingFileOpen(openingID, cancelled: Task.isCancelled) }
+            if let openingID { reader.finishPendingOpen(openingID, cancelled: Task.isCancelled) }
         }
-        await download(resource, onPDFPage: onPDFPage)
-        guard !Task.isCancelled, store === snapshots else { return .unavailable }
-        let url = await savedFileURL(for: resource)
-        guard !Task.isCancelled, store === snapshots else { return .unavailable }
-        if let websiteTab, url == nil, downloadStates[resource.id] == .websiteOnly {
+        await account?.files.download(resource, onPDFPage: onPDFPage)
+        guard !Task.isCancelled, store === account?.snapshots else { return .unavailable }
+        let url = await account?.files.savedFileURL(for: resource)
+        guard !Task.isCancelled, store === account?.snapshots else { return .unavailable }
+        if let websiteTab, url == nil, account?.files.states[resource.id] == .websiteOnly {
             // A second caller can finish the same download after the first has replaced the pending tab.
-            if viewerTabs.contains(websiteTab) { return .openedWebsite }
-            guard let openingID, viewerTabs.contains(where: { $0.openingID == openingID }) else { return .unavailable }
-            updateViewerTab(websiteTab)
+            if reader.tabs.contains(websiteTab) { return .openedWebsite }
+            guard let openingID, reader.tabs.contains(where: { $0.openingID == openingID }) else { return .unavailable }
+            reader.updateTab(websiteTab)
             return .openedWebsite
         }
-        if openingID == nil || viewerTabs.contains(where: { $0.openingID == openingID }) {
+        if openingID == nil ? reader.choice == choice : reader.tabs.contains(where: { $0.openingID == openingID }) {
             if let url {
-                let opening = openingID.flatMap { id in viewerTabs.first { $0.openingID == id } }
+                let opening = openingID.flatMap { id in reader.tabs.first { $0.openingID == id } }
                 let item = ViewerItem(id: resource.id, title: resource.title, fileURL: url,
                                       startPage: opening?.startPage ?? startPage, openingID: openingID,
                                       courseId: opening?.courseId ?? resource.courseId,
                                       planReadings: opening?.planReadings ?? planReadings)
                 if opening != nil {
                     // The pending tab fills in; the selection only follows if it was already on it.
-                    updateViewerTab(item)
+                    reader.updateTab(item)
                 } else {
-                    viewerItem = item
+                    reader.item = item
                 }
                 noteRecent(resource)
                 return .opened(url)
             }
-            if let tab = viewerTabs.first(where: { $0.openingID == openingID && $0.id == resource.id && $0.fileURL == nil }) {
+            if let tab = reader.tabs.first(where: { $0.openingID == openingID && $0.id == resource.id && $0.fileURL == nil }) {
                 if let openingID {
-                    dismissPendingFileTab(tab, openingID: openingID)
+                    reader.dismissPendingTab(tab, openingID: openingID)
                 } else {
-                    closeTab(tab)
+                    reader.closeTab(tab)
                 }
             }
         }
-        if viewerItem?.id != resource.id, downloadStates[resource.id] == .websiteOnly { return .websiteOnly }
+        if reader.item?.id != resource.id, account?.files.states[resource.id] == .websiteOnly { return .websiteOnly }
         return .unavailable
     }
 
@@ -170,30 +167,30 @@ extension AppModel {
     func openCitedReading(
         _ citation: ReaderCitation, from source: ViewerItem, present: (() -> Void) -> Void = { $0() }
     ) async -> Bool {
-        guard viewerItem == source, source.planReadings.contains(citation.reading) else { return false }
-        let store = snapshots
+        guard reader.item == source, source.planReadings.contains(citation.reading) else { return false }
+        let store = account?.snapshots
         let reading = citation.reading
-        var local = await savedFileURL(for: reading, keep: true)
+        var local = await account?.files.savedFileURL(for: reading, keep: true)
         if local == nil {
-            guard !Task.isCancelled, store === snapshots, viewerItem == source else { return false }
-            await download(reading)
-            local = await savedFileURL(for: reading)
+            guard !Task.isCancelled, store === account?.snapshots, reader.item == source else { return false }
+            await account?.files.download(reading)
+            local = await account?.files.savedFileURL(for: reading)
         }
-        guard !Task.isCancelled, store === snapshots, viewerItem == source,
+        guard !Task.isCancelled, store === account?.snapshots, reader.item == source,
               let url = local, url.pathExtension.lowercased() == "pdf" else { return false }
 
         let pageIndex = await Task.detached(priority: .userInitiated) { () -> Int? in
             guard let document = PDFDocument(url: url), !document.isLocked else { return nil }
             return ReaderCitation.pageIndex(for: citation.page, in: document)
         }.value
-        guard !Task.isCancelled, store === snapshots, viewerItem == source, let pageIndex else { return false }
+        guard !Task.isCancelled, store === account?.snapshots, reader.item == source, let pageIndex else { return false }
 
-        var tab = viewerTabs.first { $0.id == reading.id && $0.fileURL == url }
+        var tab = reader.tabs.first { $0.id == reading.id && $0.fileURL == url }
             ?? ViewerItem(id: reading.id, title: reading.title, fileURL: url, courseId: reading.courseId)
         tab.startPage = pageIndex
         tab.searchMatch = nil
         tab.pageRequest = UUID()
-        present { showCitedReading(tab) }
+        present { reader.showCitedReading(tab) }
         noteRecent(reading)
         return true
     }

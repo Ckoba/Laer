@@ -28,9 +28,4 @@ extension NewCoursePlansLayout {
     func section(containing planID: Int) -> Section? {
         sections.first { $0.entries.contains { $0.id == planID } }
     }
-
-    /// The fold keys of sections a person can fold: only those under a header.
-    func foldableKeys() -> Set<String> {
-        Set(sections.filter { $0.name != nil }.map(\.foldKey))
-    }
 }

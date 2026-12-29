@@ -24,6 +24,10 @@ enum ReaderPDFScannedDocument {
         return scanned * 2 >= samples && scanned >= 2
     }
 
+    /// Half a pixel per point is enough to tell paper from a picture. A PDF's page can be a poster of 14,400 points or
+    /// any size it says, so the picture never gets longer than 1,024 pixels.
+    static func sampleScale(for size: CGSize) -> CGFloat { min(0.5, 1024 / max(size.width, size.height, 1)) }
+
     /// One raster covers most of the page, and most of that raster is one light tone: paper.
     static func isScanned(_ page: CGPDFPage) -> Bool {
         let crop = page.getBoxRect(.cropBox)
@@ -32,8 +36,7 @@ enum ReaderPDFScannedDocument {
             .map { $0.path.boundingBox.intersection(crop) }
             .filter { !$0.isNull && $0.width * $0.height >= pageCover * crop.width * crop.height }
         guard let rect = covering.max(by: { $0.width * $0.height < $1.width * $1.height }) else { return false }
-        // Half a pixel per point is enough to tell paper from a picture.
-        let scale: CGFloat = 0.5
+        let scale = sampleScale(for: rect.size)
         let width = max(1, Int(rect.width * scale)), height = max(1, Int(rect.height * scale))
         guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
                                       space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue),

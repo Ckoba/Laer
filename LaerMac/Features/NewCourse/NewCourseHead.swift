@@ -17,7 +17,7 @@ extension CourseTab {
 /// The one head every course tab shares: the course's name, its tabs, Today (Plans only), one search
 /// field that filters the current tab, and a ⋯ menu. The website is a fallback, so Open on the website sits in
 /// that menu, never as a button of its own; in Plans the menu also holds Search Plans, whose field shows only
-/// once opened (owner, 8 Dec 2026). The controls are flat, as the Plans overview's Date/Topic switch: the tabs and the
+/// once opened (owner, 8 Dec 2026). The controls are flat, the tabs and the
 /// field on a faint tint, Today and ⋯ plain until pointed at (owner, 21 Dec 2026, replacing glass). Nothing solid
 /// sits behind the row: content scrolls under it, and in Plans the topic pinned beside the name is the list's own
 /// heading. It is one 28 pt row with 6 pt clearance.
@@ -64,8 +64,6 @@ struct NewCourseHead: View {
     var hasToday = true
     let hasWebsite: Bool
     let openWebsite: () -> Void
-    /// The leading edge shared with the content under it.
-    let edge: CGFloat
     /// ⌘F focuses the search field (Plans, owner 8 Dec 2026).
     var findsOnCommandF = false
     /// The search field stays hidden until opened from the ⋯ menu or ⌘F (Plans, owner 8 Dec 2026). Its room
@@ -77,6 +75,7 @@ struct NewCourseHead: View {
     var paletteDismissals = 0
     /// Plans: where the list's topic pins beside the name; the head reports where its controls start.
     var layout: NewCourseHeadLayout?
+    var margins = NewCourseMetrics.Margins(leading: Space.pageEdge, trailing: Space.pageEdge)
 
     /// What the course's name keeps before the tabs fall back to the menu. The name truncates; a tab never does.
     nonisolated static let titleFloor: CGFloat = 96
@@ -84,6 +83,12 @@ struct NewCourseHead: View {
     static let compactTitleFloor: CGFloat = 64
     /// The narrowest an open search field gets beside the name in the narrowest head.
     static let compactSearchFloor: CGFloat = 110
+
+    /// What the course's whole name takes, which a topic pins beside only where it fits.
+    static func nameWidth(_ title: String) -> CGFloat {
+        WholeWordText.whole(title, font: titleFont)
+    }
+    private static var titleFont: NSFont { .systemFont(ofSize: titleSize, weight: .semibold) }
 
     private enum TabStyle { case segmented, menu }
     /// Told by the row that is shown, of those that `ViewThatFits` chooses from.
@@ -105,10 +110,11 @@ struct NewCourseHead: View {
         .onPreferenceChange(ShownTabs.self) { shown in
             if let shown { shownTabs = shown }
         }
-        .onChange(of: layout == nil ? nil : controlsWidth.map { $0 + edge }, initial: true) { _, room in
+        .onChange(of: layout == nil ? nil : controlsWidth.map { $0 + margins.trailing }, initial: true) { _, room in
             if let layout, let room, layout.controlsRoom != room { layout.controlsRoom = room }
         }
-        .padding(.horizontal, edge)
+        .padding(.leading, margins.leading)
+        .padding(.trailing, margins.trailing)
         .frame(height: Self.band)
         .background {
             if findsOnCommandF, searchLabel != nil {
@@ -164,25 +170,24 @@ struct NewCourseHead: View {
     }
 
     /// The course's name, always: it never changes while the list scrolls (owner, 9 Dec 2026). It takes the
-    /// room the controls on the right leave it and truncates at its end.
+    /// room the controls on the right leave it and ends on a whole word where it is cut.
     /// Its ideal width is its floor, so the head's fallbacks go by the room the name needs at least, as the
     /// tabs, search and Today then take theirs first.
     /// `hugs`: it takes only the room its text needs, leaving the rest to the topic beside it.
-    /// `room`: the most it shows in Plans, where it keeps left of the topic pinned beside it (and inside an open
-    /// overview's column); the whole name stays in its tooltip and for VoiceOver.
+    /// `room`: the most it shows in Plans, where it keeps left of the topic pinned beside it; the whole name stays in its tooltip and for VoiceOver.
     private func titleView(minWidth: CGFloat, hugs: Bool = false, room: CGFloat? = nil) -> some View {
-        Text(verbatim: title)
-            .font(.system(size: Self.titleSize, weight: .medium))
-            .foregroundStyle(tokens.text)
-            .lineLimit(1)
-            .truncationMode(.tail)
-            // On the text alone: the room around it belongs to the list scrolling under the head.
-            .help(title)
-            .accessibilityLabel(title)
-            .accessibilityAddTraits(.isHeader)
-            .accessibilityIdentifier("course.title")
-            // Keep the decorative fade outside the title's accessibility frame.
-            .background { NewCourseHalo(tokens: tokens) }
+        WholeWordName(name: title, native: Self.titleFont) { shown in
+            Text(verbatim: shown)
+                .foregroundStyle(tokens.text)
+                // On the text alone: the room around it belongs to the list scrolling under the head.
+                .help(title)
+                .accessibilityLabel(title)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("course.title")
+                // Keep the decorative fade outside the title's accessibility frame.
+                .background { NewCourseHalo(tokens: tokens) }
+        }
+            .font(.system(size: Self.titleSize, weight: .semibold))
             .frame(minWidth: room.map { min(minWidth, $0) } ?? minWidth, idealWidth: minWidth,
                    maxWidth: hugs ? room : .infinity, alignment: .leading)
             .frame(height: Self.controlHeight)
@@ -224,7 +229,7 @@ struct NewCourseHead: View {
             }
             // The open field took the tab menu's place, so the tabs move into ⋯ rather than leave no way to switch.
             if hasWebsite || searchLabel != nil || showDescriptions != nil {
-                moreMenu(searchInMenu: true, tabsInMenu: searchLabel != nil && (searchOpen || !query.isEmpty)).layoutPriority(2)
+                moreMenu(searchInMenu: true, tabsInMenu: searchLabel != nil && (searchOpen || !query.isEmpty), pinsInMenu: true).layoutPriority(2)
             }
         }
     }
@@ -232,12 +237,12 @@ struct NewCourseHead: View {
     private func row(_ tabStyle: TabStyle, _ searchStyle: SearchStyle, today showsTodayHere: Bool) -> some View {
         HStack(spacing: 8) {
             // The name, then open canvas: in Plans the list's topic pins there, on the name's baseline, and
-            // content scrolls through it. A hidden search field's room is kept either way: the row is as wide with
-            // the field shown or not, so opening it moves nothing.
+            // content scrolls through it. A hidden search field's room is asked for either way, so opening it moves
+            // no control; until then a long name shows in it.
             HStack(spacing: 0) {
                 titleView(minWidth: Self.titleFloor, hugs: true, room: layout?.titleRoom).layoutPriority(1)
                 Color.clear
-                    .frame(minWidth: searchHidden ? searchRoom(searchStyle) + Space.s8 : 0,
+                    .frame(minWidth: 0,
                            idealWidth: searchHidden ? searchRoom(searchStyle) + Space.s8 : 0,
                            maxWidth: .infinity, maxHeight: 0)
             }
@@ -246,6 +251,7 @@ struct NewCourseHead: View {
             // every tab, shown or not, so the tabs never move as you switch between them, and they fall back to
             // the menu at the same width wherever you are. Today sits left of the tabs, so its empty room on the
             // other tabs never leaves a hole between them and ⋯ (audit, 22 Dec 2026).
+            if showsTodayHere, let pins { pinsMenu(pins) }
             if showsTodayHere, hasToday {
                 todayControl
                     .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { todayWidth = $0 }
@@ -259,7 +265,7 @@ struct NewCourseHead: View {
                 case .segmented: tabBar
                 case .menu: tabMenu(compressible: false)
                 }
-                if hasWebsite || (searchInMenu && searchLabel != nil) { moreMenu(searchInMenu: searchInMenu) }
+                if hasWebsite || (searchInMenu && searchLabel != nil) { moreMenu(searchInMenu: searchInMenu, pinsInMenu: !showsTodayHere) }
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { controlsWidths[tabStyle] = $0 }
             .preference(key: ShownTabs.self, value: tabStyle)
@@ -272,6 +278,39 @@ struct NewCourseHead: View {
     /// What the search field and Today take before the tabs, which a topic pinned in the row stays clear of.
     private func controlsBeforeTabs(_ style: SearchStyle, today: Bool) -> CGFloat {
         (searchHidden ? 0 : visibleSearchWidth(style) + Space.s8) + (today && hasToday ? todayWidth + Space.s8 : 0)
+            + (today && pins != nil ? Self.controlHeight + Space.s8 : 0)
+    }
+
+    /// The course's pinned plans, while there are any and the list they lead to is shown.
+    private var pins: [NewCourseHeadLayout.Pin]? {
+        guard let pins = layout?.pins, !pins.isEmpty, query.isEmpty else { return nil }
+        return pins
+    }
+
+    private func pinItems(_ pins: [NewCourseHeadLayout.Pin]) -> some View {
+        ForEach(pins) { pin in
+            Button { layout?.go(to: pin) } label: {
+                Text(verbatim: [pin.title, pin.date].compactMap { $0 }.joined(separator: "  ·  "))
+            }
+        }
+    }
+
+    private func pinsMenu(_ pins: [NewCourseHeadLayout.Pin]) -> some View {
+        Menu { pinItems(pins) } label: {
+            Label("Pinned", systemImage: Symbol.planPinned)
+                .labelStyle(.iconOnly)
+                .font(.system(size: GlyphSize.row))
+                .frame(width: Self.controlHeight, height: Self.controlHeight)
+                .contentShape(Circle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(CourseHeadButtonStyle(tokens: tokens))
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .focusEffectDisabled()
+        .accessibilityLabel("Pinned")
+        .help("Pinned")
+        .accessibilityIdentifier("course.pins")
     }
 
     private var todayControl: some View {
@@ -280,8 +319,7 @@ struct NewCourseHead: View {
 
     // MARK: Tabs
 
-    /// The Plans overview's Date/Topic switch (owner, 21 Dec 2026, replacing the notification filter bar's glass
-    /// look): one capsule on a faint tint, the chosen tab on a slightly stronger fill that slides to a clicked tab
+    /// The tabs (owner, 21 Dec 2026, replacing the notification filter bar's glass look): one capsule on a faint tint, the chosen tab on a slightly stronger fill that slides to a clicked tab
     /// and snaps for the keyboard and Reduce Motion. No highlight, shadow or outline.
     private var tabBar: some View {
         HStack(spacing: Space.s2) {
@@ -290,8 +328,7 @@ struct NewCourseHead: View {
                 Button {
                     SegmentSlide.change(reduceMotion: reduceMotion) { select(tab) }
                 } label: {
-                    Text(tab.redesignedTitle)
-                        .font(NewUITokens.font(.control, .medium))
+                    SegmentTitle(tab.redesignedTitle, selected: selected)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, Space.s12)
@@ -305,7 +342,7 @@ struct NewCourseHead: View {
                 .accessibilityIdentifier(tab.identifier)
             }
         }
-        .segmentPill(selection: selection) { Capsule().fill(tokens.selection) }
+        .segmentPill(selection: selection) { Capsule().fill(tokens.switchChosen) }
         .padding(Space.s2)
         .frame(height: Self.controlHeight)
         .fixedSize(horizontal: true, vertical: false)
@@ -348,8 +385,7 @@ struct NewCourseHead: View {
     private var todayButton: some View {
         Button(action: today) {
             Text("Today")
-                .font(NewUITokens.font(.control, .medium))
-                .foregroundStyle(tokens.text)
+                .font(NewUITokens.font(.control))
                 .padding(.horizontal, Space.s12)
                 .frame(height: Self.controlHeight)
                 .contentShape(Capsule())
@@ -416,7 +452,6 @@ struct NewCourseHead: View {
             } label: {
                 Image(systemName: Symbol.search)
                     .font(.system(size: GlyphSize.control, weight: .medium))
-                    .foregroundStyle(tokens.text)
                     .frame(width: Self.controlHeight, height: Self.controlHeight)
                     .contentShape(Circle())
             }
@@ -428,7 +463,7 @@ struct NewCourseHead: View {
     }
 
     /// The head's ⋯ menu: Search Plans (Plans) and Open on the website, the fallback for anything Laer lacks.
-    private func moreMenu(searchInMenu: Bool, tabsInMenu: Bool = false) -> some View {
+    private func moreMenu(searchInMenu: Bool, tabsInMenu: Bool = false, pinsInMenu: Bool = false) -> some View {
         Menu {
             if tabsInMenu {
                 Picker("Course tab", selection: Binding(get: { selection }, set: { select($0) })) {
@@ -447,6 +482,9 @@ struct NewCourseHead: View {
                     Label(searchLabel, systemImage: Symbol.search)
                 }
             }
+            if pinsInMenu, let pins {
+                Menu { pinItems(pins) } label: { Label("Pinned", systemImage: Symbol.planPinned) }
+            }
             if let showDescriptions {
                 Toggle("Show all descriptions", isOn: showDescriptions)
             }
@@ -462,7 +500,6 @@ struct NewCourseHead: View {
             Label("More", systemImage: Symbol.actions)
                 .labelStyle(.iconOnly)
                 .font(.system(size: GlyphSize.control, weight: .medium))
-                .foregroundStyle(tokens.text)
                 .frame(width: Self.controlHeight, height: Self.controlHeight)
                 .contentShape(Circle())
         }
@@ -478,13 +515,15 @@ struct NewCourseHead: View {
 }
 
 /// A plain head control (Today, ⋯, the search icon): nothing behind it at rest, a faint fill under the pointer
-/// that comes at once and goes quickly, and a little more while pressed.
+/// that comes at once and goes quickly, and a little more while pressed. At rest it has the ink of the tabs not chosen, so
+/// the chosen tab is the row's one strong word.
 private struct CourseHeadButtonStyle: ButtonStyle {
     let tokens: NewUITokens
     @State private var hovered = false
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
+            .foregroundStyle(configuration.isPressed || hovered ? tokens.text : tokens.muted)
             .background {
                 Capsule().fill(configuration.isPressed ? tokens.press : hovered ? tokens.hover : .clear)
             }
@@ -494,7 +533,7 @@ private struct CourseHeadButtonStyle: ButtonStyle {
     }
 }
 
-/// One segment of the head's tab switch, as the Date/Topic switch's: the chosen one in the text ink on the
+/// One segment of the head's tab switch: the chosen one in the text ink on the
 /// sliding fill (drawn once by `segmentPill`, deepened here while focused or pressed), the others muted, with a
 /// fill lighter than the chosen one's under the keyboard, so nothing reads as a second choice. The switch has a
 /// shape of its own, so the pointer adds none.
@@ -513,19 +552,20 @@ private struct CourseSegmentStyle: ButtonStyle {
     }
 }
 
-/// The head's flat control surface: the tint the Date/Topic switch sits on, laid over the canvas so content
+/// The head's flat control surface: a faint tint, laid over the canvas so content
 /// scrolling under the head on Resources, Updates and Calendar never shows through a control.
 private struct CourseHeadMatte: View {
     let tokens: NewUITokens
 
     var body: some View {
-        Capsule().fill(tokens.canvas).overlay(Capsule().fill(tokens.tint))
+        Capsule().fill(tokens.canvas).overlay(Capsule().fill(tokens.switchTrack))
     }
 }
 
 /// The search field's text field. Where `TextField(selection:)` exists (macOS 15), it keeps the caret across
 /// global Search; before that the field comes back with its text selected.
 private struct RememberingTextField: View {
+    @Environment(\.colorScheme) private var scheme
     let label: String
     @Binding var text: String
     var focus: FocusState<Bool>.Binding
@@ -536,7 +576,7 @@ private struct RememberingTextField: View {
         if #available(macOS 15, *) {
             Remembering(label: label, text: $text, focus: focus, paletteIsOpen: paletteIsOpen, paletteDismissals: paletteDismissals)
         } else {
-            TextField(label, text: $text).focused(focus)
+            TextField(label, text: $text, prompt: Text(label).foregroundStyle(NewUITokens(scheme: scheme).muted)).focused(focus)
         }
     }
 
@@ -546,6 +586,7 @@ private struct RememberingTextField: View {
     /// focus again.
     @available(macOS 15, *)
     private struct Remembering: View {
+        @Environment(\.colorScheme) private var scheme
         let label: String
         @Binding var text: String
         var focus: FocusState<Bool>.Binding
@@ -556,7 +597,7 @@ private struct RememberingTextField: View {
         @State private var returning = false
 
         var body: some View {
-            TextField(label, text: $text, selection: $selection)
+            TextField(label, text: $text, selection: $selection, prompt: Text(label).foregroundStyle(NewUITokens(scheme: scheme).muted))
                 .focused(focus)
                 .onChange(of: paletteIsOpen) { _, open in
                     // Only as it opens: it closes with the dismissal that is about to hand the selection back.
@@ -581,7 +622,7 @@ private struct NewCourseFindShortcut: View {
     let focus: () -> Void
 
     var body: some View {
-        if model.viewerItem == nil {
+        if model.reader.item == nil {
             Button("Find", action: focus)
                 .shortcut(.find)
                 .focusable(false)

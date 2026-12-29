@@ -27,8 +27,7 @@ struct WebsiteInMenuTests {
     static func controls(in view: some View, expectsMenu: Bool, size: CGSize = CGSize(width: 720, height: 480)) async throws
         -> (buttons: [String], menus: [String]) {
         let host = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
-        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .titled, backing: .buffered, defer: false)
-        window.contentView = host
+        let window = unshownWindow(host, size.width, size.height)
         defer { window.contentView = nil }
         var elements: [AnyObject] = []
         // Wait for the screen to draw: its buttons, and its menu where the caller expects one.
@@ -97,7 +96,7 @@ struct WebsiteInMenuTests {
     /// The website is now a ⋯ menu item there, and no button of its own.
     @Test func aPersonalEventKeepsTheWebsiteInItsMenu() async throws {
         try await withTestModel(transport: CalendarDetailsFixture.transport()) { model in
-            await model.refreshCourses()
+            await model.courses.refresh()
             let made = try #require(Self.calendarController(personal: true, model: model))
             let inspector = made.inspector(false).environment(model).environment(model.navigation)
             let shown = try await Self.controls(in: inspector, expectsMenu: true)
@@ -109,8 +108,8 @@ struct WebsiteInMenuTests {
     /// The narrow event details keep their one menu, and the website is not repeated as a button beside it.
     @Test func theNarrowEventDetailsKeepTheWebsiteInTheirMenu() async throws {
         try await withTestModel(transport: CalendarDetailsFixture.transport()) { model in
-            await model.refreshCourses()
-            await model.loadPlans(courseId: CalendarDetailsFixture.courseID)
+            await model.courses.refresh()
+            await model.content.loadPlans(courseId: CalendarDetailsFixture.courseID)
             let made = try #require(Self.calendarController(personal: false, model: model))
             let inspector = made.inspector(true).environment(model).environment(model.navigation)
             let shown = try await Self.controls(in: inspector, expectsMenu: true)

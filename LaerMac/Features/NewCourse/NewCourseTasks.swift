@@ -61,6 +61,9 @@ struct NewTaskRowLabel: View {
     /// The row sits under a "No deadline" heading, which already says so: it repeats neither that nor the
     /// default "Not submitted".
     var underNoDeadline = false
+    /// In a course's Updates the glyph stands on a disc as large as the people's circles above it, and the deadline
+    /// under the title.
+    var onDisc = false
 
     /// The glyph's column; a row's title starts `textLeading` in from the label's leading edge.
     static let glyphWidth: CGFloat = 28
@@ -69,19 +72,22 @@ struct NewTaskRowLabel: View {
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
 
     var body: some View {
-        HStack(alignment: .top, spacing: Space.s8) {
+        HStack(alignment: .top, spacing: onDisc ? Space.s12 : Space.s8) {
             Image(systemName: NewHomeNotification.Kind.task.symbol)
-                .font(.system(size: GlyphSize.row))
+                .font(.system(size: onDisc ? GlyphSize.control : GlyphSize.row))
                 .foregroundStyle(row.isOverdue ? tokens.courseOverdue : tokens.muted)
-                .frame(width: Self.glyphWidth, height: 20)
+                .frame(width: Self.glyphWidth, height: onDisc ? Self.glyphWidth : 20)
+                .background { if onDisc { Circle().fill(tokens.tint) } }
                 .accessibilityHidden(true)
-            // Wide: the title (and course) on the left, "Overdue · date · status" at the right edge like a Finder
+            // In Updates that line is always under the title. In a list across courses, wide: the title (and course) on the left, "Overdue · date · status" at the right edge like a Finder
             // column. Narrower: that line goes under the title, breaking only between its parts.
             ViewThatFits(in: .horizontal) {
-                HStack(alignment: .firstTextBaseline, spacing: Space.s12) {
-                    titleBlock(compact: true)
-                    Spacer(minLength: Space.s12)
-                    if let parts = detailParts { detailText(parts).fixedSize() }
+                if !onDisc {
+                    HStack(alignment: .firstTextBaseline, spacing: Space.s12) {
+                        titleBlock(compact: true)
+                        Spacer(minLength: Space.s12)
+                        if let parts = detailParts { detailText(parts).fixedSize() }
+                    }
                 }
                 VStack(alignment: .leading, spacing: Space.s2) {
                     titleBlock(compact: false)
@@ -91,7 +97,7 @@ struct NewTaskRowLabel: View {
             .font(NewUITokens.font(.caption))
             .multilineTextAlignment(.leading)
         }
-        .padding(.vertical, Space.s8)
+        .padding(.vertical, onDisc ? NewCourseBulletinRow.vertical : Space.s8)
         .padding(.horizontal, Space.rowInset)
         .frame(maxWidth: .infinity, alignment: .leading)
     }

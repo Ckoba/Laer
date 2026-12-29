@@ -56,6 +56,8 @@ struct ZipParts {
         }
     }
 
+    func has(_ name: String) -> Bool { entries[name.lowercased()] != nil }
+
     /// Up to `limit` bytes of a part, or nil when it is missing, damaged or the file's budget is spent.
     mutating func part(_ name: String, limit: Int) throws -> Part? {
         let name = name.lowercased(), limit = min(limit, budget)

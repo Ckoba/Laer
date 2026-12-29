@@ -6,7 +6,6 @@ public enum SearchKind: String, Codable, Sendable, Hashable, CaseIterable {
 
 public enum SearchScope: Sendable, Hashable {
     case everywhere
-    case activeCourses
     case course(Int)
 }
 
@@ -20,6 +19,8 @@ public struct SearchHit: Codable, Sendable, Hashable, Identifiable {
     public var courseId: Int?
     public var fileExtension: String?
     public var resource: Resource?
+    /// The site says this entry of a plan is no file, whatever its name.
+    public var isNoFile: Bool?
     public var date: Date?
     public var url: String?
     public var contexts: [String]?
@@ -121,105 +122,10 @@ public enum SearchDestination: Codable, Sendable, Hashable {
     case announcement(courseId: Int, bulletinId: Int)
 }
 
-/// An in-memory index with accent- and case-insensitive word matching. Records replace by group,
-/// so one failed refresh leaves that group's earlier records in place.
-public struct SearchIndex: Sendable {
-    private struct Entry: Sendable {
-        let hit: SearchHit
-        let title: String
-        let detail: String
-    }
-
-    private var groups: [String: [Entry]] = [:]
-
-    public init() {}
-
-    public var count: Int { groups.values.reduce(0) { $0 + $1.count } }
-
-    /// All hits, for saving to disk, keyed by group.
-    public var records: [String: [SearchHit]] { groups.mapValues { $0.map(\.hit) } }
-
-    public init(records: [String: [SearchHit]]) {
-        for (group, hits) in records { replace(group: group, with: hits) }
-    }
-
-    public mutating func replace(group: String, with hits: [SearchHit]) {
-        groups[group] = hits.map { Entry(hit: $0, title: Self.normalize($0.title), detail: Self.normalize($0.searchableDetail)) }
-    }
-
-    public mutating func update(group: String, with hits: [SearchHit], complete: Bool) {
-        let previous: [SearchHit] = complete ? [] : (groups[group] ?? []).map(\.hit)
-        replace(group: group, with: SearchHit.unique(hits + previous))
-    }
-
-    public func search(
-        _ text: String,
-        scope: SearchScope,
-        activeCourseIds: Set<Int>,
-        kinds: Set<SearchKind> = [],
-        fileExtension: String? = nil,
-        limit: Int = 60
-    ) -> [SearchHit] {
-        let words = Self.normalize(text).split(separator: " ").map(String.init)
-        let wanted = fileExtension?.lowercased()
-        guard !words.isEmpty || wanted != nil else { return [] }
-        var scored: [(hit: SearchHit, score: Int)] = []
-        for entries in groups.values {
-            for entry in entries {
-                guard kinds.isEmpty || kinds.contains(entry.hit.kind) else { continue }
-                if let wanted, entry.hit.fileExtension != wanted { continue }
-                switch scope {
-                case .everywhere: break
-                case .activeCourses:
-                    guard let course = entry.hit.courseId, activeCourseIds.contains(course) else { continue }
-                case .course(let id):
-                    guard entry.hit.courseId == id else { continue }
-                }
-                if let score = Self.score(entry, words: words) {
-                    scored.append((entry.hit, score))
-                }
-            }
-        }
-        let ranked = scored.sorted { lhs, rhs in
-                if lhs.score != rhs.score { return lhs.score > rhs.score }
-                let title = lhs.hit.title.localizedStandardCompare(rhs.hit.title)
-                if title != .orderedSame { return title == .orderedAscending }
-                return lhs.hit.id < rhs.hit.id
-            }
-        return Array(SearchHit.unique(ranked.map(\.hit)).prefix(max(0, limit)))
-    }
-
-    private static func score(_ entry: Entry, words: [String]) -> Int? {
-        var total = entry.title == words.joined(separator: " ") ? 1000 : 0
-        for word in words {
-            if entry.title.hasPrefix(word) {
-                total += 100
-            } else if entry.title.contains(" " + word) {
-                total += 60
-            } else if entry.title.contains(word) {
-                total += 30
-            } else if entry.detail.contains(word) {
-                total += 10
-            } else {
-                return nil
-            }
-        }
-        // Things a student opens most rank first among equal matches.
-        switch entry.hit.kind {
-        case .material: total += 3
-        case .plan: total += 2
-        case .course: total += 2
-        case .task: total += 1
-        case .event, .message, .announcement: break
-        }
-        return total
-    }
-
+/// How indexed text and typed words are folded before they are compared.
+enum SearchIndex {
     static func normalize(_ text: String) -> String {
-        text.lowercased()
-            .replacingOccurrences(of: "ø", with: "o")
-            .replacingOccurrences(of: "æ", with: "ae")
-            .folding(options: [.diacriticInsensitive, .widthInsensitive], locale: nil)
+        TextFold.spellingOutLetters(in: text.lowercased().folding(options: [.diacriticInsensitive, .widthInsensitive], locale: nil))
             .split { !$0.isLetter && !$0.isNumber }
             .joined(separator: " ")
     }

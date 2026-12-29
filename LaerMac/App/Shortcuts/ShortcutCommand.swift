@@ -29,7 +29,7 @@ enum ShortcutContext: Hashable, Sendable {
 }
 
 /// Every Laer command a person can give a shortcut. The raw value is the stored id, so it never changes once shipped.
-enum ShortcutCommand: String, CaseIterable, Codable, Hashable, Sendable {
+enum ShortcutCommand: String, CaseIterable, Sendable {
     // File
     case newTab, reopenClosedTab, closeTab
     // Edit ▸ Find
@@ -61,9 +61,8 @@ enum ShortcutCommand: String, CaseIterable, Codable, Hashable, Sendable {
         }
     }
 
-    /// The name in the menu, or on the control the shortcut belongs to. The course tabs are named for the interface
-    /// that shows them.
-    func title(redesigned: Bool = true) -> String {
+    /// The name in the menu, or on the control the shortcut belongs to.
+    func title() -> String {
         switch self {
         case .newTab: String(localized: "New Tab")
         case .reopenClosedTab: String(localized: "Reopen Closed Tab")
@@ -89,7 +88,7 @@ enum ShortcutCommand: String, CaseIterable, Codable, Hashable, Sendable {
         case .messages: String(localized: "Messages")
         case .nextCourse: String(localized: "Next Course")
         case .previousCourse: String(localized: "Previous Course")
-        case .courseTab1, .courseTab2, .courseTab3, .courseTab4: Self.courseTabTitle(position: courseTabPosition ?? 0, redesigned: redesigned)
+        case .courseTab1, .courseTab2, .courseTab3, .courseTab4: Self.courseTabTitle(position: courseTabPosition ?? 0)
         case .previousTab: String(localized: "Show Previous Tab")
         case .nextTab: String(localized: "Show Next Tab")
         case .previousTabAlternate: String(localized: "Show Previous Tab (Alternate)")
@@ -106,16 +105,8 @@ enum ShortcutCommand: String, CaseIterable, Codable, Hashable, Sendable {
         }
     }
 
-    /// Whether the interface in use has this command at all. The pane lists only what the menus and screens show.
-    func isAvailable(redesigned: Bool) -> Bool {
-        switch self {
-        case .showReaderControls, .focusMode: redesigned
-        default: true
-        }
-    }
-
     /// "Go ▸ Plans": the name a clash message gives.
-    func qualifiedTitle(redesigned: Bool = true) -> String { "\(group.title) ▸ \(title(redesigned: redesigned))" }
+    func qualifiedTitle() -> String { "\(group.title) ▸ \(title())" }
 
     var contexts: Set<ShortcutContext> {
         switch self {
@@ -178,46 +169,22 @@ enum ShortcutCommand: String, CaseIterable, Codable, Hashable, Sendable {
     }
 
     /// 1 to 4 for the course tab commands.
-    var courseTabPosition: Int? {
-        switch self {
-        case .courseTab1: 1
-        case .courseTab2: 2
-        case .courseTab3: 3
-        case .courseTab4: 4
-        default: nil
-        }
-    }
+    var courseTabPosition: Int? { Self.courseTabs.firstIndex(of: self).map { $0 + 1 } }
 
     /// 1 to 8 for the numbered file tab commands.
-    var fileTabPosition: Int? {
-        switch self {
-        case .fileTab1: 1
-        case .fileTab2: 2
-        case .fileTab3: 3
-        case .fileTab4: 4
-        case .fileTab5: 5
-        case .fileTab6: 6
-        case .fileTab7: 7
-        case .fileTab8: 8
-        default: nil
-        }
-    }
+    var fileTabPosition: Int? { Self.fileTabs.firstIndex(of: self).map { $0 + 1 } }
 
-    static func courseTab(position: Int) -> ShortcutCommand? {
-        [.courseTab1, .courseTab2, .courseTab3, .courseTab4][safe: position - 1]
-    }
+    private static let courseTabs: [Self] = [.courseTab1, .courseTab2, .courseTab3, .courseTab4]
+    private static let fileTabs: [Self] = [.fileTab1, .fileTab2, .fileTab3, .fileTab4, .fileTab5, .fileTab6, .fileTab7, .fileTab8]
 
-    static func fileTab(position: Int) -> ShortcutCommand? {
-        [.fileTab1, .fileTab2, .fileTab3, .fileTab4, .fileTab5, .fileTab6, .fileTab7, .fileTab8][safe: position - 1]
-    }
+    static func courseTab(position: Int) -> ShortcutCommand? { courseTabs[safe: position - 1] }
+
+    static func fileTab(position: Int) -> ShortcutCommand? { fileTabs[safe: position - 1] }
 
     /// The course tabs ⌃⌘1…⌃⌘4 reach, by position, in the head the person sees.
-    private static func courseTabTitle(position: Int, redesigned: Bool) -> String {
-        let tabs: [CourseTab] = redesigned
-            ? CourseTab.redesigned
-            : CourseTab.allCases.filter { $0 != .participants && $0 != .grades }
-        guard let tab = tabs[safe: position - 1] else { return String(localized: "Course Tab \(position)") }
-        return redesigned ? tab.redesignedTitle : tab.title
+    private static func courseTabTitle(position: Int) -> String {
+        guard let tab = CourseTab.redesigned[safe: position - 1] else { return String(localized: "Course Tab \(position)") }
+        return tab.redesignedTitle
     }
 }
 
@@ -281,7 +248,6 @@ struct FixedShortcut: Hashable, Identifiable, Sendable {
             FixedShortcut(id: "calendar.details", group: .calendar, title: String(localized: "Show an event's details"), keys: "⇧↩"),
             FixedShortcut(id: "calendar.clear", group: .calendar, title: String(localized: "Clear the selected event"), keys: "⎋"),
             FixedShortcut(id: "course.search", group: .course, title: String(localized: "Clear the search and leave it"), keys: "⎋"),
-            FixedShortcut(id: "course.overview", group: .course, title: String(localized: "Close the plan overview"), keys: "⎋"),
             FixedShortcut(id: "messages.send", group: .messages, title: String(localized: "Send the message"), keys: "↩"),
             FixedShortcut(id: "messages.newLine", group: .messages, title: String(localized: "Start a new line in a message"), keys: "⌘↩  ⇧↩",
                           reserved: ShortcutBinding(.return, [.command])),

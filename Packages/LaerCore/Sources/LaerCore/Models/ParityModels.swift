@@ -121,9 +121,7 @@ public struct CalendarEvent: Codable, Sendable, Hashable, Identifiable {
 public struct PageContent: Codable, Sendable, Hashable, Identifiable {
     public var elementId: Int
     public var title: String?
-    public var layout: String?
     public var contentBlocks: [ContentBlock]?
-    public var isActive: Bool?
 
     public var id: Int { elementId }
 
@@ -168,21 +166,11 @@ public struct ContentBlock: Codable, Sendable, Hashable, Identifiable {
     /// The site's rendered HTML. Draw it natively; never in the signed-in web view.
     public var processedText: String?
     public var order: Int?
-    public var layoutZone: String?
     public var files: [ContentFile]?
 
     public var id: Int { contentBlockId }
     public var html: String? { processedText ?? rawText }
     public var needsFreshHTML: Bool { html?.contains(SignedQuery.redactedValue) == true }
-
-    public init(contentBlockId: Int, type: String? = nil, title: String? = nil, processedText: String? = nil, order: Int? = nil, files: [ContentFile]? = nil) {
-        self.contentBlockId = contentBlockId
-        self.type = type
-        self.title = title
-        self.processedText = processedText
-        self.order = order
-        self.files = files
-    }
 
     public static func hasSignedLink(_ link: String) -> Bool {
         guard let items = URLComponents(string: link)?.queryItems else { return false }
@@ -214,7 +202,7 @@ public struct ContentBlock: Codable, Sendable, Hashable, Identifiable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case contentBlockId, type, title, rawText, processedText, order, layoutZone, files
+        case contentBlockId, type, title, rawText, processedText, order, files
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -226,7 +214,6 @@ public struct ContentBlock: Codable, Sendable, Hashable, Identifiable {
         try c.encodeIfPresent(block.rawText, forKey: .rawText)
         try c.encodeIfPresent(block.processedText, forKey: .processedText)
         try c.encodeIfPresent(order, forKey: .order)
-        try c.encodeIfPresent(layoutZone, forKey: .layoutZone)
         try c.encodeIfPresent(files, forKey: .files)
     }
 }
@@ -421,8 +408,6 @@ public struct Assignment: Codable, Sendable, Hashable, Identifiable {
     public var elementId: Int
     public var title: String?
     public var text: String?
-    public var isHomework: Bool?
-    public var isMandatory: Bool?
     public var deadline: Date?
     public var maxScore: Double?
     public var isActive: Bool?
@@ -444,8 +429,6 @@ public struct Assignment: Codable, Sendable, Hashable, Identifiable {
         case elementId = "ElementId"
         case title = "Title"
         case text = "Text"
-        case isHomework = "IsHomework"
-        case isMandatory = "IsMandatory"
         case deadline = "Deadline"
         case maxScore = "MaxScore"
         case isActive = "IsActive"
@@ -525,14 +508,12 @@ extension AssignmentAnswer {
 public struct Topic: Codable, Sendable, Hashable, Identifiable {
     public var topicId: Int
     public var name: String?
-    public var folderId: Int?
 
     public var id: Int { topicId }
 
     enum CodingKeys: String, CodingKey {
         case topicId = "TopicId"
         case name = "TopicName"
-        case folderId = "FolderId"
     }
 }
 
@@ -540,8 +521,6 @@ public struct Participant: Codable, Sendable, Hashable, Identifiable {
     public var personId: Int
     public var fullName: String?
     public var role: String?
-    public var roleId: Int?
-    public var lastVisited: Date?
 
     public var id: Int { personId }
 
@@ -549,8 +528,6 @@ public struct Participant: Codable, Sendable, Hashable, Identifiable {
         case personId = "PersonId"
         case fullName = "FullName"
         case role = "Role"
-        case roleId = "RoleId"
-        case lastVisited = "LastVisited"
     }
 }
 
@@ -600,7 +577,6 @@ public struct InstantMessage: Codable, Sendable, Hashable, Identifiable {
 public struct MessageThread: Codable, Sendable, Hashable, Identifiable {
     public var threadId: Int
     public var name: String?
-    public var created: Date?
     public var lastMessage: InstantMessage?
     /// The newest messages, embedded in the thread listing.
     public var recentMessages: MessageBatch?
@@ -639,7 +615,6 @@ public struct MessageThread: Codable, Sendable, Hashable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case threadId = "InstantMessageThreadId"
         case name = "Name"
-        case created = "Created"
         case lastMessage = "LastMessage"
         case recentMessages = "Messages"
         case participants = "Participants"
@@ -810,13 +785,8 @@ public struct BulletinElement: Codable, Sendable, Hashable, Identifiable {
 public struct GradeItem: Codable, Sendable, Hashable, Identifiable {
     public var gradeBookItemId: Int
     public var title: String?
-    public var weight: Double?
     public var isFinal: Bool?
-    public var elementType: String?
-    public var elementId: Int?
     public var maxScore: Double?
-    public var useScore: Bool?
-    public var isAssessmentVisible: Bool?
     public var deadline: Date?
 
     public var id: Int { gradeBookItemId }
@@ -824,13 +794,8 @@ public struct GradeItem: Codable, Sendable, Hashable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case gradeBookItemId = "GradeBookItemId"
         case title = "Title"
-        case weight = "Weight"
         case isFinal = "IsFinal"
-        case elementType = "ElementType"
-        case elementId = "ElementId"
         case maxScore = "MaxScore"
-        case useScore = "UseScore"
-        case isAssessmentVisible = "IsAssessmentVisible"
         case deadline = "Deadline"
     }
 }
@@ -839,12 +804,10 @@ public struct AssessmentScale: Codable, Sendable, Hashable, Identifiable {
     public struct Value: Codable, Sendable, Hashable {
         public var assessmentItemId: Int
         public var title: String?
-        public var orderPosition: Int?
 
         enum CodingKeys: String, CodingKey {
             case assessmentItemId = "AssessmentItemId"
             case title = "Title"
-            case orderPosition = "OrderPosition"
         }
     }
 
@@ -866,13 +829,11 @@ public struct AssessmentRecord: Codable, Sendable, Hashable {
     public var items: [GradeItem]?
     public var finalItems: [GradeItem]?
     public var scales: [AssessmentScale]?
-    public var isScoreInUse: Bool?
 
     enum CodingKeys: String, CodingKey {
         case items = "AssessmentRecordItems"
         case finalItems = "FinalAssessmentRecordItems"
         case scales = "AssessmentScales"
-        case isScoreInUse = "IsScoreInUse"
     }
 }
 
@@ -884,7 +845,6 @@ public struct PersonAssessments: Codable, Sendable, Hashable, Identifiable {
         public var score: Double?
         public var overwrittenAssessmentItemId: Int?
         public var overwrittenScore: Double?
-        public var answerSubmitted: Bool?
         public var assessmentVisible: Bool?
 
         enum CodingKeys: String, CodingKey {
@@ -893,7 +853,6 @@ public struct PersonAssessments: Codable, Sendable, Hashable, Identifiable {
             case score = "Score"
             case overwrittenAssessmentItemId = "OverwrittenAssessmentItemId"
             case overwrittenScore = "OverwrittenScore"
-            case answerSubmitted = "AnswerSubmitted"
             case assessmentVisible = "AssessmentVisible"
         }
     }
@@ -914,17 +873,13 @@ public struct PersonAssessments: Codable, Sendable, Hashable, Identifiable {
 /// A course card from the starred or unstarred listing.
 public struct CourseCard: Codable, Sendable, Hashable, Identifiable {
     public var courseId: Int
-    public var title: String?
     public var isFavourite: Bool?
-    public var isCompleted: Bool?
 
     public var id: Int { courseId }
 
     enum CodingKeys: String, CodingKey {
         case courseId = "CourseId"
-        case title = "Title"
         case isFavourite = "IsFavouriteCourse"
-        case isCompleted = "IsCompletedCourse"
     }
 }
 
@@ -934,9 +889,7 @@ public struct CourseCard: Codable, Sendable, Hashable, Identifiable {
 public struct Recipient: Codable, Sendable, Hashable, Identifiable {
     public var recipientId: Int
     public var label: String?
-    public var shortLabel: String?
     public var userName: String?
-    public var typeName: String?
     public var organization: String?
     public var role: String?
     public var canReceive: Bool?
@@ -947,9 +900,7 @@ public struct Recipient: Codable, Sendable, Hashable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case recipientId = "Id"
         case label = "Label"
-        case shortLabel = "ShortLabel"
         case userName = "UserName"
-        case typeName = "TypeName"
         case organization = "Organization"
         case role = "RoleInHierarchyTitle"
         case canReceive = "CanReceive"
@@ -973,9 +924,7 @@ public struct Recipient: Codable, Sendable, Hashable, Identifiable {
             throw DecodingError.dataCorruptedError(forKey: .recipientId, in: c, debugDescription: "Recipient ID is not numeric")
         }
         label = try c.decodeIfPresent(String.self, forKey: .label)
-        shortLabel = try c.decodeIfPresent(String.self, forKey: .shortLabel)
         userName = try c.decodeIfPresent(String.self, forKey: .userName)
-        typeName = try c.decodeIfPresent(String.self, forKey: .typeName)
         organization = try c.decodeIfPresent(String.self, forKey: .organization)
         role = try c.decodeIfPresent(String.self, forKey: .role)
         canReceive = try c.decodeIfPresent(Bool.self, forKey: .canReceive)

@@ -2,6 +2,24 @@ import AppKit
 import QuartzCore
 import SwiftUI
 
+private extension NSWindow {
+    static let shownButtons: [ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+
+    /// The view the window buttons sit in.
+    var buttonBar: NSView? { standardWindowButton(.closeButton)?.superview }
+}
+
+/// Runs `action` inside the layout pass that posts the notification (`queue: nil`). One posted off the main thread is
+/// left alone.
+@MainActor private func onPost(
+    _ name: Notification.Name, of object: NSObject, _ action: @escaping @MainActor () -> Void
+) -> NSObjectProtocol {
+    NotificationCenter.default.addObserver(forName: name, object: object, queue: nil) { @Sendable _ in
+        guard Thread.isMainThread else { return }
+        MainActor.assumeIsolated { action() }
+    }
+}
+
 /// Keeps the window buttons pinned to the top bar's row on every screen. Switching screens updates
 /// `NSWindow.title` via `.navigationTitle` (and updates scene/toolbar state), which causes AppKit
 /// to re-tile the titlebar and reset the buttons ~4pt higher. Correcting their origins synchronously
@@ -33,7 +51,6 @@ struct WindowButtonWatch: NSViewRepresentable {
     static func dismantleNSView(_ view: WatchView, coordinator: ()) { view.stop() }
 
     final class WatchView: NSView {
-        private static let buttonTypes: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
         var firstButtonCenterX: CGFloat = 0
         var centerY: CGFloat = 0
         var aligns = true
@@ -61,7 +78,7 @@ struct WindowButtonWatch: NSViewRepresentable {
             stop()
             guard let window else { return }
             var watched: [NSView] = []
-            for type in Self.buttonTypes {
+            for type in NSWindow.shownButtons {
                 guard let button = window.standardWindowButton(type) else { continue }
                 watched.append(button)
                 if let container = button.superview, !watched.contains(container) {
@@ -74,10 +91,7 @@ struct WindowButtonWatch: NSViewRepresentable {
             }
             for view in watched {
                 view.postsFrameChangedNotifications = true
-                observers.append(NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: view, queue: nil) { @Sendable [weak self] _ in
-                    guard Thread.isMainThread else { return }
-                    MainActor.assumeIsolated { self?.align() }
-                })
+                observers.append(onPost(NSView.frameDidChangeNotification, of: view) { [weak self] in self?.align() })
             }
             let windowNames: [Notification.Name] = [
                 NSWindow.didResizeNotification, NSWindow.didEndLiveResizeNotification,
@@ -87,13 +101,10 @@ struct WindowButtonWatch: NSViewRepresentable {
             ]
             for name in windowNames {
                 let isFullScreenExit = name == NSWindow.didExitFullScreenNotification
-                observers.append(NotificationCenter.default.addObserver(forName: name, object: window, queue: nil) { @Sendable [weak self] _ in
-                    guard Thread.isMainThread else { return }
-                    MainActor.assumeIsolated {
-                        self?.align()
-                        if isFullScreenExit {
-                            DispatchQueue.main.async { self?.align() }
-                        }
+                observers.append(onPost(name, of: window) { [weak self] in
+                    self?.align()
+                    if isFullScreenExit {
+                        DispatchQueue.main.async { self?.align() }
                     }
                 })
             }
@@ -104,35 +115,27 @@ struct WindowButtonWatch: NSViewRepresentable {
         }
 
         func align() {
-            guard aligns, !isAligning, let window, !window.styleMask.contains(.fullScreen) else { return }
-            if let currentContainer = window.standardWindowButton(.closeButton)?.superview,
+            guard aligns, !isAligning, let window, !window.styleMask.contains(.fullScreen),
+                  let themeFrame = window.contentView?.superview else { return }
+            if let currentContainer = window.buttonBar,
                currentContainer !== watchedContainer {
                 attach()
             }
             // Match the spacing set for the window frame.
             let spacing: CGFloat = 22
-            let themeFrame = window.contentView?.superview
             var moves: [(NSButton, NSPoint)] = []
-            for (index, type) in Self.buttonTypes.enumerated() {
+            for (index, type) in NSWindow.shownButtons.enumerated() {
                 guard let button = window.standardWindowButton(type), let container = button.superview else { continue }
                 if !button.postsFrameChangedNotifications { button.postsFrameChangedNotifications = true }
-                let target: NSPoint
-                if let themeFrame {
-                    let centerInTheme = NSPoint(
-                        x: firstButtonCenterX + CGFloat(index) * spacing,
-                        y: themeFrame.isFlipped ? centerY : themeFrame.bounds.maxY - centerY
-                    )
-                    let centerInContainer = container.convert(centerInTheme, from: themeFrame)
-                    target = NSPoint(
-                        x: centerInContainer.x - button.frame.width / 2,
-                        y: centerInContainer.y - button.frame.height / 2
-                    )
-                } else {
-                    target = NSPoint(
-                        x: firstButtonCenterX - button.frame.width / 2 + CGFloat(index) * spacing,
-                        y: container.frame.height - centerY - button.frame.height / 2
-                    )
-                }
+                let centerInTheme = NSPoint(
+                    x: firstButtonCenterX + CGFloat(index) * spacing,
+                    y: themeFrame.isFlipped ? centerY : themeFrame.bounds.maxY - centerY
+                )
+                let centerInContainer = container.convert(centerInTheme, from: themeFrame)
+                let target = NSPoint(
+                    x: centerInContainer.x - button.frame.width / 2,
+                    y: centerInContainer.y - button.frame.height / 2
+                )
                 if abs(button.frame.origin.x - target.x) > 0.5 || abs(button.frame.origin.y - target.y) > 0.5 {
                     moves.append((button, target))
                 }
@@ -200,7 +203,6 @@ final class FocusQuietChrome: NSObject {
         }
     }
 
-    private static let buttonTypes: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
 
     private weak var window: NSWindow?
     private var observers: [NSObjectProtocol] = []
@@ -228,13 +230,10 @@ final class FocusQuietChrome: NSObject {
             self.window = window
             for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
                 let becameKey = name == NSWindow.didBecomeKeyNotification
-                observers.append(NotificationCenter.default.addObserver(forName: name, object: window, queue: nil) { @Sendable [weak self] _ in
-                    guard Thread.isMainThread else { return }
-                    MainActor.assumeIsolated {
-                        guard let self, let window = self.window else { return }
-                        if becameKey { self.isHovering = self.pointerInGroup(in: window) }
-                        self.refresh()
-                    }
+                observers.append(onPost(name, of: window) { [weak self] in
+                    guard let self, let window = self.window else { return }
+                    if becameKey { isHovering = pointerInGroup(in: window) }
+                    refresh()
                 })
             }
             appearanceObservation = window.observe(\.effectiveAppearance) { [weak self] _, _ in
@@ -265,7 +264,7 @@ final class FocusQuietChrome: NSObject {
 
     /// The view the buttons sit in. The tracking area goes there: the title bar covers the host view's own area, so
     /// events over the buttons never reach one on the host.
-    private var bar: NSView? { window?.standardWindowButton(.closeButton)?.superview }
+    private var bar: NSView? { window?.buttonBar }
 
     /// The tracking area over the three buttons; the host calls this when its geometry changes.
     func updateTracking() {
@@ -298,7 +297,7 @@ final class FocusQuietChrome: NSObject {
     /// colour and the system's hover glyphs appear and disappear together.
     private func hoverRect() -> NSRect? {
         guard let window, let bar else { return nil }
-        let frames = Self.buttonTypes.compactMap { type in
+        let frames = NSWindow.shownButtons.compactMap { type in
             window.standardWindowButton(type).flatMap { $0.superview == nil ? nil : bar.convert($0.bounds, from: $0) }
         }
         guard let first = frames.first else { return nil }
@@ -321,7 +320,7 @@ final class FocusQuietChrome: NSObject {
             isQuiet = buttonsQuiet
             let dark = window.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             let graphite = (NSColor.controlAccentColor.usingColorSpace(.sRGB)?.saturationComponent ?? 1) < 0.05
-            for type in Self.buttonTypes {
+            for type in NSWindow.shownButtons {
                 guard let button = window.standardWindowButton(type) else { continue }
                 let id = ObjectIdentifier(button)
                 if buttonsQuiet {
@@ -438,7 +437,7 @@ enum WindowTitleRegion {
     /// The field the system draws the window's title in, beside its buttons.
     static func shownTitle(in window: NSWindow) -> NSTextField? {
         guard window.titleVisibility == .visible, !window.title.isEmpty,
-              let bar = window.standardWindowButton(.closeButton)?.superview else { return nil }
+              let bar = window.buttonBar else { return nil }
         func fields(in view: NSView) -> [NSTextField] {
             (view as? NSTextField).map { [$0] } ?? view.subviews.flatMap(fields(in:))
         }

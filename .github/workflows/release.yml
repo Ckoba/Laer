@@ -1,8 +1,7 @@
 # Builds, signs, notarizes and publishes one Laer release from a version tag.
 #
 # Self-contained: it needs only the app source, so it runs unchanged in the public repository.
-# Secrets live in the protected `release` environment; see docs/release-ci-setup.md in the private
-# repository, summarised in each step below. Nothing secret is written to the log or the artifacts.
+# Secrets live in the protected `release` environment; each step below says which ones it needs. Nothing secret is written to the log or the artifacts.
 name: Release
 
 on:
@@ -34,10 +33,36 @@ defaults:
   run:
     shell: bash
 
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  # Used before any Mac is taken, before signing and right before publishing: each step that needs it runs `eval` on it.
+  MAY_RELEASE: |
+    stop() { echo "::error title=Not released::$1"; exit 1; }
+    may_release() { # <the commit that is tested and built>
+      local now releases last build before
+      now=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha) || stop "GitHub did not say which commit $TAG points to"
+      [[ -n "$1" && "$now" == "$1" ]] || stop "$TAG now points to $now, but ${1:-no commit} was tested and built; start a new run from the tag"
+      [[ "$GITHUB_SHA" == "$1" ]] || stop "this run was started from $GITHUB_SHA, but ${1:-no commit} was tested and built; start a new run from the tag"
+      releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+        --jq '.[] | select(.draft | not) | {tag_name, published_at}' | jq -s 'sort_by(.published_at)') || stop "GitHub did not list the releases"
+      jq -e 'all(.[]; .tag_name != env.TAG)' <<<"$releases" >/dev/null \
+        || stop "$TAG is already published, and a published release is never changed; make a new version instead"
+      last=$(jq -r '.[-1].tag_name // empty' <<<"$releases")
+      [[ -n "$last" ]] || { echo "No release is published yet, so there is no build number to compare with."; return; }
+      number() { awk -F= '/^CURRENT_PROJECT_VERSION/{gsub(/[[:space:]]/, "", $2); print $2}'; }
+      build=$(number < "$GITHUB_WORKSPACE/Config/Base.xcconfig")
+      before=$(gh api "repos/$GITHUB_REPOSITORY/contents/Config/Base.xcconfig?ref=refs/tags/$last" \
+        -H 'Accept: application/vnd.github.raw' | number) || stop "GitHub did not give the build number of $last"
+      [[ "$build" =~ ^[0-9]+$ && "$before" =~ ^[0-9]+$ ]] || stop "no build number to compare: '$build' here, '$before' in $last"
+      ((10#$build > 10#$before)) || stop "build number $build is not higher than $before in $last, so installed copies would not update; raise CURRENT_PROJECT_VERSION"
+      echo "$TAG is $1, build $build; $last was build $before."
+    }
+
 jobs:
   # Reads the tag once, before any package code runs, so the commit that is tested is the one that gets signed.
+  # Whatever would stop the release after the tests stops it here, in seconds and without a Mac.
   commit:
-    name: Resolve the tag
+    name: Check the tag
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -50,127 +75,218 @@ jobs:
           ref: refs/tags/${{ github.event.inputs.tag || github.ref_name }}
           persist-credentials: false
       - id: tag
-        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag '$TAG' is not vMAJOR.MINOR.PATCH"; exit 1; }
+          [[ "$GITHUB_REF" == "refs/tags/$TAG" ]] || {
+            echo "::error::this run was started from $GITHUB_REF, and only a tag may sign: gh workflow run release.yml --ref $TAG -f tag=$TAG"
+            exit 1
+          }
+          version=$(awk -F= '/^MARKETING_VERSION/{gsub(/[[:space:]]/, "", $2); print $2}' Config/Base.xcconfig)
+          [[ "v$version" == "$TAG" ]] || { echo "::error::tag $TAG does not match MARKETING_VERSION $version"; exit 1; }
+          grep -qF "## [$version]" CHANGELOG.md || { echo "::error::CHANGELOG.md has no section for $version"; exit 1; }
+          eval "$MAY_RELEASE"
+          may_release "$(git rev-parse HEAD)"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  # A job that waits for a Mac shows nothing, and GitHub cancels it without a reason after about 15 minutes.
+  macs:
+    name: Watch for a free Mac
+    needs: commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      LABEL: ${{ github.event.inputs.runner || 'xcode-27' }}
+    steps:
+      - run: |
+          hint="use a Mac of your own: add it under Settings > Actions > Runners with the label laer-release, then run: gh workflow run release.yml --ref $TAG -f tag=$TAG -f runner=laer-release (add -f publish=true to publish at once)"
+          said= missing=0
+          for ((tick = 0; tick < 42; tick++)); do
+            sleep 20
+            jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100") || continue
+            count() { jq --arg label "$LABEL" "[.jobs[] | select(.labels | index(\$label)) | select($1)] | length" <<<"$jobs"; }
+            queued=$(count '.status == "queued"')
+            running=$(count '.status == "in_progress"')
+            if (($(count '.conclusion == "cancelled" and (.runner_name // "") == ""') > 0)); then missing=1; break; fi
+            if ((queued == 0 && $(count '(.runner_name // "") != ""') > 0)); then
+              echo "Every job has its Mac."
+              exit 0
+            fi
+            # On an own Mac the jobs take turns, so one that runs means the Mac is there.
+            if ((queued > 0)) && [[ "$running" == 0 || "$LABEL" == xcode-27 ]]; then missing=1; else missing=0; fi
+            if ((missing && tick >= 5)) && [[ -z "$said" ]]; then
+              echo "::warning title=Waiting for a Mac::$queued job(s) have waited 2 minutes for a Mac labelled '$LABEL'. If none comes, cancel this run and $hint."
+              said=1
+            fi
+          done
+          ((missing)) || exit 0
+          echo "::error title=No Mac::no Mac labelled '$LABEL' took the work in time; nothing is wrong with the release. Try again later, or $hint."
+          exit 1
 
   # Tests run code from the packages, so they get no signing secrets, no `release` environment and no write rights.
-  # The release job takes nothing from this one but its result.
+  # The release job takes nothing from them but their result.
   tests:
     name: Test
     needs: commit
-    # Same Xcode major as development (27); the macos-26 image only has Xcode 26.
-    runs-on: ${{ github.event.inputs.runner || 'xcode-27' }}
-    timeout-minutes: 60
     permissions:
       contents: read
+    uses: ./.github/workflows/macos.yml
+    with:
+      sha: ${{ needs.commit.outputs.sha }}
+      runner: ${{ github.event.inputs.runner || 'xcode-27' }}
+
+  # Built beside the tests. Package code runs during a build too (macros), so this job gets no secret either, and the
+  # release job signs what it hands over only after comparing its checksum. No cache is used: whoever can write to one
+  # could change what is signed, and a cache made for one tag is out of reach for the next anyway.
+  build:
+    name: Build
+    needs: commit
+    runs-on: ${{ github.event.inputs.runner || 'xcode-27' }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.pack.outputs.commit }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.commit.outputs.sha }}
           persist-credentials: false
 
-      - name: Run headless tests
+      # Signed for no one ("-"): that puts the entitlements in, which the release job's signature keeps.
+      - name: Build universal Release app (arm64 and x86_64)
         run: |
-          # Vision text recognition returns nothing on the hosted Xcode 27 VM; OCR specs run locally.
-          swift test --package-path Packages/LaerCore --scratch-path "$RUNNER_TEMP/spm" --skip DocumentOCRTests \
-            -Xswiftc -warnings-as-errors
-          # Six specs cannot run on the hosted VM (they run locally): the reader split lays the Home pane out
-          # 17 pt wider than on a Mac; the main window with a PDF open crashes the test process in Apple's text
-          # recognition, which has no model on the VM; keyboard focus never returns to the Plans search field;
-          # the Plans index row is not found through accessibility; and, since the runner image of 16 Dec 2026
-          # (cause unknown; both passed there for 0.1.8 and still pass on a Mac), Home's schedule is not found at
-          # the Air full-screen size and the course head's ⋯ menu check fails at every width.
-          # A seventh is skipped since 27 Dec 2026: how often the sidebar's test page is laid out came out
-          # wrong on a busy Mac. The fault was in the test, not in Laer, and is mended; the skip can go after 0.1.14.
-          xcodebuild -project Laer.xcodeproj -scheme Laer -configuration Debug \
-            -destination 'platform=macOS,arch=arm64' -derivedDataPath "$RUNNER_TEMP/dd-test" \
-            -onlyUsePackageVersionsFromResolvedFile -only-testing:LaerMacTests \
-            '-skip-testing:LaerMacTests/NewHomeSpecTests/scheduleRevealsAnArrowSelectedEventBesideTheReader()' \
-            '-skip-testing:LaerMacTests/ReaderTitleBarTests' \
-            '-skip-testing:LaerMacTests/NewCoursePlansOpenTests/dismissingGlobalSearchOnlyReturnsFocusToAFieldThatGaveItUp()' \
-            '-skip-testing:LaerMacTests/NewCoursePlansOpenTests/expandingTheSemesterKeepsTheLectureInPlace()' \
-            '-skip-testing:LaerMacTests/NewHomeFitTests/shorterWindowsShrinkTheCardAndTheScheduleInEqualMeasure()' \
-            '-skip-testing:LaerMacTests/NewCourseHeadFitTests/theMoreMenuStaysReachableAndTheNameReadableAtEveryWidth(width:)' \
-            '-skip-testing:LaerMacTests/SidebarFocusSlideTests/thePageIsNotLaidOutAgainForLessThanAPixel(scale:)' \
-            COMPILER_INDEX_STORE_ENABLE=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= \
-            LAER_SWIFT_TREAT_WARNINGS_AS_ERRORS=YES LAER_BUNDLE_SUFFIX=.tests \
-            test | tee "$RUNNER_TEMP/app-tests.log" | xcbeautify --renderer github-actions || {
-              # xcbeautify leaves out what a failed test with arguments expected.
-              grep -E 'recorded an issue|Expectation failed|^↳' "$RUNNER_TEMP/app-tests.log" | cut -c1-400 | head -n 60
+          xcodebuild -version
+          xcodebuild -project Laer.xcodeproj -scheme Laer -configuration Release \
+            -destination 'generic/platform=macOS' -derivedDataPath "$RUNNER_TEMP/dd" \
+            -onlyUsePackageVersionsFromResolvedFile COMPILER_INDEX_STORE_ENABLE=NO \
+            ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO LAER_SWIFT_TREAT_WARNINGS_AS_ERRORS=YES \
+            DEVELOPMENT_TEAM= CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO \
+            build > "$RUNNER_TEMP/build.log" 2>&1 || {
+              grep -nE "error:|Stack dump|Segmentation|signal " "$RUNNER_TEMP/build.log" | head -80 || true
+              tail -60 "$RUNNER_TEMP/build.log"
               exit 1
             }
+          xcbeautify --renderer github-actions < "$RUNNER_TEMP/build.log"
 
-      # On a maintainer's own Mac the ad-hoc signed test runner keeps the hardened runtime of Apple's original, and then
-      # refuses our ad-hoc signed tests ("different Team IDs"). Signed again without it, it loads them there too.
-      - name: Run macOS UI smoke tests
-        timeout-minutes: 10
+      # An archive, because an artifact keeps neither symbolic links nor the right to run a file.
+      - name: Pack the app
+        id: pack
         run: |
-          system_profiler SPDisplaysDataType | grep -E 'Resolution|UI Looks like' || true
-          smoke() {
-            xcodebuild -project Laer.xcodeproj -scheme Laer -configuration Debug \
-              -destination 'platform=macOS,arch=arm64' -derivedDataPath "$RUNNER_TEMP/dd-test" \
-              -onlyUsePackageVersionsFromResolvedFile -only-testing:LaerMacUITests/LaerSmokeUITests \
-              -parallel-testing-enabled NO -test-timeouts-enabled YES \
-              -default-test-execution-time-allowance 60 -maximum-test-execution-time-allowance 90 \
-              COMPILER_INDEX_STORE_ENABLE=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= \
-              LAER_SWIFT_TREAT_WARNINGS_AS_ERRORS=YES LAER_BUNDLE_SUFFIX=.tests \
-              "$1" | xcbeautify --renderer github-actions
-          }
-          smoke build-for-testing
-          runner="$RUNNER_TEMP/dd-test/Build/Products/Debug/LaerMacUITests-Runner.app"
-          codesign -d --entitlements "$RUNNER_TEMP/runner.plist" --xml "$runner"
-          codesign --force --sign - --entitlements "$RUNNER_TEMP/runner.plist" "$runner"
-          smoke test-without-building
+          COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/Laer.app.tar.gz" -C "$RUNNER_TEMP/dd/Build/Products/Release" Laer.app
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(shasum -a 256 "$RUNNER_TEMP/Laer.app.tar.gz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Laer-unsigned
+          path: ${{ runner.temp }}/Laer.app.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
 
   release:
     name: Sign, notarize and publish
-    needs: [commit, tests]
+    # Nothing is signed before the tests have passed. This job runs no code from the packages but Sparkle's own tool.
+    needs: [commit, tests, build]
     runs-on: ${{ github.event.inputs.runner || 'xcode-27' }}
-    timeout-minutes: 90
+    timeout-minutes: 80
     environment: release
+    # One version at a time, whatever its tag, or two could pass the build number check side by side. The others wait
+    # their turn: without `queue: max` a third would cancel the one that waits.
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: write      # create the release and upload assets
       id-token: write      # Sigstore identity for the provenance attestation
       attestations: write  # store the attestation on this repository
     env:
-      TAG: ${{ github.event.inputs.tag || github.ref_name }}
       PUBLISH: ${{ github.event.inputs.publish || 'false' }}
+      TESTED: ${{ needs.commit.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.commit.outputs.sha }}
           persist-credentials: false
 
-      - name: Check tag and version
+      # The tests and the build took a while, and this job may have waited for approval: the tag can have moved since.
+      - name: Check that the tag is still the commit that was tested and built
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILT: ${{ needs.build.outputs.commit }}
         run: |
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag '$TAG' is not vMAJOR.MINOR.PATCH"; exit 1; }
-          version=$(awk -F= '/^MARKETING_VERSION/{gsub(/[[:space:]]/, "", $2); print $2}' Config/Base.xcconfig)
-          build=$(awk -F= '/^CURRENT_PROJECT_VERSION/{gsub(/[[:space:]]/, "", $2); print $2}' Config/Base.xcconfig)
-          [[ "v$version" == "$TAG" ]] || { echo "::error::tag $TAG does not match MARKETING_VERSION $version"; exit 1; }
+          eval "$MAY_RELEASE"
+          [[ "$BUILT" == "$TESTED" ]] || stop "tested ${TESTED:-nothing}, but built ${BUILT:-nothing}"
+          may_release "$TESTED"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Laer-unsigned
+          path: ${{ runner.temp }}/unsigned
+
+      - name: Unpack the app that was built
+        env:
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          archive="$RUNNER_TEMP/unsigned/Laer.app.tar.gz"
+          [[ -n "$SHA256" ]] && echo "$SHA256  $archive" | shasum -a 256 -c - \
+            || { echo "::error::the app is not the one the build job made"; exit 1; }
+          app=$(mktemp -d "$RUNNER_TEMP/app.XXXXXX")  # new and empty, so nothing left by another run is signed along
+          tar -xzf "$archive" -C "$app"
+          [[ "$(ls -A "$app")" == Laer.app ]] || { echo "::error::the archive holds more than Laer.app"; exit 1; }
           {
-            echo "VERSION=$version"
-            echo "DD=$RUNNER_TEMP/dd"
+            echo "VERSION=${TAG#v}"
+            echo "APP=$app/Laer.app"
             echo "OUT=$RUNNER_TEMP/release-out"
-            echo "SECRETS_DIR=$RUNNER_TEMP/release-secrets"
           } >> "$GITHUB_ENV"
-          echo "Laer $version (build $build) from $(git rev-parse HEAD)"
-          xcodebuild -version
+          echo "Laer ${TAG#v} from $(git rev-parse HEAD)"
+
+      # The paths are noted before anything exists at them, so "Remove signing material" finds whatever was made.
+      - name: Note where signing material will be
+        run: |
+          {
+            echo "SECRETS_DIR=$RUNNER_TEMP/release-secrets"
+            echo "SIGN_KEYCHAIN=$RUNNER_TEMP/laer-signing.keychain-db"
+            echo "OLD_KEYCHAINS=$RUNNER_TEMP/old-keychains.txt"
+          } >> "$GITHUB_ENV"
+
+      - name: Make a temporary keychain
+        run: |
+          umask 077
+          mkdir -p "$SECRETS_DIR"
+          keychain_password=$(openssl rand -hex 32)
+          echo "::add-mask::$keychain_password"
+          printf '%s' "$keychain_password" > "$SECRETS_DIR/keychain-password"
+          security create-keychain -p "$keychain_password" "$SIGN_KEYCHAIN"
+          security set-keychain-settings -lut 7200 "$SIGN_KEYCHAIN"
+          security unlock-keychain -p "$keychain_password" "$SIGN_KEYCHAIN"
+          # One path per line, without the quotes: a path may have spaces.
+          security list-keychains -d user | sed -E 's/^[[:space:]]*"(.*)"[[:space:]]*$/\1/' > "$OLD_KEYCHAINS.part"
+          mv "$OLD_KEYCHAINS.part" "$OLD_KEYCHAINS"
+          search=("$SIGN_KEYCHAIN")
+          while IFS= read -r old; do search+=("$old"); done < "$OLD_KEYCHAINS"
+          security list-keychains -d user -s "${search[@]}"
 
       # MACOS_CERTIFICATE_P12_BASE64 / MACOS_CERTIFICATE_PASSWORD: a Developer ID Application
       # certificate with its private key, exported as .p12 and base64-encoded.
-      - name: Import Developer ID certificate into a temporary keychain
+      - name: Import the Developer ID certificate
         env:
           P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
           P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
         run: |
           [[ -n "$P12_BASE64" && -n "$P12_PASSWORD" ]] || { echo "::error::MACOS_CERTIFICATE_P12_BASE64 and MACOS_CERTIFICATE_PASSWORD are required"; exit 1; }
           umask 077
-          mkdir -p "$SECRETS_DIR"
-          keychain="$RUNNER_TEMP/laer-signing.keychain-db"
-          keychain_password=$(openssl rand -hex 32)
-          echo "::add-mask::$keychain_password"
-          security create-keychain -p "$keychain_password" "$keychain"
-          security set-keychain-settings -lut 7200 "$keychain"
-          security unlock-keychain -p "$keychain_password" "$keychain"
+          keychain=$SIGN_KEYCHAIN
+          keychain_password=$(cat "$SECRETS_DIR/keychain-password")
+          rm -f "$SECRETS_DIR/keychain-password"
           printf '%s' "$P12_BASE64" | base64 --decode > "$SECRETS_DIR/certificate.p12"
           security import "$SECRETS_DIR/certificate.p12" -k "$keychain" -P "$P12_PASSWORD" -f pkcs12 -T /usr/bin/codesign
           rm -f "$SECRETS_DIR/certificate.p12"
@@ -181,38 +297,25 @@ jobs:
             fi
           done
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
-          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
           identity=$(security find-identity -v -p codesigning "$keychain" | awk '/"Developer ID Application/{print $2; exit}')
           [[ -n "$identity" ]] || {
             # Names hidden; the hash and the invalid reason show which certificate failed and why.
             security find-identity -p codesigning "$keychain" | sed -E 's/"[^"]*"/"…"/'
             echo "::error::no valid Developer ID Application identity in the certificate"; exit 1
           }
-          echo "SIGN_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
           echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
 
-      # APPLE_TEAM_ID: the team that owns the certificate. Kept in a secret so no team ID is in the repo.
-      - name: Build signed universal Release app (arm64 and x86_64)
-        env:
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      # From the inside out: Sparkle's helpers, then the Quick Look helper, then the app around them.
+      - name: Sign with the Developer ID and Hardened Runtime
         run: |
-          [[ -n "$APPLE_TEAM_ID" ]] || { echo "::error::APPLE_TEAM_ID is required"; exit 1; }
-          xcodebuild -project Laer.xcodeproj -scheme Laer -configuration Release \
-            -destination 'generic/platform=macOS' -derivedDataPath "$DD" \
-            -onlyUsePackageVersionsFromResolvedFile COMPILER_INDEX_STORE_ENABLE=NO \
-            ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO LAER_SWIFT_TREAT_WARNINGS_AS_ERRORS=YES \
-            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" CODE_SIGN_STYLE=Manual \
-            CODE_SIGN_IDENTITY="Developer ID Application" \
-            OTHER_CODE_SIGN_FLAGS="--timestamp --keychain $SIGN_KEYCHAIN" \
-            CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO \
-            build | xcbeautify --renderer github-actions
-          echo "APP=$DD/Build/Products/Release/Laer.app" >> "$GITHUB_ENV"
-
-      # Sparkle's helpers arrive signed by their prebuilt package, which notarization rejects. Re-sign
-      # them inside out with the Developer ID, then the Quick Look helper, then the app around them.
-      - name: Re-sign nested code with Hardened Runtime
-        run: |
-          sign() { codesign --force --sign "$SIGN_IDENTITY" --keychain "$SIGN_KEYCHAIN" --options runtime --timestamp "$@"; }
+          sign() { # Apple's time server does not always answer
+            for attempt in 1 2 3; do
+              codesign --force --sign "$SIGN_IDENTITY" --keychain "$SIGN_KEYCHAIN" --options runtime --timestamp "$@" && return
+              sleep $((attempt * 10))
+            done
+            echo "::error::could not sign ${*: -1}"
+            return 1
+          }
           sparkle="$APP/Contents/Frameworks/Sparkle.framework"
           b="$sparkle/Versions/B"
           [[ -d "$sparkle" ]] || { echo "::error::Sparkle.framework missing from Laer.app"; exit 1; }
@@ -223,13 +326,18 @@ jobs:
           sign "$sparkle"
           quicklook="$APP/Contents/XPCServices/LaerQuickLookService.xpc"
           [[ -d "$quicklook" ]] || { echo "::error::LaerQuickLookService.xpc missing from Laer.app"; exit 1; }
-          sign --preserve-metadata=entitlements,requirements,flags "$quicklook"
-          sign --preserve-metadata=entitlements,requirements,flags "$APP"
+          sign --preserve-metadata=entitlements "$quicklook"
+          sign --preserve-metadata=entitlements "$APP"
 
+      # APPLE_TEAM_ID: the team that owns the certificate. Kept in a secret so no team ID is in the repo.
       - name: Verify code signatures
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
+          [[ -n "$APPLE_TEAM_ID" ]] || { echo "::error::APPLE_TEAM_ID is required"; exit 1; }
           codesign --verify --deep --strict --verbose=2 "$APP"
           for code in "$APP" "$APP/Contents/XPCServices/LaerQuickLookService.xpc" \
+            "$APP/Contents/Frameworks/Sparkle.framework" \
             "$APP/Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate" \
             "$APP/Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app" \
             "$APP/Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Installer.xpc" \
@@ -237,12 +345,23 @@ jobs:
             details=$(codesign -dvv "$code" 2>&1)
             grep -q 'flags=.*runtime' <<<"$details" || { echo "::error::Hardened Runtime missing on ${code#$APP/}"; exit 1; }
             grep -q '^Authority=Developer ID Application' <<<"$details" || { echo "::error::not Developer ID signed: ${code#$APP/}"; exit 1; }
+            grep -q "^TeamIdentifier=$APPLE_TEAM_ID$" <<<"$details" || { echo "::error::signed by another team: ${code#$APP/}"; exit 1; }
             grep -q '^Timestamp=' <<<"$details" || { echo "::error::no secure timestamp on ${code#$APP/}"; exit 1; }
           done
-          codesign -d --entitlements - --xml "$APP" 2>/dev/null | grep -q 'com.apple.security.app-sandbox' \
+          # What the app may do, as its source says, with the bundle id filled in; nothing the build added.
+          id=$(plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist")
+          version=$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")
+          [[ "$id" == app.laer.Laer && "$version" == "$VERSION" ]] || { echo "::error::built $id $version, not app.laer.Laer $VERSION"; exit 1; }
+          build=$(plutil -extract CFBundleVersion raw "$APP/Contents/Info.plist")
+          grep -qE "^CURRENT_PROJECT_VERSION *= *$build *$" Config/Base.xcconfig || { echo "::error::the app's build number $build is not the one in Config/Base.xcconfig"; exit 1; }
+          normal() { plutil -convert json -o - - | jq -S .; }
+          codesign -d --entitlements - --xml "$APP" 2>/dev/null | normal > "$RUNNER_TEMP/signed.json"
+          sed "s/\$(PRODUCT_BUNDLE_IDENTIFIER)/$id/" LaerMac/App/Laer.entitlements | normal > "$RUNNER_TEMP/source.json"
+          diff "$RUNNER_TEMP/source.json" "$RUNNER_TEMP/signed.json" || { echo "::error::the app's entitlements are not those of its source"; exit 1; }
+          jq -e '."com.apple.security.app-sandbox" == true' "$RUNNER_TEMP/signed.json" >/dev/null \
             || { echo "::error::Laer.app is not sandboxed"; exit 1; }
 
-      # Intel Macs run the x86_64 slice (decision 0025). Every Mach-O in the app, including
+      # Intel Macs run the x86_64 slice. Every Mach-O in the app, including
       # LaerQuickLookService and Sparkle's helpers, must carry both slices.
       - name: Check every binary in the app is universal (arm64 and x86_64)
         run: |
@@ -294,9 +413,15 @@ jobs:
             echo "::error::configure an App Store Connect API key or an Apple ID app-specific password for notarytool"
             exit 1
           fi
-          result=$(xcrun notarytool submit "$DMG" "${auth[@]}" --wait --timeout 60m --output-format json) || true
-          id=$(jq -r '.id // empty' <<<"$result")
-          status=$(jq -r '.status // empty' <<<"$result")
+          # Sent again only when Apple gave no answer at all; a refusal is final.
+          for attempt in 1 2 3; do
+            result=$(xcrun notarytool submit "$DMG" "${auth[@]}" --wait --timeout 60m --output-format json) || true
+            id=$(jq -r '.id // empty' <<<"$result" || true)
+            status=$(jq -r '.status // empty' <<<"$result" || true)
+            [[ -z "$id$status" ]] || break
+            echo "::warning::notarytool got no answer (attempt $attempt)"
+            sleep $((attempt * 15))
+          done
           echo "notarytool: submission ${id:-none}, status ${status:-unknown}"
           # notarytool exits 0 for a finished submission whatever the verdict.
           if [[ "$status" != "Accepted" ]]; then
@@ -308,7 +433,11 @@ jobs:
 
       - name: Staple and assess with Gatekeeper
         run: |
-          xcrun stapler staple "$DMG"
+          # Apple's ticket can take a moment to appear after the verdict.
+          for attempt in 1 2 3 4; do
+            xcrun stapler staple "$DMG" && break
+            sleep $((attempt * 10))
+          done
           xcrun stapler validate "$DMG"
           spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG"
           mnt="$RUNNER_TEMP/dmg-mount"
@@ -338,8 +467,20 @@ jobs:
             echo "::warning::SPARKLE_ED_PRIVATE_KEY is not set; no appcast.xml, so in-app updates will not see this release"
             exit 0
           fi
-          tool="$DD/SourcePackages/artifacts/sparkle/Sparkle/bin/generate_appcast"
-          [[ -x "$tool" ]] || { echo "::error::generate_appcast not found in the resolved Sparkle package"; exit 1; }
+          # Not from the build job, whose package code must stay away from the key: fetched here as Swift Package Manager
+          # does it, by the checksum in Sparkle's own manifest at the commit Package.resolved pins.
+          commit=$(jq -r '.pins[] | select(.identity == "sparkle").state.revision' \
+            Laer.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved)
+          manifest=$(curl -fsSL --retry 3 --proto '=https' "https://raw.githubusercontent.com/sparkle-project/Sparkle/$commit/Package.swift")
+          release=$(sed -n 's/^let tag = "\(.*\)"$/\1/p' <<<"$manifest")
+          checksum=$(sed -n 's/^let checksum = "\(.*\)"$/\1/p' <<<"$manifest")
+          [[ -n "$release" && "$checksum" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Sparkle's manifest at $commit names no tag and checksum"; exit 1; }
+          curl -fsSL --retry 3 --proto '=https' -o "$RUNNER_TEMP/sparkle.zip" \
+            "https://github.com/sparkle-project/Sparkle/releases/download/$release/Sparkle-for-Swift-Package-Manager.zip"
+          echo "$checksum  $RUNNER_TEMP/sparkle.zip" | shasum -a 256 -c -
+          ditto -x -k "$RUNNER_TEMP/sparkle.zip" "$RUNNER_TEMP/sparkle"
+          tool="$RUNNER_TEMP/sparkle/bin/generate_appcast"
+          [[ -x "$tool" ]] || { echo "::error::generate_appcast not found in Sparkle $release"; exit 1; }
           umask 077
           printf '%s' "$SPARKLE_ED_PRIVATE_KEY" > "$SECRETS_DIR/sparkle_ed25519"
           stage="$RUNNER_TEMP/appcast-stage"
@@ -369,45 +510,136 @@ jobs:
           # The disk image, SHA256SUMS and, when signed, appcast.xml: the only files in this folder.
           subject-path: ${{ runner.temp }}/release-out/*
 
-      # A new release is a draft unless `publish` was chosen: Sparkle reads `releases/latest`, so
-      # installed copies see the update only once the draft is published.
-      - name: Publish GitHub release assets
+      # Always a draft first, public only once every file is on it: Sparkle reads `releases/latest`, so installed copies
+      # must never find a release that is still being filled. Without `publish` it stays a draft.
+      - name: Fill the draft release, then publish it if asked
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          eval "$MAY_RELEASE"
+          may_release "$TESTED"
           cd "$OUT"
           assets=(Laer.dmg SHA256SUMS)
           [[ -f appcast.xml ]] && assets+=(appcast.xml)
-          notes="$RUNNER_TEMP/release-notes.md"
-          [[ -s "$notes" ]] || echo "Laer $VERSION." > "$notes"
-          {
-            echo
-            echo "**To install:** download \`Laer.dmg\` below, open it and drag Laer into Applications."
-            echo
-            echo "## Verify"
-            echo
-            echo '```bash'
-            echo 'shasum -a 256 -c SHA256SUMS'
-            echo "gh attestation verify Laer.dmg --repo $GITHUB_REPOSITORY"
-            echo '```'
-          } >> "$notes"
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${assets[@]}" --clobber --repo "$GITHUB_REPOSITORY"
-            # The notes stay as they are: the draft's text may have been edited since.
-            if [[ "$PUBLISH" == "true" ]]; then
-              gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
+          # What the draft must hold: every file with the size and checksum it has here, and no appcast.xml but this run's.
+          wanted='[]'
+          for file in "${assets[@]}"; do
+            size=$(stat -f %z "$file") && sum=$(shasum -a 256 "$file") && [[ "$size" =~ ^[1-9][0-9]*$ && "$sum" =~ ^[0-9a-f]{64} ]] \
+              || stop "the size and checksum of $file could not be read"
+            wanted=$(jq -c --arg name "$file" --argjson size "$size" --arg digest "sha256:${sum%% *}" \
+              '. + [{$name, $size, $digest, state: "uploaded"}] | sort_by(.name)' <<<"$wanted") || stop "$file could not be listed"
+          done
+          [[ $(jq length <<<"$wanted") == "${#assets[@]}" ]] || stop "the list of files is not complete"
+
+          drafts() {
+            gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq '.[] | select(.draft and .tag_name == env.TAG) | {id, assets}' | jq -s .
+          }
+          id=
+          # Asked before every change: someone may have published the draft, or deleted it, by hand meanwhile.
+          still_draft() {
+            local now
+            now=$(gh api "repos/$GITHUB_REPOSITORY/releases/$id" --jq '"\(.draft) \(.tag_name)"') || stop "GitHub did not show the draft for $TAG; run this job again"
+            [[ "$now" == "true $TAG" ]] || stop "the release for $TAG is no longer the draft this run was filling, so it was left as it is"
+          }
+          remove() { # <asset id>
+            still_draft
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$1" || stop "an old file could not be removed from the draft; run this job again"
+          }
+          upload() { # <file>
+            still_draft
+            gh release upload "$TAG" "$1" --repo "$GITHUB_REPOSITORY" || echo "::warning::uploading $1 failed"
+          }
+          found=$(drafts) || stop "GitHub did not list the drafts"
+          case $(jq length <<<"$found") in
+            0)
+              notes="$RUNNER_TEMP/release-notes.md"
+              [[ -s "$notes" ]] || echo "Laer $VERSION." > "$notes"
+              {
+                echo
+                echo "**To install:** download \`Laer.dmg\` below, open it and drag Laer into Applications."
+                echo
+                echo "## Verify"
+                echo
+                echo '```bash'
+                echo 'shasum -a 256 -c SHA256SUMS'
+                echo "gh attestation verify Laer.dmg --repo $GITHUB_REPOSITORY"
+                echo '```'
+              } >> "$notes"
+              gh release create "$TAG" --draft --verify-tag --title "Laer $VERSION" --notes-file "$notes" --repo "$GITHUB_REPOSITORY"
+              for attempt in 1 2 3 4 5 6; do # GitHub can take a moment to list it
+                found=$(drafts) && [[ $(jq length <<<"$found") == 1 ]] && break
+                sleep 5
+              done
+              [[ $(jq length <<<"$found") == 1 ]] || stop "GitHub does not list the new draft for $TAG; run this job again"
+              id=$(jq -r '.[0].id' <<<"$found")
+              ;;
+            1)
+              # From an earlier run. Its text stays, as it may have been edited; its files go, also an appcast.xml this
+              # run did not make.
+              echo "Filling the draft that is already there."
+              id=$(jq -r '.[0].id' <<<"$found")
+              for old in $(jq -r '.[].assets[] | select(.name | IN("Laer.dmg", "SHA256SUMS", "appcast.xml")) | .id' <<<"$found"); do
+                remove "$old"
+              done
+              ;;
+            *) stop "$TAG has several drafts; delete all but one on the Releases page and run this job again" ;;
+          esac
+
+          for file in "${assets[@]}"; do upload "$file"; done
+          # GitHub may still be working on a file, so for about two minutes this only looks. Every half minute a file that
+          # is missing, half uploaded or wrong is uploaded again; one without its checksum yet is left alone.
+          complete=
+          for ((look = 1; look <= 24; look++)); do
+            sleep 5
+            now=$(gh api "repos/$GITHUB_REPOSITORY/releases/$id") || continue
+            jq -e '.draft and .tag_name == env.TAG' <<<"$now" >/dev/null || still_draft
+            if jq -e --argjson wanted "$wanted" '[.assets[] | select(.name | IN("Laer.dmg", "SHA256SUMS", "appcast.xml"))
+                | {name, size, digest, state}] | sort_by(.name) == $wanted' <<<"$now" >/dev/null; then
+              complete=1
+              break
             fi
-          else
-            draft=(--draft)
-            [[ "$PUBLISH" == "true" ]] && draft=()
-            gh release create "$TAG" "${assets[@]}" "${draft[@]}" --verify-tag \
-              --title "Laer $VERSION" --notes-file "$notes" --repo "$GITHUB_REPOSITORY"
+            ((look % 6 == 0 && look < 24)) || continue
+            again=$(jq -r --argjson wanted "$wanted" '.assets as $there | $wanted[] | . as $file
+              | ([$there[] | select(.name == $file.name)] | first) as $have
+              | select($have.state != "uploaded" or $have.size != .size or ($have.digest // .digest) != .digest)
+              | "\(.name) \($have.id // "")"' <<<"$now")
+            while read -r file old; do
+              [[ -n "$file" ]] || continue
+              echo "::warning::$file is missing or wrong on the draft, so it is uploaded again"
+              [[ -z "$old" ]] || remove "$old"
+              upload "$file"
+            done <<<"$again"
+          done
+          [[ -n "$complete" ]] || stop "the draft for $TAG does not have every file, so it was not published; run this job again"
+          echo "The draft has ${assets[*]}."
+
+          if [[ "$PUBLISH" != "true" ]]; then
+            echo "::notice title=Draft ready::$TAG is a complete draft; to publish it, run this workflow again with publish=true."
+            exit 0
           fi
+          may_release "$TESTED"
+          still_draft
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=false --jq '"Published: \(.html_url)"'
 
       - name: Remove signing material
         if: always()
         run: |
-          [[ -n "${SECRETS_DIR:-}" ]] && rm -rf "$SECRETS_DIR"
-          if [[ -n "${SIGN_KEYCHAIN:-}" && -f "$SIGN_KEYCHAIN" ]]; then
-            security delete-keychain "$SIGN_KEYCHAIN" || true
+          # Every step is tried, whatever happened to the one before.
+          failed=0
+          not_done() { echo "::error title=Clean-up::$1"; failed=1; }
+          [[ -z "${SECRETS_DIR:-}" ]] || rm -rf "$SECRETS_DIR" || not_done "the folder with signing secrets is still on this Mac"
+          if [[ -n "${OLD_KEYCHAINS:-}" && -f "$OLD_KEYCHAINS" ]]; then
+            if old_list=$(cat "$OLD_KEYCHAINS"); then
+              search=()
+              while IFS= read -r old; do [[ -z "$old" ]] || search+=("$old"); done <<<"$old_list"
+              security list-keychains -d user -s "${search[@]}" || not_done "the old keychain search list was not put back"
+            else
+              not_done "the old keychain search list could not be read, so it was not put back"
+            fi
           fi
+          if [[ -n "${SIGN_KEYCHAIN:-}" && -e "$SIGN_KEYCHAIN" ]]; then
+            security delete-keychain "$SIGN_KEYCHAIN" || rm -f "$SIGN_KEYCHAIN" || true
+            [[ ! -e "$SIGN_KEYCHAIN" ]] || not_done "the signing keychain is still on this Mac"
+          fi
+          exit "$failed"

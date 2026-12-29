@@ -8,7 +8,7 @@ struct LaerCommands: Commands {
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) { content.newItem }
-        // The one ⌘W item. Beside the system Close, Close Tab lost its shortcut and ⌘W closed (and quit) Laer.
+        // The one ⌘W item. Beside the system Close, Close Tab lost its shortcut and ⌘W closed the window.
         CommandGroup(replacing: .saveItem) { content.closeItem }
         CommandGroup(before: .windowArrangement) { content.windowArrangement }
         CommandGroup(after: .textEditing) { content.readerFindMenu }
@@ -27,31 +27,28 @@ struct LaerCommands: Commands {
 struct LaerCommandContent: DynamicProperty {
     let model: AppModel
     let updater: Updater
+    @Environment(\.openWindow) private var openWindow
     @FocusedValue(\.checkForUpdate) private var checkForUpdate
     @FocusedValue(\.courseTab) private var courseTab
     @FocusedValue(\.refreshCurrent) private var refreshCurrent
     @FocusedValue(\.openPalette) private var openPalette
+    @FocusedValue(\.sidebar) private var sidebar
     @FocusedValue(\.history) private var history
     @FocusedValue(\.fileTabs) private var fileTabs
     @FocusedValue(\.readerFind) private var readerFind
     @FocusedValue(\.pageFind) private var pageFind
     @FocusedValue(\.readerPage) private var readerPage
     @AppStorage(LaerScenePreferences.showsMenuBarKey) private var showsMenuBarExtra = true
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
     @AppStorage(LaerScenePreferences.showsReaderControlsKey) private var showsReaderControls = true
     @AppStorage(ReaderPageAppearance.key) private var pageAppearance = ReaderPageAppearance.matchAppearance
 
     #if DEBUG
-    /// Debug builds only: try each welcome and what's-new version on the running app, without a rebuild
+    /// Debug builds only: try each welcome version on the running app, without a rebuild
     /// or a reset of data or sign-in.
     @ViewBuilder var debug: some View {
         Menu("Onboarding Preview") {
             ForEach(Array(Onboarding.welcomeNames.enumerated()), id: \.offset) { index, name in
                 Button("New user \(index + 1): \(name)") { model.previewOnboarding(.welcome(index + 1)) }
-            }
-            Divider()
-            ForEach(Array(Onboarding.whatsNewNames.enumerated()), id: \.offset) { index, name in
-                Button("Updating user \(index + 1): \(name)") { model.previewOnboarding(.whatsNew(index + 1)) }
             }
             Divider()
             Button("Reset Seen State") { model.resetOnboardingSeen() }
@@ -61,12 +58,12 @@ struct LaerCommandContent: DynamicProperty {
     #endif
 
     @ViewBuilder var newItem: some View {
-        Button(ShortcutCommand.newTab.title()) { model.openNewTab() }
+        Button(ShortcutCommand.newTab.title()) { inWindow { model.reader.openNewTab() } }
             .shortcut(.newTab, in: model.shortcuts)
             .disabled(!model.hasVerifiedIdentity)
-        Button(ShortcutCommand.reopenClosedTab.title()) { model.reopenClosedTab() }
+        Button(ShortcutCommand.reopenClosedTab.title()) { inWindow { model.reader.reopenClosedTab() } }
             .shortcut(.reopenClosedTab, in: model.shortcuts)
-            .disabled(!model.hasVerifiedIdentity || !model.canReopenClosedTab)
+            .disabled(!model.hasVerifiedIdentity || !model.reader.canReopenClosedTab)
     }
 
     /// ⌘W closes the showing tab in the main window, and otherwise the front window (Settings, or the
@@ -75,8 +72,8 @@ struct LaerCommandContent: DynamicProperty {
         Button(closesTab ? "Close Tab" : "Close") {
             if let fileTabs {
                 fileTabs.actions.close()
-            } else if Self.mainWindowIsKey, let item = model.viewerItem {
-                model.closeTab(item)
+            } else if Self.mainWindowIsKey, let item = model.reader.item {
+                model.reader.closeTab(item)
             } else {
                 (NSApp.keyWindow ?? NSApp.mainWindow)?.performClose(nil)
             }
@@ -87,7 +84,13 @@ struct LaerCommandContent: DynamicProperty {
             .keyboardShortcut("w", modifiers: [.command, .shift])
     }
 
-    private var closesTab: Bool { fileTabs != nil || (Self.mainWindowIsKey && model.viewerItem != nil) }
+    /// Brings the window forward to show what a command did there: it may be closed, or behind Settings.
+    private func inWindow(_ change: () -> Void) {
+        change()
+        if !Self.mainWindowIsKey { openWindow(id: "main") }
+    }
+
+    private var closesTab: Bool { fileTabs != nil || (Self.mainWindowIsKey && model.reader.item != nil) }
 
     /// SwiftUI names the window of `Window("Laer", id: "main")` after its id.
     private static var mainWindowIsKey: Bool {
@@ -105,17 +108,17 @@ struct LaerCommandContent: DynamicProperty {
         Divider()
         // ⌘1 to ⌘8 show the open tab at that place and ⌘9 the last one, in the normal reader, maximised and in
         // focus mode alike. A tab that is not open has no item, so its number does nothing.
-        if !model.viewerTabs.isEmpty {
-            ForEach(Array(model.viewerTabs.prefix(Self.numberedTabLimit).enumerated()), id: \.element.id) { index, item in
+        if !model.reader.tabs.isEmpty {
+            ForEach(Array(model.reader.tabs.prefix(Self.numberedTabLimit).enumerated()), id: \.element.id) { index, item in
                 let number = index + 1
                 Toggle(item.title, isOn: Binding(
-                    get: { model.viewerItem?.id == item.id },
+                    get: { model.reader.item?.id == item.id },
                     set: { _ in fileTabs?.actions.show(number) }
                 ))
                 .shortcut(ShortcutCommand.fileTab(position: number) ?? .lastFileTab, in: model.shortcuts)
                 .disabled(!canShowNumberedTab)
             }
-            Button(ShortcutCommand.lastFileTab.title()) { fileTabs?.actions.show(AppModel.lastTabNumber) }
+            Button(ShortcutCommand.lastFileTab.title()) { fileTabs?.actions.show(ReaderTabs.lastTabNumber) }
                 .shortcut(.lastFileTab, in: model.shortcuts)
                 .disabled(!canShowNumberedTab)
             Divider()
@@ -160,23 +163,24 @@ struct LaerCommandContent: DynamicProperty {
         }
             .shortcut(.refresh, in: model.shortcuts)
             .disabled(!model.hasVerifiedIdentity)
-        Button(model.viewerIsFull ? "Restore Split View" : "Expand Reader") {
+        Button(sidebar?.availability == true ? "Hide Sidebar" : "Show Sidebar") { sidebar?.actions() }
+            .shortcut(.toggleSidebar, in: model.shortcuts)
+            .disabled(sidebar == nil)
+        Button(model.reader.isFull ? "Restore Split View" : "Expand Reader") {
             var transaction = Transaction()
             transaction.disablesAnimations = true
-            withTransaction(transaction) { model.viewerIsFull.toggle() }
+            withTransaction(transaction) { model.reader.isFull.toggle() }
         }
         .shortcut(.expandReader, in: model.shortcuts)
         // With no file open, or in focus mode, which hides the split, there is nothing to expand or restore.
-        .disabled(model.viewerItem == nil || model.readerIsFocused)
-        if usesNewUI {
-            // Named for what it does next, like Expand Reader and Focus Mode beside it.
-            Button(showsReaderControls ? "Hide Reader Controls" : ShortcutCommand.showReaderControls.title()) { showsReaderControls.toggle() }
-                .shortcut(.showReaderControls, in: model.shortcuts)
-            // ⌥⌘T, as Preview's Hide Toolbar.
-            Button(model.readerIsFocused ? "Exit Focus Mode" : "Enter Focus Mode") { model.toggleReaderFocus() }
-                .shortcut(.focusMode, in: model.shortcuts)
-                .disabled(!model.readerIsFocused && !model.canFocusReader)
-        }
+        .disabled(model.reader.item == nil || model.reader.isFocused)
+        // Named for what it does next, like Expand Reader and Focus Mode beside it.
+        Button(showsReaderControls ? "Hide Reader Controls" : ShortcutCommand.showReaderControls.title()) { showsReaderControls.toggle() }
+            .shortcut(.showReaderControls, in: model.shortcuts)
+        // ⌥⌘T, as Preview's Hide Toolbar.
+        Button(model.reader.isFocused ? "Exit Focus Mode" : "Enter Focus Mode") { model.reader.toggleFocus() }
+            .shortcut(.focusMode, in: model.shortcuts)
+            .disabled(!model.reader.isFocused && !model.reader.canFocus)
         Divider()
         Group {
             Button(ShortcutCommand.zoomIn.title()) { readerPage?.actions.zoom(.larger) }
@@ -212,30 +216,26 @@ struct LaerCommandContent: DynamicProperty {
             .shortcut(.goToPage, in: model.shortcuts)
             .disabled(readerPage == nil)
         Divider()
-        Button(ShortcutCommand.home.title()) { model.navigation.show(.home) }
+        Button(ShortcutCommand.home.title()) { inWindow { model.navigation.show(.home) } }
             .shortcut(.home, in: model.shortcuts)
             .disabled(!model.hasVerifiedIdentity)
-        Button(ShortcutCommand.assignments.title()) { model.navigation.show(.upcoming) }
+        Button(ShortcutCommand.assignments.title()) { inWindow { model.navigation.show(.upcoming) } }
             .shortcut(.assignments, in: model.shortcuts)
             .disabled(!model.hasVerifiedIdentity)
-        if ParityGate.personalCalendar {
-            Button(ShortcutCommand.calendar.title()) { model.navigation.show(.calendar) }
-                .shortcut(.calendar, in: model.shortcuts)
-                .disabled(!model.hasVerifiedIdentity)
-        }
-        if ParityGate.messages {
-            Button(ShortcutCommand.messages.title()) { model.navigation.show(.messages) }
-                .shortcut(.messages, in: model.shortcuts)
-                .disabled(!model.hasVerifiedIdentity)
-        }
-        Button(ShortcutCommand.nextCourse.title()) { model.navigation.moveCourse(by: 1, redesigned: usesNewUI) }
+        Button(ShortcutCommand.calendar.title()) { inWindow { model.navigation.show(.calendar) } }
+            .shortcut(.calendar, in: model.shortcuts)
+            .disabled(!model.hasVerifiedIdentity)
+        Button(ShortcutCommand.messages.title()) { inWindow { model.navigation.show(.messages) } }
+            .shortcut(.messages, in: model.shortcuts)
+            .disabled(!model.hasVerifiedIdentity)
+        Button(ShortcutCommand.nextCourse.title()) { inWindow { model.navigation.moveCourse(by: 1) } }
             .shortcut(.nextCourse, in: model.shortcuts)
-            .disabled(!model.hasVerifiedIdentity || model.courses.isEmpty)
-        Button(ShortcutCommand.previousCourse.title()) { model.navigation.moveCourse(by: -1, redesigned: usesNewUI) }
+            .disabled(!model.hasVerifiedIdentity || (model.account?.courses.all ?? []).isEmpty || model.navigation.courseDestination(by: 1) == nil)
+        Button(ShortcutCommand.previousCourse.title()) { inWindow { model.navigation.moveCourse(by: -1) } }
             .shortcut(.previousCourse, in: model.shortcuts)
-            .disabled(!model.hasVerifiedIdentity || model.courses.isEmpty)
+            .disabled(!model.hasVerifiedIdentity || (model.account?.courses.all ?? []).isEmpty || model.navigation.courseDestination(by: -1) == nil)
         Divider()
-        ForEach(Array(model.navigation.menuCourseTabs(redesigned: usesNewUI).enumerated()), id: \.element.tab) { index, item in
+        ForEach(Array(model.navigation.menuCourseTabs().enumerated()), id: \.element.tab) { index, item in
             let tab = item.tab
             Button(item.title) { courseTab?.actions(tab) }
                 // ⌃⌘1 to ⌃⌘4; ⌘1 to ⌘9 belong to the open file's tabs.
@@ -258,21 +258,30 @@ struct LaerCommandContent: DynamicProperty {
             Task { await model.signOut() }
         }
         .disabled(!model.hasVerifiedIdentity)
-        Button("Sign Out and Remove Local Data…") { model.confirmsRemovingLocalData = true }
-            .disabled(!model.hasVerifiedIdentity)
+        // The question is asked in the window, which may be closed. While one is up, both wait: macOS takes both questions
+        // away when one is chosen over the other.
+        Button("Sign Out and Remove Local Data…") {
+            openWindow(id: "main")
+            model.accountQuestion = .localData
+        }
+        .disabled(!model.hasVerifiedIdentity || model.accountQuestion != nil)
         // Signed in, it asks first, as Settings does; the ellipsis says so (owner, 16 Dec 2026).
         Button("Change Institution…") {
-            if SettingsAccountAction(state: model.authState, hasInstitution: true) == .signOut { model.confirmsChangingInstitution = true }
+            openWindow(id: "main")
+            if SettingsAccountAction(state: model.authState, hasInstitution: true) == .signOut { model.accountQuestion = .institution }
             else { Task { await model.changeInstitution() } }
         }
-        .disabled(model.site == nil)
+        .disabled(model.site == nil || model.accountQuestion != nil)
     }
 
     var updates: some View {
         Button("Check for Updates…") {
             if let checkForUpdate {
                 checkForUpdate.actions()
+            } else if model.hasVerifiedIdentity {
+                inWindow { updater.checkAndAnswer() }
             } else {
+                // Signed out, the window has no sidebar to answer in.
                 updater.checkNow()
             }
         }
@@ -281,11 +290,8 @@ struct LaerCommandContent: DynamicProperty {
 }
 
 extension AppModel.Selection {
-    /// Rail then sidebar order, for keyboard movement. The redesigned sidebar has no Assignments.
-    static func sidebarOrder(courses: [Course], redesigned: Bool) -> [AppModel.Selection] {
-        var order: [AppModel.Selection] = redesigned ? [.home] : [.home, .upcoming]
-        if ParityGate.personalCalendar { order.append(.calendar) }
-        if ParityGate.messages { order.append(.messages) }
-        return order + courses.map { .course($0.courseId) }
+    /// Rail then sidebar order, for keyboard movement. Assignments is only in the Go menu.
+    static func sidebarOrder(courses: [Course]) -> [AppModel.Selection] {
+        [.home, .calendar, .messages] + courses.map { .course($0.courseId) }
     }
 }

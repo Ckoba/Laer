@@ -35,18 +35,21 @@ struct TokenVault {
         Keychain.delete(baseQuery, operation: "token clear")
     }
 
-    private var baseQuery: [String: Any] {
+    private var baseQuery: [String: Any] { Keychain.item(Self.service, of: site) }
+}
+
+/// The vaults' Keychain item and writes. Failures are logged by operation and status code only.
+enum Keychain {
+    private static let log = Logger(subsystem: "app.laer.Laer", category: "keychain")
+
+    /// The one item a service keeps for an institution.
+    static func item(_ service: String, of site: Site) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.service,
+            kSecAttrService as String: service,
             kSecAttrAccount as String: String(site.customerId),
         ]
     }
-}
-
-/// Shared Keychain writes for the vaults. Failures are logged by operation and status code only.
-enum Keychain {
-    private static let log = Logger(subsystem: "app.laer.Laer", category: "keychain")
 
     /// Updates the item in place, or adds it when missing. Returns false on any other status.
     static func upsert(_ query: [String: Any], data: Data, operation: String) -> Bool {

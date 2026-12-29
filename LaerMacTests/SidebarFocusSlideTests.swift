@@ -17,7 +17,7 @@ import Testing
                 change()
                 reader.host.layoutSubtreeIfNeeded()
                 try #require(reader.pdf.frame.size != size, "\(name) did not change the layout")
-                let end = reader.rest(focused: model.readerIsFocused)
+                let end = reader.rest(focused: model.reader.isFocused)
                 try #require(abs(end - start) > 40)
                 // The new layout is in place, so only a slide can still draw the page where it was.
                 var path = [reader.place]
@@ -38,8 +38,8 @@ import Testing
             for _ in 0..<3 {
                 try await measure("sidebar hide") { preferences.set(false, forKey: Self.sidebar) }
                 try await measure("sidebar show") { preferences.set(true, forKey: Self.sidebar) }
-                try await measure("focus slide in") { model.setReaderFocused(true, slides: true) }
-                try await measure("focus out", slides: false) { model.setReaderFocused(false) }
+                try await measure("focus slide in") { model.reader.setFocused(true, slides: true) }
+                try await measure("focus out", slides: false) { model.reader.setFocused(false) }
             }
         }
     }
@@ -49,11 +49,11 @@ import Testing
         try await withReader { model, preferences, reader in
             @MainActor func expectAtRest(_ name: String) {
                 reader.host.layoutSubtreeIfNeeded()
-                let rest = reader.rest(focused: model.readerIsFocused)
+                let rest = reader.rest(focused: model.reader.isFocused)
                 #expect(abs(reader.place - rest) < 0.5, "\(name) drew the page at \(reader.place), not \(rest)")
             }
             let besideSidebar = reader.pdf.frame.width
-            model.setReaderFocused(true)
+            model.reader.setFocused(true)
             expectAtRest("focus")
             // Under 820 pt the sidebar follows a preference of its own, which starts collapsed.
             for width in [800, 1180] {
@@ -64,7 +64,7 @@ import Testing
             preferences.set(false, forKey: Self.sidebar)
             expectAtRest("sidebar hide")
             // The sidebar did change, and leaving shows it so without a slide.
-            model.setReaderFocused(false)
+            model.reader.setFocused(false)
             expectAtRest("focus out")
             #expect(reader.pdf.frame.width > besideSidebar)
 
@@ -72,7 +72,7 @@ import Testing
             preferences.set(true, forKey: Self.sidebar)
             reader.host.layoutSubtreeIfNeeded()
             try #require(abs(reader.place - reader.rest(focused: false)) > 1)
-            model.setReaderFocused(true)
+            model.reader.setFocused(true)
             expectAtRest("focus during a sidebar slide")
         }
     }
@@ -84,14 +84,11 @@ import Testing
             let window = try #require(reader.host.window)
             @MainActor func label() -> String? {
                 reader.host.layoutSubtreeIfNeeded()
-                return AccessibilityTree.first(in: reader.host) { $0.accessibilityIdentifier?() == "topbar.sidebar" }
+                return AccessibilityTree.identified("topbar.sidebar", in: reader.host)
                     .flatMap { AccessibilityTree.label(of: $0) }
             }
             @MainActor func press() throws {
-                let event = try #require(NSEvent.keyEvent(
-                    with: .keyDown, location: .zero, modifierFlags: [.control, .command], timestamp: ProcessInfo.processInfo.systemUptime,
-                    windowNumber: window.windowNumber, context: nil, characters: "\u{13}", charactersIgnoringModifiers: "s",
-                    isARepeat: false, keyCode: 1))
+                let event = try NSEvent.key("\u{13}", 1, [.control, .command], base: "s", in: window)
                 #expect(window.performKeyEquivalent(with: event))
             }
             @MainActor func expectToggles(_ place: String, from first: String, to second: String) async throws {
@@ -117,7 +114,7 @@ import Testing
     @Test func onlyEmptyTitleBarSpaceMovesTheWindow() async throws {
         try await withReader { model, _, reader in
             for name in ["file-7", "file-6", "file-5", "file-4", "file-3"] {
-                model.closeTab(try #require(model.viewerTabs.first { $0.id == name }))
+                model.reader.closeTab(try #require(model.reader.tabs.first { $0.id == name }))
             }
             await reader.settle()
             let window = try #require(reader.host.window)
@@ -142,10 +139,7 @@ import Testing
             #expect(try hit(CGPoint(x: (add.maxX + refresh.minX) / 2, y: add.midY)) is TitleBarArea.AreaView)
 
             // macOS asks the window, not the view, when a drag starts in the title bar.
-            @MainActor func strips(_ view: NSView) -> [NSScrollView] {
-                [view as? TitleBarScrollingTabs.TabScrollView].compactMap { $0 } + view.subviews.flatMap(strips)
-            }
-            let strip = try #require(strips(reader.host).first)
+            let strip = try #require(reader.host.views(TitleBarScrollingTabs.TabScrollView.self).first)
             @MainActor func pointer(_ type: NSEvent.EventType) throws -> NSEvent {
                 try #require(NSEvent.enterExitEvent(with: type, location: .zero, modifierFlags: [], timestamp: 0,
                                                     windowNumber: window.windowNumber, context: nil, eventNumber: 0, trackingNumber: 0, userData: nil))
@@ -159,9 +153,7 @@ import Testing
             // The tabs still take their clicks.
             @MainActor func click(_ point: CGPoint) throws {
                 for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-                    window.sendEvent(try #require(NSEvent.mouseEvent(
-                        with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                        windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)))
+                    window.sendEvent(try NSEvent.mouse(type, at: point, in: window))
                 }
             }
             let first = try frame("File 0.pdf")
@@ -171,11 +163,11 @@ import Testing
                 reader.host.layoutSubtreeIfNeeded()
                 return AccessibilityTree.first(in: reader.host) { AccessibilityTree.label(of: $0) == "Close File 0.pdf" } != nil
             }
-            #expect(model.viewerItem?.id == "file-0")
+            #expect(model.reader.item?.id == "file-0")
             let close = try frame("Close File 0.pdf")
             try click(CGPoint(x: close.midX, y: close.midY))
-            await waitUntil { model.viewerTabs.count == 2 }
-            #expect(model.viewerTabs.map(\.id) == ["file-1", "file-2"])
+            await waitUntil { model.reader.tabs.count == 2 }
+            #expect(model.reader.tabs.map(\.id) == ["file-1", "file-2"])
         }
     }
 
@@ -190,7 +182,7 @@ import Testing
                 reader.host.layoutSubtreeIfNeeded()
                 return reader.place - reader.rest(focused: true)
             }
-            model.viewerIsFull = true
+            model.reader.isFull = true
             await reader.settle()
             let besideSidebar = reader.pdf.frame.width
 
@@ -200,7 +192,7 @@ import Testing
                 collapse()
                 await reader.settle()
                 try #require(reader.pdf.frame.width != besideSidebar)
-                model.setReaderFocused(true, slides: true)
+                model.reader.setFocused(true, slides: true)
                 var path = [focusOffset()]
                 try #require(path[0] > 10, "\(name): focus mode did not slide")
                 expand()
@@ -212,15 +204,15 @@ import Testing
                 #expect(zip(path, path.dropFirst()).allSatisfy { $1 <= $0 + 0.1 }, "\(name) turned back: \(path)")
 
                 // Leaving shows the changed sidebar at once, and the next slide starts beside it.
-                model.setReaderFocused(false)
+                model.reader.setFocused(false)
                 reader.host.layoutSubtreeIfNeeded()
                 let rest = reader.rest(focused: false)
                 #expect(abs(reader.place - rest) < 0.5, "\(name): left to \(reader.place), not \(rest)")
                 #expect(reader.pdf.frame.width == besideSidebar)
-                model.setReaderFocused(true, slides: true)
+                model.reader.setFocused(true, slides: true)
                 reader.host.layoutSubtreeIfNeeded()
                 #expect(abs(reader.place - rest) <= Reader.startSlack, "\(name): next slide began at \(reader.place), not \(rest)")
-                model.setReaderFocused(false)
+                model.reader.setFocused(false)
             }
             try await measure("sidebar show") { preferences.set(false, forKey: Self.sidebar) } expand: {
                 preferences.set(true, forKey: Self.sidebar)
@@ -230,7 +222,7 @@ import Testing
         }
     }
 
-    /// Dragging fixes the reader's width, and a reader of a fixed width does not move with the sidebar. The page must
+    /// Dragging fixes the reader's share of the split. The page must
     /// still finish the slide it is on instead of jumping to its end.
     @Test(arguments: [true, false]) func grabbingTheDividerDuringASidebarSlideKeepsThePageOnItsWay(opens: Bool) async throws {
         try await withReader { model, preferences, reader in
@@ -245,7 +237,7 @@ import Testing
             try #require(start > 40)
             // What the divider's first change does.
             let panel = reader.pdf.frame.width + Space.s12 * 2
-            model.viewerWidth = panel - 1
+            model.reader.share = (panel - 1) / reader.split(beside: opens)
             let grabbed = offset()
             #expect(grabbed > 1, "The page went from \(start) to \(grabbed) off its place")
             var path = [grabbed]
@@ -277,7 +269,7 @@ import Testing
             var gaps = [try gap()]
             try #require(abs(reader.place - reader.rest(focused: false)) > 40)
             // What the divider's first change does.
-            model.viewerWidth = reader.pdf.frame.width + Space.s12 * 2 - 1
+            model.reader.share = (reader.pdf.frame.width + Space.s12 * 2 - 1) / reader.split(beside: opens)
             gaps.append(try gap())
             preferences.set(!opens, forKey: Self.sidebar)
             gaps.append(try gap())
@@ -306,14 +298,14 @@ import Testing
         }
     }
 
-    /// The sidebar turned back part of the way, with the divider grabbed or not. A reader dragged to a fixed width has
-    /// nowhere to go with the sidebar, but its page goes on from where it is drawn. The slide is held at one frame.
+    /// The sidebar turned back part of the way, with the divider grabbed or not. A dragged reader keeps its
+    /// share, and its page goes on from where it is drawn. The slide is held at one frame.
     @Test(arguments: [true, false], [true, false])
     func thePageStaysWhereItIsDrawnAsTheSidebarTurnsBack(opens: Bool, grabsDivider: Bool) async throws {
         let widths: ClosedRange<CGFloat> = 56...220
-        func layout(_ isExpanded: Bool, reader: CGFloat? = nil) -> ReaderSweepLayout {
+        func layout(_ isExpanded: Bool, share: CGFloat? = nil) -> ReaderSweepLayout {
             ReaderSweepLayout(windowWidth: 1180 - Size.frameEdge, sidebarWidth: isExpanded ? widths.upperBound : widths.lowerBound,
-                              preferredReaderWidth: reader, progress: 0)
+                              preferredReaderShare: share, progress: 0)
         }
         let rest = SidebarChange.following(nil, isExpanded: !opens, resting: layout(!opens), widths: widths)
         let change = SidebarChange.following(rest, isExpanded: opens, resting: layout(opens), widths: widths)
@@ -329,12 +321,12 @@ import Testing
             reader.host.layoutSubtreeIfNeeded()
             let drawn = reader.place
             try #require(abs(drawn - reader.rest(focused: false)) > 20)
-            let width = grabsDivider ? layout(opens).readerWidth : nil
-            frame.layout = layout(opens, reader: width)
+            let share = grabsDivider ? layout(opens).readerWidth / (1180 - Size.frameEdge - layout(opens).sidebarWidth) : nil
+            frame.layout = layout(opens, share: share)
             reader.host.layoutSubtreeIfNeeded()
             #expect(abs(reader.place - drawn) < 0.5, "Grabbing the divider took the page from \(drawn) to \(reader.place)")
 
-            let back = SidebarChange.following(change, isExpanded: !opens, resting: layout(!opens, reader: width), widths: widths)
+            let back = SidebarChange.following(change, isExpanded: !opens, resting: layout(!opens, share: share), widths: widths)
             frame.layout = back.layout
             frame.slide = held(back, at: place)
             reader.host.layoutSubtreeIfNeeded()
@@ -439,11 +431,8 @@ import Testing
     /// moved its edge by a pixel. On an ordinary screen and a Retina one, whichever this Mac has.
     @Test(arguments: [1, 2] as [CGFloat]) func thePageIsNotLaidOutAgainForLessThanAPixel(scale: CGFloat) throws {
         let frame = WidthFrame()
-        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 700, height: 100), styleMask: .borderless,
-                              backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
         let host = NSHostingView(rootView: WidthHost(frame: frame, scale: scale))
-        window.contentView = host
+        let window = unshownWindow(host, 700, 100, .borderless)
         defer { window.contentView = nil; window.close() }
         @MainActor func widths(at samples: [CGFloat]) -> [CGFloat] {
             frame.widths = []
@@ -472,7 +461,7 @@ import Testing
         let compact: CGFloat = 56
         let expanded: CGFloat = 220
         let slot = opening ? expanded : compact
-        let sweep = ReaderSweepLayout(windowWidth: 600, sidebarWidth: slot, preferredReaderWidth: 320, progress: 0)
+        let sweep = ReaderSweepLayout(windowWidth: 600, sidebarWidth: slot, preferredReaderShare: 320 / (600 - slot), progress: 0)
         let slide = SidebarSlide(isExpanded: opening, panelTravel: expanded - compact, sample: sample)
         let column = sidebar()
         let split = SidebarSplit(width: slot, expandedWidth: expanded, sweep: sweep, slide: slide,
@@ -618,6 +607,9 @@ import Testing
             return container.convert(picture, to: nil)
         }
 
+        /// The window less the sidebar, open or not (56 pt: with its symbols alone).
+        func split(beside isOpen: Bool) -> CGFloat { host.bounds.width - Size.frameEdge - (isOpen ? Size.sidebar : 56) }
+
         /// Where the current layout puts it once nothing slides.
         func rest(focused: Bool) -> CGFloat {
             focused ? host.bounds.midX : host.bounds.maxX - Size.frameEdge - Space.s12 - pdf.frame.width / 2
@@ -642,11 +634,10 @@ import Testing
             defer { try? FileManager.default.removeItem(at: url) }
             let (preferences, suite) = try makeTestDefaults("LaerReaderSlide")
             defer { discardTestDefaults(preferences, suite: suite) }
-            preferences.set(true, forKey: HomeInterface.preferenceKey)
             preferences.set(true, forKey: Self.sidebar)
             preferences.set(220.0, forKey: "sidebarWidth")
             for index in 0..<8 {
-                model.viewerItem = ViewerItem(id: "file-\(index)", title: "File \(index).pdf", fileURL: url)
+                model.reader.item = ViewerItem(id: "file-\(index)", title: "File \(index).pdf", fileURL: url)
             }
             let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1180, height: 760), styleMask: .borderless,
                                   backing: .buffered, defer: false)
@@ -659,8 +650,7 @@ import Testing
             window.orderBack(nil)
             defer { window.contentView = nil; window.close() }
             @MainActor func shown() -> LaerPDFView? {
-                @MainActor func find(_ view: NSView) -> [LaerPDFView] { (view as? LaerPDFView).map { [$0] } ?? view.subviews.flatMap(find) }
-                return find(host).first { $0.document?.pageCount == 6 && !$0.isHiddenOrHasHiddenAncestor }
+                host.views(LaerPDFView.self).first { $0.document?.pageCount == 6 && !$0.isHiddenOrHasHiddenAncestor }
             }
             await waitUntil { shown() != nil }
             let reader = Reader(host: host, pdf: try #require(shown()))

@@ -51,13 +51,17 @@ public actor DownloadStore {
     private let downloadsDirectory: URL
     private let manifestURL: URL
     private var entries: [String: LocalAsset]?
-    /// Set when an unreadable manifest could not be moved aside; writing would destroy it.
+    /// Set while the manifest on disk is one Laer could not read, or not move aside; writing would destroy it.
     private var manifestBlocked = false
     /// The list was there but could not be read, so an empty answer does not mean that nothing is saved.
     public private(set) var listWasUnreadable = false
     private var isRetired = false
+    private let mayRename: @Sendable () -> Bool
 
-    public init(rootDirectory: URL, accountKey: String) {
+    /// `mayRename` says whether files saved by an earlier version may get new names: not while that version is still
+    /// open, as it writes its list from memory and would bring the old names back.
+    public init(rootDirectory: URL, accountKey: String, mayRename: @escaping @Sendable () -> Bool = { true }) {
+        self.mayRename = mayRename
         accountDirectory = AccountDirectory.url(root: rootDirectory, accountKey: accountKey)
         downloadsDirectory = accountDirectory.appendingPathComponent("Downloads", isDirectory: true)
         manifestURL = accountDirectory.appendingPathComponent("download-manifest.json")
@@ -79,7 +83,8 @@ public actor DownloadStore {
 
         let fileManager = FileManager.default
         let displayName = Self.sanitizedDisplayName(suggestedName)
-        let ext = Self.safeExtension(name: displayName, contentType: contentType)
+        var ext = Self.safeExtension(name: displayName, contentType: contentType)
+        if !Self.isKnownType(pathExtension: ext ?? "") { ext = Self.fileExtension(ofContentsAt: stagedFile) ?? ext }
         let relativePath = UUID().uuidString.lowercased() + (ext.map { "." + $0 } ?? "")
         let destination = downloadsDirectory.appendingPathComponent(relativePath)
         do {
@@ -135,12 +140,7 @@ public actor DownloadStore {
     }
 
     public func allAssets() -> [LocalAsset] {
-        let entries = loadEntries().values
-        guard !entries.isEmpty else { return [] }
-        // One directory listing instead of a file check per saved file; anything not listed is checked directly.
-        let listed = Set((try? FileManager.default.contentsOfDirectory(atPath: downloadsDirectory.path)) ?? [])
-        return entries.filter { listed.contains($0.relativePath) || isOnDisk($0) }
-            .sorted { $0.downloadedAt > $1.downloadedAt }
+        copiesOnDisk(Array(loadEntries().values)).sorted { $0.downloadedAt > $1.downloadedAt }
     }
 
     /// A regular file listed under its exact name needs no further lookup. Let the volume resolve
@@ -190,6 +190,7 @@ public actor DownloadStore {
 
     private func removeEntry(resourceKey: String, matchingPath: String?) throws -> Bool {
         let previous = loadEntries()
+        guard !manifestBlocked else { throw DownloadError.writeFailed }
         var resourceKey = resourceKey
         if previous[resourceKey] == nil, let matchingPath {
             // The asset was rekeyed after the person saw it; the same file is under its new key.
@@ -198,7 +199,7 @@ public actor DownloadStore {
         }
         guard let asset = previous[resourceKey] else { return true }
         guard matchingPath == nil || asset.relativePath == matchingPath else { return false }
-        guard !isRetired, !manifestBlocked else { throw DownloadError.writeFailed }
+        guard !isRetired else { throw DownloadError.writeFailed }
         var current = previous
         current[resourceKey] = nil
         try writeManifest(current)
@@ -279,6 +280,12 @@ public actor DownloadStore {
         entries = failed ? nil : [:]
         manifestBlocked = false
         if failed { throw DownloadError.writeFailed }
+    }
+
+    /// The account has left: a save still on its way changes nothing, since the same person's next store has the same folder.
+    public func retire() {
+        isRetired = true
+        entries = nil
     }
 
     // MARK: - Opening
@@ -375,12 +382,44 @@ public actor DownloadStore {
            !blockedExtensions.contains(fromName) {
             // "Lecture 3.2" and "Notes v1.final" have a dot but no extension, so a suffix this Mac doesn't know
             // gives way to the content type, unless that type is one many formats are sent as.
-            let isKnown = UTType(filenameExtension: fromName).map { !$0.isDynamic } ?? false
+            let isKnown = isKnownType(pathExtension: fromName)
             let isGeneric = type == "application/zip" || type == "text/plain"
             guard !isKnown, let fromType, !isGeneric || fromName.allSatisfy(\.isNumber) else { return fromName }
             return fromType
         }
         return fromType
+    }
+
+    /// Whether this Mac knows what kind of file has this extension.
+    public static func isKnownType(pathExtension: String) -> Bool {
+        !pathExtension.isEmpty && UTType(filenameExtension: pathExtension).map { !$0.isDynamic } ?? false
+    }
+
+    /// The type a file's own bytes tell, where neither its name nor the server does. Nil for anything not recognised for
+    /// certain. `validate` has turned web pages away before this.
+    static func fileExtension(ofContentsAt url: URL) -> String? {
+        guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? file.close() }
+        guard let head = try? file.read(upToCount: 16) else { return nil }
+        let signatures: [([UInt8], String)] = [
+            (Array("%PDF-".utf8), "pdf"), (Array("{\\rtf".utf8), "rtf"), (Array("GIF8".utf8), "gif"), (Array("ID3".utf8), "mp3"),
+            ([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A], "png"), ([0xFF, 0xD8, 0xFF], "jpg"),
+        ]
+        if let known = signatures.first(where: { head.starts(with: $0.0) }) { return known.1 }
+        if head.count >= 12, head[4..<8] == Data("ftyp".utf8) {
+            return switch String(decoding: head[8..<12], as: UTF8.self) {
+            case "qt  ": "mov"
+            case "M4A ": "m4a"
+            case "heic", "heix": "heic"
+            case "isom", "iso2", "iso4", "iso5", "iso6", "mp41", "mp42", "avc1", "M4V ": "mp4"
+            default: nil
+            }
+        }
+        // An Office file is a ZIP file, known by its main part. One with macros is not given a name that hides them.
+        guard head.starts(with: [0x50, 0x4B, 0x03, 0x04]), let parts = try? ZipParts(file, budget: 0) else { return nil }
+        let main = [("word/document.xml", "docx"), ("ppt/presentation.xml", "pptx"), ("xl/workbook.xml", "xlsx")].first { parts.has($0.0) }
+        guard let main, !parts.has(main.0.prefix { $0 != "/" } + "/vbaProject.bin") else { return nil }
+        return main.1
     }
 
     // MARK: - Manifest
@@ -394,22 +433,55 @@ public actor DownloadStore {
         guard !isRetired else { return [:] }
         if let entries { return entries }
         var loaded: [String: LocalAsset] = [:]
-        if let data = try? Data(contentsOf: manifestURL) {
+        do {
+            let data = try Data(contentsOf: manifestURL)
+            manifestBlocked = false
+            listWasUnreadable = false
             if let manifest = try? JSONDecoder().decode(Manifest.self, from: data) {
                 for asset in manifest.assets where Self.isSafeRelativePath(asset.relativePath) {
                     loaded[asset.id] = asset
                 }
             } else {
-                preserveUnreadableManifest()
+                setDamagedManifestAside()
             }
-        } else if FileManager.default.fileExists(atPath: manifestURL.path) {
-            preserveUnreadableManifest()
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            // Nothing has been saved yet.
+            manifestBlocked = false
+            listWasUnreadable = false
+        } catch {
+            // The list may be whole and only out of reach for now. Leave it, and read it again at the next call.
+            manifestBlocked = true
+            listWasUnreadable = true
+            return [:]
         }
+        loaded = named(loaded)
         entries = loaded
         return loaded
     }
 
-    private func preserveUnreadableManifest() {
+    /// Files saved before Laer looked at the bytes get the extension they were saved without. The file keeps its old name
+    /// until the list with the new one is written, so nothing is lost if Laer stops between the two.
+    private func named(_ loaded: [String: LocalAsset]) -> [String: LocalAsset] {
+        let fileManager = FileManager.default
+        let untyped = loaded.filter { !Self.isKnownType(pathExtension: ($0.value.relativePath as NSString).pathExtension) }
+        guard !untyped.isEmpty, mayRename() else { return loaded }
+        var renamed = loaded
+        var changes: [(old: URL, new: URL)] = []
+        for (key, asset) in untyped {
+            let old = fileURL(for: asset)
+            guard let ext = Self.fileExtension(ofContentsAt: old) else { continue }
+            let new = downloadsDirectory.appendingPathComponent(UUID().uuidString.lowercased() + "." + ext)
+            guard (try? fileManager.linkItem(at: old, to: new)) != nil else { continue }
+            renamed[key]?.relativePath = new.lastPathComponent
+            changes.append((old, new))
+        }
+        guard !changes.isEmpty else { return loaded }
+        let isWritten = (try? writeManifest(renamed)) != nil
+        for change in changes { try? fileManager.removeItem(at: isWritten ? change.old : change.new) }
+        return isWritten ? renamed : loaded
+    }
+
+    private func setDamagedManifestAside() {
         listWasUnreadable = true
         let stamp = Int(Date().timeIntervalSince1970)
         let aside = accountDirectory.appendingPathComponent("download-manifest.unreadable-\(stamp)-\(UUID().uuidString.prefix(8)).json")
@@ -432,6 +504,6 @@ public actor DownloadStore {
     }
 
     private func isOnDisk(_ asset: LocalAsset) -> Bool {
-        FileManager.default.fileExists(atPath: fileURL(for: asset).path)
+        fileURLIfPresent(for: asset) != nil
     }
 }

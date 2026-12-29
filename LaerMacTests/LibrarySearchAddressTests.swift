@@ -3,11 +3,39 @@ import Testing
 @testable import Laer
 
 struct LibrarySearchAddressTests {
-    @Test func emptyAddressUsesScholar() throws {
-        let address = LibrarySearchAddress("  ")
-        let url = try #require(address.url(for: "Soil & water"))
-        #expect(address.issue == nil)
-        #expect(url == NewHomeLectureFileQuery.scholarURL(title: "Soil & water"))
+    /// The student's own address wins over the school's, and a school with neither has no search.
+    @Test func theAddressComesFromTheStudentThenTheSchool() {
+        let schools = ["7": "https://library.example/find?q={query}"]
+        func url(_ customerId: Int, own: String = "") -> String? {
+            LibrarySearchAddress.address(customerId: customerId, own: own, schools: schools)?.url(for: "Søer & hav")?.absoluteString
+        }
+        #expect(url(7) == "https://library.example/find?q=S%C3%B8er%20%26%20hav")
+        #expect(url(7, own: "https://other.example/{query}") == "https://other.example/S%C3%B8er%20%26%20hav")
+        #expect(url(8) == nil)
+    }
+
+    /// A pasted search shows where the words go by the word the student searched for.
+    @Test func aPastedSearchBecomesTheAddress() {
+        let pasted = LibrarySearchAddress("https://gravity.example/search?vid=1&query=any,contains,Gravity&tab=all#/q/gravity")
+        #expect(pasted.issue == nil)
+        #expect(pasted.url(for: "tidal pools")?.absoluteString
+            == "https://gravity.example/search?vid=1&query=any,contains,tidal%20pools&tab=all#/q/tidal%20pools")
+    }
+
+    /// What browsers show unescaped still opens, and what was escaped stays as it was.
+    @Test func aPastedAddressMayHoldSignsThatNeedEscaping() {
+        let pasted = LibrarySearchAddress("https://library.example/søg?q=gravity&filter[]=a|b&kind=c%2Fd")
+        #expect(pasted.url(for: "tide")?.absoluteString == "https://library.example/s%C3%B8g?q=tide&filter%5B%5D=a%7Cb&kind=c%2Fd")
+        #expect(pasted.url(for: "") == nil)
+    }
+
+    /// One wrong line in the list would leave a school without its search, or with a broken one.
+    @Test func everySchoolInTheListHasAnAddressThatOpens() {
+        #expect(!LibrarySearchAddress.schools.isEmpty)
+        for (school, address) in LibrarySearchAddress.schools {
+            #expect(Int(school) != nil && address.contains(LibrarySearchAddress.placeholder), "\(school)")
+            #expect(LibrarySearchAddress(address).url(for: "Søer & hav") != nil, "\(school)")
+        }
     }
 
     @Test func customAddressEncodesTitleAsOneValue() throws {

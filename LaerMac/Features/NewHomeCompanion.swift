@@ -166,10 +166,10 @@ struct NewHomeCompanionAgenda: View {
     }
 
     private func row(_ block: ScheduleBlock) -> some View {
-        let text = ScheduledEventText(event: block.event, courses: model.courses)
+        let text = ScheduledEventText(event: block.event, courses: model.account?.courses.all ?? [])
         let ended = block.end <= now
         let hasNewMaterial = model.hasNewHomeMaterial(
-            in: model.plan(for: block.event, courseId: text.courseId), courseId: text.courseId)
+            in: model.account?.content.plan(for: block.event, courseId: text.courseId), courseId: text.courseId)
         let time = block.isAllDay ? String(localized: "All day")
             : block.end > block.start ? StudyDates.timeRange(block.start, block.end) : StudyDates.time(block.start)
         return NewHomeButton(

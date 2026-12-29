@@ -14,16 +14,18 @@ extension NewUITokens {
 
     var sentInk: Color { .white }
 
-    /// Active unread-filter icon on Messages glass, lifted in dark mode to pass 3:1 over selected glass.
+    /// Active unread-filter icon in Messages' search, lifted in dark mode to pass 3:1 over the selected fill, pressed and focused too.
     var unreadFilterBlue: Color {
-        scheme == .dark ? Color(red: 0x6A / 255, green: 0xA3 / 255, blue: 0xFF / 255) : sentBubble
+        scheme == .dark ? Color(red: 0x7A / 255, green: 0xAD / 255, blue: 0xFF / 255) : sentBubble
     }
 
-    /// Person and group circles: a solid course hue. Light mode puts white initials on it. In dark mode no
+    /// Person and group circles: a course's tint with the initials in its hue, as the course badges (owner, 28 Dec 2026).
+    /// Increase Contrast makes the circle solid. Light mode then puts white initials on it. In dark mode no
     /// fill passes both 3:1 against every row state and 4.5:1 for white initials, so the fill is the hue taken
     /// 15% toward black (less glare) and the initials are the same hue taken 85% toward black, not flat black.
     func messageAvatar(for seed: Int) -> (fill: Color, ink: Color) {
-        let hue = courseSwatch(at: seed).hue
+        let palette = personPalette, swatch = palette[Int(seed.magnitude % UInt(palette.count))], hue = swatch.hue
+        guard increaseContrast else { return (swatch.tint, badgeInk(hue)) }
         guard scheme == .dark else { return (hue, .white) }
         let base = NSColor(hue)
         func toward(_ fraction: CGFloat) -> Color { Color(nsColor: base.blended(withFraction: fraction, of: .black) ?? base) }
@@ -35,27 +37,8 @@ extension EnvironmentValues {
     /// The Messages page is as narrow as beside a document at half screen, where its text gets the room that margins and
     /// message buttons have elsewhere.
     @Entry var messagesAreNarrow = false
-}
-
-extension View {
-    /// A floating control: Liquid Glass where the system has it, else a material, edged with a 0.5 hairline
-    /// like the palette and the plan overview. No backing under the glass (ui-redesign.md "Look").
-    func newMessagesGlass<S: InsettableShape>(_ shape: S) -> some View {
-        modifier(NewMessagesGlassSurface(shape: shape))
-    }
-}
-
-private struct NewMessagesGlassSurface<S: InsettableShape>: ViewModifier {
-    @Environment(\.colorScheme) private var scheme
-    let shape: S
-
-    func body(content: Content) -> some View {
-        content.newUIGlass(in: shape, edged: false)
-        .overlay {
-            shape.strokeBorder(NewUITokens(scheme: scheme).glassHairline, lineWidth: 0.5)
-                .allowsHitTesting(false)
-        }
-    }
+    /// The day "Today" and "Yesterday" are said from. It changes at midnight, so a page left open says them anew.
+    @Entry var messagesToday: Date?
 }
 
 /// The back button at the head of a narrow Messages pane, hung into the page's leading margin.
@@ -97,10 +80,11 @@ struct NewMessagesDiscardButton: View {
 
 /// The circle beside a conversation: the person, the group's initials or a people glyph.
 struct NewMessagesBadge: View {
+    @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
     let badge: NewMessagesText.Badge
     let colorSeed: Int
-    var size: CGFloat = 32
+    private let size: CGFloat = 32
 
     var body: some View {
         let tokens = NewUITokens(scheme: scheme)
@@ -108,11 +92,11 @@ struct NewMessagesBadge: View {
             switch badge {
             case .person(let name, let imageURL):
                 Avatar(name: name, imageURL: imageURL, size: size,
-                       colors: tokens.messageAvatar(for: Avatar.tintSeed(name)))
+                       colors: tokens.messageAvatar(for: model.personColor(name)))
             case .group(let initials):
                 circle(tokens) { Text(initials).font(.system(size: max(TypeScale.micro, size * 0.34), weight: .semibold)) }
             case .people:
-                circle(tokens) { Image(systemName: Symbol.people).symbolRenderingMode(.hierarchical).font(.system(size: max(GlyphSize.control, size * 0.42), weight: .regular)) }
+                circle(tokens) { Image(systemName: Symbol.people).font(.system(size: max(GlyphSize.control, size * 0.42), weight: .regular)) }
             }
         }
         .accessibilityHidden(true)

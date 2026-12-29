@@ -9,8 +9,9 @@ import Testing
 final class ReaderTilePreparationTests {
     /// Pages hold their document weakly.
     private var documents: [PDFDocument] = []
-    /// Other suites show readers meanwhile, which take from the memory all readers share.
-    private let tiles = ReaderPDFDarkRenderer.TileStore(sharing: .init())
+    /// Other suites show readers meanwhile, which take from the memory all readers share. They also hold the main thread, for
+    /// longer than a tile waits in the app, and a tile gone before a test looked for it never came back (29 Dec 2026).
+    private let tiles = ReaderPDFDarkRenderer.TileStore(sharing: .init(), lifetime: .infinity)
     private typealias Grid = ReaderPDFDarkRenderer.TileGrid
     private typealias Key = ReaderPDFDarkRenderer.TileKey
 
@@ -125,18 +126,43 @@ final class ReaderTilePreparationTests {
         #expect(Array(drawn[middle..<middle + 4]) == [0, 0, 255, 255], "The prepared tile was left behind and drawn again")
     }
 
+    /// A tile that could not be drawn took the place of drawn ones, and was not tried again.
+    @Test func aTileThatFailedLeavesRoomAndCanBePreparedAgain() throws {
+        let page = try book(pages: 1)[0], limit = ReaderPDFDarkRenderer.TileStore.Budget.limit
+        let keys = try (0...limit).map { column in
+            let tile = Grid(pixelsPerPoint: 2).tile(column: column, row: 0)
+            return try #require(Key(page: page, box: .cropBox, ctm: tile.ctm, clip: tile.clip))
+        }
+        let wanted = keys.map { (key: $0, onScreen: true) }
+        let (_, generation) = tiles.claim(wanted, except: nil)
+        tiles.finish(keys[0], generation: generation, try blankTile())
+        for key in keys.dropFirst() { tiles.finish(key, generation: generation, nil) }
+        #expect(tiles.prepared == [keys[0]])
+        #expect(tiles.claim(wanted, except: nil).0 == Set(keys.dropFirst()))
+    }
+
+    /// The zoom shown for one page box says nothing of the tiles of another.
+    @Test(.timeLimit(.minutes(1))) func aZoomShownForAnotherBoxPreparesNoTiles() async throws {
+        let page = try book(pages: 1)[0], asked = Grid(pixelsPerPoint: 2.3)
+        show([page.tileToken: ReaderPDFDarkRenderer.surface(of: page, box: .cropBox)])
+        tiles.shownZoom.withLock { $0 = (3.1, .mediaBox) }
+        _ = try await draw(page, asked.tile(column: 0, row: 0))
+        while tiles.prepared.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(tiles.prepared.allSatisfy { $0.isAtZoom(2.3) })
+    }
+
     /// Two dark PDFs side by side each keep their prepared tiles, within one limit on memory for both.
     @Test func aBusyReaderLeavesAnotherReadersTilesAlone() throws {
         #expect(ReaderPDFPageStyle().tiles !== ReaderPDFPageStyle().tiles)
         let budget = ReaderPDFDarkRenderer.TileStore.Budget()
         func fill(_ count: Int) throws -> (ReaderPDFDarkRenderer.TileStore, Set<Key>) {
-            let page = try book(pages: 1)[0], store = ReaderPDFDarkRenderer.TileStore(sharing: budget)
+            let page = try book(pages: 1)[0], store = ReaderPDFDarkRenderer.TileStore(sharing: budget, lifetime: .infinity)
             let keys = try (0..<count).map { column in
                 let tile = Grid(pixelsPerPoint: 2).tile(column: column, row: 0)
                 return try #require(Key(page: page, box: .cropBox, ctm: tile.ctm, clip: tile.clip))
             }
             let (_, generation) = store.claim(keys.map { ($0, true) }, except: nil)
-            for key in keys { store.finish(key, generation: generation, nil) }
+            for key in keys { store.finish(key, generation: generation, try blankTile()) }
             return (store, Set(keys))
         }
         let (quiet, kept) = try fill(6)
@@ -165,9 +191,7 @@ final class ReaderTilePreparationTests {
         let pages = try book(pages: 14)
         let frame = CGRect(x: 0, y: 0, width: 700, height: 480)
         let view = LaerPDFView(frame: frame)
-        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.contentView = view
+        let window = unshownWindow(view, frame.width, frame.height, .borderless)
         window.orderBack(nil)
         defer { window.orderOut(nil); window.contentView = nil }
         view.displayMode = .singlePageContinuous
@@ -187,9 +211,7 @@ final class ReaderTilePreparationTests {
         let readers = try [CGFloat(0.8), 1.7].map { scale in
             _ = try book(pages: 3)
             let view = LaerPDFView(frame: frame)
-            let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
-            window.isReleasedWhenClosed = false
-            window.contentView = view
+            let window = unshownWindow(view, frame.width, frame.height, .borderless)
             windows.append(window)
             view.displayMode = .singlePageContinuous
             view.setPageAppearance(.dark)
@@ -252,6 +274,10 @@ final class ReaderTilePreparationTests {
         nonisolated(unsafe) let target = context
         await Task.detached { page.draw(with: .cropBox, to: target) }.value
         return try pixels(context)
+    }
+
+    private func blankTile() throws -> ReaderPDFDarkRenderer.Tile {
+        .init(image: try #require(canvas(1).makeImage()), pixels: CGRect(x: 0, y: 0, width: 1, height: 1), ctm: .identity)
     }
 
     private func canvas(_ side: Int) throws -> CGContext {

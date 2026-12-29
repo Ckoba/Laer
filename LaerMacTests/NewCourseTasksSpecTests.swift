@@ -1,4 +1,5 @@
 import Foundation
+import os
 import LaerCore
 import LaerFixtures
 import SwiftUI
@@ -7,12 +8,36 @@ import Testing
 
 @MainActor
 struct NewCourseTasksSpecTests {
+    @Test(arguments: [false, true])
+    func assignmentsCanRetryAFailedRead(hasSavedTasks: Bool) async throws {
+        let offline = OSAllocatedUnfairLock(initialState: false)
+        let transport = specTransport { request in
+            guard request.routeTemplate == "tasks/v1", offline.withLock({ $0 }) else { return nil }
+            throw URLError(.notConnectedToInternet)
+        }
+        try await withTestModel(transport: transport) { model in
+            if hasSavedTasks { await model.tasks.load() }
+            offline.withLock { $0 = true }
+            await model.tasks.refresh()
+            let page = NewMessagesLayoutTests.Hosted(UpcomingView().environment(model).environment(model.navigation), width: 900)
+            defer { page.close() }
+            try await page.wait("offline warning") { page.element("offline") != nil }
+            #expect((page.element("Essay draft") != nil) == hasSavedTasks)
+            let retry = try #require(page.button("Retry"))
+            offline.withLock { $0 = false }
+            try #require(retry.accessibilityPerformPress?() == true)
+            try await page.wait("tasks after retry") {
+                page.element("Essay draft") != nil && page.button("Retry") == nil && model.tasks.state.phase == .idle
+            }
+        }
+    }
+
     @Test func `the task filter is available only in the course that has tasks`() async throws {
         let transport = FixtureTransport()
         try await withTestModel(transport: transport) { model in
-            await model.loadTasks()
-            let withTasks = NewCourseTasks(model.tasks, courseID: 11, now: .now, calendar: .current)
-            let otherCourse = NewCourseTasks(model.tasks, courseID: 999, now: .now, calendar: .current)
+            await model.tasks.load()
+            let withTasks = NewCourseTasks(model.tasks.all, courseID: 11, now: .now, calendar: .current)
+            let otherCourse = NewCourseTasks(model.tasks.all, courseID: 999, now: .now, calendar: .current)
             #expect(withTasks.showsFilter)
             #expect(withTasks.rows.map(\.task.title) == ["Essay draft"])
             #expect(!otherCourse.showsFilter)
@@ -36,8 +61,8 @@ struct NewCourseTasksSpecTests {
             return .json(FixtureResponses.page(tasks.joined(separator: ","), count: tasks.count))
         }
         try await withTestModel(transport: transport) { model in
-            await model.loadTasks()
-            let content = NewCourseTasks(model.tasks, courseID: 11, now: now, calendar: .current)
+            await model.tasks.load()
+            let content = NewCourseTasks(model.tasks.all, courseID: 11, now: now, calendar: .current)
             #expect(content.rows.map(\.task.taskId) == [5, 2, 3, 1, 4, 6])
             #expect(content.rows.filter(\.isOverdue).map(\.task.taskId) == [5, 2])
             #expect(content.rows.first(where: { $0.task.taskId == 4 })?.status == "Submitted")
@@ -57,21 +82,21 @@ struct NewCourseTasksSpecTests {
             return .json(FixtureResponses.page(tasks.joined(separator: ","), count: tasks.count))
         }
         try await withTestModel(transport: transport) { model in
-            await model.loadTasks()
-            let course = NewCourseTasks(model.tasks, courseID: 11, now: now, calendar: .current)
-            for task in model.tasks {
+            await model.tasks.load()
+            let course = NewCourseTasks(model.tasks.all, courseID: 11, now: now, calendar: .current)
+            for task in model.tasks.all {
                 let row = NewCourseTasks.Row(task: task, now: now)
                 let courseRow = try #require(course.rows.first { $0.task.taskId == task.taskId })
                 #expect(row.isOverdue == courseRow.isOverdue)
             }
-            let overdue = model.tasks.filter { NewCourseTasks.Row(task: $0, now: now).isOverdue }
+            let overdue = model.tasks.all.filter { NewCourseTasks.Row(task: $0, now: now).isOverdue }
             #expect(overdue.map(\.taskId) == [1])
         }
     }
 
-    /// Go > Assignments, new and classic: a finished task stands under Done, after the open ones, and nothing calls it overdue.
-    @Test(arguments: [true, false])
-    func `the assignments list puts finished tasks under Done`(redesigned: Bool) async throws {
+    /// Go > Assignments: a finished task stands under Done, after the open ones, and nothing calls it overdue.
+    @Test
+    func `the assignments list puts finished tasks under Done`() async throws {
         let transport = specTransport { request in
             guard request.routeTemplate == "tasks/v1" else { return nil }
             let tasks = [
@@ -83,9 +108,8 @@ struct NewCourseTasksSpecTests {
         let suite = "AssignmentsList-\(UUID())"
         let preferences = try #require(UserDefaults(suiteName: suite))
         defer { discardTestDefaults(preferences, suite: suite) }
-        preferences.set(redesigned, forKey: HomeInterface.preferenceKey)
         try await withTestModel(transport: transport) { model in
-            await model.loadTasks()
+            await model.tasks.load()
             let list = UpcomingView().environment(model).environment(model.navigation).defaultAppStorage(preferences)
             let page = NewMessagesLayoutTests.Hosted(list, width: 900)
             defer { page.close() }
@@ -101,10 +125,10 @@ struct NewCourseTasksSpecTests {
 
     @Test func `opening a task keeps the course and returns to its updates`() async throws {
         try await withTestModel(transport: FixtureTransport()) { model in
-            await model.loadTasks()
+            await model.tasks.load()
             let navigation = model.navigation
             navigation.show(.course(11), tab: .updates)
-            let task = try #require(model.tasks.first { $0.courseId == 11 })
+            let task = try #require(model.tasks.all.first { $0.courseId == 11 })
 
             navigation.openTask(task)
             #expect(navigation.selection == .course(11))

@@ -1,13 +1,11 @@
 import SwiftUI
 
-/// Draws the welcome or what's-new version that `Onboarding` shows, above the main window's content.
-/// The title bar chip and the corner note are drawn by the window itself, beside the content they sit in.
+/// Draws the welcome version that `Onboarding` shows, above the main window's content.
 /// The layer stays mounted while the command palette is open over it, so a moment keeps its state
-/// (switches, the check hold) and is never reset or brought back; it is only hidden and quiet meanwhile.
+/// (its switches) and is never reset or brought back; it is only hidden and quiet meanwhile.
 struct OnboardingLayer: View {
     @Environment(AppModel.self) private var model
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
     let suspended: Bool
 
     var body: some View {
@@ -27,17 +25,7 @@ struct OnboardingLayer: View {
                     .padding(.bottom, Space.s16)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                     .transition(.offset(y: 12).combined(with: .opacity))
-            case .whatsNew(3):
-                WhatsNewSpotlight(close: close)
-                    // Over the title bar too, as the sign-in's backdrop is.
-                    .ignoresSafeArea(.container, edges: .top)
-                    // As the sign-in leaves: the blur and dim clear into the new Home, which the
-                    // person has just turned on. Not now, or Reduce Motion, only fades.
-                    .transition(.asymmetric(
-                        insertion: .opacity,
-                        removal: usesNewUI && !reduceMotion ? .blurClearing : .opacity
-                    ))
-            case .welcome, .whatsNew, nil:
+            case .welcome, nil:
                 EmptyView()
             }
         }

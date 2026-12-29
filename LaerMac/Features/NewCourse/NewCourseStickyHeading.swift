@@ -20,18 +20,16 @@ struct NewCoursePlansChrome: Equatable {
     }
 
     var place: Place
-    /// The space above the list's content inside the scroller: the head's band.
+    /// The space above the list's content inside the scroller: the head's band, whose cover hides the list whole.
     var inset: CGFloat
     /// The pinned heading's top, below the scroller's top edge.
     var pinTop: CGFloat
     /// How far a pinned heading's backing reaches above its text: to the canvas's top in the head's row, so no
     /// sliver of a row shows above it; a little under the controls.
     var backingAbove: CGFloat { place == .head ? pinTop : Space.s4 }
-    /// How far down the cover under the head hides the list whole.
-    var coverHeight: CGFloat { inset }
     /// How far down the cover with its fade and a pinned heading's soft backing reach: a heading that comes up to here is
     /// drawn over them.
-    var headingReach: CGFloat { max(coverHeight + NewCoursePlanPositions.landingLine, pinTop + Self.push) }
+    var headingReach: CGFloat { max(inset + NewCoursePlanPositions.landingLine, pinTop + Self.push) }
     /// All that the layer over the list's top reaches: down to the foot of a heading that has just come up to it.
     var layerHeight: CGFloat { headingReach + Self.push }
     /// The widest a heading's line may be, so a heading fits the room it pins into before it moves; nil for the
@@ -56,31 +54,28 @@ struct NewCoursePlansChrome: Equatable {
 
     /// The heading's top in the head's row: its baseline on the course name's, which is centred in the row.
     static let headPinTop: CGFloat = {
-        let title = NSFont.systemFont(ofSize: NewCourseHead.titleSize, weight: .medium)
-        let heading = NSFont.systemFont(ofSize: TypeScale.heading, weight: .semibold)
+        let title = NSFont.systemFont(ofSize: NewCourseHead.titleSize, weight: .semibold)
+        let heading = NSFont.systemFont(ofSize: NewCourseMetrics.topicSize, weight: .semibold)
         let line = title.ascender - title.descender + title.leading
         let baseline = (NewCourseHead.band - NewCourseHead.controlHeight) / 2 + (NewCourseHead.controlHeight - line) / 2 + title.ascender
         return (baseline - heading.ascender).rounded()
     }()
 
-    /// `leading`: where the plans' text starts across the course pane. `controlsMinX`: where the head's controls
-    /// start (the tabs). `indexWidth`: the
-    /// overview's width beside the list, zero when closed.
-    /// `searchRoom`: what Today and an open search field take before the tabs. Keep the same text origin even
-    /// when the remaining space forces the heading below the controls.
-    static func make(leading: CGFloat, controlsMinX: CGFloat?, searchRoom: CGFloat = 0, indexWidth: CGFloat) -> Self {
-        // The name keeps left of the topic's chevron and, with the overview open, inside the overview's column.
-        let titleEnd = min(leading - titleGap, indexWidth > 0 ? indexWidth - Space.s12 : .infinity)
-        let titleRoom = titleEnd - Space.pageEdge
-        if let controlsMinX, titleRoom >= NewCourseHead.titleFloor {
+    /// `leading`: where the headings' text starts across the course pane. `controlsMinX`: where the head's controls
+    /// start (the tabs). `searchRoom`: what Today and an open search field take before the tabs. `nameWidth`: the course's
+    /// whole name's, which is never cut to make room for a topic.
+    static func make(leading: CGFloat, controlsMinX: CGFloat?, searchRoom: CGFloat = 0, nameWidth: CGFloat) -> Self {
+        let titleRoom = leading - titleGap - Space.pageEdge
+        if let controlsMinX, titleRoom >= nameWidth {
             let headingRoom = controlsMinX - Space.s8 - leading - searchRoom
             if headingRoom >= headingFloor {
                 return Self(place: .head, inset: NewCourseHead.band, pinTop: headPinTop,
                             headingRoom: headingRoom, titleRoom: titleRoom)
             }
         }
-        return Self(place: .belowHead, inset: NewCourseHead.band, pinTop: NewCourseHead.band, headingRoom: nil,
-                    titleRoom: indexWidth > 0 ? indexWidth - Space.s12 - Space.pageEdge : nil)
+        // Clear of the course's name, or the two read as one crowded heading.
+        let top = NewCourseHead.band + Space.s8
+        return Self(place: .belowHead, inset: top, pinTop: top, headingRoom: nil, titleRoom: nil)
     }
 
     /// Where a heading whose top would sit at `natural` (below the scroller's top) is drawn: with its section until
@@ -101,6 +96,24 @@ struct NewCoursePlansChrome: Equatable {
     /// The room Today and an open search field take before the tabs.
     var searchRoom: CGFloat = 0
     var titleRoom: CGFloat?
+
+    /// A pinned plan, which the head's pin button lists and goes to.
+    struct Pin: Identifiable, Equatable {
+        var id: Int
+        var title: String
+        var date: String?
+
+        init(_ entry: NewCoursePlanEntry) { (id, title, date) = (entry.id, entry.oneLineTitle, entry.when.date) }
+    }
+    var pins: [Pin] = []
+    private(set) var requestedPin: Int?
+    /// The same pin may be asked for again.
+    private(set) var pinRequests = 0
+
+    func go(to pin: Pin) {
+        requestedPin = pin.id
+        pinRequests += 1
+    }
 }
 
 /// The topic whose heading is pinned and the next one coming up to push it out, and where their tops are below the
@@ -127,7 +140,7 @@ struct NewCoursePlansTopLayer<Heading: View>: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            NewCourseHeadCover(tokens: tokens, height: chrome.coverHeight)
+            NewCourseHeadCover(tokens: tokens, height: chrome.inset)
             // The lower one last, so the soft edge of the one above never lies over its words.
             ForEach(pinned.places) { place in
                 heading(place.marker)
@@ -146,8 +159,8 @@ struct NewCoursePlansTopLayer<Heading: View>: View {
 }
 
 /// The canvas behind the whole of the head's row in Plans. Plans pass out of sight under it, so no scrap of a line
-/// shows between the course's name and the controls (owner, 22 Dec 2026). It is part of the list, above the plans
-/// and below the headings, so a topic can still pin beside the name. It takes the clicks of what it hides.
+/// shows between the course's name and the controls (owner, 22 Dec 2026). It lies over the list
+/// and below the pinned heading, so a topic can still pin beside the name. It takes the clicks of what it hides.
 struct NewCourseHeadCover: View {
     let tokens: NewUITokens
     let height: CGFloat
@@ -167,6 +180,8 @@ struct NewCourseHeadCover: View {
 /// Keep crossing text soft at the end of a pinned topic's line.
 struct NewCourseTitleBacking: View {
     let tokens: NewUITokens
+    /// Below the heading: the clear space there is before the next plan.
+    private static let reach = NewCoursePlansChrome.push - NewCourseMetrics.topicHeaderHeight
 
     var body: some View {
         let fade = Space.s48 * 3
@@ -180,9 +195,20 @@ struct NewCourseTitleBacking: View {
         .blur(radius: Space.s8)
         .padding(.leading, -Space.s16)
         .padding(.trailing, -Space.s32 - fade)
-        .padding(.vertical, -Space.s8)
+        .padding(.top, -Space.s8)
         // The blur alone is a little see-through along its edges: on the topic's own line nothing shows at all.
         .background(tokens.canvas)
+        // What passes under is gone, then fades, in the clear space a jump leaves above a plan.
+        .overlay(alignment: .bottom) {
+            VStack(spacing: 0) {
+                tokens.canvas.frame(height: Space.s4)
+                LinearGradient(colors: [tokens.canvas, tokens.canvas.opacity(0)], startPoint: .top, endPoint: .bottom)
+                    .frame(height: Self.reach - Space.s4)
+            }
+            .offset(y: Self.reach)
+        }
+        // Nothing of it, the blur's end included, lies on the raised card a jump puts right under.
+        .mask { Rectangle().padding(.top, -Space.s48).padding(.leading, -Space.s48).padding(.trailing, -Space.s48 * 6).padding(.bottom, -Self.reach) }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }

@@ -51,11 +51,7 @@ struct SettingsInteractionTests {
                     AccessibilityTree.label(of: $0) == "Handout" || AccessibilityTree.title(of: $0) == "Handout"
                 })
                 let frame = window.convertFromScreen(try #require(row.accessibilityFrame?()))
-                let event = try #require(NSEvent.mouseEvent(
-                    with: .rightMouseDown, location: CGPoint(x: frame.midX, y: frame.midY), modifierFlags: [],
-                    timestamp: 0, windowNumber: window.windowNumber, context: nil,
-                    eventNumber: 0, clickCount: 1, pressure: 1
-                ))
+                let event = try NSEvent.mouse(.rightMouseDown, at: CGPoint(x: frame.midX, y: frame.midY), in: window)
                 let menu = try #require(fileMenu(in: host, for: event))
                 let titles = menu.items.map(\.title)
                 #expect(titles.contains("Copy Title"), "\(titles)")
@@ -67,9 +63,7 @@ struct SettingsInteractionTests {
         _ view: some View, size: CGSize, body: (NSView, NSWindow) throws -> Void
     ) async throws {
         let host = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
-        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size),
-                              styleMask: .titled, backing: .buffered, defer: false)
-        window.contentView = host
+        let window = unshownWindow(host, size.width, size.height)
         defer { window.contentView = nil }
         host.layoutSubtreeIfNeeded()
         try await Task.sleep(for: .milliseconds(50))

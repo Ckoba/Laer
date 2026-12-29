@@ -22,8 +22,10 @@ enum FixtureSession {
                 return
             }
             await start(model)
-            // The files read last are kept in settings, which a fixture account skips; a filled copy brings them back.
-            if SemesterCopy.semester != nil { model.loadRecentFiles(personId: SemesterFolder.me) }
+            // A copy filled by an earlier version has the files read last in its settings, which a fixture account skips.
+            if SemesterCopy.semester != nil {
+                model.account?.files.adoptRecent(personId: SemesterFolder.me, isOnlyAccount: true, from: defaults)
+            }
             await model.refreshAll()
             if defaults.bool(forKey: "LaerFixtureOpenReader") { await openReader(in: model) }
         }
@@ -39,7 +41,7 @@ enum FixtureSession {
     /// `-LaerFixtureOpenReader YES` opens the fixture syllabus (or the `-LaerFixturePDF` file) in the
     /// reader once the fixture account has loaded, so a live check of the reader starts there.
     static func openReader(in model: AppModel) async {
-        let courseId = model.courses.first?.courseId
+        let courseId = model.account?.courses.all.first?.courseId
         if let courseId { model.navigation.show(.course(courseId), tab: .materials) }
         await model.open(Resource(elementId: 702, elementType: "LearningToolElement", title: "Syllabus.pdf", courseId: courseId))
     }
@@ -325,11 +327,6 @@ enum ScheduledLectureFixtures {
         let defaults = UserDefaults.standard
         return defaults.bool(forKey: "LaerFixtureMode") && defaults.bool(forKey: "LaerFixtureScheduledLectures")
     }
-
-    static let homeLayout = HomeLayout(items: [
-        .init(block: .schedule, size: .s4x2),
-        .init(block: .plans),
-    ])
 }
 
 extension FixtureTransport: WriteTransport {

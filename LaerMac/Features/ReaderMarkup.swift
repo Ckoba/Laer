@@ -71,9 +71,13 @@ nonisolated struct ReaderMark: Codable, Equatable, Sendable {
     }
 
     static func annotatedPDF(from source: URL, marks: [Self], rotations: [Int]) throws -> Data {
-        guard let copy = PDFDocument(url: source), !copy.isLocked, copy.pageCount == rotations.count else {
-            throw CocoaError(.fileReadCorruptFile)
-        }
+        guard let copy = PDFDocument(url: source) else { throw CocoaError(.fileReadCorruptFile) }
+        return try annotatedPDF(in: copy, marks: marks, rotations: rotations)
+    }
+
+    /// Draws the marks into `copy`, which nothing else may use.
+    static func annotatedPDF(in copy: PDFDocument, marks: [Self], rotations: [Int]) throws -> Data {
+        guard !copy.isLocked, copy.pageCount == rotations.count else { throw CocoaError(.fileReadCorruptFile) }
         for (index, rotation) in rotations.enumerated() { copy.page(at: index)?.rotation = rotation }
         for mark in marks {
             guard let page = copy.page(at: mark.page) else { continue }
@@ -81,6 +85,25 @@ nonisolated struct ReaderMark: Codable, Equatable, Sendable {
         }
         guard let data = copy.dataRepresentation() else { throw CocoaError(.fileWriteUnknown) }
         return data
+    }
+}
+
+/// A copy of an open PDF whose file asks for a password. PDFKit writes it with that same password, which Laer never sees.
+nonisolated struct UnlockedPDFCopy: @unchecked Sendable {
+    let document: PDFDocument
+
+    /// Nil when the file opens without a password.
+    @MainActor init?(of open: PDFDocument, source: URL) {
+        guard open.isEncrypted, !open.isLocked, PDFDocument(url: source)?.isLocked == true else { return nil }
+        // PDFKit reads a page's annotations when they are first asked for. Copied before that, a page shares them with
+        // its copy, and a mark drawn for the export shows in the open file too.
+        for page in (0..<open.pageCount).compactMap(open.page(at:)) { _ = page.annotations }
+        guard let copy = open.copy() as? PDFDocument, !copy.isLocked else { return nil }
+        // The links to a plan's readings only mean something in Laer.
+        for page in (0..<copy.pageCount).compactMap(copy.page(at:)) {
+            for link in page.annotations where ReaderCitationLinks.isCitation(link) { page.removeAnnotation(link) }
+        }
+        document = copy
     }
 }
 
@@ -113,6 +136,7 @@ struct ReaderMarkup {
     private let store: ReaderMarkupStore
     private(set) var marks: [ReaderMark]
     private var undoStack: [[ReaderMark]] = []
+    private var redoStack: [[ReaderMark]] = []
 
     init(store: ReaderMarkupStore) throws {
         self.store = store
@@ -120,12 +144,15 @@ struct ReaderMarkup {
     }
 
     var canUndo: Bool { !undoStack.isEmpty }
+    var canRedo: Bool { !redoStack.isEmpty }
 
     mutating func add(_ newMarks: [ReaderMark]) throws {
         try change(to: marks + newMarks)
     }
 
     mutating func replace(_ mark: ReaderMark) throws {
+        // Undo can take a note away while its editor is open.
+        guard marks.contains(where: { $0.id == mark.id }) else { return try add([mark]) }
         try change(to: marks.map { $0.id == mark.id ? mark : $0 })
     }
 
@@ -136,14 +163,24 @@ struct ReaderMarkup {
     mutating func undo() throws {
         guard let previous = undoStack.last else { return }
         try store.save(previous, replacing: marks)
+        redoStack.append(marks)
         marks = previous
         undoStack.removeLast()
+    }
+
+    mutating func redo() throws {
+        guard let next = redoStack.last else { return }
+        try store.save(next, replacing: marks)
+        undoStack.append(marks)
+        marks = next
+        redoStack.removeLast()
     }
 
     private mutating func change(to next: [ReaderMark]) throws {
         guard next != marks else { return }
         try store.save(next, replacing: marks)
         undoStack.append(marks)
+        redoStack = []
         marks = next
     }
 }

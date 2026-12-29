@@ -13,7 +13,7 @@ enum PeriodSlide {
     }
 
     /// A page-sized move, so a slower spring than a control's, settling with no overshoot.
-    static let animation: Animation = .spring(duration: 0.38, bounce: 0)
+    static let animation: Animation = .spring(duration: 0.28, bounce: 0)
 
     /// The transaction a change runs in. Only the target's slide animates: everything else the
     /// change touches (labels, selection, side panels) still updates at once.

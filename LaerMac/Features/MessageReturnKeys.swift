@@ -16,13 +16,18 @@ extension View {
 @MainActor final class MessageKeyboard {
     fileprivate weak var view: NSView?
     private weak var field: NSTextField?
+    private weak var sendingField: NSTextField?
     private var cursor = NSRange(location: 0, length: 0)
 
     fileprivate var editor: NSTextView? { view?.window?.firstResponder as? NSTextView }
 
+    /// The person is typing in another field than the one the message was sent from.
+    var isElsewhere: Bool { editor.map { ($0.delegate as? NSTextField) !== sendingField } ?? false }
+
     /// Before the fields are off.
     func willSend() {
         field = editor?.delegate as? NSTextField
+        sendingField = field
         cursor = editor?.selectedRange() ?? cursor
     }
 

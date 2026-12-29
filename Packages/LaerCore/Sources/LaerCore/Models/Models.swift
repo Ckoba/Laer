@@ -6,22 +6,19 @@ public struct Site: Codable, Sendable, Hashable {
     public var title: String
     public var baseURL: URL
     public var customerId: Int
-    public var isPersonalRestApiEnabled: Bool?
 
     enum CodingKeys: String, CodingKey {
         case shortName = "ShortName"
         case title = "Title"
         case baseURL = "BaseUrl"
         case customerId = "CustomerId"
-        case isPersonalRestApiEnabled = "IsPersonalRestApiEnabled"
     }
 
-    public init(shortName: String, title: String, baseURL: URL, customerId: Int, isPersonalRestApiEnabled: Bool? = nil) {
+    public init(shortName: String, title: String, baseURL: URL, customerId: Int) {
         self.shortName = shortName
         self.title = title
         self.baseURL = baseURL
         self.customerId = customerId
-        self.isPersonalRestApiEnabled = isPersonalRestApiEnabled
     }
 }
 
@@ -54,8 +51,6 @@ public struct Course: Codable, Sendable, Hashable, Identifiable {
     public var courseCode: String?
     public var url: String?
     public var lastUpdated: Date?
-    public var newNotificationsCount: Int?
-    public var newBulletinsCount: Int?
 
     public var id: Int { courseId }
     public var displayTitle: String {
@@ -70,8 +65,6 @@ public struct Course: Codable, Sendable, Hashable, Identifiable {
         case courseCode = "CourseCode"
         case url = "Url"
         case lastUpdated = "LastUpdatedUtc"
-        case newNotificationsCount = "NewNotificationsCount"
-        case newBulletinsCount = "NewBulletinsCount"
     }
 
     public init(courseId: Int, title: String, friendlyName: String? = nil, courseCode: String? = nil, url: String? = nil, lastUpdated: Date? = nil) {
@@ -288,7 +281,6 @@ public struct PlanPreview: Codable, Sendable, Hashable, Identifiable {
     public var courseId: Int?
     public var order: Int?
     public var url: String?
-    public var isCurrentPlan: Bool?
     public var topic: Topic?
     public var elements: [Element]?
     /// The plan's own text columns with something in them, in the course's column order. Nil until they are read:
@@ -323,7 +315,6 @@ public struct PlanPreview: Codable, Sendable, Hashable, Identifiable {
         courseId = try values.decodeIfPresent(Int.self, forKey: .courseId)
         order = try values.decodeIfPresent(Int.self, forKey: .order)
         url = try values.decodeIfPresent(String.self, forKey: .url)
-        isCurrentPlan = try values.decodeIfPresent(Bool.self, forKey: .isCurrentPlan)
         topic = try values.decodeIfPresent(Topic.self, forKey: .topic)
         elements = try values.decodeIfPresent([Element].self, forKey: .elements)
         columns = try values.decodeIfPresent([Column].self, forKey: .columns)?.filter(\.isShown)
@@ -345,7 +336,6 @@ public struct PlanPreview: Codable, Sendable, Hashable, Identifiable {
         case courseId
         case order = "orderNumber"
         case url
-        case isCurrentPlan
         case topic
         case elements
         case columns = "fields"

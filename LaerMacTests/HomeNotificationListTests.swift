@@ -102,7 +102,7 @@ private struct NotificationFixture: Sendable {
                 return activity.listRenewals - before
             }
             #expect(await renewals {} == 0)
-            #expect(items().count(where: \.appearsOnHome) == 240)
+            #expect(items().count == 240)
 
             let post = try #require(items().first { $0.id == "update/41/41000" })
             #expect(await renewals { activity.select(post, using: model) } == 1)
@@ -112,20 +112,20 @@ private struct NotificationFixture: Sendable {
             #expect(items().contains { $0.id == post.id })
 
             answers.withLock { $0["courses/{id}/stream/v1"] = #"{"NotificationId": 1, "Text": "New post"}"# }
-            #expect(await renewals { await model.refreshUpdates(courseId: 41) } == 1)
+            #expect(await renewals { await model.content.refreshUpdates(courseId: 41) } == 1)
             #expect(items().contains { $0.title == "New post" })
             // The same answer again changes nothing.
-            #expect(await renewals { await model.refreshUpdates(courseId: 41) } == 0)
+            #expect(await renewals { await model.content.refreshUpdates(courseId: 41) } == 0)
 
             answers.withLock { $0["tasks/v1"] = #"{"TaskId": 1, "Title": "New task", "LocationId": 42, "Deadline": "2026-12-28T22:59:00Z"}"# }
-            #expect(await renewals { await model.refreshTasks() } == 1)
+            #expect(await renewals { await model.tasks.refresh() } == 1)
             #expect(items().filter { $0.kind == .task }.map(\.title) == ["New task"])
 
             answers.withLock { $0["notifications/v2"] = #"{"NotificationId": 2, "Text": "New notice", "IsRead": false}"# }
             await activity.load(using: model, refreshing: true)
             #expect(items().contains { $0.title == "New notice" })
 
-            #expect(await renewals { model.starredIds = [42] } == 1)
+            #expect(await renewals { model.courses.starred = [42] } == 1)
             #expect(Set(items().compactMap(\.courseId)) == [42])
         }
     }
@@ -165,7 +165,7 @@ private struct NotificationFixture: Sendable {
             #expect(entries.count > 200)
             let atFirst = rows(in: host)
             #expect(atFirst >= NewHomeNotifications.rowBatch && atFirst <= 2 * NewHomeNotifications.rowBatch, "\(atFirst) rows")
-            let scroll = try #require(scrollView(in: host))
+            let scroll = try #require(host.views(NSScrollView.self).first)
             // The popover ends with a whole row, below the most it may take.
             if inPopover {
                 await waitUntil { host.layoutSubtreeIfNeeded(); return (380..<450).contains(scroll.frame.height) }
@@ -187,11 +187,10 @@ private struct NotificationFixture: Sendable {
         try await withTestModel(transport: NotificationFixture().transport()) { model in
             await model.refreshAll()
             let activity = NewHomeActivity()
-            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 340, height: 1_400), styleMask: .borderless, backing: .buffered, defer: false)
             let host = NSHostingView(rootView: NewHomeNotifications(activity: activity, now: Date(), inPopover: false, showUpdates: {})
                 .environment(model).frame(width: 340))
             host.sizingOptions = []
-            window.contentView = host
+            let window = unshownWindow(host, 340, 1_400, .borderless)
             defer { window.contentView = nil }
             host.layoutSubtreeIfNeeded()
             try #require(rows(in: host) == 0)
@@ -237,7 +236,7 @@ private struct NotificationFixture: Sendable {
 
             fixture.account.arrived.withLock { $0 = 5 }
             await activity.load(using: fixture.model, refreshing: true)
-            let now = activity.items(in: fixture.model).filter(\.appearsOnHome)
+            let now = activity.items(in: fixture.model)
             try #require(now.firstIndex { $0.id == opened.id } == steps + 5)
             #expect(now[steps + 5].isUnread == false)
             await waitUntil { host.layoutSubtreeIfNeeded(); return rowIsInView(steps + 5, at: \.minY, in: host) }
@@ -264,7 +263,7 @@ private struct NotificationFixture: Sendable {
             let last = entries.count - 1
             let down = Array(1...last).map { ($0, "\u{F701}", UInt16(125)) }
             for (row, character, code) in down + (0..<last).reversed().map({ ($0, "\u{F700}", UInt16(126)) }) {
-                window.sendEvent(try key(character, code: code, in: window))
+                window.sendEvent(try NSEvent.key(character, code, in: window))
                 await waitUntil { host.layoutSubtreeIfNeeded(); return rowIsInView(row, in: host) }
                 try #require(rowIsInView(row, in: host), "row \(row) of \(last)")
             }
@@ -281,16 +280,11 @@ private struct NotificationFixture: Sendable {
             await waitUntil { host.layoutSubtreeIfNeeded(); return rowIsInView(steps, in: host) }
             let clicked = steps - 2
             try #require(rowIsInView(steps, in: host) && rowIsInView(clicked, in: host))
-            let place = try #require(scrollView(in: host)).contentView.bounds.minY
+            let place = try #require(host.views(NSScrollView.self).first).contentView.bounds.minY
 
             // A click is known by the app's current event.
-            let up = try #require(NSEvent.mouseEvent(
-                with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
-                context: nil, eventNumber: 0, clickCount: 1, pressure: 0))
-            NSApp.postEvent(up, atStart: true)
-            _ = try #require(NSApp.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: true))
-            try #require(NewHomeInput.isPointer)
-            let area = try #require(areas(in: host).sorted {
+            try NSEvent.makeClickCurrent(in: window)
+            let area = try #require(host.views(NewHomeNotificationSwipe.Area.self).sorted {
                 $0.convert($0.bounds, to: nil).maxY > $1.convert($1.bounds, to: nil).maxY
             }.dropFirst(clicked).first)
             let frame = window.convertToScreen(area.convert(area.bounds, to: nil))
@@ -308,7 +302,7 @@ private struct NotificationFixture: Sendable {
             await waitUntil { host.layoutSubtreeIfNeeded(); return activity.selectedID != entries[clicked].id }
             #expect(activity.selectedID == entries[clicked + 1].id)
             #expect(rowIsInView(clicked + 1, at: \.minY, in: host))
-            #expect(abs(try #require(scrollView(in: host)).contentView.bounds.minY - place) < 200)
+            #expect(abs(try #require(host.views(NSScrollView.self).first).contentView.bounds.minY - place) < 200)
         }
     }
 
@@ -407,7 +401,7 @@ private struct NotificationFixture: Sendable {
             try #require(shown().map(\.id) == entries.dropLast().map(\.id))
             try #require(rows(in: host) == entries.count - 1)
 
-            window.sendEvent(try key("z", code: 6, modifiers: .command, in: window))
+            window.sendEvent(try NSEvent.key("z", 6, .command, in: window))
             await waitUntil { host.layoutSubtreeIfNeeded(); return rows(in: host) == entries.count }
             #expect(shown().map(\.id) == entries.map(\.id))
             try moveDown(in: window, host)
@@ -420,7 +414,7 @@ private struct NotificationFixture: Sendable {
     /// Folding a stack takes the focused row away with the keyboard focus on it. The keyboard stays in the list.
     @Test func foldingAStackFromItsLastRowKeepsTheKeyboardInTheList() async throws {
         try await withList(inPopover: false) { fixture, activity, window, host, _ in
-            fixture.model.starredIds = [41]
+            fixture.model.courses.starred = [41]
             activity.filter = .announcement
             // Without the site's notices between them, one course's updates are one stack.
             activity.settle(Set(activity.items(in: fixture.model).filter { $0.courseId == nil }.map(\.id)), using: fixture.model)
@@ -430,7 +424,7 @@ private struct NotificationFixture: Sendable {
             await waitUntil { host.layoutSubtreeIfNeeded(); return rows(in: host) == 1 }
             activity.focusList += 1
             // The right arrow opens the stack only once the list has the focus.
-            let right = try key("\u{F703}", code: 124, in: window)
+            let right = try NSEvent.key("\u{F703}", 124, in: window)
             await waitUntil {
                 host.layoutSubtreeIfNeeded()
                 if activity.openStacks.isEmpty { window.sendEvent(right) }
@@ -439,7 +433,7 @@ private struct NotificationFixture: Sendable {
             try #require(rows(in: host) == stack.items.count)
             try await focusRow(try #require(stack.items.last), in: host)
 
-            window.sendEvent(try key("\u{F702}", code: 123, in: window))
+            window.sendEvent(try NSEvent.key("\u{F702}", 123, in: window))
             await waitUntil { host.layoutSubtreeIfNeeded(); return rows(in: host) == 1 }
             try #require(rows(in: host) == 1)
             window.sendEvent(right)
@@ -460,7 +454,7 @@ private struct NotificationFixture: Sendable {
 
             fixture.account.arrived.withLock { $0 = 50 }
             await activity.load(using: model, refreshing: true)
-            let now = activity.items(in: model).filter(\.appearsOnHome)
+            let now = activity.items(in: model)
             try #require(now.firstIndex { $0.id == entries[10].id } == 60)
             await waitUntil { host.layoutSubtreeIfNeeded(); return rowIsInView(60, in: host) }
             #expect(rowIsInView(60, in: host))
@@ -524,11 +518,10 @@ private struct NotificationFixture: Sendable {
             await model.refreshAll()
             let activity = NewHomeActivity()
             await activity.load(using: model)
-            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 340, height: 700), styleMask: .titled, backing: .buffered, defer: false)
             let host = NSHostingView(rootView: NewHomeNotifications(activity: activity, now: Date(), inPopover: inPopover, popoverHeightLimit: 450, showUpdates: {})
                 .environment(model).frame(maxHeight: .infinity, alignment: .top))
             host.sizingOptions = []
-            window.contentView = host
+            let window = unshownWindow(host, 340, 700)
             defer { window.contentView = nil }
             await waitUntil { host.layoutSubtreeIfNeeded(); return rows(in: host) >= NewHomeNotifications.rowBatch }
             let entries = activity.visibleItems(in: NewHomeNotification.displayedStacks(activity.items(in: model), filter: nil, query: ""))
@@ -570,44 +563,29 @@ private struct NotificationFixture: Sendable {
         host.layoutSubtreeIfNeeded()
     }
 
-    private func returnKey(in window: NSWindow) throws -> NSEvent { try key("\r", code: 36, in: window) }
+    private func returnKey(in window: NSWindow) throws -> NSEvent { try NSEvent.key("\r", 36, in: window) }
 
     /// What the keyboard's Delete key sends. SwiftUI's `KeyEquivalent.delete` is another character (U+0008).
     private func deleteKey(_ modifiers: NSEvent.ModifierFlags = [], in window: NSWindow) throws -> NSEvent {
-        try key("\u{7F}", code: 51, modifiers: modifiers, in: window)
-    }
-
-    private func key(
-        _ characters: String, code: UInt16, modifiers: NSEvent.ModifierFlags = [], in window: NSWindow
-    ) throws -> NSEvent {
-        try #require(NSEvent.keyEvent(
-            with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber,
-            context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+        try NSEvent.key("\u{7F}", 51, modifiers, in: window)
     }
 
     /// Whether the row at `index` is built and its middle is between the filter bar and the bottom of the list.
     /// An open row can be taller than what is left below it, so its top is the part to ask for.
     private func rowIsInView(_ index: Int, at edge: KeyPath<CGRect, CGFloat> = \.midY, in host: NSView) -> Bool {
-        guard let scroll = scrollView(in: host), let content = scroll.documentView else { return false }
-        let frames = areas(in: host).map { $0.convert($0.bounds, to: content) }.sorted { $0.minY < $1.minY }
+        guard let scroll = host.views(NSScrollView.self).first, let content = scroll.documentView else { return false }
+        let frames = host.views(NewHomeNotificationSwipe.Area.self).map { $0.convert($0.bounds, to: content) }.sorted { $0.minY < $1.minY }
         let view = scroll.contentView.bounds
         return frames.indices.contains(index) && (view.minY + 52...view.maxY).contains(frames[index][keyPath: edge])
     }
 
     private func rowHeight(_ index: Int, in host: NSView) -> CGFloat? {
-        guard let content = scrollView(in: host)?.documentView else { return nil }
-        let frames = areas(in: host).map { $0.convert($0.bounds, to: content) }.sorted { $0.minY < $1.minY }
+        guard let content = host.views(NSScrollView.self).first?.documentView else { return nil }
+        let frames = host.views(NewHomeNotificationSwipe.Area.self).map { $0.convert($0.bounds, to: content) }.sorted { $0.minY < $1.minY }
         return frames.indices.contains(index) ? frames[index].height : nil
     }
 
     /// Each built row has one swipe area, so the areas count the rows.
-    private func rows(in view: NSView) -> Int { areas(in: view).count }
+    private func rows(in view: NSView) -> Int { view.views(NewHomeNotificationSwipe.Area.self).count }
 
-    private func areas(in view: NSView) -> [NSView] {
-        (view is NewHomeNotificationSwipe.Area ? [view] : []) + view.subviews.flatMap(areas(in:))
-    }
-
-    private func scrollView(in view: NSView) -> NSScrollView? {
-        (view as? NSScrollView) ?? view.subviews.lazy.compactMap { scrollView(in: $0) }.first
-    }
 }

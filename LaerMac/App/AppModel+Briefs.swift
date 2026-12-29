@@ -25,8 +25,12 @@ final class LectureBriefs {
     @ObservationIgnored private(set) var store: GeneratedBriefStore?
     @ObservationIgnored var queue: [(plan: PlanPreview, courseId: Int)] = []
     @ObservationIgnored var worker: Task<Void, Never>?
-    /// Plan and source key pairs tried this launch, so a failure is not retried in a loop.
+    /// Plan and source key pairs tried this launch, so a failure is not retried in a loop. One that ended because the
+    /// model was busy is taken out: the next refresh tries it again.
     @ObservationIgnored var attempted: Set<String> = []
+    /// Writes the brief in the model's place in specs.
+    @ObservationIgnored var write: (() async throws -> BriefDraft)?
+
     init() {
         let defaults = UserDefaults.standard
         // Only an answer to the question turns this on; an older default of on does not count.
@@ -38,10 +42,9 @@ final class LectureBriefs {
     /// The person answered the question after sign-in, either way.
     func markAsked() { UserDefaults.standard.set(true, forKey: Self.askedKey) }
 
-    var isAvailable: Bool { OnDeviceModel.isAvailable }
+    var isAvailable: Bool { write != nil || OnDeviceModel.isAvailable }
 
-    func open(root: URL, accountKey: String) async {
-        let store = GeneratedBriefStore(rootDirectory: root, accountKey: accountKey)
+    func open(_ store: GeneratedBriefStore) async {
         self.store = store
         let cached = await store.all()
         guard self.store === store, !Task.isCancelled else { return }
@@ -49,13 +52,17 @@ final class LectureBriefs {
     }
 
     func close() {
+        clear()
+        workingPlanId = nil
+        store = nil
+    }
+
+    private func clear() {
         worker?.cancel()
         worker = nil
         queue = []
         attempted = []
-        workingPlanId = nil
         generated = [:]
-        store = nil
     }
 
     func record(_ brief: GeneratedBrief) async {
@@ -69,11 +76,7 @@ final class LectureBriefs {
     func setEnabled(_ enabled: Bool) async {
         isEnabled = enabled
         guard !enabled else { return }
-        worker?.cancel()
-        worker = nil
-        queue = []
-        attempted = []
-        generated = [:]
+        clear()
         try? await store?.removeAll()
     }
 }
@@ -82,7 +85,7 @@ extension AppModel {
     /// A reading was saved: every plan that lists it gets a brief, after the current one.
     func scheduleBrief(forReading resource: Resource) {
         guard briefs.isEnabled else { return }
-        for (courseId, coursePlans) in plans where resource.courseId == nil || resource.courseId == courseId {
+        for (courseId, coursePlans) in account?.content.plans ?? [:] where resource.courseId == nil || resource.courseId == courseId {
             for plan in coursePlans where (plan.elements ?? []).contains(where: { Resource(planElement: $0, courseId: courseId).id == resource.id }) {
                 scheduleBrief(for: plan, courseId: courseId)
             }
@@ -109,7 +112,7 @@ extension AppModel {
         let saved: [(asset: LocalAsset, url: URL, title: String)] = (plan.elements ?? []).compactMap { element in
             guard element.isFolder != true else { return nil }
             let resource = Resource(planElement: element, courseId: courseId)
-            guard let asset = savedAssets[resource.id], let url = downloads?.fileURLIfPresent(for: asset),
+            guard let files = account?.files, let asset = files.saved[resource.id], let url = files.store.fileURLIfPresent(for: asset),
                   ReadingExtractor.canRead(url) else { return nil }
             return (asset, url, resource.title)
         }
@@ -146,7 +149,9 @@ extension AppModel {
         guard #available(macOS 26, *) else { return }
         do {
             let started = Date()
-            let draft = try await OnDeviceBriefWriter(language: language).write(chunks, lectureTitle: plan.name)
+            let draft = if let write = briefs.write { try await write() } else {
+                try await OnDeviceBriefWriter(language: language).write(chunks, lectureTitle: plan.name)
+            }
             guard !Task.isCancelled, briefs.isEnabled else { return }
             let brief = GeneratedBrief(
                 planId: plan.planId, courseId: courseId, lectureTitle: plan.name, sourceKey: sourceKey,
@@ -156,6 +161,7 @@ extension AppModel {
             await briefs.record(brief)
             BriefLog.log.notice("brief saved: \(chunks.count, privacy: .public) chunks, \(Int(Date().timeIntervalSince(started)), privacy: .public) s")
         } catch {
+            if briefs.store === store, OnDeviceBriefWriter.passes(error) { briefs.attempted.remove(attempt) }
             BriefLog.log.notice("brief failed: \(OnDeviceBriefWriter.category(error), privacy: .public)")
         }
         #endif
@@ -163,7 +169,7 @@ extension AppModel {
 
     /// Briefs for lectures whose readings were saved before this launch or before the feature was on.
     func scheduleBriefsForUpcoming() {
-        for lecture in upcomingLectures(limit: 4) {
+        for lecture in account?.content.upcomingLectures(limit: 4) ?? [] {
             scheduleBrief(for: lecture.plan, courseId: lecture.course.courseId)
         }
     }

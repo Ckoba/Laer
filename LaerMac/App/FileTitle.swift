@@ -90,6 +90,9 @@ struct FileTitle: Hashable, Sendable {
         return found.sorted { $0.words.count > $1.words.count }
     }
 
+    /// Its name says it holds answers, with or without a paper they belong to.
+    var isAnswers: Bool { words.contains(where: Self.answerWords.contains) }
+
     func isCompanion(of other: FileTitle) -> Bool { questions.contains(other) }
 
     // MARK: - Exams

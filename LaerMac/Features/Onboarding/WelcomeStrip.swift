@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// Welcome 3, "Bottom strip": the least there. One glass capsule at the bottom of the window, like a
-/// toolbar: Classic or New, the two features as on/off chips, Done. Nothing over Home's content above it.
+/// Welcome 3, "Bottom strip": the least there. One floating capsule at the bottom of the window, like a
+/// toolbar: the two features as on/off chips, Done. Nothing over Home's content above it.
 /// In a narrow window or a long language the chips shrink to their icons.
 struct WelcomeStrip: View {
     @Environment(AppModel.self) private var model
@@ -23,9 +23,6 @@ struct WelcomeStrip: View {
 
     private func strip(compact: Bool, tokens: NewUITokens) -> some View {
         HStack(spacing: 6) {
-            InterfacePicker(height: 28, radius: 14)
-                .frame(width: 170)
-            divider(tokens)
             ForEach(WelcomeFeatures.offered(model: model), id: \.self) { feature in
                 chip(feature, compact: compact)
             }
@@ -36,7 +33,7 @@ struct WelcomeStrip: View {
         }
         .padding(5)
         .foregroundStyle(tokens.text)
-        .background { OnboardingGlass(shape: Capsule()) }
+        .floatingSurface(in: Capsule())
         .fixedSize()
     }
 
@@ -77,13 +74,15 @@ struct StripFeatureChip: View {
                 }
             }
             .font(NewUITokens.font(.menu, .medium))
-            .foregroundStyle(isOn ? tokens.text : tokens.muted)
+            .foregroundStyle(isOn ? tokens.text : tokens.floatingRowSecondary)
             .padding(.horizontal, compact ? Space.s8 : Space.s12)
             .frame(minHeight: 30)
         }
         .background(tokens.tint, in: Capsule())
         .overlay {
-            Capsule().strokeBorder(tokens.glassHairline, lineWidth: 0.5).allowsHitTesting(false)
+            if tokens.increaseContrast {
+                Capsule().strokeBorder(tokens.glassHairline, lineWidth: 0.5).allowsHitTesting(false)
+            }
         }
         .opacity(isEnabled ? 1 : 0.6)
         .help(feature.help)

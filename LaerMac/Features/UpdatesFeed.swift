@@ -55,19 +55,19 @@ final class UpdatesFeedLoader {
     }
 
     func content(in model: AppModel, courseID: Int?) -> UpdatesFeed {
-        let courses = model.activeCourses.filter { courseID == nil || $0.id == courseID }
+        let courses = (model.account?.courses.active ?? []).filter { courseID == nil || $0.id == courseID }
         let currentLoaders = loadedSession?.matches(model) == true ? loaders : [:]
         let posts = courses.flatMap { course in
             (currentLoaders[course.id]?.records ?? []).map { UpdatesFeed.Post(course: course, bulletin: $0) }
         }.sorted(by: UpdatesFeed.Post.isOrderedBefore)
         let courseStates = courses.map { currentLoaders[$0.id]?.state ?? CollectionState() }
-        let coursesFailed = courseID == nil && Self.hasFailed(model.coursesState)
-        let states = courseID == nil ? [model.coursesState] + courseStates : courseStates
+        // The list of courses itself counts when all of them are shown.
+        let listStates = courseID == nil ? [model.account?.courses.state ?? CollectionState()] : []
         let failedCourses = zip(courses, courseStates).filter { Self.hasFailed($0.1) }.map(\.0)
         let status: UpdatesFeed.Status
-        if coursesFailed || !failedCourses.isEmpty {
+        if listStates.contains(where: Self.hasFailed) || !failedCourses.isEmpty {
             status = .failed
-        } else if states.contains(where: { $0.phase == .loading || $0.lastSuccess == nil }) {
+        } else if (listStates + courseStates).contains(where: { $0.phase == .loading || $0.lastSuccess == nil }) {
             status = .loading
         } else {
             status = .current
@@ -80,9 +80,9 @@ final class UpdatesFeedLoader {
     func retry(using model: AppModel) async {
         let session = CollectionSession(model)
         guard loadedSession == session else { return }
-        if Self.hasFailed(model.coursesState) { await model.refreshCourses() }
+        if Self.hasFailed(model.account?.courses.state ?? CollectionState()) { await model.account?.courses.refresh() }
         guard session.isCurrent(model) else { return }
-        let active = Set(model.activeCourses.map(\.id))
+        let active = Set((model.account?.courses.active ?? []).map(\.id))
         let failed = loaders.filter { active.contains($0.key) && Self.hasFailed($0.value.state) }
             .sorted { $0.key < $1.key }.map(\.value)
         await read(failed, using: model, session: session, refreshing: true)
@@ -124,7 +124,7 @@ final class UpdatesFeedLoader {
     func load(using model: AppModel, refreshing: Bool = false) async {
         let session = CollectionSession(model)
         if loadedSession != session { attachmentLoaders = [:] }
-        let courseIDs = model.activeCourses.map(\.id)
+        let courseIDs = (model.account?.courses.active ?? []).map(\.id)
 
         // Show all saved posts ahead of network reads, including courses later in the queue, and all at once: the page
         // is built again for each change to `loaders`.
@@ -179,27 +179,34 @@ final class UpdatesFeedLoader {
 enum UpdatesFeedTime {
     static func label(for date: Date, now: Date, calendar: Calendar) -> String {
         let locale = calendar.locale ?? .current
-        let seconds = now.timeIntervalSince(date)
-        if seconds >= 0, seconds < 36_000 {
-            let relative = RelativeDateTimeFormatter()
-            relative.locale = locale
-            if seconds < 60 {
-                relative.dateTimeStyle = .named
-                return relative.localizedString(from: DateComponents(second: 0))
-            }
-            relative.dateTimeStyle = .numeric
-            let offset = seconds < 3600
-                ? DateComponents(minute: -Int(seconds / 60))
-                : DateComponents(hour: -Int(seconds / 3600))
-            return relative.localizedString(from: offset)
-        }
+        if let ago = ago(date, now: now, locale: locale) { return ago }
 
         let format = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
         if calendar.isDate(date, inSameDayAs: now) {
             return date.formatted(format.hour().minute())
         }
-        let day = format.month(.abbreviated).day()
-        let sameYear = calendar.isDate(date, equalTo: now, toGranularity: .year)
-        return date.formatted(sameYear ? day : day.year())
+        return date.formatted(format.month(.abbreviated).day().namingYear(of: date, now: now, calendar: calendar))
+    }
+
+    /// How long ago, for what is under ten hours old: "3 hours ago", or "3 hr ago" with short units. Nil for the rest.
+    static func ago(_ date: Date, now: Date, locale: Locale, units: RelativeDateTimeFormatter.UnitsStyle = .full) -> String? {
+        let seconds = now.timeIntervalSince(date)
+        guard seconds >= 0, seconds < 36_000 else { return nil }
+        let relative = RelativeDateTimeFormatter()
+        relative.locale = locale
+        relative.unitsStyle = units
+        if seconds < 60 {
+            relative.dateTimeStyle = .named
+            return relative.localizedString(from: DateComponents(second: 0))
+        }
+        relative.dateTimeStyle = .numeric
+        return relative.localizedString(from: seconds < 3600
+            ? DateComponents(minute: -Int(seconds / 60))
+            : DateComponents(hour: -Int(seconds / 3600)))
+    }
+
+    /// The whole date and time, for the tooltip of a shorter one.
+    static func exact(_ date: Date, calendar: Calendar, locale: Locale) -> String {
+        date.formatted(Date.FormatStyle(date: .complete, time: .shortened, locale: locale, calendar: calendar, timeZone: calendar.timeZone))
     }
 }

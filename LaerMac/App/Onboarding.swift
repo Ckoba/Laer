@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-/// What this launch is next to the last one. It decides between the new-user welcome and the updating-user note.
+/// What this launch is next to the last one. Only a fresh install gets the welcome.
 enum LaunchKind: Equatable {
     /// A fresh install: no recorded version and nothing an earlier run leaves behind.
     case firstLaunch
@@ -20,14 +20,17 @@ enum LaunchKind: Equatable {
     }
 }
 
-/// Remembers the last launched version, so the updating-user note shows once after an update.
+/// Remembers the last launched version, so someone who installed before never gets the new-user welcome.
 @MainActor
 enum LaunchHistory {
     static let lastVersionKey = "LaerLastLaunchedVersion"
-    /// The version whose what's-new note has not been shown yet.
+    /// Written by versions that announced the new interface; removed at launch (decision 0043).
     static let whatsNewDueKey = "LaerWhatsNewDue"
     /// Set once an update or downgrade is seen: this person installed before, so they never get the new-user welcome.
     static let earlierInstallKey = "LaerEarlierInstall"
+
+    /// Whether Classic's reader kept its Pages panel open.
+    static let classicPagesPinnedKey = "viewerPagesLocked"
 
     /// Saved state only an earlier run leaves behind: a saved school or person, or a choice made in the app.
     static let existingStateKeys = [
@@ -35,7 +38,7 @@ enum LaunchHistory {
         AppModel.fetchesAheadKey, LaerScenePreferences.showsMenuBarKey,
     ]
 
-    /// Records this launch and returns what it is. An update makes the what's-new note due.
+    /// Records this launch and returns what it is, then removes what the choice of interface left behind.
     /// `hasCachedData` covers someone whose settings were never written but whose courses are on disk.
     @discardableResult
     static func record(version: String, in defaults: UserDefaults, hasCachedData: Bool = false) -> LaunchKind {
@@ -45,15 +48,17 @@ enum LaunchHistory {
         )
         defaults.set(version, forKey: lastVersionKey)
         switch kind {
-        case .update:
-            defaults.set(version, forKey: whatsNewDueKey)
-            defaults.set(true, forKey: earlierInstallKey)
-        case .downgrade:
-            defaults.removeObject(forKey: whatsNewDueKey)
-            defaults.set(true, forKey: earlierInstallKey)
-        case .firstLaunch: defaults.removeObject(forKey: whatsNewDueKey)
-        case .same: break
+        case .update, .downgrade: defaults.set(true, forKey: earlierInstallKey)
+        case .firstLaunch, .same: break
         }
+        let wasOnClassic = defaults.object(forKey: HomeInterface.preferenceKey) as? Bool == false
+        if wasOnClassic, defaults.object(forKey: ReaderChrome.pagesPinnedKey) == nil,
+           let pinned = defaults.object(forKey: classicPagesPinnedKey) as? Bool {
+            defaults.set(pinned, forKey: ReaderChrome.pagesPinnedKey)
+        }
+        defaults.removeObject(forKey: classicPagesPinnedKey)
+        defaults.removeObject(forKey: HomeInterface.preferenceKey)
+        defaults.removeObject(forKey: whatsNewDueKey)
         return kind
     }
 
@@ -62,48 +67,34 @@ enum LaunchHistory {
     }
 }
 
-/// The welcome for new users and the what's-new note for updating ones. Several versions of each exist
-/// while the owner picks one (docs/ui-redesign.md, "Onboarding and what's new").
+/// The welcome for new users. Several versions exist while the owner picks one (docs/ui-redesign.md, "Onboarding and what's new").
 @MainActor @Observable
 final class Onboarding {
     enum Moment: Equatable {
         case welcome(Int)
-        case whatsNew(Int)
 
         /// A modal moment covers the window and takes Return; the others sit beside Home and leave it usable.
-        var isModal: Bool { self == .welcome(2) || self == .whatsNew(3) }
+        var isModal: Bool { self == .welcome(2) }
 
-        var isWhatsNew: Bool {
-            if case .whatsNew = self { true } else { false }
-        }
-
-        /// `welcome-2`, `whatsnew-3`: snapshot names and the preview launch argument's spelling.
+        /// `welcome-2`: snapshot names and the preview launch argument's spelling.
         var slug: String {
             switch self {
             case .welcome(let version): "welcome-\(version)"
-            case .whatsNew(let version): "whatsnew-\(version)"
             }
         }
     }
 
     /// The versions in the app. Each is described in one line in docs/ui-redesign.md.
     static let welcomeNames = ["Corner card", "Centred moment", "Bottom strip"]
-    static let whatsNewNames = ["Corner note", "Title bar chip", "Spotlight"]
-    /// The centred welcome and the corner update note (owner, 16 Dec 2026). `LaerWelcomeVersion` and
-    /// `LaerWhatsNewVersion` in the defaults (or as launch arguments) override them.
+    /// The centred welcome (owner, 16 Dec 2026). `LaerWelcomeVersion` in the defaults (or as a launch argument)
+    /// overrides it.
     static let defaultWelcome = 2
-    static let defaultWhatsNew = 1
     static let welcomeVersionKey = "LaerWelcomeVersion"
-    static let whatsNewVersionKey = "LaerWhatsNewVersion"
-    static var allMoments: [Moment] {
-        welcomeNames.indices.map { .welcome($0 + 1) } + whatsNewNames.indices.map { .whatsNew($0 + 1) }
-    }
+    static var allMoments: [Moment] { welcomeNames.indices.map { .welcome($0 + 1) } }
 
     private(set) var shown: Moment?
     /// A Debug preview: it changes nothing the person has set and marks nothing seen.
     private(set) var isPreview = false
-    /// True while a what's-new version switches the interface itself, so its own change is not read as the person's.
-    private(set) var isSwitchingInterface = false
     /// Bumped each time a moment is shown, so a preview of the same version starts over.
     private(set) var generation = 0
     @ObservationIgnored private let defaults: UserDefaults
@@ -112,11 +103,9 @@ final class Onboarding {
         self.defaults = defaults
     }
 
-    var welcomeVersion: Int { Self.version(defaults.integer(forKey: Self.welcomeVersionKey), names: Self.welcomeNames, fallback: Self.defaultWelcome) }
-    var whatsNewVersion: Int { Self.version(defaults.integer(forKey: Self.whatsNewVersionKey), names: Self.whatsNewNames, fallback: Self.defaultWhatsNew) }
-
-    private static func version(_ stored: Int, names: [String], fallback: Int) -> Int {
-        (1...names.count).contains(stored) ? stored : fallback
+    var welcomeVersion: Int {
+        let stored = defaults.integer(forKey: Self.welcomeVersionKey)
+        return (1...Self.welcomeNames.count).contains(stored) ? stored : Self.defaultWelcome
     }
 
     /// The new-user welcome is due until it has been seen, and never for someone who installed before.
@@ -124,47 +113,18 @@ final class Onboarding {
         !defaults.bool(forKey: AppModel.optionalFeaturesAskedKey) && !defaults.bool(forKey: LaunchHistory.earlierInstallKey)
     }
 
-    /// Whether the what's-new note is due for this version. Someone already on the new interface has
-    /// nothing to learn from it, so it is dropped for them.
-    func whatsNewIsDue(version: String, usesNewUI: Bool) -> Bool {
-        guard defaults.string(forKey: LaunchHistory.whatsNewDueKey) == version else { return false }
-        if usesNewUI {
-            defaults.removeObject(forKey: LaunchHistory.whatsNewDueKey)
-            return false
-        }
-        return true
-    }
+    /// What this launch shows, if anything.
+    var dueMoment: Moment? { welcomeIsDue ? .welcome(welcomeVersion) : nil }
 
-    /// What this launch shows, if anything. An update gets what's new and never the welcome.
-    func dueMoment(version: String, usesNewUI: Bool) -> Moment? {
-        if whatsNewIsDue(version: version, usesNewUI: usesNewUI) { return .whatsNew(whatsNewVersion) }
-        if welcomeIsDue { return .welcome(welcomeVersion) }
-        return nil
-    }
-
-    /// Shows a moment. A what's-new note counts as seen once it is on screen, so it never comes back;
-    /// a preview counts as nothing.
     func show(_ moment: Moment, isPreview: Bool = false) {
-        if case .whatsNew = moment, !isPreview { defaults.removeObject(forKey: LaunchHistory.whatsNewDueKey) }
         generation += 1
         self.isPreview = isPreview
-        isSwitchingInterface = false
         shown = moment
     }
 
     func finish() {
         shown = nil
         isPreview = false
-        isSwitchingInterface = false
-    }
-
-    /// A what's-new version is about to switch the interface itself.
-    func beginSwitchingInterface() { isSwitchingInterface = true }
-
-    /// The interface changed, from Settings or the menu: a what's-new note about it has nothing left to say.
-    func interfaceDidChange() {
-        guard let shown, shown.isWhatsNew, !isSwitchingInterface else { return }
-        finish()
     }
 
     /// The `-LaerOnboardingPreview` launch argument. Debug builds only; a release build never reads it.
@@ -177,7 +137,7 @@ final class Onboarding {
     }
 
     #if DEBUG
-    /// Debug builds: `-LaerOnboardingPreview welcome:2` or `whatsnew:3` shows that version once Home is up.
+    /// Debug builds: `-LaerOnboardingPreview welcome:2` shows that version once Home is up.
     static let previewKey = "LaerOnboardingPreview"
     /// The launch argument cannot be removed from the argument domain, so its use is remembered here.
     @ObservationIgnored private var launchPreviewUsed = false
@@ -189,14 +149,13 @@ final class Onboarding {
         return moment
     }
 
-    /// The launch argument's moment, if any: `welcome:2` or `welcome-2`, `whatsnew:3`.
+    /// The launch argument's moment, if any: `welcome:2` or `welcome-2`.
     static func moment(fromPreview argument: String?) -> Moment? {
         guard let argument else { return nil }
         let parts = argument.lowercased().split { $0 == ":" || $0 == "-" }
         guard parts.count == 2, let number = Int(parts[1]) else { return nil }
         switch parts[0] {
         case "welcome" where welcomeNames.indices.contains(number - 1): return .welcome(number)
-        case "whatsnew" where whatsNewNames.indices.contains(number - 1): return .whatsNew(number)
         default: return nil
         }
     }

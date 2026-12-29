@@ -22,8 +22,7 @@ struct NewCoursePlanRowCostTests {
             NewHoverFlag.made = { flags.append($0) }
             defer { NewHoverFlag.made = nil }
             let host = NSHostingView(rootView: NewCoursePlanBlock(
-                entry: entry, course: course,
-                showsSpine: true, bleed: 18
+                entry: entry, course: course, textWidth: 700
             ).environment(model).environment(model.navigation).frame(width: 700, height: 300))
             let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 700, height: 300), styleMask: .titled, backing: .buffered, defer: false)
             window.contentView = host
@@ -42,13 +41,47 @@ struct NewCoursePlanRowCostTests {
         }
     }
 
+    /// A reading's web address and its file's save control both follow its words, each with a place of its own.
+    @Test func aReadingsLinkAndItsSaveControlDoNotOverlap() async throws {
+        try await withTestModel { model in
+            var plan = CoursePlanFixture.plan(20, "Example session", files: ["Alder 2014.pdf"])
+            plan.columns = [try JSONDecoder().decode(PlanPreview.Column.self, from: JSONSerialization.data(withJSONObject: [
+                "headingText": "Readings", "text": "Alder, A. (2014), Hedges https://example.itslearning.com/hedges",
+                "isPlainText": true, "type": 0,
+            ] as [String: Any]))]
+            let entry = try #require(CoursePlanFixture.layout([plan]).undated.first)
+            let reading = try #require(entry.materials.readings.first)
+            try #require(reading.link != nil && reading.files.count == 1)
+            var flags: [NewHoverFlag] = []
+            NewHoverFlag.made = { flags.append($0) }
+            defer { NewHoverFlag.made = nil }
+            let host = NSHostingView(rootView: NewCoursePlanBlock(
+                entry: entry, course: Course(courseId: 1, title: "Example course"), textWidth: 700
+            ).environment(model).environment(model.navigation).frame(width: 700, height: 300))
+            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 700, height: 300), styleMask: .titled, backing: .buffered, defer: false)
+            window.contentView = host
+            defer { window.contentView = nil }
+            try await settle(host)
+            for flag in flags { flag.isOn = true }
+            try await settle(host)
+            @MainActor func frame(_ label: String) throws -> CGRect {
+                let control = AccessibilityTree.first(in: host) {
+                    $0.accessibilityRole?() == .button && AccessibilityTree.label(of: $0)?.hasPrefix(label) == true
+                }
+                return try #require(control?.accessibilityFrame?(), "\(label) is not there")
+            }
+            let link = try frame("Open link"), save = try frame("Save")
+            #expect(!link.insetBy(dx: 0.5, dy: 0.5).intersects(save), "link \(link), save \(save)")
+        }
+    }
+
     /// Hover over a saved file's row shows its save control without looking for the file on disk again.
     @Test func hoverOverASavedFileRowLooksForNothingOnDisk() async throws {
         try await withTestModel { model in
-            await model.loadFolder(courseId: 11, folderId: nil)
-            let syllabus = try #require(model.resources[AppModel.folderKey(courseId: 11, folderId: nil)]?.first { $0.elementId == 702 })
-            await model.download(syllabus)
-            try #require(await model.savedFileURL(for: syllabus) != nil)
+            await model.content.loadFolder(courseId: 11, folderId: nil)
+            let syllabus = try #require(model.content.resources[AppModel.folderKey(courseId: 11, folderId: nil)]?.first { $0.elementId == 702 })
+            await model.files.download(syllabus)
+            try #require(await model.files.savedFileURL(for: syllabus) != nil)
             var flags: [NewHoverFlag] = []
             NewHoverFlag.made = { flags.append($0) }
             defer { NewHoverFlag.made = nil }
@@ -73,8 +106,8 @@ struct NewCoursePlanRowCostTests {
     /// The save control is drawn only under the pointer, or while the bare stop the row keeps for Tab holds the keyboard.
     @Test func aFileRowShowsItsSaveControlWhileItHoldsTheKeyboard() async throws {
         try await withTestModel { model in
-            await model.loadFolder(courseId: 11, folderId: nil)
-            let syllabus = try #require(model.resources[AppModel.folderKey(courseId: 11, folderId: nil)]?.first { $0.elementId == 702 })
+            await model.content.loadFolder(courseId: 11, folderId: nil)
+            let syllabus = try #require(model.content.resources[AppModel.folderKey(courseId: 11, folderId: nil)]?.first { $0.elementId == 702 })
             let window = KeyboardStops.Window(contentRect: CGRect(x: 0, y: 0, width: 520, height: 80), styleMask: .titled, backing: .buffered, defer: false)
             NewCourseRenders.reset()
             let host = NSHostingView(rootView: NewCourseFileRow(file: NewCourseFile(resource: syllabus), courseId: 11)
@@ -105,8 +138,8 @@ struct NewCoursePlanRowCostTests {
     }
 
     /// Advancing the current plan in view with a PDF open (or switching open PDF tabs / paired split-view PDFs)
-    /// resolves `markedPlanID` once per rail or overview redraw instead of inside `ForEach`.
-    @Test func railAndOverviewLookUpMarkedPlanOncePerTick() async throws {
+    /// resolves `markedPlanID` once per rail redraw instead of inside `ForEach`.
+    @Test func theRailLooksUpTheMarkedPlanOnce() async throws {
         try await withTestModel { model in
             let layout = Self.manyPlansLayout(count: 80)
             let elementA = try #require(layout.entriesInOrder[5].elements.first)
@@ -115,12 +148,11 @@ struct NewCoursePlanRowCostTests {
             let itemB = ViewerItem(id: Resource(planElement: elementB, courseId: 1).id, title: "Lecture 61.pdf", fileURL: nil)
             let positions = NewCoursePlanPositions()
             positions.current = 1
-            model.viewerItem = itemA
+            model.reader.item = itemA
             let hue = NewUITokens(scheme: .light).courseColors(for: 1)
 
-            // 1. Collapsed tick rail (80 ticks)
             let railHost = NSHostingView(rootView: NewCourseRail(
-                courseId: 1, layout: layout, positions: positions, hue: hue, availableHeight: 700, select: { _ in }
+                layout: layout, marks: layout.railMarks(), positions: positions, hue: hue, availableHeight: 700, select: { _ in }
             ).environment(model).frame(width: 80, height: 700))
             let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 320, height: 700), styleMask: .titled, backing: .buffered, defer: false)
             window.contentView = railHost
@@ -137,32 +169,41 @@ struct NewCoursePlanRowCostTests {
 
             // Switch open PDF tab and open a second paired split-view PDF
             NewCourseRenders.reset()
-            model.viewerItem = itemB
-            model.showCitedReading(itemA)
+            model.reader.item = itemB
+            model.reader.showCitedReading(itemA)
             try await settle(railHost)
-            #expect(model.pairedReadingID == itemA.id)
+            #expect(model.reader.pairedReadingID == itemA.id)
             #expect(NewCourseRenders.counts[.markedPlanLookup, default: 0] >= 1
                     && NewCourseRenders.counts[.markedPlanLookup, default: 0] <= 2,
                     "tab switch called markedPlanID per tick: \(NewCourseRenders.counts)")
-            model.closeCitedReading()
+            model.reader.closeCitedReading()
+        }
+    }
 
-            // 2. Open overview panel (80 plans)
-            var order: NewCourseOverviewOrder = .date
-            let orderBinding = Binding(get: { order }, set: { order = $0 })
-            let overviewHost = NSHostingView(rootView: NewCourseOverview(
-                courseId: 1, layout: layout, positions: positions, hue: hue,
-                isOpen: .constant(true), order: orderBinding, availableHeight: 700, select: { _ in }
-            ).environment(model).frame(width: 280, height: 700))
-            window.contentView = overviewHost
-            try await settle(overviewHost)
-
-            for nextPlan in [15, 25, 35, 45, 55] {
-                NewCourseRenders.reset()
-                positions.current = nextPlan
-                try await settle(overviewHost)
-                #expect(NewCourseRenders.counts[.markedPlanLookup, default: 0] == 1,
-                        "overview called markedPlanID per row: \(NewCourseRenders.counts)")
+    /// VoiceOver's step goes on from the plan it went to last, also while a file of another plan is open.
+    @Test func theRailStepsOnFromThePlanInViewWithAFileOpen() async throws {
+        try await withTestModel { model in
+            let layout = Self.manyPlansLayout(count: 20)
+            let plans = layout.entriesInOrder
+            let element = try #require(plans[5].elements.first)
+            model.reader.item = ViewerItem(id: Resource(planElement: element, courseId: 1).id, title: "Lecture 6.pdf", fileURL: nil)
+            let positions = NewCoursePlanPositions()
+            positions.current = plans[5].id
+            var stops: [Int] = []
+            let host = NSHostingView(rootView: NewCourseRail(
+                layout: layout, marks: layout.railMarks(), positions: positions, hue: NewUITokens(scheme: .light).courseColors(for: 1),
+                availableHeight: 700, select: { stops.append($0); positions.current = $0 }
+            ).environment(model).frame(width: 80, height: 700))
+            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 320, height: 700), styleMask: .titled, backing: .buffered, defer: false)
+            window.contentView = host
+            defer { window.contentView = nil }
+            for step in 0..<3 {
+                try await settle(host)
+                let rail = try #require(AccessibilityTree.first(in: host) { AccessibilityTree.label(of: $0) == "Jump to plan" })
+                #expect(rail.accessibilityValueDescription?() == plans[5 + step].displayTitle, "VoiceOver reads the plan it went to")
+                _ = rail.accessibilityPerformIncrement?()
             }
+            #expect(stops == plans[6...8].map(\.id))
         }
     }
 

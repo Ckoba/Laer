@@ -57,9 +57,9 @@ struct FreshnessLine: View {
 struct EmptyState: View {
     let state: CollectionState
     let empty: String
-    /// The new interface's narrow sidebar wraps the line; the classic one keeps it on one line.
+    /// The narrow sidebar wraps the line.
     var wraps = false
-    /// The redesigned interface says "Unavailable" nowhere while the session banner is up: the banner is
+    /// Says "Unavailable" nowhere while the session banner is up: the banner is
     /// the one cue, and each list repeating it only crowds a narrow column.
     var quietUnderSessionBanner = false
     @Environment(AppModel.self) private var model
@@ -85,98 +85,51 @@ struct EmptyState: View {
     }
 }
 
-/// A page's title, an optional quiet subtitle and an optional trailing accessory. The title
-/// row has one fixed height, so every page's title sits on the same baseline whatever the
-/// accessory is: `PageHeader(title:subtitle:dot:) { trailing }`. The caller applies the page
-/// inset (`Space.page`) to its leading edge; the header ends with a 16pt gap to the content.
-/// A course page passes its colour as `dot`: a 10pt dot first, then the title, both starting at
-/// the inset, so the title never shifts right of other pages' titles by more than the dot.
+/// A page's title and a trailing accessory. The title row has one fixed height, so every page's title sits on the
+/// same baseline whatever the accessory is. The caller applies the page inset (`Space.page`) to its leading edge;
+/// the header ends with a 16pt gap to the content.
 struct PageHeader<Trailing: View>: View {
     let title: String
-    var subtitle: String?
-    var dot: Color?
     @ViewBuilder var trailing: () -> Trailing
 
-    init(title: String, subtitle: String? = nil, dot: Color? = nil, @ViewBuilder trailing: @escaping () -> Trailing) {
-        self.title = title
-        self.subtitle = subtitle
-        self.dot = dot
-        self.trailing = trailing
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: Space.s2) {
-            // The trailing link sits on the title's first text baseline, not centred.
-            HStack(alignment: .firstTextBaseline, spacing: Space.s8) {
-                if let dot {
-                    Circle()
-                        .fill(dot)
-                        .frame(width: 10, height: 10)
-                        .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 6.5 }
-                        .accessibilityHidden(true)
-                }
-                Text(title)
-                    .font(Type.title)
-                    .foregroundStyle(Color.text)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer(minLength: Space.s8)
-                trailing()
-            }
-            .frame(minHeight: Size.pageHeader)
-            if let subtitle {
-                Text(subtitle)
-                    .font(Type.t13)
-                    .foregroundStyle(Color.textMuted)
-                    .lineLimit(1)
-            }
+        // The accessory sits on the title's first text baseline, not centred.
+        HStack(alignment: .firstTextBaseline, spacing: Space.s8) {
+            Text(title)
+                .font(Type.title)
+                .foregroundStyle(Color.text)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: Space.s8)
+            trailing()
         }
+        .frame(minHeight: Size.pageHeader)
         .padding(.bottom, Space.s16)
     }
 }
 
-extension PageHeader where Trailing == EmptyView {
-    init(title: String, subtitle: String? = nil, dot: Color? = nil) {
-        self.init(title: title, subtitle: subtitle, dot: dot) { EmptyView() }
-    }
-}
-
-/// A bar across the top when the session has ended. Content below stays readable.
+/// A bar across the top when the session has ended. Content below stays readable. Sign in goes under the message
+/// when the pane is too narrow for both on one line.
 struct SessionBanner: View {
     @Environment(AppModel.self) private var model
     let message: String
-    /// The redesigned interface offers Sign in as the system's neutral bordered button and puts it under
-    /// the message when the pane is too narrow for both on one line. The classic banner is unchanged.
-    var usesNewUI = false
 
     var body: some View {
-        Group {
-            if usesNewUI {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: Space.s8) {
-                        messageText.lineLimit(1)
-                        Spacer(minLength: Space.s8)
-                        signIn
-                    }
-                    VStack(alignment: .leading, spacing: Space.s6) {
-                        messageText
-                        signIn
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            } else {
-                HStack(spacing: Space.s8) {
-                    // A narrow pane, such as Home beside the reader, wraps the message rather than cutting it.
-                    messageText
-                    Spacer(minLength: Space.s8)
-                    TextButton("Sign in", role: .primary) { model.beginSignIn() }
-                        .fixedSize()
-                }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: Space.s8) {
+                messageText.lineLimit(1)
+                Spacer(minLength: Space.s8)
+                signIn
             }
+            VStack(alignment: .leading, spacing: Space.s6) {
+                messageText
+                signIn
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, Size.contentInset)
-        .padding(.vertical, usesNewUI ? Space.s8 : Space.s6)
+        .padding(.vertical, Space.s8)
         .background(Color.raised)
         .overlay(alignment: .bottom) { Rectangle().fill(Color.borderStrong).frame(height: 1) }
         .accessibilityElement(children: .contain)
@@ -197,36 +150,14 @@ struct SessionBanner: View {
     }
 }
 
-/// A plain text field on the design's tokens.
-struct FieldBox: View {
-    let label: String
-    @Binding var text: String
-    var onSubmit: () -> Void = {}
-    @FocusState private var isFocused: Bool
-
-    var body: some View {
-        TextField(label, text: $text)
-            .focused($isFocused)
-            .textFieldStyle(.plain)
-            .font(Type.t13)
-            .foregroundStyle(Color.text)
-            .padding(.horizontal, Space.s8)
-            .frame(height: Size.control)
-            .fieldChrome(focused: isFocused)
-            .onSubmit(onSubmit)
-            .accessibilityLabel(label)
-    }
-}
-
 /// A scrolling page on `stage`. The content fills the pane, `Size.contentInset` from both
-/// edges and leading-aligned; only running prose is capped, with `.readingWidth()`.
+/// edges and leading-aligned; only running prose is capped, at `Size.readingMax`.
 struct PageScroll<Content: View>: View {
     /// 0 for a divided list, where rows meet at their hairlines.
     var spacing: CGFloat = Space.s4
     /// For long lists, so only the rows on screen are built. Forms stay eager, so fields keep focus.
     var lazy = false
     @ViewBuilder var content: () -> Content
-    @Environment(\.pageTopInset) private var topInset
     @Environment(\.pageBackground) private var background
 
     var body: some View {
@@ -239,8 +170,7 @@ struct PageScroll<Content: View>: View {
                 }
             }
             .pageColumn()
-            .padding(.top, topInset)
-            .padding(.bottom, Size.contentInset)
+            .padding(.vertical, Size.contentInset)
         }
         .background(background)
     }
@@ -252,11 +182,6 @@ extension View {
     func pageColumn() -> some View {
         frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, Size.contentInset)
-    }
-
-    /// Caps running prose at `Size.readingMax`, leading-aligned. Rows, titles and tabs never use it.
-    func readingWidth() -> some View {
-        frame(maxWidth: Size.readingMax, alignment: .leading)
     }
 }
 
@@ -297,18 +222,6 @@ enum StudyDates {
             ? "\(start.formatted(hours))–\(end.formatted(hours))"
             : start.formatted(hours.minute())
         return (full, compact)
-    }
-
-    /// Tasks with a deadline come first, soonest first. A missing deadline stays missing.
-    static func sorted(_ tasks: [StudyTask]) -> [StudyTask] {
-        tasks.sorted { lhs, rhs in
-            switch (usable(lhs.deadline), usable(rhs.deadline)) {
-            case let (a?, b?): a < b
-            case (_?, nil): true
-            case (nil, _?): false
-            case (nil, nil): lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
-            }
-        }
     }
 
     static func deadline(_ date: Date?) -> String {
@@ -410,15 +323,6 @@ enum StudyDates {
         }
     }
 
-    static func planRange(start: Date?, stop: Date?) -> String {
-        switch (start, stop) {
-        case let (a?, b?): (a..<max(a, b)).formatted(.interval.day().month(.abbreviated).year())
-        case let (a?, nil): "From \(a.formatted(date: .abbreviated, time: .omitted))"
-        case let (nil, b?): "Until \(b.formatted(date: .abbreviated, time: .omitted))"
-        case (nil, nil): "No dates"
-        }
-    }
-
     /// A far-future placeholder year is not a real date. Plans arrive without them; task deadlines still need this.
     static func usable(_ date: Date?) -> Date? { realDate(date) }
 }
@@ -433,21 +337,21 @@ extension String {
 // MARK: - Avatar
 
 /// A person's picture in a circle. Without a picture, or until it loads, it shows their initials
-/// on a quiet tint chosen from the name. Decorative for VoiceOver: the name is always read beside it.
+/// on the person's tint. Decorative for VoiceOver: the name is always read beside it.
 /// Sizes: 28 in lists, 32 beside an author line.
 struct Avatar: View {
     @Environment(AppModel.self) private var model
     let name: String?
     var imageURL: String?
     var size: CGFloat = 28
-    var colors: (fill: Color, ink: Color)?
+    let colors: (fill: Color, ink: Color)
     @State private var loaded: (key: String, picture: NSImage)?
 
     var body: some View {
         let key = AvatarLoader.key(imageURL, model: model)
         let picture = loaded?.key == key ? loaded?.picture : AvatarLoader.shared.cachedImage(for: key)
         ZStack {
-            Circle().fill(colors?.fill ?? Color.course(Self.tintSeed(name)).opacity(0.2))
+            Circle().fill(colors.fill)
             if let picture {
                 Image(nsImage: picture)
                     .resizable()
@@ -455,14 +359,14 @@ struct Avatar: View {
             } else {
                 Text(Self.initials(name))
                     .font(.system(size: size * 0.38, weight: .medium))
-                    .foregroundStyle(colors?.ink ?? Color.text.opacity(0.7))
+                    .foregroundStyle(colors.ink)
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
             }
         }
         .frame(width: size, height: size)
         .clipShape(Circle())
-        .overlay(Circle().strokeBorder(colors?.fill ?? Color.border, lineWidth: 1))
+        .overlay(Circle().strokeBorder(colors.fill, lineWidth: 1))
         .accessibilityHidden(true)
         .task(id: key) {
             guard let key, let picture = await AvatarLoader.shared.image(imageURL, for: key, model: model),
@@ -479,7 +383,7 @@ struct Avatar: View {
         return letters.compactMap { $0.first.map { String($0).uppercased() } }.joined()
     }
 
-    /// The same name always picks the same hue, between launches too.
+    /// A number for the name, the same between launches. A person's colour starts from it (`PeopleColors`).
     static func tintSeed(_ name: String?) -> Int {
         (name ?? "").unicodeScalars.reduce(5381) { ($0 &* 33 &+ Int($1.value)) & 0x7fff_ffff }
     }

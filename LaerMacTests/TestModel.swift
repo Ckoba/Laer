@@ -4,18 +4,24 @@ import SwiftUI
 @testable import Laer
 
 @MainActor
-func withTestModel(
+func withTestModel<Result>(
     signedOut: Bool = false, transport: (any ReadTransport)? = nil, fileFetcher: FileOpen.Fetch? = nil,
-    _ body: @MainActor (AppModel) async throws -> Void
-) async throws {
-    let model = await AppModel.forTesting(signedOut: signedOut, transport: transport, fileFetcher: fileFetcher)
+    _ body: @MainActor (AppModel) async throws -> Result
+) async throws -> Result {
+    try await cleaningUp(await AppModel.forTesting(signedOut: signedOut, transport: transport, fileFetcher: fileFetcher), body)
+}
+
+/// Runs `body` with a model a spec made itself, and removes what the model left however it ends.
+@MainActor
+func cleaningUp<Result>(_ model: AppModel, _ body: @MainActor (AppModel) async throws -> Result) async throws -> Result {
     do {
-        try await body(model)
+        let result = try await body(model)
+        await model.cleanupForTesting()
+        return result
     } catch {
         await model.cleanupForTesting()
         throw error
     }
-    await model.cleanupForTesting()
 }
 
 /// The fixture app's routes, with the answers a spec overrides. Online search answers after 1 ms, not the 900 ms the
@@ -33,6 +39,15 @@ func waitUntil(timeout: Duration = .seconds(5), _ condition: () async -> Bool) a
     }
 }
 
+extension NSWindow {
+    /// Shows a spec's window beside the screens, where the pointer can never rest over it. Under a resting pointer views count
+    /// as hovered, and AppKit holds on to the closed window and everything in it.
+    func showAwayFromPointer() {
+        setFrameOrigin(CGPoint(x: (NSScreen.screens.map(\.frame.maxX).max() ?? 0) + 200, y: 0))
+        orderBack(nil)
+    }
+}
+
 /// Hosts a screen and keeps the action it gives View > Refresh, so a spec can run the real one.
 struct RefreshProbe<Content: View>: View {
     @MainActor final class Box { var action: Laer.RefreshAction? }
@@ -45,4 +60,20 @@ struct RefreshProbe<Content: View>: View {
         box.action = refresh
         return content()
     }
+}
+
+extension AppModel {
+    /// The signed-in account's search. Specs that use it have an account.
+    var search: AccountSearch { account!.search }
+    var drafts: AccountDrafts { account!.drafts }
+    /// The same for its files.
+    var files: AccountFiles { account!.files }
+    /// Its courses.
+    var courses: AccountCourses { account!.courses }
+    /// What its courses hold.
+    var content: CourseContent { account!.content }
+    /// Its study record.
+    var study: StudyRecord { account!.study }
+    /// Its tasks.
+    var tasks: AccountTasks { account!.tasks }
 }

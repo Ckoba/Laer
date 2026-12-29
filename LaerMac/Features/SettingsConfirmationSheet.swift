@@ -98,8 +98,8 @@ struct SettingsConfirmationSheet: View {
         .frame(width: 344)
         .foregroundStyle(colors.ui.text)
         .defaultFocus($cancelFocused, true)
-        .presentationBackground(NewUIAccessibility.shared.reduceTransparency
-                                ? AnyShapeStyle(colors.ui.glassSolid) : AnyShapeStyle(.regularMaterial))
+        // The sheet brings its own shape, edge and shadow, so it takes only the floating surface's fill.
+        .presentationBackground { Rectangle().fill(.regularMaterial).overlay(colors.ui.floatingFill) }
     }
 
     private func buttonLabel(_ title: LocalizedStringKey) -> some View {

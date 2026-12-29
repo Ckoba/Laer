@@ -4,6 +4,16 @@ Notable changes to Laer are listed here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+## [0.1.15] - 2026-12-29
+
+- A calmer look for the whole app: a paler frame, lighter shadows and shorter motion.
+- Plans is one column, with the readings first and the next lecture on a raised card.
+- Closing the window no longer quits Laer. Click it in the Dock to come back.
+- Right-click a reading that is only text to search for it in your school's library.
+- The classic interface is gone. Everything you saved is still there.
+
+Fixed a crash when resizing the window beside a highlighted PDF, messages that could be sent twice, and many smaller bugs.
+
 ## [0.1.14] - 2026-12-27
 
 The new interface for everyone, search inside slides, and many small fixes.
@@ -220,7 +230,8 @@ Bug fixes and polish.
 - Opt-in lecture briefs, made on your Mac with Apple Intelligence.
 - A menu bar icon with upcoming lectures.
 
-[Unreleased]: https://github.com/Ckoba/Laer/compare/v0.1.14...HEAD
+[Unreleased]: https://github.com/Ckoba/Laer/compare/v0.1.15...HEAD
+[0.1.15]: https://github.com/Ckoba/Laer/releases/tag/v0.1.15
 [0.1.14]: https://github.com/Ckoba/Laer/releases/tag/v0.1.14
 [0.1.10]: https://github.com/Ckoba/Laer/releases/tag/v0.1.10
 [0.1.9]: https://github.com/Ckoba/Laer/releases/tag/v0.1.9

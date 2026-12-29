@@ -9,6 +9,7 @@ struct NewConversationView: View {
     @Environment(\.messagesAreNarrow) private var narrow
     @Environment(\.locale) private var locale
     @Environment(\.calendar) private var calendar
+    @Environment(\.messagesToday) private var today
     @State private var transcript = NewMessagesTranscriptLoader()
     @State private var composerHeight: CGFloat = 60
     @State private var fit = NewMessagesTranscriptFit()
@@ -24,18 +25,21 @@ struct NewConversationView: View {
     @State private var reported: Int64?
     /// The oldest message shown when earlier ones were asked for, and its row.
     @State private var readingAt: (id: Int64, row: String)?
+    let drafts: AccountDrafts
     let thread: MessageThread
     let me: Int?
     /// Opened by keyboard in the list's place: the reply field takes the keyboard.
     var focusesReply = false
     /// Goes up when the person asks for what is new.
     var refreshes = 0
+    /// Goes up when a message has gone that a page now closed had sent.
+    var sends = 0
     let back: (() -> Void)?
     /// Something was read or sent; the newest message read so far.
     let onChange: (Int64?) async -> Void
 
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
-    private var compose: NewMessagesCompose { navigation.replyCompose(for: thread.threadId) }
+    private var compose: NewMessagesCompose { drafts.replyCompose(for: thread.threadId) }
     private var edge: CGFloat { narrow ? 0 : Space.pageEdge }
     private static let end = "messages.end"
     /// The rows built at once.
@@ -49,12 +53,10 @@ struct NewConversationView: View {
             transcriptView
         }
         .overlay(alignment: .bottom) {
-            if ParityGate.writes {
-                NewMessagesReplyField(
-                    compose: compose, thread: thread, me: me, focusesOnAppear: focusesReply, send: send
-                )
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerHeight = $0 }
-            }
+            NewMessagesReplyField(
+                drafts: drafts, compose: compose, thread: thread, me: me, focusesOnAppear: focusesReply, send: send
+            )
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerHeight = $0 }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Text("Messages with \(title)"))
@@ -62,14 +64,17 @@ struct NewConversationView: View {
         .task(id: thread.threadId) { await read() }
         .task(id: rereads) { if rereads > 0 { await read() } }
         .onChange(of: refreshes) { rereads += 1 }
+        // The message may be this conversation's. Reading also marks what others wrote as read, so with something unread
+        // it waits until the person has it in front of them, as `seenArrival` does.
+        .onChange(of: sends) { if windowIsFront && !model.reader.isFull || !thread.hasUnread { rereads += 1 } }
         .onFrontWindowChange { windowIsFront = $0 }
         .onChange(of: seenArrival) { _, message in if message != nil { rereads += 1 } }
         .onChange(of: unreadThoughRead) { _, message in
             if let message, message > reported ?? .min { Task { await report() } }
         }
         .onChange(of: me) { transcript.show(thread, me: me) }
-        .onDisappear { navigation.flushReplyDrafts() }
-        .modifier(NewMessagesUnsentReply(compose: compose))
+        .onDisappear { drafts.flush() }
+        .modifier(NewMessagesUnsentReply(drafts: drafts, compose: compose))
     }
 
     private func read() async {
@@ -86,7 +91,7 @@ struct NewConversationView: View {
 
     /// A new message in the list while the person has this conversation in front of them, which reads it (decision 0036).
     private var seenArrival: Int64? {
-        guard windowIsFront, !model.viewerIsFull, thread.hasUnread, let last = thread.lastMessage?.messageId,
+        guard windowIsFront, !model.reader.isFull, thread.hasUnread, let last = thread.lastMessage?.messageId,
               let read = transcript.newestRead, last > read else { return nil }
         return last
     }
@@ -109,9 +114,7 @@ struct NewConversationView: View {
         let text = compose.replyText
         guard await compose.sendReply(text: text, threadId: id, using: model) else { return }
         firstUnread = nil
-        await transcript.loadLatest(using: model, threadId: id, animation: animation) {
-            sentScroll = animation
-        }
+        await transcript.loadLatest(using: model, threadId: id) { sentScroll = animation }
         await report()
     }
 
@@ -123,8 +126,7 @@ struct NewConversationView: View {
                 NewMessagesBackButton(action: back)
             }
             if !narrow {
-                NewMessagesBadge(badge: NewMessagesText.badge(thread, me: me, locale: locale), colorSeed: thread.threadId,
-                                 size: 32)
+                NewMessagesBadge(badge: NewMessagesText.badge(thread, me: me, locale: locale), colorSeed: thread.threadId)
             }
             VStack(alignment: .leading, spacing: Space.s2) {
                 Text(title)
@@ -138,8 +140,11 @@ struct NewConversationView: View {
             Spacer(minLength: Space.s8)
             NewMessagesDiscardReply(compose: compose, discard: discardDraft)
             if NewMessagesText.isGroup(thread) {
-                NewHomeButton(selected: showsPeople, radius: Radius.m, action: { showsPeople.toggle() }) {
-                    Image(systemName: Symbol.people).symbolRenderingMode(.hierarchical).font(.system(size: GlyphSize.control)).foregroundStyle(tokens.muted)
+                NewHomeButton(selected: showsPeople, radius: Radius.m, action: {
+                    model.account?.people.meet((thread.participants ?? []).map(\.fullName))
+                    showsPeople.toggle()
+                }) {
+                    Image(systemName: Symbol.people).font(.system(size: GlyphSize.control)).foregroundStyle(tokens.muted)
                         .frame(width: Size.control, height: Size.control)
                 }
                 .help("People")
@@ -152,9 +157,9 @@ struct NewConversationView: View {
     }
 
     private func discardDraft() {
-        navigation.setRedesignedReplyDraft("", threadId: thread.threadId)
         compose.attachments.clear()
         compose.action.clearError()
+        drafts.setRedesignedReplyDraft("", threadId: thread.threadId)
     }
 
     // MARK: Transcript
@@ -167,7 +172,7 @@ struct NewConversationView: View {
     }
 
     private var transcriptView: some View {
-        let bottomClearance = ParityGate.writes ? composerHeight + 10 : 0
+        let bottomClearance = composerHeight + Space.s16
         let items = items
         let firstBuilt = NewMessagesTranscript.firstBuilt(items, from: transcript.builtFrom)
         return ScrollViewReader { proxy in
@@ -225,6 +230,11 @@ struct NewConversationView: View {
                 sentScroll = nil
                 go(to: fit.goesToEnd(with: animation), proxy)
             }
+            // The question about deleting the newest message stands under it, where the reply field would cover it for
+            // someone a little above the end.
+            .onChange(of: asksToDeleteNewest) { _, asks in
+                if asks { go(to: fit.goesToEnd(with: nil), proxy) }
+            }
             // Once the earlier rows are in place: until then the message is still where it was.
             .onChange(of: transcript.placements.first?.id) { _, oldest in
                 if let reading = readingAt, let oldest, oldest < reading.id {
@@ -237,6 +247,10 @@ struct NewConversationView: View {
             }
             .accessibilityIdentifier("messages.transcript")
         }
+    }
+
+    private var asksToDeleteNewest: Bool {
+        transcript.placements.last.map { transcript.work(for: $0.id).confirmingDelete } ?? false
     }
 
     /// A scroll bar that always shows, as with a mouse, takes its room only after the first layout. The rows then all
@@ -302,18 +316,26 @@ struct NewConversationView: View {
     @ViewBuilder private func row(_ item: NewMessagesTranscript.Item) -> some View {
         switch item {
         case .stamp(let date):
-            Text(NewMessagesText.stamp(date, calendar: calendar, locale: locale))
-                .font(NewUITokens.font(.caption, .medium))
+            Text(NewMessagesText.stamp(date, now: today ?? .now, calendar: calendar, locale: locale))
+                .font(NewUITokens.font(.caption))
                 .foregroundStyle(tokens.muted)
                 .monospacedDigit()
                 .frame(maxWidth: .infinity)
                 .padding(.top, Space.s16)
-                .padding(.bottom, Space.s8)
-                .help(date.formatted(date: .complete, time: .shortened))
-        case .newDivider:
+                .padding(.bottom, Space.s2)
+                .help(UpdatesFeedTime.exact(date, calendar: calendar, locale: locale))
+        case .newDivider(let date):
             HStack(spacing: Space.s8) {
                 Rectangle().fill(tokens.text.opacity(0.22)).frame(height: 0.5)
                 Text("New").font(NewUITokens.font(.caption, .semibold))
+                if let date {
+                    Text(NewMessagesText.stamp(date, now: today ?? .now, calendar: calendar, locale: locale))
+                        .font(NewUITokens.font(.caption))
+                        .foregroundStyle(tokens.muted)
+                        .monospacedDigit()
+                        .fixedSize()
+                        .help(UpdatesFeedTime.exact(date, calendar: calendar, locale: locale))
+                }
                 Rectangle().fill(tokens.text.opacity(0.22)).frame(height: 0.5)
             }
             .padding(.top, Space.s16)
@@ -328,9 +350,9 @@ struct NewConversationView: View {
                 .padding(.vertical, 8)
                 .padding(.horizontal, 40)
         case .message(let entry):
-            let _ = NewMessageBubble.note(.made)
             NewMessageBubble(
-                entry: entry, threadId: thread.threadId, imageURL: thread.senderImageURLString(for: entry.placement.message),
+                entry: entry, blocks: entry.placement.message.text.flatMap { transcript.texts[$0] }, threadId: thread.threadId,
+                imageURL: thread.senderImageURLString(for: entry.placement.message),
                 work: transcript.work(for: entry.id), changed: transcript.changed,
                 onChange: {
                     await transcript.loadLatest(using: model, threadId: thread.threadId)
@@ -347,8 +369,8 @@ struct NewConversationView: View {
 // Views of their own, so a key in the reply redraws these and not the conversation.
 
 private struct NewMessagesReplyField: View {
-    @Environment(Navigation.self) private var navigation
     @Environment(\.locale) private var locale
+    let drafts: AccountDrafts
     let compose: NewMessagesCompose
     let thread: MessageThread
     let me: Int?
@@ -356,39 +378,48 @@ private struct NewMessagesReplyField: View {
     let send: (Animation?) async -> Void
 
     var body: some View {
-        let id = thread.threadId
         // Making a binding already reads its value, so it is made here and not in the conversation.
         let text = Binding(
-            get: { navigation.replyCompose(for: id).replyText },
-            set: { navigation.setRedesignedReplyDraft($0, threadId: id) }
+            get: { compose.replyText },
+            set: { drafts.setRedesignedReplyDraft($0, threadId: thread.threadId) }
         )
         NewMessagesComposer(
             compose: compose, text: text, placeholder: NewMessagesText.placeholder(thread, me: me, locale: locale),
             sendLabel: NewMessagesText.recipients(thread, me: me, locale: locale),
-            draftSaveFailed: navigation.replyDraftSaveFailed, focusesOnAppear: focusesOnAppear, send: send
+            draftSaveFailed: drafts.replyDraftSaveFailed, missingFiles: compose.attachments.missing, focusesOnAppear: focusesOnAppear, send: send
         )
+        .onChange(of: compose.attachments.names) { drafts.flushSoon() }
     }
 }
 
 private struct NewMessagesDiscardReply: View {
+    @State private var confirmsDiscard = false
     let compose: NewMessagesCompose
     let discard: () -> Void
 
+    private var losesSomething: Bool { !compose.replyText.isBlank || !compose.attachments.files.isEmpty }
+
     var body: some View {
-        if !compose.replyText.isEmpty || !compose.attachments.files.isEmpty {
-            NewMessagesDiscardButton(action: discard)
+        if !compose.replyText.isEmpty || !compose.attachments.names.isEmpty {
+            NewMessagesDiscardButton { if losesSomething { confirmsDiscard = true } else { discard() } }
                 .disabled(compose.action.isRunning || compose.attachments.isLoading)
                 .help("Clear this reply and its files")
+                .confirmationDialog("Discard this reply?", isPresented: $confirmsDiscard) {
+                    Button("Discard", role: .destructive, action: discard)
+                    Button("Keep Editing", role: .cancel) {}
+                } message: {
+                    Text("Its text and files will be lost.")
+                }
         }
     }
 }
 
 private struct NewMessagesUnsentReply: ViewModifier {
-    @Environment(Navigation.self) private var navigation
+    let drafts: AccountDrafts
     let compose: NewMessagesCompose
 
     func body(content: Content) -> some View {
-        content.unsentDraft((navigation.replyDraftSaveFailed && !compose.replyText.isBlank) || !compose.attachments.files.isEmpty)
+        content.unsentDraft((drafts.replyDraftSaveFailed && !compose.replyText.isBlank) || !compose.attachments.files.isEmpty)
     }
 }
 
@@ -464,10 +495,10 @@ final class NewMessagesTranscriptFit {
     private static let reach: CGFloat = 8
 
     enum Target: Equatable { case end, row(String) }
-    /// The row being scrolled to while the heights settle. The lazy stack first guesses the rows it has not built, and
-    /// a guess too tall stops the scroll at the end. It is repeated from there, once the heights are known.
+    /// The row being scrolled to, until the list stands at it. The lazy stack first guesses the rows it has not built, and
+    /// a guess too tall stops the scroll at the end. It is repeated from there, once the heights are known: on a busy Mac
+    /// that takes any time, and standing at the end meanwhile is not the person's doing.
     @ObservationIgnored private var row: String?
-    @ObservationIgnored private var changes = 0
 
     /// What moves the list: nothing or the app, the person's hand, or the glide after they let go of a trackpad.
     private enum Mover { case none, person, glide }
@@ -494,18 +525,6 @@ final class NewMessagesTranscriptFit {
         followsEnd = false
         arrival = nil
         self.row = row
-        settle()
-    }
-
-    /// The row is reached when nothing has changed for a turn of the main queue.
-    private func settle() {
-        changes += 1
-        let seen = changes
-        DispatchQueue.main.async { DispatchQueue.main.async { [self] in
-            guard row != nil, changes == seen else { return }
-            row = nil
-            followsEnd = content.beyond <= Self.reach
-        } }
     }
 
     /// The person took hold of the transcript, which also ends a scroll under way. Where they leave it counts.
@@ -525,11 +544,14 @@ final class NewMessagesTranscriptFit {
         mover = .glide
     }
 
-    /// A scroll came to rest: the way to a message that came during the person's own is taken now, unless they left.
+    /// A scroll came to rest: the way to a message that came during the person's own, or back to the one they were
+    /// reading, is taken now, unless they left.
     func scrollEnded() -> Target? {
-        let goes = endIsAwaited && followsEnd && content.beyond > Self.reach
+        let goes = endIsAwaited && followsEnd && content.beyond > Self.reach, wasTheirs = mover != .none
         mover = .none
         endIsAwaited = false
+        // The end of their scroll cancels one to a row that was asked for during it and has not begun.
+        if wasTheirs, let row { return .row(row) }
         return goes ? .end : nil
     }
 
@@ -539,8 +561,16 @@ final class NewMessagesTranscriptFit {
         content = new
         let resized = abs(new.height - old.height) + abs(new.room - old.room)
         if let row {
-            settle()
-            return resized > 0 && old.beyond <= Self.reach ? .row(row) : nil
+            let isAtEnd = new.beyond <= Self.reach, wasAtEnd = old.beyond <= Self.reach
+            if wasAtEnd, new.height != old.height { return .row(row) }
+            if wasAtEnd, new.room != old.room {
+                // The heights hold, so the row is among the last few and the end is where the list stands.
+                self.row = nil
+                followsEnd = true
+            } else {
+                if !isAtEnd, new.above > 1, abs(new.above - old.above) > 1 { self.row = nil }
+                return nil
+            }
         }
         if new.beyond <= Self.reach {
             followsEnd = true
@@ -578,6 +608,7 @@ final class NewMessagesTranscriptFit {
 // MARK: - People
 
 private struct NewMessagesPeople: View {
+    @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
     let people: [ParityPerson]
     let me: Int?
@@ -589,7 +620,7 @@ private struct NewMessagesPeople: View {
                 ForEach(Array(people.enumerated()), id: \.offset) { _, person in
                     HStack(spacing: 10) {
                         Avatar(name: person.fullName, imageURL: person.imageURLString, size: 28,
-                               colors: tokens.messageAvatar(for: Avatar.tintSeed(person.fullName)))
+                               colors: tokens.messageAvatar(for: model.personColor(person.fullName)))
                         Text(person.fullName ?? String(localized: "Unknown name"))
                             .font(NewUITokens.font(.menu))
                             .lineLimit(1)

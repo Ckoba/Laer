@@ -15,9 +15,18 @@ final class WriteAction {
         case failed(String)
     }
 
+    private static let unconfirmed = Phase.failed(ItslearningWriter.failureMessage(for: WriteError.unconfirmed))
+
     private(set) var phase: Phase = .idle
 
+    /// `mayHaveGone` says that Laer quit during the last attempt, so nobody knows whether it arrived.
+    init(mayHaveGone: Bool = false) {
+        if mayHaveGone { phase = Self.unconfirmed }
+    }
+
     var isRunning: Bool { phase == .running }
+    /// It is on its way, or ended without saying whether it arrived.
+    var mayHaveGone: Bool { isRunning || phase == Self.unconfirmed }
 
     /// Runs `work` once. Returns true on success.
     @discardableResult
@@ -68,26 +77,44 @@ struct PickedFile: Identifiable, Sendable {
 @MainActor
 @Observable
 final class AttachmentDraft {
-    private(set) var files: [PickedFile]
-    private(set) var error: String?
-    private(set) var isLoading = false
-
-    init(files: [PickedFile] = []) {
-        self.files = files
+    /// A file attached again is no longer missing, also when it was read after its page was left. Two files from
+    /// different folders can share a name, so each one answers for one reminder.
+    private(set) var files: [PickedFile] {
+        didSet {
+            let known = Set(oldValue.map(\.id))
+            for file in files where !known.contains(file.id) {
+                if let index = missing.firstIndex(of: file.name) { missing.remove(at: index) }
+            }
+        }
     }
+    /// The names of files the draft had when Laer quit, to be attached again.
+    private(set) var missing: [String]
+    private(set) var error: String?
+    /// Files are being read, which starts once they are chosen.
+    private(set) var isLoading = false
+    @ObservationIgnored private var isChoosing = false
+
+    init(files: [PickedFile] = [], missing: [String] = []) {
+        self.files = files
+        self.missing = missing
+    }
+
+    /// Of all its files, what is kept on this Mac.
+    var names: [String] { missing + files.map(\.name) }
 
     /// Tests give `choose` and `read` of their own: a test cannot answer the open panel.
     func pick(
         animation: Animation? = nil, choose: @MainActor () -> [URL] = AttachmentDraft.chooseInPanel,
         read: @escaping @Sendable ([URL], Int) throws -> [PickedFile] = AttachmentDraft.read
     ) async {
-        guard !isLoading else { return }
+        guard !isLoading, !isChoosing else { return }
         error = nil
+        isChoosing = true
+        let urls = choose()
+        isChoosing = false
+        guard !urls.isEmpty, !Task.isCancelled else { return }
         NewHomeInput.animate(animation) { isLoading = true }
         defer { NewHomeInput.animate(animation) { isLoading = false } }
-
-        let urls = choose()
-        guard !urls.isEmpty, !Task.isCancelled else { return }
 
         let existingBytes = files.reduce(0) { $0 + $1.data.count }
         let reading = Task.detached(priority: .userInitiated) { try read(urls, existingBytes) }
@@ -112,7 +139,13 @@ final class AttachmentDraft {
 
     func clear() {
         files = []
+        missing = []
         error = nil
+    }
+
+    /// The message they belonged to has arrived. Files attached since stay.
+    func forgetMissing() {
+        missing = []
     }
 
     /// The files chosen in the open panel; none when it is cancelled.
@@ -197,14 +230,14 @@ struct AttachmentList: View {
 struct TextArea: View {
     let label: String
     @Binding var text: String
-    var minHeight: CGFloat = 56
+    let minHeight: CGFloat
     @FocusState private var isFocused: Bool
 
     /// Lines shown before the field grows, from the requested height.
     private var minLines: Int { max(2, Int((minHeight - 2 * Space.s6) / 17)) }
 
     var body: some View {
-        TextField(label, text: $text, axis: .vertical)
+        TextField(label, text: $text, prompt: Text(label).foregroundStyle(Color.textMuted), axis: .vertical)
             .textFieldStyle(.plain)
             .font(Type.body)
             .foregroundStyle(Color.text)
@@ -236,74 +269,6 @@ struct ConfirmInPlace: View {
                 .keyboardShortcut(.cancelAction)
         }
         .transition(.move(edge: .leading).combined(with: .opacity))
-    }
-}
-
-// MARK: - Message composer
-
-/// The same composer controls for replies and new conversations.
-struct MessageComposerBar: View {
-    let label: String
-    @Binding var text: String
-    let canSend: Bool
-    let isSending: Bool
-    var isReadingAttachments = false
-    let onAttach: () -> Void
-    let onSend: () -> Void
-    @State private var keyboard = MessageKeyboard()
-    @FocusState private var focused: Bool
-
-    var body: some View {
-        let height = Size.control + Space.s4
-        let shape = RoundedRectangle(cornerRadius: Radius.m)
-        HStack(alignment: .bottom, spacing: Space.s8) {
-            IconButton(Symbol.attach, label: "Attach files", action: onAttach)
-                .disabled(isSending || isReadingAttachments)
-
-            TextField(label, text: $text, axis: .vertical)
-                .textFieldStyle(.plain)
-                .font(Type.body)
-                .foregroundStyle(Color.text)
-                .lineLimit(1...6)
-                .focused($focused)
-                .messageReturnKeys(keyboard, isSending: isSending, canSend: { canSend }, send: startSend)
-                .focusEffectDisabled()
-                .padding(.horizontal, Space.s12)
-                .padding(.vertical, Space.s6)
-                .frame(maxWidth: .infinity, minHeight: height, alignment: .leading)
-                .background(Color.raised, in: shape)
-                .overlay {
-                    if focused {
-                        shape.strokeBorder(Color.borderStrong, lineWidth: 1)
-                            .allowsHitTesting(false)
-                    }
-                }
-                .contentShape(shape)
-                .onTapGesture { focused = true }
-                .accessibilityLabel(label)
-                .disabled(isSending)
-
-            Button(action: startSend) {
-                if isSending {
-                    Spinner().accessibilityHidden(true)
-                } else {
-                    Label("Send", systemImage: Symbol.send).labelStyle(.iconOnly)
-                }
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(Color.accentFill)
-            .help("Send (↩)")
-            .accessibilityLabel("Send")
-            .accessibilityValue(isSending ? "Sending" : "")
-            .disabled(!canSend)
-        }
-        .controlSize(.large)
-        .buttonBorderShape(.circle)
-    }
-
-    private func startSend() {
-        keyboard.willSend()
-        onSend()
     }
 }
 
@@ -347,7 +312,10 @@ final class RecipientSearch {
         do {
             let found = try await model.fetch(key: "recipients-\(trimmed)") { try await $0.searchRecipients(trimmed) }
             guard !Task.isCancelled else { return false }
-            results = found.filter { $0.isPerson && $0.canReceive != false }
+            let people = found.filter { $0.isPerson && $0.canReceive != false }
+            // Up to a hundred strangers: only who is written to is saved.
+            model.account?.people.meet(people.map(\.label), keeping: false)
+            results = people
             answered = trimmed
             state = CollectionState(phase: .idle, lastSuccess: Date())
             return true
@@ -361,145 +329,21 @@ final class RecipientSearch {
     }
 }
 
-/// Starts a conversation with one or more people. Recipients come from the site's search,
-/// which returns at most 100 matches, so it runs as the user types.
-struct NewMessageView: View {
-    @Environment(AppModel.self) private var model
-    /// The message the window keeps while other screens show. Without one it lasts as long as this view.
-    var kept: NewMessageDraft?
-    /// Goes up each time a new message is asked for, also while this one is open.
-    var requests = 0
-    let onClose: () -> Void
-    let onSent: (Int) async -> Void
-    @State private var query = ""
-    @State private var recipientSearch = RecipientSearch()
-    @State private var ownDraft = NewMessageDraft()
-    @FocusState private var toFocused: Bool
-
-    private var draft: NewMessageDraft { kept ?? ownDraft }
-    private var recipients: [Recipient] { draft.recipients }
-    private var attachments: AttachmentDraft { draft.compose.attachments }
-    private var action: WriteAction { draft.compose.action }
-    private var canSend: Bool {
-        draft.compose.canSend(text: draft.text, recipients: recipients.count, needsRecipient: true)
-    }
-
-    /// One centred column, at most `readingMax` wide, with equal space left and right.
-    private func column<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        content()
-            .frame(maxWidth: Size.readingMax, alignment: .leading)
-            .padding(.horizontal, Size.contentInset)
-            .frame(maxWidth: .infinity)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            column {
-                PageHeader(title: "New message") {
-                    IconButton(Symbol.close, label: "Close") {
-                        draft.reset()
-                        onClose()
-                    }
-                        .keyboardShortcut(.cancelAction)
-                }
-                .padding(.top, Size.contentInset)
-                .padding(.bottom, Space.s12)
-            }
-            ScrollView {
-                column {
-                    recipientsField
-                        .fieldChrome(focused: toFocused)
-                        .disabled(action.isRunning)
-                        .padding(.bottom, Space.s12)
-                }
-            }
-            Rectangle().fill(Color.border).frame(height: 1)
-            column {
-                VStack(alignment: .leading, spacing: Space.s6) {
-                    AttachmentList(draft: attachments).disabled(action.isRunning)
-                    MessageComposerBar(label: "Message", text: Bindable(draft).text, canSend: canSend, isSending: action.isRunning,
-                        isReadingAttachments: attachments.isLoading,
-                        onAttach: { Task { await attachments.pick() } }, onSend: { Task { await send() } })
-                    if case .failed(let message) = action.phase { ErrorLine(message) }
-                }
-                .padding(.vertical, Space.s12)
-            }
-        }
-        .background(Color.stage)
-        .task(id: query) { await recipientSearch.run(for: query, using: model) }
-        // Once the field is in place, inside its scroll view.
-        .onAppear { Task { toFocused = true } }
-        .onChange(of: requests) { toFocused = true }
-        .unsentDraft(kept == nil && (!draft.text.isBlank || !attachments.files.isEmpty))
-    }
-
-    /// Chosen people, the field that finds more, and the matches under it.
-    private var recipientsField: some View {
-        VStack(alignment: .leading, spacing: Space.s4) {
-            ForEach(recipients) { person in
-                HStack(spacing: Space.s6) {
-                    Text(person.label ?? "Unknown name")
-                        .font(Type.t13)
-                        .foregroundStyle(Color.text)
-                        .lineLimit(1)
-                    IconButton(Symbol.close, label: "Remove \(person.label ?? "recipient")") {
-                        draft.remove(person)
-                    }
-                }
-                .padding(.horizontal, Space.s8)
-            }
-            TextField("To", text: $query)
-                .textFieldStyle(.plain)
-                .font(Type.body)
-                .foregroundStyle(Color.text)
-                .focused($toFocused)
-                .padding(.horizontal, Space.s8)
-                .frame(height: Size.control)
-                .accessibilityLabel("To")
-            if recipientSearch.state.phase == .loading { Spinner().padding(.horizontal, Space.s8) }
-            if case .failed(let message) = recipientSearch.state.phase { ErrorLine(message).padding(.horizontal, Space.s8) }
-            ForEach(recipientSearch.results.filter { r in !recipients.contains { $0.id == r.id } }) { person in
-                RowButton(action: {
-                    draft.add(person)
-                    query = ""
-                    recipientSearch.clear()
-                }) {
-                    VStack(alignment: .leading, spacing: Space.s2) {
-                        Text(person.label ?? "Unknown name")
-                            .font(Type.t13)
-                            .foregroundStyle(Color.text)
-                            .lineLimit(1)
-                        if let detail = [person.role, person.organization].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
-                            Text(detail)
-                                .font(Type.t12)
-                                .foregroundStyle(Color.textMuted)
-                                .lineLimit(1)
-                        }
-                    }
-                }
-                .accessibilityElement(children: .combine)
-            }
-            if !query.isEmpty, query.count >= 2, recipientSearch.results.isEmpty,
-               recipientSearch.state.phase == .idle, recipientSearch.state.lastSuccess != nil {
-                EmptyLine("No one matches").padding(.horizontal, Space.s8)
-            }
-        }
-    }
-
-    private func send() async {
-        if let threadId = await draft.send(using: model) { await onSent(threadId) }
-    }
-}
-
 // MARK: - Bulletin comments
+
+/// A comment being written under one update. `AccountDrafts` keeps it, so it outlives the page and the window.
+@MainActor
+@Observable
+final class CommentDraft {
+    var text = ""
+    let post = WriteAction()
+}
 
 /// Comments under a bulletin, with the signed-in person's own comments editable.
 struct BulletinComments: View {
     @Environment(AppModel.self) private var model
     let bulletin: Bulletin
     @State private var loader: CollectionLoader<BulletinComment>
-    @State private var draft = ""
-    @State private var post = WriteAction()
 
     init(bulletin: Bulletin) {
         self.bulletin = bulletin
@@ -511,38 +355,43 @@ struct BulletinComments: View {
         VStack(alignment: .leading, spacing: Space.s8) {
             if loader.records.isEmpty {
                 EmptyState(state: loader.state, empty: "No comments")
+            } else {
+                FreshnessLine(state: loader.state)
             }
             ForEach(loader.records) { comment in
-                CommentRow(comment: comment) { await loader.refresh(using: model) }
+                CommentRow(comment: comment) { await readAgain() }
             }
-            if bulletin.allowComments != false {
-                TextArea(label: "Comment", text: $draft, minHeight: 40)
+            if bulletin.allowComments != false, let draft = model.account?.drafts.commentDraft(for: bulletin.bulletinId) {
+                TextArea(label: "Comment", text: Bindable(draft).text, minHeight: 40)
                 HStack(spacing: Space.s8) {
                     Spacer(minLength: Space.s8)
-                    if post.isRunning { Spinner() }
-                    if case .failed(let message) = post.phase { ErrorLine(message) }
-                    TextButton("Post", role: .primary) { Task { await submit() } }
-                        .disabled(post.isRunning || draft.isBlank)
+                    if draft.post.isRunning { Spinner() }
+                    if case .failed(let message) = draft.post.phase { ErrorLine(message) }
+                    TextButton("Post", role: .primary) { Task { await submit(draft) } }
+                        .disabled(draft.post.isRunning || draft.text.isBlank)
                 }
             }
         }
         .padding(.leading, Space.s16)
         .task { await loader.load(using: model) }
-        .unsentDraft(!draft.isBlank)
     }
 
-    private func submit() async {
-        let text = draft
+    private func submit(_ draft: CommentDraft) async {
+        let text = draft.text
         let id = bulletin.bulletinId
-        if await post.run({ _ = try await model.write { try await $0.postComment(bulletinId: id, text: text) } }) {
-            if draft == text { draft = "" }
-            await loader.refresh(using: model)
+        if await draft.post.run({ _ = try await model.write { try await $0.postComment(bulletinId: id, text: text) } }) {
+            if draft.text == text { draft.text = "" }
+            await readAgain()
         }
     }
+
+    /// After a change of the person's own. A read that began before it does not have it, so none is joined.
+    private func readAgain() async { await loader.refresh(using: model, since: UUID()) }
 }
 
 private struct CommentRow: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let comment: BulletinComment
     let onChange: () async -> Void
@@ -553,7 +402,8 @@ private struct CommentRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s4) {
             HStack(spacing: Space.s8) {
-                Avatar(name: comment.author?.fullName, imageURL: comment.author?.imageURLString, size: 28)
+                Avatar(name: comment.author?.fullName, imageURL: comment.author?.imageURLString, size: 28,
+                       colors: NewUITokens(scheme: scheme).messageAvatar(for: model.personColor(comment.author?.fullName)))
                 Text(comment.author?.fullName ?? "Unknown author")
                     .font(Type.t12.weight(.semibold))
                     .foregroundStyle(Color.text)
@@ -618,13 +468,20 @@ private struct CommentRow: View {
 
 // MARK: - Assignment
 
-/// The answer editor's state, kept for the assignment when another screen takes its place.
+/// An unsent answer to one assignment. `AccountDrafts` keeps it, until it is sent or discarded.
 @MainActor
 @Observable
 final class AssignmentDraft {
-    var text = ""
+    /// What is kept on this Mac between launches.
+    struct Saved: Codable, Equatable {
+        var text: String
+        /// The names of its files. The files themselves last only until Laer quits.
+        var files: [String]?
+    }
+
+    var text: String
     let attachments: AttachmentDraft
-    let submit = WriteAction()
+    let submit: WriteAction
     /// The answer just sent, until a read of the assignment that began afterwards says which one it holds.
     var submittedAnswer: Int? {
         didSet { if submittedAnswer != nil { sent = UUID() } }
@@ -632,11 +489,48 @@ final class AssignmentDraft {
     /// Marks the latest submission, so a read from before it is never taken for one after it.
     private(set) var sent: UUID?
 
-    init(attachments: AttachmentDraft = AttachmentDraft()) {
-        self.attachments = attachments
+    init(_ saved: Saved? = nil, attachments: AttachmentDraft? = nil, submit: WriteAction = WriteAction()) {
+        self.submit = submit
+        text = saved?.text ?? ""
+        self.attachments = attachments ?? AttachmentDraft(missing: saved?.files ?? [])
     }
 
+    /// There is something to submit.
     var hasInput: Bool { !text.isBlank || !attachments.files.isEmpty }
+    /// There is something to keep.
+    var hasContent: Bool { hasInput || !attachments.missing.isEmpty }
+    /// Attached files last only until Laer quits, and text that couldn't be saved no longer.
+    func losesContent(saveFailed: Bool) -> Bool { !attachments.files.isEmpty || (saveFailed && !text.isBlank) }
+
+    var saved: Saved? {
+        guard hasContent else { return nil }
+        let files = attachments.names
+        return Saved(text: text, files: files.isEmpty ? nil : files)
+    }
+
+    func clear() {
+        text = ""
+        attachments.clear()
+    }
+
+    /// Submits it once. It is forgotten only when the site has it: after a failure it may have arrived or not, so it
+    /// stays. Text typed meanwhile stays too.
+    func send(to elementId: Int, using model: AppModel) async -> Bool {
+        guard !submit.isRunning, !attachments.isLoading, hasInput, let copy = saved else { return false }
+        let drafts = model.account?.drafts
+        let parts = attachments.files.map(\.part)
+        var answer: Int?
+        let sent = await submit.run {
+            answer = try await model.submitAssignment(elementId: elementId, text: copy.text, attachments: parts)
+        }
+        guard sent else { return false }
+        submittedAnswer = answer
+        let typedMeanwhile = text == copy.text ? "" : text
+        clear()
+        text = typedMeanwhile
+        drafts?.forget(.answer(copy, elementId: elementId, answerId: answer), current: model.account?.drafts)
+        return true
+    }
 }
 
 /// An assignment's description, files, the person's answer, and a submit form.
@@ -644,7 +538,6 @@ struct AssignmentView: View {
     @Environment(AppModel.self) private var model
     @Environment(Navigation.self) private var navigation
     @Environment(\.colorScheme) private var scheme
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
     let elementId: Int
     let fallbackTitle: String
     let onClose: () -> Void
@@ -682,31 +575,16 @@ struct AssignmentView: View {
         let title = assignment?.title ?? fallbackTitle
         let headerID = "assignment.header.\(elementId)"
         Group {
-            if usesNewUI {
-                NewMaterialReader(title: title, headingID: headerID, website: attachmentURL, onBack: { leave(.close) }) {
-                    VStack(alignment: .leading, spacing: Space.s8) {
-                        courseLine(deadline: assignment?.deadline, isForGroup: assignment?.isForGroup == true)
-                        assignmentContent(assignment)
-                    }
-                }
-            } else {
-                PageScroll {
-                    // Above the title, so the title, course line and body keep one leading edge.
-                    IconButton(Symbol.back, label: "Back") { leave(.close) }
-                        .padding(.leading, -Space.s6)
-                        .padding(.bottom, Space.s4)
-                    PageHeader(title: title)
-                        .accessibilityIdentifier(headerID)
+            NewMaterialReader(title: title, headingID: headerID, website: attachmentURL, onBack: { leave(.close) }) {
+                VStack(alignment: .leading, spacing: Space.s8) {
                     courseLine(deadline: assignment?.deadline, isForGroup: assignment?.isForGroup == true)
-                        .padding(.top, -Space.s12)
-                        .padding(.bottom, Space.s8)
                     assignmentContent(assignment)
                 }
             }
         }
         .task {
             await readAssignment { sent in
-                await loader.load(using: model, since: sent) { _ in (allowsSubmission && draft.hasInput) || draft.submittedAnswer != nil }
+                await loader.load(using: model, since: sent) { _ in (allowsSubmission && draft.hasContent) || draft.submittedAnswer != nil }
             }
         }
         .task(id: answerRequest) { await loadAnswer() }
@@ -714,7 +592,10 @@ struct AssignmentView: View {
             await readAssignment { await loader.refresh(using: model, since: $0) }
             await refreshAnswer()
         }
-        .unsentDraft(allowsSubmission && draft.hasInput)
+        .unsentDraft(asksBeforeLeaving)
+        // Kept like a message: after a pause in typing and on leaving.
+        .onChange(of: draft.saved) { model.account?.drafts.flushSoon() }
+        .onDisappear { model.account?.drafts.flush() }
         .onExitCommand { leave(.close) }
         // The same question Back asks before it drops a draft.
         .alert(
@@ -723,7 +604,7 @@ struct AssignmentView: View {
             presenting: pendingLeave
         ) { leave in
             Button(leave.isClose ? "Discard and Go Back" : "Discard and Open", role: .destructive) {
-                navigation.discardAssignmentDraft(for: elementId)
+                model.account?.drafts.discardAssignmentDraft(for: elementId)
                 perform(leave)
             }
             Button("Keep Editing", role: .cancel) {}
@@ -740,7 +621,7 @@ struct AssignmentView: View {
         FreshnessLine(state: loader.state)
         if let assignment {
             if let html = assignment.text, !html.isEmpty {
-                RichTextView(html: html, tone: usesNewUI ? .reader : .page)
+                RichTextView(html: html, tone: .reader)
                     .frame(maxWidth: Size.readingMax, alignment: .leading)
                     .padding(.vertical, Space.s8)
             }
@@ -761,34 +642,18 @@ struct AssignmentView: View {
     @ViewBuilder private func fileRow(_ file: AssignmentFile) -> some View {
         let address = attachmentURL
         let action = { openAttachment(file, at: address) }
-        if usesNewUI {
-            NewMaterialFileRow(name: file.name ?? "File", websiteOnly: address != nil, action: action)
-                .disabled(address == nil)
-        } else {
-            RowButton(action: action) {
-                HStack(spacing: Space.s8) {
-                    Image(systemName: Symbol.file(extension: ((file.name ?? "") as NSString).pathExtension))
-                        .font(.system(size: 13, weight: .regular))
-                        .frame(width: Size.icon)
-                        .foregroundStyle(Color.textMuted)
-                        .accessibilityHidden(true)
-                    Text(file.name ?? "File")
-                        .font(Type.t13)
-                        .foregroundStyle(Color.text)
-                        .lineLimit(1)
-                    Spacer(minLength: Space.s8)
-                    if address != nil { WebsiteMark() }
-                }
-                .contentShape(Rectangle())
-            }
+        NewMaterialFileRow(name: file.name ?? "File", websiteOnly: address != nil, action: action)
             .disabled(address == nil)
-            .padding(.horizontal, -Space.s8)
-        }
     }
 
     /// Leaves at once, or asks first when an answer is unsent.
+    /// The text is kept on this Mac, so leaving asks only when something would be lost, as a reply does.
+    private var asksBeforeLeaving: Bool {
+        allowsSubmission && draft.losesContent(saveFailed: model.account?.drafts.answersSaveFailed == true)
+    }
+
     private func leave(_ leave: Leave) {
-        if allowsSubmission && draft.hasInput { pendingLeave = leave } else { perform(leave) }
+        if asksBeforeLeaving { pendingLeave = leave } else { perform(leave) }
     }
 
     private func perform(_ leave: Leave) {
@@ -816,7 +681,7 @@ struct AssignmentView: View {
         return model.absoluteURL(task?.url) ?? model.absoluteURL(task?.contentUrl)
     }
 
-    private var task: StudyTask? { model.tasks.first { $0.elementId == elementId } }
+    private var task: StudyTask? { model.account?.tasks.all.first { $0.elementId == elementId } }
 
     /// The course's dot and name, then when it is due and how far the task is, as list rows say it, and whether a group
     /// hands it in.
@@ -824,7 +689,7 @@ struct AssignmentView: View {
         let task = task
         let status = task?.isFinished == true ? StudyDates.statusText(task?.status) : nil
         let courseId = task?.courseId
-        let course = courseId.flatMap { id in model.courses.first { $0.courseId == id } }
+        let course = courseId.flatMap { id in model.account?.courses.all.first { $0.courseId == id } }
         let name = course?.shortTitle ?? task?.courseTitle
         let due = StudyDates.usable(deadline ?? task?.deadline)
         if name != nil || due != nil || status != nil || isForGroup {
@@ -907,9 +772,9 @@ struct AssignmentView: View {
         if hasAnswer || (allowsSubmission && (closed == nil || reason != nil)) {
             VStack(alignment: .leading, spacing: Space.s8) {
                 Text("Your answer")
-                    .font(usesNewUI ? NewUITokens.font(.subheading, .semibold) : Type.t15)
-                    .foregroundStyle(usesNewUI ? NewUITokens(scheme: scheme).text : Color.text)
-                    .padding(.top, usesNewUI ? Space.s8 : Space.s24)
+                    .font(NewUITokens.font(.subheading, .semibold))
+                    .foregroundStyle(NewUITokens(scheme: scheme).text)
+                    .padding(.top, Space.s8)
                     .accessibilityAddTraits(.isHeader)
                 if hasAnswer { ownAnswer(canSubmit: allowsSubmission && closed == nil) }
                 if allowsSubmission {
@@ -934,7 +799,7 @@ struct AssignmentView: View {
             answerNote(Self.standing(of: shown) + (canSubmit ? "." + again : ""))
             FreshnessLine(state: state)
             if let html = shown.text, !html.isEmpty {
-                RichTextView(html: html, tone: usesNewUI ? .reader : .page)
+                RichTextView(html: html, tone: .reader)
                     .frame(maxWidth: Size.readingMax, alignment: .leading)
             }
             ForEach(Array((shown.files ?? []).enumerated()), id: \.offset) { _, file in fileRow(file) }
@@ -945,11 +810,7 @@ struct AssignmentView: View {
             } else if case .failed(let message)? = answer?.loader.state.phase {
                 HStack(spacing: Space.s8) {
                     ErrorLine(message)
-                    if usesNewUI {
-                        NewUIEmptyAction(title: "Retry", small: true, action: retryAnswer).fixedSize()
-                    } else {
-                        TextButton("Retry", action: retryAnswer)
-                    }
+                    NewUIEmptyAction(title: "Retry", small: true, action: { Task { await refreshAnswer() } }).fixedSize()
                 }
             } else if answer?.loader.state.phase == .loading {
                 Spinner()
@@ -962,14 +823,10 @@ struct AssignmentView: View {
         await answer?.loader.refresh(using: model, since: draft.sent)
     }
 
-    private func retryAnswer() {
-        Task { await refreshAnswer() }
-    }
-
     private func answerNote(_ text: String) -> some View {
         Text(text)
-            .font(usesNewUI ? NewUITokens.font(.secondary) : Type.t12)
-            .foregroundStyle(usesNewUI ? NewUITokens(scheme: scheme).cardMuted : Color.textMuted)
+            .font(NewUITokens.font(.secondary))
+            .foregroundStyle(NewUITokens(scheme: scheme).cardMuted)
     }
 
     /// Handed in only where itslearning gives the time and does not call it a draft.
@@ -986,6 +843,12 @@ struct AssignmentView: View {
         TextArea(label: "Answer text", text: $draft.text, minHeight: 120)
         AttachmentList(draft: attachments)
             .disabled(isSubmitting)
+        if !draft.attachments.missing.isEmpty {
+            answerNote(String(localized: "Attach again before sending: \(draft.attachments.missing.formatted(.list(type: .and)))"))
+        }
+        if model.account?.drafts.answersSaveFailed == true {
+            ErrorLine(String(localized: "The draft couldn’t be saved on this Mac."))
+        }
         HStack(spacing: Space.s8) {
             IconButton(Symbol.attach, label: "Attach files") { Task { await attachments.pick() } }
                 .disabled(attachments.isLoading || isSubmitting)
@@ -1002,55 +865,42 @@ struct AssignmentView: View {
         }
     }
 
-    private var isSubmitting: Bool {
-        draft.submit.isRunning || model.submittingAssignments.contains(elementId)
-    }
+    private var isSubmitting: Bool { draft.submit.isRunning }
 
     @ViewBuilder private var recoverableDraft: some View {
-        if draft.hasInput {
+        if draft.hasContent {
             let tokens = NewUITokens(scheme: scheme)
             VStack(alignment: .leading, spacing: Space.s8) {
-                Text(usesNewUI ? "Your draft" : "Draft")
-                    .font(usesNewUI ? NewUITokens.font(.subheading, .semibold) : Type.t13)
-                    .foregroundStyle(usesNewUI ? tokens.text : Color.textMuted)
+                Text("Your draft")
+                    .font(NewUITokens.font(.subheading, .semibold))
+                    .foregroundStyle(tokens.text)
                     .accessibilityAddTraits(.isHeader)
                 if !draft.text.isEmpty {
                     Text(draft.text)
-                        .font(usesNewUI ? NewUITokens.font(.content) : Type.body)
-                        .foregroundStyle(usesNewUI ? tokens.text : Color.text)
+                        .font(NewUITokens.font(.content))
+                        .foregroundStyle(tokens.text)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 ForEach(draft.attachments.files) { file in
-                    if usesNewUI {
-                        HStack(spacing: Space.s8) {
-                            Image(systemName: Symbol.file(fileName: file.name))
-                                .symbolRenderingMode(.hierarchical)
-                                .foregroundStyle(tokens.fileKindColor(fileName: file.name))
-                                .frame(width: Size.icon)
-                                .accessibilityHidden(true)
-                            Text(NewMaterialFileRow.displayName(file.name))
-                                .foregroundStyle(tokens.text)
-                                .lineLimit(2)
-                                .truncationMode(.middle)
-                                .help(file.name)
-                            NewUIEmptyAction(title: "Save Copy…", small: true) { saveDraftAttachment(file) }
-                                .fixedSize()
-                                .accessibilityLabel("Save a copy of \(file.name)")
-                        }
-                        .font(NewUITokens.font(.content))
-                    } else {
-                        HStack(spacing: Space.s8) {
-                            Image(systemName: Symbol.material)
-                                .foregroundStyle(Color.textMuted)
-                                .accessibilityHidden(true)
-                            Text(file.name)
-                                .font(Type.t13)
-                                .foregroundStyle(Color.text)
-                            TextButton("Save Copy…") { saveDraftAttachment(file) }
-                                .accessibilityLabel("Save a copy of \(file.name)")
-                        }
+                    HStack(spacing: Space.s8) {
+                        Image(systemName: Symbol.file(fileName: file.name))
+                            .foregroundStyle(tokens.fileKindColor(fileName: file.name))
+                            .frame(width: Size.icon)
+                            .accessibilityHidden(true)
+                        Text(NewMaterialFileRow.displayName(file.name))
+                            .foregroundStyle(tokens.text)
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                            .help(file.name)
+                        NewUIEmptyAction(title: "Save Copy…", small: true) { saveDraftAttachment(file) }
+                            .fixedSize()
+                            .accessibilityLabel("Save a copy of \(file.name)")
                     }
+                    .font(NewUITokens.font(.content))
+                }
+                if !draft.attachments.missing.isEmpty {
+                    answerNote(String(localized: "No longer attached: \(draft.attachments.missing.formatted(.list(type: .and)))"))
                 }
                 if attachmentSaveFailed { ErrorLine("The draft attachment couldn’t be saved.") }
             }
@@ -1083,21 +933,8 @@ struct AssignmentView: View {
     }
 
     private func send() async {
-        let submit = draft.submit
-        let attachments = draft.attachments
-        guard !isSubmitting, !attachments.isLoading, draft.hasInput else { return }
-        let text = draft.text
-        let parts = attachments.files.map(\.part)
-        var answer: Int?
-        let ok = await submit.run {
-            answer = try await model.submitAssignment(elementId: elementId, text: text, attachments: parts)
-        }
-        if ok {
-            draft.submittedAnswer = answer
-            if draft.text == text { draft.text = "" }
-            attachments.clear()
-            // The new answer may keep the ID of the one before it, so what is shown is read again.
-            await refreshAnswer()
-        }
+        guard await draft.send(to: elementId, using: model) else { return }
+        // The new answer may keep the ID of the one before it, so what is shown is read again.
+        await refreshAnswer()
     }
 }

@@ -23,10 +23,8 @@ struct ReaderNoteSaveTests {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try readerFindFixture(pages: 2).write(to: url)
         let controller = PDFController(fileId: "note-save-\(UUID())")
-        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 680, height: 760), styleMask: .borderless,
-                              backing: .buffered, defer: true)
         controller.view.frame = CGRect(x: 0, y: 0, width: 680, height: 760)
-        window.contentView = controller.view
+        let window = unshownWindow(controller.view, 680, 760, .borderless, deferred: true)
         await controller.load(url)
         controller.go(toPage: 0)
         let store = ReaderMarkupStore(accountDirectory: root.appending(component: "account"), fileID: "notes")
@@ -60,6 +58,22 @@ struct ReaderNoteSaveTests {
         #expect(rig.markup.noteDraft == nil)
     }
 
+    @Test func aClickOutsideTheNoteSavesItAndOpensNoOther() async throws {
+        let rig = try await makeRig()
+        defer { finish(rig) }
+        let view = rig.controller.view
+        view.layoutDocumentView()
+        rig.markup.select(.note)
+
+        #expect(rig.markup.handleClick(at: view.convert(CGPoint(x: 100, y: 300), from: rig.page)))
+        let draft = try #require(rig.markup.noteDraft)
+        draft.text = "Check the sample size."
+        #expect(rig.markup.handleClick(at: view.convert(CGPoint(x: 250, y: 400), from: rig.page)))
+
+        #expect(try rig.savedMarks().count == 1)
+        #expect(rig.markup.noteDraft == nil)
+    }
+
     @Test func cancelAndEmptyTextSaveNothing() async throws {
         let rig = try await makeRig()
         defer { finish(rig) }
@@ -85,32 +99,81 @@ struct ReaderNoteSaveTests {
         #expect(try rig.savedMarks().count == 1)
     }
 
+    /// A file where the folder for marks belongs, so nothing can be saved.
+    private func breakSaving(_ rig: Rig) throws -> URL {
+        let folder = rig.root.appending(components: "account", "ReaderMarkup")
+        try FileManager.default.createDirectory(at: folder.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: folder)
+        return folder
+    }
+
+    @Test func aFailedSaveKeepsTheTextInItsEditor() async throws {
+        let rig = try await makeRig()
+        defer { finish(rig); rig.window.close() }
+        let blocker = try breakSaving(rig)
+        let box = try await openEditor(rig)
+        box.insertText("Worth keeping", replacementRange: NSRange(location: NSNotFound, length: 0))
+        await waitUntil { rig.markup.noteDraft?.text == "Worth keeping" }
+
+        #expect(!rig.markup.saveNote())
+        rig.markup.select(.erase)
+        rig.markup.close()
+        #expect(rig.markup.noteDraft?.text == "Worth keeping")
+        #expect(rig.markup.noteDraft?.saveFailed == true)
+        #expect(box.window?.isVisible == true, "the editor closed on text that was not saved")
+        rig.markup.showNote(mark: nil, on: rig.page, at: CGPoint(x: 200, y: 300))
+        #expect(rig.markup.noteDraft?.text == "Worth keeping", "another note took the unsaved one's place")
+
+        try FileManager.default.removeItem(at: blocker)
+        #expect(rig.markup.saveNote())
+        #expect(rig.markup.noteDraft == nil)
+        #expect(try rig.savedMarks().count == 1)
+    }
+
+    @Test func aNoteUndoneWhileItIsEditedIsSavedAgain() async throws {
+        let rig = try await makeRig()
+        defer { finish(rig) }
+        rig.markup.showNote(mark: nil, on: rig.page, at: CGPoint(x: 100, y: 300))
+        rig.markup.noteDraft?.text = "First words"
+        #expect(rig.markup.saveNote())
+        let mark = try #require(try rig.savedMarks().first)
+        rig.markup.showNote(mark: mark, on: rig.page, at: CGPoint(x: 100, y: 300))
+        rig.markup.noteDraft?.text = "Worth keeping"
+        rig.markup.undo()
+        try #require(try rig.savedMarks().isEmpty)
+        #expect(rig.markup.saveNote())
+        guard case let .note(_, text)? = try rig.savedMarks().first?.content else {
+            Issue.record("the edited note is gone")
+            return
+        }
+        #expect(text == "Worth keeping")
+    }
+
+    @Test func closingTheFileOffersAnUnsavedNotesText() async throws {
+        let rig = try await makeRig()
+        defer { finish(rig) }
+        _ = try breakSaving(rig)
+        var offered: [String] = []
+        rig.markup.offerUnsavedNote = { text, _ in offered.append(text) }
+        rig.markup.showNote(mark: nil, on: rig.page, at: CGPoint(x: 100, y: 300))
+        rig.markup.noteDraft?.text = "Worth keeping"
+        rig.controller.tearDown()
+        #expect(offered == ["Worth keeping"])
+        #expect(rig.markup.noteDraft == nil && !rig.markup.isOpen)
+    }
+
     /// Typing in the note box once left steps in the reader window's undo list. They outlived the box's text view, and
     /// ⌘Z after closing and reopening the file crashed on them.
     @Test func typingInTheNoteBoxLeavesNothingToUndoInTheWindow() async throws {
         let rig = try await makeRig()
         defer { finish(rig); rig.window.close() }
-        // A popover only appears beside a window that is on screen, and only a titled one lends it its undo list.
-        rig.window.styleMask = [.titled, .closable]
-        rig.window.isReleasedWhenClosed = false
-        rig.window.alphaValue = 0.02
-        rig.window.ignoresMouseEvents = true
-        rig.window.orderBack(nil)
+        showWindow(rig)
         let undo = try #require(rig.window.undoManager)
         let other = UndoTarget()
         undo.registerUndo(withTarget: other) { $0.undone += 1 }
         try await Task.sleep(for: .milliseconds(20))
 
-        let known = Set(NSApp.windows.map(ObjectIdentifier.init))
-        rig.markup.showNote(mark: nil, on: rig.page, at: CGPoint(x: 100, y: 300))
-        var editor: NSTextView?
-        await waitUntil {
-            editor = NSApp.windows.lazy.filter { !known.contains(ObjectIdentifier($0)) }
-                .compactMap { $0.contentView.flatMap(self.textView(in:)) }.first
-            return editor != nil
-        }
-        let box = try #require(editor)
-        box.window?.makeFirstResponder(box)
+        let box = try await openEditor(rig)
         box.insertText("A note", replacementRange: NSRange(location: NSNotFound, length: 0))
         box.breakUndoCoalescing()
         await waitUntil { rig.markup.noteDraft?.text == "A note" }
@@ -129,9 +192,30 @@ struct ReaderNoteSaveTests {
         #expect(!undo.canUndo)
     }
 
+    /// A popover only appears beside a window that is on screen, and only a titled one lends it its undo list.
+    private func showWindow(_ rig: Rig) {
+        rig.window.styleMask = [.titled, .closable]
+        rig.window.isReleasedWhenClosed = false
+        rig.window.alphaValue = 0.02
+        rig.window.ignoresMouseEvents = true
+        rig.window.orderBack(nil)
+    }
+
+    private func openEditor(_ rig: Rig) async throws -> NSTextView {
+        showWindow(rig)
+        let known = Set(NSApp.windows.map(ObjectIdentifier.init))
+        rig.markup.showNote(mark: nil, on: rig.page, at: CGPoint(x: 100, y: 300))
+        var editor: NSTextView?
+        await waitUntil {
+            editor = NSApp.windows.lazy.filter { !known.contains(ObjectIdentifier($0)) }
+                .compactMap { $0.contentView?.views(NSTextView.self).first }.first
+            return editor != nil
+        }
+        let box = try #require(editor)
+        box.window?.makeFirstResponder(box)
+        return box
+    }
+
     private final class UndoTarget { var undone = 0 }
 
-    private func textView(in view: NSView) -> NSTextView? {
-        (view as? NSTextView) ?? view.subviews.lazy.compactMap { self.textView(in: $0) }.first
-    }
 }

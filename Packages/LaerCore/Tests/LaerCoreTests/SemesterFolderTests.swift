@@ -113,7 +113,7 @@ struct SemesterFolderTests {
         try await withFolder { open in
             let first = try open()
             #expect(try await first.client.unreadThreadCount() == 1)
-            #expect(try await first.client.unreadNotificationCount() == 1)
+            #expect(try await first.client.notifications().filter { $0.isRead == false }.count == 1)
             let upload = try #require(first.semester.answer(WriteRequest(
                 method: .post, path: "/x", body: .multipart([UploadPart(fileName: "Mud.pdf", contentType: "application/pdf", data: Data("mud".utf8))]),
                 routeTemplate: "instantmessages/attachment/v1")))
@@ -138,7 +138,7 @@ struct SemesterFolderTests {
             #expect(try await second.client.messages(threadId: 5).messages.map(\.text) == ["Here it is", "Ahoy back", "Ahoy"])
             #expect(try await second.client.messages(threadId: started.threadId).messages.map(\.text) == ["Only you"])
             #expect(try await second.client.unreadThreadCount() == 0)
-            #expect(try await second.client.unreadNotificationCount() == 0)
+            #expect(try await second.client.notifications().filter { $0.isRead == false }.count == 0)
             #expect(try await second.client.starredCourses().items.map(\.courseId) == [71, 72])
             let address = try #require(replied.lastMessage?.attachmentUrl)
             #expect(second.semester.writes?.attachment(at: address)?.data == Data("mud".utf8))

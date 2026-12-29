@@ -5,6 +5,36 @@ import Testing
 
 @MainActor
 struct ReaderMarkupTests {
+    /// The page view places the marks as it is laid out, and AppKit lays a view out again when observed state it read
+    /// there changes. A placement that changed any asked for the next one, until AppKit ended Laer.
+    @Test func placingMarksDoesNotAskForAnotherLayout() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let source = root.appending(component: "reading.pdf")
+        let document = PDFDocument()
+        document.insert(PDFPage(), at: 0)
+        #expect(document.write(to: source))
+        let store = ReaderMarkupStore(accountDirectory: root, fileID: "reading")
+        var seeded = try ReaderMarkup(store: store)
+        try seeded.add([.highlight(page: 0, lines: [CGRect(x: 42, y: 520, width: 120, height: 14)], color: .yellow),
+                        .note(page: 0, at: CGPoint(x: 60, y: 400), text: "A note")])
+
+        let controller = PDFController(fileId: UUID().uuidString)
+        let window = unshownWindow(controller.view, 540, 680, [])
+        defer { window.contentView = nil }
+        await controller.load(source)
+        controller.markup.attach(source: source, store: store)
+        controller.view.layoutSubtreeIfNeeded()
+
+        var changes = 0
+        withObservationTracking { controller.markup.layoutMarks() } onChange: { MainActor.assumeIsolated { changes += 1 } }
+        let overlays = controller.view.subviews.compactMap { $0 as? PDFFindMarkOverlay }
+        #expect(overlays.contains { !$0.rects.isEmpty }, "The highlight should be in view")
+        controller.markup.layoutMarks()
+        #expect(changes == 0)
+    }
+
     @Test func storesMarksByAccountAndFileAcrossDownloads() throws {
         let root = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -49,13 +79,13 @@ struct ReaderMarkupTests {
         let store = ReaderMarkupStore(accountDirectory: root, fileID: "reading")
         var saved = try ReaderMarkup(store: store)
         try saved.add([.highlight(page: 0, lines: [CGRect(x: 42, y: 520, width: 70, height: 14)], color: .yellow),
-                       .note(page: 0, at: CGPoint(x: 450, y: 490), text: "Check the sample size.")])
+                       .note(page: 0, at: CGPoint(x: 450, y: 490), text: "Check the sample size."),
+                       .note(page: 0, at: CGPoint(x: 450, y: 420), text: "Ask about the tides.")])
 
         let controller = PDFController(fileId: UUID().uuidString)
         let view = controller.view
         let bounds = CGRect(x: 0, y: 0, width: 540, height: 680)
-        let window = NSWindow(contentRect: bounds, styleMask: [], backing: .buffered, defer: true)
-        window.contentView = view
+        let window = unshownWindow(view, bounds.width, bounds.height, [], deferred: true)
         defer { window.contentView = nil }
         view.setPageAppearance(.light)
         await controller.load(source)
@@ -68,7 +98,8 @@ struct ReaderMarkupTests {
         let highlight = try #require(view.subviews.compactMap { $0 as? PDFFindMarkOverlay }.first)
         #expect(highlight.rects.count == 1)
         #expect(view.bounds.intersects(try #require(highlight.rects.first)))
-        #expect(view.subviews.flatMap(\.subviews).contains { ($0 as? NSButton)?.accessibilityLabel() == "Open page note" })
+        let pins = view.subviews.flatMap(\.subviews).compactMap { ($0 as? NSButton)?.accessibilityLabel() }
+        #expect(Set(pins) == ["Page note: Check the sample size.", "Page note: Ask about the tides."])
     }
 
     /// ⌘Z goes up from what has the keyboard on the page.
@@ -80,8 +111,7 @@ struct ReaderMarkupTests {
         try readerFindFixture().write(to: source)
         let controller = PDFController(fileId: UUID().uuidString)
         let view = controller.view
-        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 540, height: 680), styleMask: [], backing: .buffered, defer: true)
-        window.contentView = view
+        let window = unshownWindow(view, 540, 680, [], deferred: true)
         defer { window.contentView = nil }
         await controller.load(source)
         view.readerMarkup = controller.markup
@@ -97,6 +127,18 @@ struct ReaderMarkupTests {
         #expect(focused.tryToPerform(undo, with: nil))
         #expect(!controller.markup.hasMarks)
         #expect(!view.responds(to: undo))
+
+        // Redo puts it back, saved, until another mark is made.
+        let redo = #selector(LaerPDFView.redo(_:))
+        let store = ReaderMarkupStore(accountDirectory: root, fileID: "reading")
+        #expect(focused.tryToPerform(redo, with: nil))
+        #expect(try store.read().count == 1)
+        #expect(!view.responds(to: redo) && view.responds(to: undo))
+        #expect(focused.tryToPerform(undo, with: nil))
+        #expect(view.responds(to: redo))
+        view.setCurrentSelection(page.selection(for: NSRange(location: 6, length: 5)), animate: false)
+        controller.markup.choose(.green)
+        #expect(!view.responds(to: redo), "a new mark leaves nothing to redo")
     }
 
     @Test func aFreshAttachClearsAnEarlierLoadFailure() throws {
@@ -147,6 +189,69 @@ struct ReaderMarkupTests {
         #expect(try Data(contentsOf: source) == original)
     }
 
+    /// The file on disk still asks for its password, and so does what is exported. More than once: PDFKit shared the
+    /// first copy's marks with the open file only sometimes, the later ones' nearly always.
+    @Test(arguments: [false, true, false, true]) func exportsAnAnnotatedPDFThatNeededAPassword(dark: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appending(component: "Locked.pdf"), destination = root.appending(component: "Annotated.pdf")
+        let plain = try #require(PDFDocument(data: readerFindFixture(pages: 2)))
+        try #require(plain.write(to: source, withOptions: [.userPasswordOption: "tide", .ownerPasswordOption: "tide"]))
+        let controller = PDFController(fileId: UUID().uuidString)
+        await controller.load(source)
+        let open = try #require(controller.view.document)
+        try #require(open.unlock(withPassword: "tide"))
+        let citation = PDFAnnotation(bounds: CGRect(x: 10, y: 10, width: 40, height: 10), forType: .link, withProperties: nil)
+        citation.url = URL(string: "laer-reading://synthetic")
+        open.page(at: 0)?.addAnnotation(citation)
+        try #require(open as? LaerPDFDocument).pageStyle.isDark = dark
+
+        await FileExport.annotatedPDF(from: source, unlocked: UnlockedPDFCopy(of: open, source: source),
+                                      marks: [.note(page: 1, at: CGPoint(x: 40, y: 42), text: "Review this method.")],
+                                      rotations: [90, 0], to: destination)
+        let exported = try #require(PDFDocument(url: destination))
+        #expect(exported.isLocked, "the password was taken off")
+        #expect(exported.unlock(withPassword: "tide"))
+        #expect(exported.pageCount == 2 && exported.page(at: 0)?.rotation == 90)
+        #expect(exported.page(at: 0)?.string == plain.page(at: 0)?.string)
+        #expect(exported.page(at: 0)?.annotations.contains { $0.type == "Link" } == false)
+        #expect(exported.page(at: 1)?.annotations.contains { $0.contents == "Review this method." } == true)
+        let image = try #require(exported.page(at: 0)?.thumbnail(of: CGSize(width: 60, height: 60), for: .mediaBox).tiffRepresentation)
+        let corner = try #require(NSBitmapImageRep(data: image)?.colorAt(x: 3, y: 3)?.usingColorSpace(.sRGB))
+        #expect(corner.brightnessComponent > 0.95, "the paper is not white")
+        #expect(open.page(at: 1)?.annotations.isEmpty == true && open.page(at: 0)?.annotations.count == 1, "the open file was changed")
+        #expect(open.page(at: 0)?.rotation == 0)
+    }
+
+    /// Turned pages of a file that needed a password leave with the turn and the password, without the links to a plan's
+    /// readings, which only Laer can follow.
+    @Test func exportsTurnedPagesThatNeededAPasswordWithoutLaersLinks() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appending(component: "Locked.pdf"), destination = root.appending(component: "Turned.pdf")
+        let plain = try #require(PDFDocument(data: readerFindFixture(pages: 2)))
+        try #require(plain.write(to: source, withOptions: [.userPasswordOption: "tide", .ownerPasswordOption: "tide"]))
+        let controller = PDFController(fileId: UUID().uuidString)
+        await controller.load(source)
+        let open = try #require(controller.view.document)
+        try #require(open.unlock(withPassword: "tide"))
+        let citation = PDFAnnotation(bounds: CGRect(x: 10, y: 10, width: 40, height: 10), forType: .link, withProperties: nil)
+        citation.url = URL(string: "laer-reading://synthetic")
+        open.page(at: 0)?.addAnnotation(citation)
+        open.page(at: 1)?.rotation = 90
+
+        await FileExport.write(open, from: source, to: destination)
+        let exported = try #require(PDFDocument(url: destination))
+        #expect(exported.isLocked, "the password was taken off")
+        #expect(exported.unlock(withPassword: "tide"))
+        #expect(exported.pageCount == 2 && exported.page(at: 0)?.rotation == 0 && exported.page(at: 1)?.rotation == 90)
+        #expect(exported.page(at: 0)?.string == plain.page(at: 0)?.string)
+        #expect(exported.page(at: 0)?.annotations.contains { $0.type == "Link" } == false)
+        #expect(open.page(at: 0)?.annotations.count == 1, "the open file was changed")
+    }
+
     @Test func layoutMarksOnlyTransformsVisiblePagesAndUpdatesOnScroll() async throws {
         let root = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -167,8 +272,7 @@ struct ReaderMarkupTests {
         let controller = PDFController(fileId: UUID().uuidString)
         let view = controller.view
         let bounds = CGRect(x: 0, y: 0, width: 540, height: 680)
-        let window = NSWindow(contentRect: bounds, styleMask: [], backing: .buffered, defer: false)
-        window.contentView = view
+        let window = unshownWindow(view, bounds.width, bounds.height, [])
         window.orderBack(nil)
         defer { window.orderOut(nil); window.contentView = nil }
         view.setPageAppearance(.light)
@@ -237,6 +341,94 @@ struct ReaderMarkupTests {
         #expect(try showsMark(ofPage: 0))
     }
 
+    /// PDFKit gives the pages it does not show the place of the one it does.
+    @Test(arguments: [PDFDisplayMode.singlePage, .twoUp]) func marksStayOnTheirOwnPageWithoutContinuousScrolling(_ mode: PDFDisplayMode) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appending(component: "Reading.pdf")
+        try readerFindFixture(pages: 8).write(to: source)
+        let store = ReaderMarkupStore(accountDirectory: root, fileID: "reading")
+        var saved = try ReaderMarkup(store: store)
+        try saved.add([.highlight(page: 2, lines: [CGRect(x: 42, y: 520, width: 70, height: 14)], color: .yellow)])
+        let controller = PDFController(fileId: UUID().uuidString)
+        let view = controller.view
+        let window = unshownWindow(view, 540, 680, [])
+        defer { window.contentView = nil }
+        await controller.load(source)
+        view.displayMode = mode
+        view.readerMarkup = controller.markup
+        controller.markup.attach(source: source, store: store)
+        func marks(onPage index: Int) -> Int {
+            controller.go(toPage: index)
+            view.layoutSubtreeIfNeeded()
+            controller.markup.layoutMarks()
+            return view.subviews.compactMap { $0 as? PDFFindMarkOverlay }.reduce(0) { $0 + $1.rects.count }
+        }
+        #expect(marks(onPage: 0) == 0)
+        #expect(marks(onPage: 2) == 1)
+        #expect(marks(onPage: 4) == 0)
+    }
+
+    /// Turning the page in Single Page moved nothing on the way that places the marks, so page 1 came back without them.
+    /// It shows with pages of one size only: for a page of another shape PDFKit lays out again.
+    @Test(arguments: [PDFDisplayMode.singlePage, .twoUp], [false, true])
+    func marksComeBackWithTheirPage(_ mode: PDFDisplayMode, besideATurnedPage: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appending(component: "Reading.pdf")
+        try readerFindFixture(pages: 8).write(to: source)
+        let store = ReaderMarkupStore(accountDirectory: root, fileID: "reading")
+        var saved = try ReaderMarkup(store: store)
+        try saved.add([
+            .highlight(page: 0, lines: [CGRect(x: 42, y: 520, width: 70, height: 14)], color: .yellow),
+            .note(page: 0, at: CGPoint(x: 200, y: 400), text: "Look here"),
+        ])
+        let controller = PDFController(fileId: UUID().uuidString)
+        let view = controller.view
+        let window = unshownWindow(view, 540, 680, [])
+        window.orderBack(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        await controller.load(source)
+        view.displayMode = mode
+        view.readerMarkup = controller.markup
+        controller.markup.attach(source: source, store: store)
+        if besideATurnedPage { try #require(view.document?.page(at: mode == .twoUp ? 2 : 1)).rotation = 90 }
+        view.layoutSubtreeIfNeeded()
+        func strayBy() throws -> CGFloat {
+            let page = try #require(view.document?.page(at: 0))
+            let wanted = CGRect(x: 42, y: 520, width: 70, height: 14).applying(view.transform(from: page))
+            let overlay = try #require(view.subviews.compactMap { $0 as? PDFFindMarkOverlay }.first { !$0.rects.isEmpty })
+            let drawn = view.convert(try #require(overlay.rects.first), from: overlay)
+            return max(abs(drawn.midX - wanted.midX), abs(drawn.midY - wanted.midY))
+        }
+        func shown() -> [Int] {
+            [view.subviews.compactMap { $0 as? PDFFindMarkOverlay }.reduce(0) { $0 + $1.rects.count },
+             view.views(NSButton.self).filter { $0.accessibilityLabel()?.contains("Look here") == true }.count]
+        }
+        await waitUntil { shown() == [1, 1] }
+        try #require(shown() == [1, 1])
+        for turn in 1...3 {
+            view.goToNextPage(nil)
+            await waitUntil(timeout: .seconds(2)) { shown() == [0, 0] }
+            #expect(shown() == [0, 0], "turn \(turn): page 1's marks stand on the next page")
+            view.goToPreviousPage(nil)
+            await waitUntil(timeout: .seconds(2)) { shown() == [1, 1] }
+            #expect(shown() == [1, 1], "turn \(turn): page 1 came back without its marks")
+            #expect(try strayBy() < 1, "turn \(turn): the highlight is not on its words")
+        }
+    }
+
+    /// PDFKit's answer for such a page is the largest number there is, and counting on from it ended Laer.
+    @Test func aPageTakenOutOfTheDocumentHasNoNumber() throws {
+        let document = try #require(PDFDocument(data: readerFindFixture(pages: 3)))
+        let page = try #require(document.page(at: 2))
+        #expect(document.number(of: page) == 2)
+        document.removePage(at: 2)
+        #expect(document.number(of: page) == nil)
+    }
+
     // MARK: Highlighter
 
     /// The page with its tools open, in a window on screen (all but see-through) so PDFKit follows a drag.
@@ -265,12 +457,13 @@ struct ReaderMarkupTests {
     /// Presses at one letter of the first page, drags to another and lets go.
     private func drag(in view: LaerPDFView, from: Int, to: Int) throws {
         let page = try #require(view.document?.page(at: 0)), window = try #require(view.window)
+        // PDFKit puts a letter the page doesn't have in the page's corner. A press there marks something only when the
+        // window touches the bottom of the screen, because the page then scrolls under it.
+        try #require(max(from, to) < page.numberOfCharacters, "the page has no such letter")
         func event(_ type: NSEvent.EventType, _ letter: Int) throws -> NSEvent {
             let box = page.characterBounds(at: letter)
             let place = view.convert(view.convert(CGPoint(x: box.midX, y: box.midY), from: page), to: nil)
-            return try #require(NSEvent.mouseEvent(
-                with: type, location: place, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1))
+            return try NSEvent.mouse(type, at: place, in: window)
         }
         // PDFKit reads the rest of a drag from the queue until the button is up, so all of it waits there.
         for letter in [from + 2, (from + to) / 2, to] { NSApp.postEvent(try event(.leftMouseDragged, letter), atStart: false) }
@@ -301,7 +494,7 @@ struct ReaderMarkupTests {
             try drag(in: view, from: 20, to: 31)
             markup.choose(.blue)
             #expect(try saved().count == 2, "with nothing selected, choosing a colour marks nothing")
-            try drag(in: view, from: 40, to: 51)
+            try drag(in: view, from: 33, to: 38)
             #expect(view.currentSelection == nil)
             let colours = try saved().compactMap { mark -> ReaderMark.Ink? in
                 if case let .highlight(_, colour) = mark.content { colour } else { nil }

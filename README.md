@@ -30,7 +30,7 @@ Home starts with your next lecture: when it is, which room, what the teacher wro
   </picture>
 </p>
 
-A course's plans are one list, sorted by date or by topic, and a red line shows where you are today. Click a file and it opens beside the plan. PDFs, PowerPoints and Word files all open in the same reader.
+A course's plans are one list in date order, under their topics, and the next lecture stands out. Click a file and it opens beside the plan. PDFs, PowerPoints and Word files all open in the same reader.
 
 - **Focus mode** hides everything except the page you are reading.
 - **Dark pages** turn white PDFs dark, for reading late in the evening.

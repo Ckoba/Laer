@@ -181,16 +181,4 @@ struct NewSignInTests {
         search.edit("")
         #expect(search.feedback(matches: [], directory: .available) == nil)
     }
-
-    /// The sign-in is the redesigned one in both interfaces, so it is narrow in both, through its check too.
-    @Test(arguments: [true, false])
-    func signInKeepsTheWindowNarrowInEitherInterface(usesNewUI: Bool) {
-        for state in [AppModel.AuthState.choosingSite, .signingIn] {
-            #expect(LaerWindowContent.minimumWidth(usesNewUI: usesNewUI, authState: state) == 640)
-        }
-        let ready = AppModel.AuthState.ready(Person(personId: 1))
-        #expect(LaerWindowContent.minimumWidth(
-            usesNewUI: usesNewUI, authState: ready, showsSignInCompletion: true
-        ) == 640)
-    }
 }

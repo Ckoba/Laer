@@ -9,7 +9,7 @@ import Testing
     private let courseId = NewCourseSnapshotFixtures.courseId
 
     private func titles(_ model: AppModel, hidden: Set<String> = [], reveal: Bool = false, query: String = "") -> [String?] {
-        let root = model.resources[AppModel.folderKey(courseId: courseId, folderId: nil)] ?? []
+        let root = model.content.resources[AppModel.folderKey(courseId: courseId, folderId: nil)] ?? []
         return NewCourseOutline.rows(
             root: root, children: [:], open: [], query: query, hidden: hidden, revealHidden: reveal
         ).map { $0.resource?.title }
@@ -17,7 +17,7 @@ import Testing
 
     @Test func everyTopLevelItemIsShownByDefaultWhateverItsName() async throws {
         try await withTestModel(transport: NewCourseSnapshotFixtures.transport()) { model in
-            await model.loadFolder(courseId: courseId, folderId: nil)
+            await model.content.loadFolder(courseId: courseId, folderId: nil)
             let shown = titles(model)
             #expect(shown.contains("Students’ files"))
             #expect(shown.contains("Course information"))
@@ -34,7 +34,7 @@ import Testing
 
     @Test func aHiddenItemLeavesTheListAndNothingElseDoes() async throws {
         try await withTestModel(transport: NewCourseSnapshotFixtures.transport()) { model in
-            await model.loadFolder(courseId: courseId, folderId: nil)
+            await model.content.loadFolder(courseId: courseId, folderId: nil)
             let all = titles(model)
             let hidden: Set<String> = ["Folder-106"]
             let shown = titles(model, hidden: hidden)
@@ -61,7 +61,7 @@ import Testing
         let key = CoursePreference.hiddenResources.key(courseId: courseId, account: nil)
         store.set(NewCourseHiddenResources.hiding("Folder-106", in: ""), forKey: key)
         try await withTestModel(transport: NewCourseSnapshotFixtures.transport()) { model in
-            await model.loadFolder(courseId: courseId, folderId: nil)
+            await model.content.loadFolder(courseId: courseId, folderId: nil)
             let hidden = NewCourseHiddenResources.decode(store.string(forKey: key) ?? "")
             #expect(!titles(model, hidden: hidden).contains("Students’ files"))
             store.set(NewCourseHiddenResources.showing("Folder-106", in: store.string(forKey: key) ?? ""), forKey: key)
@@ -73,8 +73,8 @@ import Testing
 
     @Test func hiddenItemsCanBeRevealedAndAreCountedOnlyWhileTheyExist() async throws {
         try await withTestModel(transport: NewCourseSnapshotFixtures.transport()) { model in
-            await model.loadFolder(courseId: courseId, folderId: nil)
-            let root = model.resources[AppModel.folderKey(courseId: courseId, folderId: nil)] ?? []
+            await model.content.loadFolder(courseId: courseId, folderId: nil)
+            let root = model.content.resources[AppModel.folderKey(courseId: courseId, folderId: nil)] ?? []
             // "Gone-1" names an item the site no longer lists.
             let hidden: Set<String> = ["Folder-106", "Folder-107", "Gone-1"]
             #expect(NewCourseOutline.hiddenCount(root: root, hidden: hidden) == 2)
@@ -86,7 +86,7 @@ import Testing
 
     @Test func hiddenItemsAreLeftOutOfSearchEvenWhenRevealed() async throws {
         try await withTestModel(transport: NewCourseSnapshotFixtures.transport()) { model in
-            await model.loadFolder(courseId: courseId, folderId: nil)
+            await model.content.loadFolder(courseId: courseId, folderId: nil)
             #expect(titles(model, query: "students") == ["Students’ files"])
             #expect(titles(model, hidden: ["Folder-106"], query: "students").isEmpty)
             #expect(titles(model, hidden: ["Folder-106"], reveal: true, query: "students").isEmpty)

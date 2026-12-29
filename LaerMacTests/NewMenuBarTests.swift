@@ -33,9 +33,9 @@ struct NewMenuBarTests {
         }
 
         try await withTestModel(transport: transport) { model in
-            await model.refreshCourses()
-            await model.loadActivePlans()
-            model.studyLinks = [StudyLink(title: "Library", address: "https://example.itslearning.com")]
+            await model.courses.refresh()
+            await model.content.loadActivePlans()
+            model.account?.school.links = [StudyLink(title: "Library", address: "https://example.itslearning.com")]
             let menuBar = NewMenuBar(model: model)
             await menuBar.refreshRooms(now: now)
             let menu = NSMenu()
@@ -44,7 +44,7 @@ struct NewMenuBarTests {
             try #require(groups.map(\.count) == [2, 2, 1, 2])
             let next = groups[0][0]
             #expect(next.title.contains("B2.14"))
-            #expect(next.toolTip == model.upcomingLectures(now: now).first?.course.shortTitle)
+            #expect(next.toolTip == model.content.upcomingLectures(now: now).first?.course.shortTitle)
             #expect(next.submenu == nil)
             #expect(groups[0][1].title == "Maps")
             #expect(groups[0][1].indentationLevel == 1)

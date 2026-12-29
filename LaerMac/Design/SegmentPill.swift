@@ -10,8 +10,8 @@ import SwiftUI
 /// that one change's transaction, so a click that changes nothing leaves nothing behind for the
 /// next change. Keyboard changes, and changes made anywhere else, snap.
 enum SegmentSlide {
-    /// A short spring with a hint of settle and no visible overshoot.
-    static let animation: Animation = .spring(duration: 0.3, bounce: 0.08)
+    /// A short spring with no overshoot: tabs are switched many times a day.
+    static let animation: Animation = .spring(duration: 0.22, bounce: 0)
 
     /// Whether a change made now should slide the pill.
     static func slides(pointer: Bool, reduceMotion: Bool) -> Bool {
@@ -90,7 +90,7 @@ extension View {
     }
 }
 
-/// A segment of a glass filter bar: the notification filters and the course tabs (owner, 8 Dec 2026:
+/// A segment of a filter bar: the notification filters and the course tabs (owner, 8 Dec 2026:
 /// the course tab switcher matches the notification filter bar). The selected segment draws no fill of its
 /// own: the bar's one `FilterSegmentPill` sits under it and slides. Others show a press or keyboard fill; the
 /// pointer only brightens their ink, as the bar already has a shape of its own.
@@ -98,7 +98,7 @@ struct FilterSegmentStyle: ButtonStyle {
     let tokens: NewUITokens
     let selected: Bool
     let focused: Bool
-    /// The ink at rest when the bar sits on glass that needs another than the usual one.
+    /// The ink at rest when the bar sits on a surface that needs another than the usual one.
     var restingInk: Color?
     @State private var hovered = false
 
@@ -106,7 +106,7 @@ struct FilterSegmentStyle: ButtonStyle {
         let shape = Capsule()
         let atRest = !selected && !focused && !hovered
         let fill = selected ? .clear : tokens.notificationFilterFill(selected: false, focused: focused,
-                                                                     pressed: configuration.isPressed, hovered: false)
+                                                                     pressed: configuration.isPressed)
         configuration.label
             .foregroundStyle((atRest ? restingInk : nil)
                 ?? tokens.notificationFilterInk(selected: selected, focused: focused, hovered: hovered))
@@ -125,12 +125,34 @@ struct FilterSegmentPill: View {
 
     var body: some View {
         Capsule()
-            .fill(tokens.notificationFilterFill(selected: true, focused: focused, pressed: false, hovered: false))
+            .fill(tokens.notificationFilterFill(selected: true, focused: focused, pressed: false))
+    }
+}
+
+/// A segment's word: medium when chosen, regular otherwise, always in the medium word's room so choosing moves nothing.
+struct SegmentTitle: View {
+    let title: Text
+    let size: NewUITokens.TextSize
+    let selected: Bool
+
+    init(_ title: String, size: NewUITokens.TextSize = .control, selected: Bool) {
+        self.init(Text(title), size: size, selected: selected)
+    }
+
+    init(_ title: Text, size: NewUITokens.TextSize = .control, selected: Bool) {
+        self.title = title
+        self.size = size
+        self.selected = selected
+    }
+
+    var body: some View {
+        title.font(NewUITokens.font(size, .medium)).hidden()
+            .overlay { title.font(NewUITokens.font(size, selected ? .medium : .regular)).fixedSize() }
     }
 }
 
 /// The flat segmented switch: one capsule on the tint, the chosen segment on a slightly stronger fill that
-/// slides to a clicked one, the others muted (Plans' Date/Topic).
+/// slides to a clicked one, the others muted (a course's tabs).
 struct NewSegmentSwitch<Value: Hashable>: View {
     let tokens: NewUITokens
     @Binding var selection: Value
@@ -146,8 +168,7 @@ struct NewSegmentSwitch<Value: Hashable>: View {
                 NewHomeButton(selected: selected, selectionIsPill: true, radius: Radius.popover, action: {
                     SegmentSlide.change(reduceMotion: reduceMotion) { selection = item.value }
                 }) {
-                    Text(item.title)
-                        .font(NewUITokens.font(.caption, .medium))
+                    SegmentTitle(item.title, size: .caption, selected: selected)
                         .foregroundStyle(selected ? tokens.text : tokens.muted)
                         .lineLimit(1)
                         .fixedSize()
@@ -159,9 +180,9 @@ struct NewSegmentSwitch<Value: Hashable>: View {
                 .accessibilityIdentifier(identifier(item.title))
             }
         }
-        .segmentPill(selection: selection) { Capsule().fill(tokens.selection) }
+        .segmentPill(selection: selection) { Capsule().fill(tokens.switchChosen) }
         .padding(Space.s2)
-        .background(Capsule().fill(tokens.tint))
+        .background(Capsule().fill(tokens.switchTrack))
         .accessibilityElement(children: .contain)
     }
 }

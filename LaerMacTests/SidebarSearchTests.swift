@@ -7,12 +7,10 @@ import Testing
 @MainActor
 @Suite(.serialized)
 struct SidebarSearchTests {
-    @Test(arguments: [true, false], [true, false])
-    func globalSearchOpensThePalette(usesNewUI: Bool, showsSidebar: Bool) async throws {
-        let suite = "SidebarSearch-\(UUID().uuidString)"
-        let preferences = try #require(UserDefaults(suiteName: suite))
+    @Test(arguments: [true, false])
+    func globalSearchOpensThePalette(showsSidebar: Bool) async throws {
+        let (preferences, suite) = try makeTestDefaults("SidebarSearch")
         defer { discardTestDefaults(preferences, suite: suite) }
-        preferences.set(usesNewUI, forKey: HomeInterface.preferenceKey)
         preferences.set(showsSidebar, forKey: "showsSidebar")
 
         try await withTestModel { model in
@@ -28,7 +26,7 @@ struct SidebarSearchTests {
             defer { window.contentView = nil }
             host.layoutSubtreeIfNeeded()
 
-            let search = try await element(usesNewUI ? "rail.search" : "topbar.search", in: host)
+            let search = try await element("rail.search", in: host)
             let home = try await element("rail.home", in: host)
             let searchFrame = try #require(search.accessibilityFrame?())
             let homeFrame = try #require(home.accessibilityFrame?())
@@ -36,18 +34,11 @@ struct SidebarSearchTests {
             #expect((homeFrame.width > compactRowWidth) == showsSidebar)
             #expect(AccessibilityTree.label(of: search) == "Search")
             #expect(search.accessibilityRole?() == .button)
-            if usesNewUI {
-                #expect(searchFrame.minX == homeFrame.minX)
-                #expect(searchFrame.height == homeFrame.height)
-                #expect(searchFrame.minY > homeFrame.maxY)
-                #expect(find("topbar.search", in: host) == nil)
-                #expect(find("rail.upcoming", in: host) == nil)
-            } else {
-                let assignments = try await element("rail.upcoming", in: host)
-                let assignmentsFrame = try #require(assignments.accessibilityFrame?())
-                #expect(homeFrame.minY > assignmentsFrame.maxY)
-                #expect(find("rail.search", in: host) == nil)
-            }
+            #expect(searchFrame.minX == homeFrame.minX)
+            #expect(searchFrame.height == homeFrame.height)
+            #expect(searchFrame.minY > homeFrame.maxY)
+            #expect(AccessibilityTree.identified("topbar.search", in: host) == nil)
+            #expect(AccessibilityTree.identified("rail.upcoming", in: host) == nil)
 
             #expect(!model.navigation.isPaletteOpen)
             #expect(search.accessibilityPerformPress?() == true)
@@ -57,19 +48,38 @@ struct SidebarSearchTests {
         }
     }
 
+    /// An archived course has no row of its own in the sidebar, so the row that leads to it is marked while it is open.
+    @Test func theArchiveRowIsMarkedWhileAnArchivedCourseIsOpen() async throws {
+        let (preferences, suite) = try makeTestDefaults("SidebarArchive")
+        defer { discardTestDefaults(preferences, suite: suite) }
+        preferences.set(true, forKey: "showsSidebar")
+        try await withTestModel(transport: NewArchiveSpecTests.transport()) { model in
+            await model.courses.refresh()
+            model.courses.starred = [11]
+            let host = NSHostingView(rootView: MainView().environment(model).environment(Updater()).defaultAppStorage(preferences))
+            let window = unshownWindow(host, 1180, 760)
+            defer { window.contentView = nil }
+            for (course, isMarked) in [(11, false), (12, true), (11, false)] {
+                model.navigation.show(.course(course))
+                await waitUntil {
+                    host.layoutSubtreeIfNeeded()
+                    return (try? await element("rail.archive", in: host))?.isAccessibilitySelected?() == isMarked
+                }
+                let row = try await element("rail.archive", in: host)
+                #expect(row.isAccessibilitySelected?() == isMarked, "course \(course)")
+            }
+        }
+    }
+
     /// The same card as the button in Resources, which says what will be saved, and nothing is saved before Save.
     @Test func aCoursesMenuOffersToSaveItAndAsksFirst() async throws {
-        let suite = "SidebarSave-\(UUID().uuidString)"
-        let preferences = try #require(UserDefaults(suiteName: suite))
+        let (preferences, suite) = try makeTestDefaults("SidebarSave")
         defer { discardTestDefaults(preferences, suite: suite) }
-        preferences.set(true, forKey: HomeInterface.preferenceKey)
         preferences.set(true, forKey: "showsSidebar")
         try await withTestModel { model in
-            await model.refreshCourses()
-            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1180, height: 760), styleMask: .titled, backing: .buffered, defer: false)
-            window.isReleasedWhenClosed = false
+            await model.courses.refresh()
             let host = NSHostingView(rootView: MainView().environment(model).environment(Updater()).defaultAppStorage(preferences))
-            window.contentView = host
+            let window = unshownWindow(host, 1180, 760)
             window.alphaValue = 0.02
             window.ignoresMouseEvents = true
             window.orderFrontRegardless()
@@ -80,9 +90,7 @@ struct SidebarSearchTests {
             }
             let row = try await element("sidebar.course.11", in: host)
             let frame = window.convertFromScreen(try #require(row.accessibilityFrame?()))
-            let event = try #require(NSEvent.mouseEvent(
-                with: .rightMouseDown, location: CGPoint(x: frame.midX, y: frame.midY), modifierFlags: [], timestamp: 0,
-                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+            let event = try NSEvent.mouse(.rightMouseDown, at: CGPoint(x: frame.midX, y: frame.midY), in: window)
             let menu = try #require(menu(in: host, for: event))
             let item = try #require(menu.items.firstIndex { $0.title == "Save course" }, "\(menu.items.map(\.title))")
             menu.performActionForItem(at: item)
@@ -91,7 +99,7 @@ struct SidebarSearchTests {
             }
             await waitUntil { card().contains { $0.contains("file") } }
             #expect(card().contains("Save course") && card().contains { $0.contains("file") }, "\(card())")
-            #expect(model.offlineFileSaves.progress == nil && model.savedAssets.values.isEmpty)
+            #expect(model.files.offline.progress == nil && model.files.saved.values.isEmpty)
         }
     }
 
@@ -101,15 +109,7 @@ struct SidebarSearchTests {
     }
 
     private func element(_ identifier: String, in host: NSView) async throws -> AnyObject {
-        for _ in 0..<20 {
-            host.layoutSubtreeIfNeeded()
-            if let element = find(identifier, in: host) { return element }
-            try await Task.sleep(for: .milliseconds(50))
-        }
-        return try #require(find(identifier, in: host), "\(identifier)")
-    }
-
-    private func find(_ identifier: String, in view: NSView) -> AnyObject? {
-        AccessibilityTree.first(in: view) { $0.accessibilityIdentifier?() == identifier }
+        try await host.layOut(20, every: 50, until: AccessibilityTree.identified(identifier, in: host) != nil)
+        return try #require(AccessibilityTree.identified(identifier, in: host), "\(identifier)")
     }
 }

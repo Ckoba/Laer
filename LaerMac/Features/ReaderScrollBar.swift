@@ -24,11 +24,7 @@ final class ReaderScrollBar {
     private static let unlock = NSSelectorFromString("_unlockOverlayScrollerState")
     private static let shown = NSSelectorFromString("_overlayScrollersShown")
     private static let isAvailable: Bool = {
-        func takes(_ selector: Selector, _ type: String) -> Bool {
-            guard let method = class_getInstanceMethod(NSScrollView.self, selector),
-                  let encoding = method_getTypeEncoding(method) else { return false }
-            return String(cString: encoding).filter { !$0.isNumber } == type
-        }
+        func takes(_ selector: Selector, _ type: String) -> Bool { PrivateMethod.has(NSScrollView.self, selector, as: type) }
         return takes(lock, "v@:Q") && takes(unlock, "v@:") && takes(shown, "B@:")
     }()
 

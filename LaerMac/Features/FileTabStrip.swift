@@ -13,33 +13,14 @@ import SwiftUI
 struct FileTabStrip: View {
     @Environment(AppModel.self) private var model
     @AppStorage(LaerScenePreferences.showsReaderControlsKey) private var showsReaderControls = true
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
-    var inTitleBar = false
 
     var body: some View {
-        if inTitleBar {
-            TitleBarTabStrip(
-                tabs: model.viewerTabs,
-                selectedID: model.viewerItem?.id,
-                canCloseLast: !showsReaderControls,
-                usesNewUI: usesNewUI
-            )
-            .equatable()
-        } else {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: Space.s4) {
-                    FileTabRow(
-                        tabs: model.viewerTabs,
-                        selectedID: model.viewerItem?.id,
-                        canCloseLast: false,
-                        usesNewUI: usesNewUI,
-                        narrowTabCap: nil
-                    )
-                    .equatable()
-                    NewTabButton()
-                }
-            }
-        }
+        TitleBarTabStrip(
+            tabs: model.reader.tabs,
+            selectedID: model.reader.item?.id,
+            canCloseLast: !showsReaderControls
+        )
+        .equatable()
     }
 }
 
@@ -50,21 +31,19 @@ private struct TitleBarTabStrip: View, Equatable {
     let tabs: [ViewerItem]
     let selectedID: String?
     let canCloseLast: Bool
-    let usesNewUI: Bool
     @State private var narrowTabCap: CGFloat?
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.tabs == rhs.tabs
             && lhs.selectedID == rhs.selectedID
             && lhs.canCloseLast == rhs.canCloseLast
-            && lhs.usesNewUI == rhs.usesNewUI
     }
 
     var body: some View {
         TitleBarTabStripLayout(spacing: Space.s4) {
             TitleBarScrollingTabs(row: FileTabRow(
                 tabs: tabs, selectedID: selectedID, canCloseLast: canCloseLast,
-                usesNewUI: usesNewUI, narrowTabCap: narrowTabCap
+                narrowTabCap: narrowTabCap
             ))
             .equatable()
             NewTabButton()
@@ -128,7 +107,6 @@ struct TitleBarScrollingTabs: NSViewRepresentable, Equatable {
         var voiceOver: Bool
         var windowState: ControlActiveState
         var isEnabled: Bool
-        var usesRedesignedFocus: Bool
 
         init(_ row: FileTabRow, _ environment: EnvironmentValues) {
             self.row = row
@@ -144,7 +122,6 @@ struct TitleBarScrollingTabs: NSViewRepresentable, Equatable {
             voiceOver = environment.accessibilityVoiceOverEnabled
             windowState = environment.controlActiveState
             isEnabled = environment.isEnabled
-            usesRedesignedFocus = environment.usesRedesignedFocus
         }
     }
 
@@ -158,8 +135,10 @@ struct TitleBarScrollingTabs: NSViewRepresentable, Equatable {
         private var key: Key?
         private let leadingFade = CAGradientLayer()
         var selection: CGRect? {
-            didSet { revealSelection() }
+            didSet { if isScrolledAway { updateFade() } else { revealSelection() } }
         }
+        /// The row was scrolled until the tab in front was out of view. Closing another tab leaves it there.
+        private var isScrolledAway = false
 
         override init(frame: NSRect) {
             super.init(frame: frame)
@@ -197,6 +176,8 @@ struct TitleBarScrollingTabs: NSViewRepresentable, Equatable {
         fileprivate func show(_ row: FileTabRow, in environment: EnvironmentValues) {
             let key = Key(row, environment)
             guard key != self.key else { return }
+            isScrolledAway = key.row.selectedID == self.key?.row.selectedID
+                && selection.map { !contentView.bounds.insetBy(dx: -1, dy: -Size.control).contains($0) } ?? false
             self.key = key
             #if DEBUG
             rowsMade += 1
@@ -205,7 +186,7 @@ struct TitleBarScrollingTabs: NSViewRepresentable, Equatable {
             document.selectionChanged = { [weak self] frame in self?.selection = frame }
             host.rootView = AnyView(Hosted(row: document, environment: environment))
             host.setFrameSize(host.fittingSize)
-            revealSelection()
+            if !isScrolledAway { revealSelection() }
         }
 
         #if DEBUG
@@ -213,14 +194,16 @@ struct TitleBarScrollingTabs: NSViewRepresentable, Equatable {
 
         /// As SwiftUI hands the strip on, whether or not anything in it changed.
         func show(_ tabs: [ViewerItem], selectedID: String?, in environment: EnvironmentValues) {
-            show(FileTabRow(tabs: tabs, selectedID: selectedID, canCloseLast: false, usesNewUI: true, narrowTabCap: nil), in: environment)
+            show(FileTabRow(tabs: tabs, selectedID: selectedID, canCloseLast: false, narrowTabCap: nil), in: environment)
         }
         #endif
 
         override func setFrameSize(_ newSize: NSSize) {
             let changed = newSize.width != frame.width
             super.setFrameSize(newSize)
-            if changed { revealSelection() }
+            guard changed else { return }
+            isScrolledAway = false
+            revealSelection()
         }
 
         func revealSelection() {
@@ -297,7 +280,6 @@ private struct FileTabRow: View, Equatable {
     let tabs: [ViewerItem]
     let selectedID: String?
     let canCloseLast: Bool
-    let usesNewUI: Bool
     let narrowTabCap: CGFloat?
     var selectionChanged: ((CGRect) -> Void)?
 
@@ -305,7 +287,6 @@ private struct FileTabRow: View, Equatable {
         lhs.tabs == rhs.tabs
             && lhs.selectedID == rhs.selectedID
             && lhs.canCloseLast == rhs.canCloseLast
-            && lhs.usesNewUI == rhs.usesNewUI
             && lhs.narrowTabCap == rhs.narrowTabCap
     }
 
@@ -318,8 +299,7 @@ private struct FileTabRow: View, Equatable {
                     item: item,
                     isCurrent: item.id == selectedID,
                     canClose: canClose,
-                    compact: compact,
-                    usesNewUI: usesNewUI
+                    compact: compact
                 )
                 .equatable()
                 .frame(maxWidth: narrowTabCap)
@@ -341,7 +321,7 @@ private struct NewTabButton: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        IconButton(Symbol.newTab, label: "New tab", help: "Open a new tab to find another file") { model.openNewTab() }
+        IconButton(Symbol.newTab, label: "New tab", help: "Open a new tab to find another file") { model.reader.openNewTab() }
             .accessibilityIdentifier("viewer.newTab")
     }
 }
@@ -352,7 +332,6 @@ private struct FileTab: View, Equatable {
     let isCurrent: Bool
     let canClose: Bool
     let compact: Bool
-    let usesNewUI: Bool
     @State private var isHovering = false
     @State private var showsInfo = false
     @State private var hoverTask: Task<Void, Never>?
@@ -362,13 +341,12 @@ private struct FileTab: View, Equatable {
             && lhs.isCurrent == rhs.isCurrent
             && lhs.canClose == rhs.canClose
             && lhs.compact == rhs.compact
-            && lhs.usesNewUI == rhs.usesNewUI
     }
 
-    /// The new interface names a file without its extension, as every file row does; the glyph says
+    /// A tab names a file without its extension, as every file row does; the glyph says
     /// its kind and the hover info keeps the full name.
     private var label: String {
-        guard usesNewUI, !item.isNewTab, item.websiteURL == nil else { return item.title }
+        guard !item.isNewTab, item.websiteURL == nil else { return item.title }
         return NewMaterialFileRow.displayName(item.title)
     }
 
@@ -378,7 +356,7 @@ private struct FileTab: View, Equatable {
         #endif
         Button {
             hideInfo()
-            model.viewerItem = item
+            model.reader.item = item
         } label: {
             HStack(spacing: compact ? Space.s4 : Space.s6) {
                 if !compact {
@@ -408,7 +386,7 @@ private struct FileTab: View, Equatable {
         .accessibilityAddTraits(isCurrent ? .isSelected : [])
         .overlay(alignment: .trailing) {
             Button {
-                model.closeTab(item)
+                model.reader.closeTab(item)
             } label: {
                 Image(systemName: Symbol.close)
                     .font(.system(size: 9, weight: .semibold))
@@ -421,12 +399,14 @@ private struct FileTab: View, Equatable {
             .padding(.trailing, trailingPadding - Self.closeTargetInset)
             .opacity(canClose && (isCurrent || isHovering) ? 1 : 0)
             .allowsHitTesting(canClose)
+            // The Tab key would stop at it unseen.
+            .disabled(!canClose)
             .help("Close tab")
             .accessibilityLabel("Close \(item.title)")
         }
         .accessibilityElement(children: .contain)
         .onHover { inside in
-            isHovering = inside
+            if inside { isHovering = true } else { withSystemMotion(Motion.fast) { isHovering = false } }
             hoverTask?.cancel()
             if inside, !item.isNewTab {
                 hoverTask = Task {

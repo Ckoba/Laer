@@ -5,22 +5,27 @@ public enum SearchDatabaseError: Error, Equatable, Sendable {
     case sqlite(Int32)
     case incompatibleSchema(Int64)
     case unavailable
+
+    /// The write found no room, or not in time. What the index already holds can still be read.
+    public var leavesIndexReadable: Bool {
+        guard case .sqlite(let code) = self else { return false }
+        return [SQLITE_FULL, SQLITE_IOERR, SQLITE_BUSY].contains(code)
+    }
 }
 
 /// One account's metadata index. Source collections refresh in independent transactions.
 public actor SearchDatabase {
     private let db: SearchConnection
     private let decoder = JSONDecoder()
-    private let rank: String
 
-    /// `rank` is the FTS5 ranking function; tests pass FTS5's own `bm25` to compare results.
-    init(url: URL, rank: String = SearchRank.function) throws {
+    init(url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let db = try SearchConnection(url: url)
         try db.migrate()
-        try db.addRankFunction()
+        // Without it, on a full disk for one, the index still finds everything else. The next launch tries again.
+        try? db.spellOutLetters()
+        try? db.readSkippedFilesAgain()
         self.db = db
-        self.rank = rank
     }
 
     /// Returns whether the group changed. Compare before taking the write lock or preparing FTS text.
@@ -37,26 +42,17 @@ public actor SearchDatabase {
             query += " AND hit_id IN (SELECT value FROM json_each(?))"
             bindings.append(.text(String(decoding: try JSONEncoder().encode(hits.map(\.id)), as: UTF8.self)))
         }
-        let saved: [String: SearchHit]? = try db.withStatement(query) { statement in
-            try db.bind(bindings, to: statement)
-            var previous: [String: SearchHit] = [:]
-            while true {
-                let status = sqlite3_step(statement)
-                if status == SQLITE_DONE { return previous }
-                try db.check(status, expected: SQLITE_ROW)
+        var saved: [String: SearchHit] = [:]
+        do {
+            try db.rows(query, bindings) { row in
                 try Task.checkCancellation()
-                do {
-                    let hit = try decodeHit(from: statement, column: 0)
-                    previous[hit.id] = hit
-                } catch is DecodingError where complete {
-                    // A complete refresh can replace unreadable rows. A partial one still needs their contexts.
-                    return nil
-                }
+                let hit = try decodeHit(from: row, column: 0)
+                saved[hit.id] = hit
             }
-        }
-        if let saved {
             if !complete { hits = SearchHit.unique(hits + saved.values) }
             if saved.count == hits.count, hits.allSatisfy({ saved[$0.id] == $0 }) { return false }
+        } catch is DecodingError where complete {
+            // A complete refresh can replace unreadable rows. A partial one still needs their contexts.
         }
         try write(group: group, hits: hits, complete: complete)
         return true
@@ -80,26 +76,15 @@ public actor SearchDatabase {
     }
 
     private func revisions(_ query: String) throws -> [String: String] {
-        try db.withStatement(query) { statement in
-            var revisions: [String: String] = [:]
-            while true {
-                let status = sqlite3_step(statement)
-                if status == SQLITE_DONE { return revisions }
-                try db.check(status, expected: SQLITE_ROW)
-                revisions[String(decoding: db.data(statement, column: 0), as: UTF8.self)] =
-                    String(decoding: db.data(statement, column: 1), as: UTF8.self)
-            }
-        }
+        var revisions: [String: String] = [:]
+        try db.rows(query) { revisions[db.text($0, column: 0)] = db.text($0, column: 1) }
+        return revisions
     }
 
     public func hasDocument(resourceKey: String, version: String) throws -> Bool {
-        try db.withStatement("SELECT revision FROM search_versions WHERE collection = ?") { statement in
-            try db.bind([.text("document-" + resourceKey)], to: statement)
-            let status = sqlite3_step(statement)
-            if status == SQLITE_DONE { return false }
-            try db.check(status, expected: SQLITE_ROW)
-            return String(decoding: db.data(statement, column: 0), as: UTF8.self) == version
-        }
+        try db.firstRow("SELECT revision FROM search_versions WHERE collection = ?", [.text("document-" + resourceKey)]) {
+            db.text($0, column: 0)
+        } == version
     }
 
     public func replaceDocument(asset: LocalAsset, resource: Resource?, pages: [DocumentSearchPage]) throws {
@@ -108,13 +93,12 @@ public actor SearchDatabase {
 
     /// Zero starts a new scan, and nil means this download revision has finished.
     public func nextOCRPage(resourceKey: String, version: String) throws -> Int? {
-        try db.withStatement("SELECT next_page FROM search_ocr WHERE collection = ? AND revision = ?") { statement in
-            try db.bind([.text("ocr-" + resourceKey), .text(version)], to: statement)
-            let status = sqlite3_step(statement)
-            if status == SQLITE_DONE { return 0 }
-            try db.check(status, expected: SQLITE_ROW)
-            return sqlite3_column_type(statement, 0) == SQLITE_NULL ? nil : Int(sqlite3_column_int64(statement, 0))
+        let query = "SELECT next_page FROM search_ocr WHERE collection = ? AND revision = ?"
+        let saved: Int?? = try db.firstRow(query, [.text("ocr-" + resourceKey), .text(version)]) { row -> Int?? in
+            .some(sqlite3_column_type(row, 0) == SQLITE_NULL ? nil : Int(sqlite3_column_int64(row, 0)))
         }
+        guard let saved else { return 0 }
+        return saved
     }
 
     /// A retried or stale scan cannot move the existing checkpoint backwards.
@@ -172,24 +156,12 @@ public actor SearchDatabase {
         var changed = false
         try db.transaction {
             for collection in staleCollections {
-                let updates = try db.withStatement(
-                    "SELECT rowid, payload, body FROM search_records WHERE collection = ?"
-                ) { statement -> [Update] in
-                    try db.bind([.text(collection)], to: statement)
-                    var updates: [Update] = []
-                    while true {
-                        try Task.checkCancellation()
-                        let status = sqlite3_step(statement)
-                        if status == SQLITE_DONE { return updates }
-                        try db.check(status, expected: SQLITE_ROW)
-                        let hit = try decodeHit(from: statement, column: 1)
-                        guard let enriched = Self.enrichedHit(hit, asset: asset, resource: resource) else { continue }
-                        updates.append(Update(
-                            rowid: sqlite3_column_int64(statement, 0),
-                            hit: enriched,
-                            body: String(decoding: db.data(statement, column: 2), as: UTF8.self)
-                        ))
-                    }
+                var updates: [Update] = []
+                try db.rows("SELECT rowid, payload, body FROM search_records WHERE collection = ?", [.text(collection)]) { row in
+                    try Task.checkCancellation()
+                    let hit = try decodeHit(from: row, column: 1)
+                    guard let enriched = Self.enrichedHit(hit, asset: asset, resource: resource) else { return }
+                    updates.append(Update(rowid: sqlite3_column_int64(row, 0), hit: enriched, body: db.text(row, column: 2)))
                 }
                 guard !updates.isEmpty else { continue }
                 try db.withStatement("""
@@ -198,15 +170,8 @@ public actor SearchDatabase {
                     """) { statement in
                     for update in updates {
                         try Task.checkCancellation()
-                        let hit = update.hit
-                        let searchable = [hit.searchableDetail, update.body].joined(separator: " ")
-                        try db.bind([
-                            hit.courseId.map { .integer(Int64($0)) } ?? .null,
-                            hit.fileExtension.map { .text($0.lowercased()) } ?? .null,
-                            .text(SearchIndex.normalize(hit.title)), .text(SearchIndex.normalize(searchable)),
-                            .text(String(decoding: try encoder.encode(hit), as: UTF8.self)),
-                            .integer(update.rowid),
-                        ], to: statement)
+                        let columns = try Self.columns(for: update.hit, body: update.body, encoder: encoder)
+                        try db.bind(columns + [.integer(update.rowid)], to: statement)
                         try db.check(sqlite3_step(statement), expected: SQLITE_DONE)
                         try db.check(sqlite3_reset(statement))
                         changed = true
@@ -223,17 +188,10 @@ public actor SearchDatabase {
         let query = uniform
             ? "SELECT payload FROM search_records WHERE collection = ? LIMIT 1"
             : "SELECT payload FROM search_records WHERE collection = ?"
-        return try db.withStatement(query) { statement in
-            try db.bind([.text(collection)], to: statement)
-            while true {
-                try Task.checkCancellation()
-                let status = sqlite3_step(statement)
-                if status == SQLITE_DONE { return false }
-                try db.check(status, expected: SQLITE_ROW)
-                let hit = try decodeHit(from: statement, column: 0)
-                if Self.enrichedHit(hit, asset: asset, resource: resource) != nil { return true }
-            }
-        }
+        return try db.firstRow(query, [.text(collection)]) { row in
+            try Task.checkCancellation()
+            return Self.enrichedHit(try decodeHit(from: row, column: 0), asset: asset, resource: resource)
+        } != nil
     }
 
     private static func enrichedHit(_ hit: SearchHit, asset: LocalAsset, resource: Resource) -> SearchHit? {
@@ -269,45 +227,33 @@ public actor SearchDatabase {
     public func courseIDs(forResourceKeys keys: [String]) throws -> [String: Int] {
         let canonical = Dictionary(keys.map { ($0.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
         guard !canonical.isEmpty else { return [:] }
-        return try db.withStatement("""
-            SELECT DISTINCT course, hit_id FROM search_records WHERE course > 0 AND kind = 'material'
-            """) { statement in
-            var matches: [String: Set<Int>] = [:]
-            while true {
-                let status = sqlite3_step(statement)
-                if status == SQLITE_DONE { break }
-                try db.check(status, expected: SQLITE_ROW)
-                let course = Int(sqlite3_column_int64(statement, 0))
-                let hit = String(decoding: db.data(statement, column: 1), as: UTF8.self)
-                let prefix = "material-\(course)-"
-                guard hit.hasPrefix(prefix), let key = canonical[String(hit.dropFirst(prefix.count))] else { continue }
-                matches[key, default: []].insert(course)
-            }
-            return matches.compactMapValues { $0.count == 1 ? $0.first : nil }
+        var matches: [String: Set<Int>] = [:]
+        try db.rows("SELECT DISTINCT course, hit_id FROM search_records WHERE course > 0 AND kind = 'material'") { row in
+            let course = Int(sqlite3_column_int64(row, 0))
+            let hit = db.text(row, column: 1)
+            let prefix = "material-\(course)-"
+            guard hit.hasPrefix(prefix), let key = canonical[String(hit.dropFirst(prefix.count))] else { return }
+            matches[key, default: []].insert(course)
         }
+        return matches.compactMapValues { $0.count == 1 ? $0.first : nil }
     }
 
     /// The listed files whose names end in one of `formats`, by course. A file listed in several places comes once for each.
     public func listedFiles(formats: Set<String>) throws -> [Int: [Resource]] {
-        struct Listed: Decodable { var resource: Resource? }
+        struct Listed: Decodable { var resource: Resource?; var isNoFile: Bool? }
         guard !formats.isEmpty else { return [:] }
-        return try db.withStatement("""
+        var files: [Int: [Resource]] = [:]
+        try db.rows("""
             SELECT course, payload FROM search_records
             WHERE kind = 'material' AND course > 0 AND format IN (\(Self.parameters(formats.count)))
             AND substr(collection, 1, 9) != 'document-' AND substr(collection, 1, 4) != 'ocr-'
-            """) { statement in
-            try db.bind(formats.map { .text($0) }, to: statement)
-            var files: [Int: [Resource]] = [:]
-            while true {
-                let status = sqlite3_step(statement)
-                if status == SQLITE_DONE { return files }
-                try db.check(status, expected: SQLITE_ROW)
-                try Task.checkCancellation()
-                guard let resource = try? decoder.decode(Listed.self, from: db.data(statement, column: 1)).resource,
-                      !resource.isFolder, resource.elementId > 0 else { continue }
-                files[Int(sqlite3_column_int64(statement, 0)), default: []].append(resource)
-            }
+            """, formats.map { .text($0) }) { row in
+            try Task.checkCancellation()
+            guard let listed = try? decoder.decode(Listed.self, from: db.data(row, column: 1)),
+                  listed.isNoFile != true, let resource = listed.resource, !resource.isFolder, resource.elementId > 0 else { return }
+            files[Int(sqlite3_column_int64(row, 0)), default: []].append(resource)
         }
+        return files
     }
 
     public func removeDocument(resourceKey: String) throws {
@@ -323,6 +269,33 @@ public actor SearchDatabase {
     /// Drops every collection whose name starts with `prefix`, such as records imported from an older index.
     public func removeGroups(prefix: String) throws {
         try db.run("DELETE FROM search_records WHERE substr(collection, 1, length(?)) = ?", [.text(prefix), .text(prefix)])
+    }
+
+    /// Drops the listings of a course's folders that are gone: not among `visited`, which a walk of the whole course
+    /// read, and in no listing that stays, as one added during the walk would be. Returns whether any were.
+    public func removeFolders(ofCourse courseId: Int, exceptVisited visited: Set<Int>) throws -> Bool {
+        func key(_ folder: Int?) -> String { SnapshotCollection.folder(courseId: courseId, folderId: folder).key }
+        // "." comes right after "-".
+        let first = SnapshotCollection.folderKeyPrefix(courseId: courseId), end = first.dropLast() + "."
+        var folders: [String: [String]] = [:]
+        try db.rows("""
+            SELECT DISTINCT collection, json_extract(payload, '$.destination.folder.folderId') FROM search_records
+            WHERE collection >= ? AND collection < ?
+            """, [.text(first), .text(String(end))]) { row in
+            let isFolder = sqlite3_column_type(row, 1) == SQLITE_INTEGER
+            folders[db.text(row, column: 0), default: []] += isFolder ? [key(Int(sqlite3_column_int64(row, 1)))] : []
+        }
+        var kept: Set<String> = []
+        var next = [key(nil)] + visited.map { key($0) }
+        while let folder = next.popLast() {
+            if kept.insert(folder).inserted { next += folders[folder] ?? [] }
+        }
+        let gone = folders.keys.filter { !kept.contains($0) }
+        guard !gone.isEmpty else { return false }
+        try db.transaction {
+            for folder in gone { try db.run("DELETE FROM search_records WHERE collection = ?", [.text(folder)]) }
+        }
+        return true
     }
 
     public func removeRecognizedText() throws {
@@ -365,15 +338,9 @@ public actor SearchDatabase {
                 for hit in hits {
                     try Task.checkCancellation()
                     let body = bodies[hit.id]
-                    let detail = [hit.searchableDetail, body ?? ""].joined(separator: " ")
-                    try db.bind([
-                        .text(group), .text(hit.id), .text(hit.kind.rawValue),
-                        hit.courseId.map { .integer(Int64($0)) } ?? .null,
-                        hit.fileExtension.map { .text($0.lowercased()) } ?? .null,
-                        .text(SearchIndex.normalize(hit.title)), .text(SearchIndex.normalize(detail)),
-                        .text(String(decoding: try encoder.encode(hit), as: UTF8.self)),
-                        body.map { .text($0.replacingOccurrences(of: "\0", with: " ")) } ?? .null,
-                    ], to: statement)
+                    let key: [SearchBinding] = [.text(group), .text(hit.id), .text(hit.kind.rawValue)]
+                    let columns = try Self.columns(for: hit, body: body ?? "", encoder: encoder)
+                    try db.bind(key + columns + [body.map { .text($0.replacingOccurrences(of: "\0", with: " ")) } ?? .null], to: statement)
                     try db.check(sqlite3_step(statement), expected: SQLITE_DONE)
                     try db.check(sqlite3_reset(statement))
                 }
@@ -394,8 +361,19 @@ public actor SearchDatabase {
         }
     }
 
+    /// Course, format, title, detail and payload, in the order both writes name them.
+    private static func columns(for hit: SearchHit, body: String, encoder: JSONEncoder) throws -> [SearchBinding] {
+        [
+            hit.courseId.map { .integer(Int64($0)) } ?? .null,
+            hit.fileExtension.map { .text($0.lowercased()) } ?? .null,
+            .text(SearchIndex.normalize(hit.title)),
+            .text(SearchIndex.normalize([hit.searchableDetail, body].joined(separator: " "))),
+            .text(String(decoding: try encoder.encode(hit), as: UTF8.self)),
+        ]
+    }
+
     public func search(
-        _ text: String, scope: SearchScope, activeCourseIds: Set<Int>,
+        _ text: String, scope: SearchScope,
         kinds: Set<SearchKind> = [], fileExtension: String? = nil, limit: Int = 60, now: Date = Date(),
         isCurrent: @Sendable (SearchDocumentPosition) -> Bool = { _ in true }
     ) throws -> [SearchHit] {
@@ -420,10 +398,6 @@ public actor SearchDatabase {
         case .course(let id):
             clauses.append("r.course = ?")
             bindings.append(.integer(Int64(id)))
-        case .activeCourses:
-            guard !activeCourseIds.isEmpty else { return [] }
-            clauses.append("r.course IN (SELECT value FROM json_each(?))")
-            bindings.append(.text(String(decoding: try JSONEncoder().encode(activeCourseIds), as: UTF8.self)))
         }
         let filters = clauses.joined(separator: " AND ")
         let exact = SearchBinding.text(SearchIndex.normalize(input))
@@ -434,37 +408,32 @@ public actor SearchDatabase {
         var results = Set<String>()
         var pages: [String: Int] = [:]
 
+        func append(_ row: OpaquePointer) throws {
+            var hit = try decodeHit(from: row, column: 0)
+            guard !seen.contains(hit.id), hit.document.map(isCurrent) ?? true else { return }
+            let key = hit.document?.resourceKey ?? hit.resource?.id ?? hit.id
+            guard results.count < limit || (hit.document != nil && results.contains(key)) else { return }
+            if hit.document != nil {
+                guard pages[key, default: 0] < Self.pagesPerDocument else { return }
+                pages[key, default: 0] += 1
+                Self.addExcerpt(to: &hit, from: db.text(row, column: 1), query: input)
+            } else {
+                Self.addDetailExcerpt(to: &hit, query: input)
+            }
+            results.insert(key)
+            seen.insert(hit.id)
+            ranked.append(hit)
+            scores.append(sqlite3_column_double(row, 2))
+        }
         func appendRows(_ select: String, _ arguments: [SearchBinding]) throws {
-            try db.withStatement(select) { statement in
-                try db.bind(arguments, to: statement)
-                // Once the limit is reached, a bounded number of further rows can still add pages of documents
-                // already in the list.
-                var overflow = 0
-                while results.count < limit || overflow < Self.overflowRows {
-                    try Task.checkCancellation()
-                    if results.count >= limit { overflow += 1 }
-                    let status = sqlite3_step(statement)
-                    if status == SQLITE_DONE { return }
-                    try db.check(status, expected: SQLITE_ROW)
-                    var hit = try decodeHit(from: statement, column: 0)
-                    guard !seen.contains(hit.id), hit.document.map(isCurrent) ?? true else { continue }
-                    let key = hit.document?.resourceKey ?? hit.resource?.id ?? hit.id
-                    guard results.count < limit || (hit.document != nil && results.contains(key)) else { continue }
-                    if hit.document != nil {
-                        guard pages[key, default: 0] < Self.pagesPerDocument else { continue }
-                        pages[key, default: 0] += 1
-                    }
-                    results.insert(key)
-                    seen.insert(hit.id)
-                    if hit.document != nil {
-                        let body = String(decoding: db.data(statement, column: 1), as: UTF8.self)
-                        Self.addExcerpt(to: &hit, from: body, query: input)
-                    } else {
-                        Self.addDetailExcerpt(to: &hit, query: input)
-                    }
-                    ranked.append(hit)
-                    scores.append(sqlite3_column_double(statement, 2))
-                }
+            // Once the limit is reached, a bounded number of further rows can still add pages of documents
+            // already in the list.
+            var overflow = 0
+            _ = try db.firstRow(select, arguments) { row -> Void? in
+                try Task.checkCancellation()
+                if results.count >= limit { overflow += 1 }
+                try append(row)
+                return results.count < limit || overflow < Self.overflowRows ? nil : ()
             }
         }
 
@@ -481,30 +450,33 @@ public actor SearchDatabase {
                 // Ordering by the FTS rank alone allows SQLite to rank before joining payloads.
                 try appendRows("""
                     SELECT r.payload, r.body, search_text.rank FROM search_text JOIN search_records r ON r.rowid = search_text.rowid
-                    WHERE search_text MATCH ? AND search_text.rank MATCH ? AND \(filters) ORDER BY search_text.rank
-                    """, [.text(match), .text(rank)] + bindings)
+                    WHERE search_text MATCH ? AND search_text.rank MATCH 'bm25(8.0, 1.0)' AND \(filters) ORDER BY search_text.rank
+                    """, [.text(match)] + bindings)
+            }
+            // The full-text index takes a run of Chinese or Japanese for one word, and finds only how it begins.
+            if results.count < limit, let terms = Self.unspacedTerms(input) {
+                let text = "(' ' || r.title || ' ' || r.detail || ' ')"
+                try appendRows("""
+                    SELECT r.payload, r.body, 0 FROM search_records r
+                    WHERE \(filters)\(terms.map { _ in " AND instr(\(text), ?)" }.joined())
+                    ORDER BY instr(r.title, ?) = 0, length(r.title), r.hit_id, r.collection
+                    """, bindings + terms.map { .text($0) } + [exact])
             }
         } else {
             try appendRows("""
-                SELECT r.payload, r.body FROM search_records r
+                SELECT r.payload, r.body, 0 FROM search_records r
                 WHERE \(filters) ORDER BY r.title, r.hit_id, r.collection
                 """, bindings)
         }
         guard !ranked.isEmpty else { return [] }
         if match != nil { ranked = Self.nearestFirst(ranked, scores: scores, query: input, now: now) }
-        let variants = try db.withStatement("""
+        var variants: [SearchHit] = []
+        try db.rows("""
             SELECT payload FROM search_records WHERE hit_id IN (\(Self.parameters(ranked.count)))
             ORDER BY hit_id, collection
-            """) { statement in
-            try db.bind(ranked.map { .text($0.id) }, to: statement)
-            var hits: [SearchHit] = []
-            while true {
-                try Task.checkCancellation()
-                let status = sqlite3_step(statement)
-                if status == SQLITE_DONE { return hits }
-                try db.check(status, expected: SQLITE_ROW)
-                hits.append(try decodeHit(from: statement, column: 0))
-            }
+            """, ranked.map { .text($0.id) }) { row in
+            try Task.checkCancellation()
+            variants.append(try decodeHit(from: row, column: 0))
         }
         return SearchHit.unique(ranked + variants)
     }
@@ -514,7 +486,8 @@ public actor SearchDatabase {
     private static let scoreTie = 0.1
 
     /// Within each run of equally good results, dated ones of a kind come nearest to `now` first, those with every
-    /// query word whole in the title ("Session 1", not "Session 10") ahead of the rest. Undated ones keep their place.
+    /// query word whole in the title ("Session 1", not "Session 10") ahead of the rest. Undated ones keep their place,
+    /// but those named alike up to a number come in its order: "Chapter 2" before "Chapter 10".
     private static func nearestFirst(_ hits: [SearchHit], scores: [Double], query: String, now: Date) -> [SearchHit] {
         let words = Set(SearchIndex.normalize(query).split(separator: " "))
         func order(_ hit: SearchHit) -> (Int, TimeInterval) {
@@ -530,6 +503,17 @@ public actor SearchDatabase {
             for places in dated.values {
                 let sorted = places.map { (place: $0, order: order(hits[$0])) }
                     .sorted { ($0.order.0, $0.order.1, $0.place) < ($1.order.0, $1.order.1, $1.place) }
+                for (place, hit) in zip(places, sorted) { result[place] = hits[hit.place] }
+            }
+            let numbered = Dictionary(grouping: (start..<end).filter { hits[$0].date == nil && hits[$0].title.contains(where: \.isNumber) }) {
+                [hits[$0].kind.rawValue, SearchIndex.normalize(String(hits[$0].title.prefix { !$0.isNumber }))]
+            }
+            for places in numbered.values where places.count > 1 {
+                let sorted = places.map { (place: $0, named: order(hits[$0]).0) }.sorted {
+                    if $0.named != $1.named { return $0.named < $1.named }
+                    let titles = hits[$0.place].title.localizedStandardCompare(hits[$1.place].title)
+                    return titles == .orderedSame ? $0.place < $1.place : titles == .orderedAscending
+                }
                 for (place, hit) in zip(places, sorted) { result[place] = hits[hit.place] }
             }
             start = end
@@ -558,9 +542,44 @@ public actor SearchDatabase {
         return terms.isEmpty ? nil : terms.prefix(24).joined(separator: " AND ")
     }
 
+    /// What to look for letter by letter when the query has Chinese or Japanese in it, which has no spaces between words.
+    /// Other words keep the rule of `ftsQuery`: they begin a word, and a phrase is whole words. Nil for any other query.
+    private static func unspacedTerms(_ text: String) -> [String]? {
+        func isUnspaced(_ term: String) -> Bool {
+            term.unicodeScalars.contains { $0.properties.isIdeographic || (0x3040...0x30FF).contains($0.value) }
+        }
+        let terms = text.split(separator: "\"", omittingEmptySubsequences: false).enumerated().flatMap { index, part in
+            let folded = SearchIndex.normalize(String(part))
+            if index.isMultiple(of: 2) {
+                return folded.split(separator: " ").map { isUnspaced(String($0)) ? String($0) : " \($0)" }
+            }
+            return folded.isEmpty ? [] : [isUnspaced(folded) ? folded : " \(folded) "]
+        }
+        return terms.contains(where: isUnspaced) ? Array(terms.prefix(24)) : nil
+    }
+
+    /// `text.range(of: word)` without case and accents. On a Swift string with accents that search is about 20 times
+    /// slower than on plain UTF-16, so UTF-16 says from where to look, and the string search answers.
+    static func plainPassage(of word: String, in text: String) -> Range<String.Index>? {
+        let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+        // The two disagree about letters that stand for several, such as "ß" and "ﬁ".
+        let letters = word.unicodeScalars.count
+        guard word.uppercased().unicodeScalars.count == letters, word.lowercased().unicodeScalars.count == letters,
+              word.decomposedStringWithCompatibilityMapping == word.decomposedStringWithCanonicalMapping
+        else { return text.range(of: word, options: options) }
+        var units = Array(text.utf16)
+        let first = units.withUnsafeMutableBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return NSNotFound }
+            return NSString(charactersNoCopy: base, length: buffer.count, freeWhenDone: false).range(of: word, options: options).location
+        }
+        guard first != NSNotFound else { return nil }
+        let start = String.Index(text.utf16.index(text.startIndex, offsetBy: first), within: text) ?? text.startIndex
+        return text.range(of: word, options: options, range: start..<text.endIndex)
+    }
+
     /// Where `word` stands in `text`, read the way the index reads both, so "laering" finds "læring".
     private static func passage(of word: String, in text: String) -> Range<String.Index>? {
-        if let range = text.range(of: word, options: [.caseInsensitive, .diacriticInsensitive]) { return range }
+        if let range = plainPassage(of: word, in: text) { return range }
         let needle = SearchIndex.normalize(word)
         guard !needle.isEmpty else { return nil }
         var folded: [UInt8] = []
@@ -598,7 +617,8 @@ public actor SearchDatabase {
         }
         let words = query.split { !$0.isLetter && !$0.isNumber }.map(String.init)
         var found: Range<String.Index>?
-        for word in (phrases + words).prefix(24) where found == nil { found = passage(of: word, in: body) }
+        // The whole query first: its first word alone may stand anywhere on the page.
+        for word in ([query] + phrases + words).prefix(24) where found == nil { found = passage(of: word, in: body) }
         let start = found.map { body.index($0.lowerBound, offsetBy: -48, limitedBy: body.startIndex) ?? body.startIndex } ?? body.startIndex
         let end = body.index(start, offsetBy: 160, limitedBy: body.endIndex) ?? body.endIndex
         hit.excerpt = (start == body.startIndex ? "" : "…") + String(body[start..<end]) + (end == body.endIndex ? "" : "…")
@@ -714,9 +734,41 @@ private final class SearchConnection {
         }
     }
 
-    func addRankFunction() throws {
-        guard let handle else { throw SearchDatabaseError.unavailable }
-        try SearchRank.register(on: handle)
+    /// Text indexed before the index spelled out every letter `TextFold` does. The schema keeps its version, which
+    /// released versions check, so a row beside the file versions says that this is done.
+    func spellOutLetters() throws {
+        // Raise it when `TextFold` gets another letter.
+        let version = "1"
+        let done = "SELECT 1 FROM search_versions WHERE collection = 'text-fold' AND revision = ?"
+        guard try firstRow(done, [.text(version)], { _ in true }) == nil else { return }
+        func spelledOut(_ column: String) -> String {
+            TextFold.letters.reduce(column) { "replace(\($0), '\($1.key)', '\($1.value)')" }
+        }
+        let letters = "'*[" + String(TextFold.letters.keys) + "]*'"
+        try transaction {
+            try exec("""
+                UPDATE search_records SET title = \(spelledOut("title")), detail = \(spelledOut("detail"))
+                WHERE title GLOB \(letters) OR detail GLOB \(letters);
+                """)
+            try run("INSERT OR REPLACE INTO search_versions VALUES ('text-fold', ?)", [.text(version)])
+        }
+    }
+
+    /// Earlier releases skipped PDFs, scans and pictures over 24 MiB and marked them as read. Only files without any text,
+    /// their own or recognized, lose that mark, once, so the next launch check reads them; what is indexed stays.
+    func readSkippedFilesAgain() throws {
+        let done = "SELECT 1 FROM search_versions WHERE collection = 'file-size'"
+        guard try firstRow(done, [], { _ in true }) == nil else { return }
+        try transaction {
+            try exec("""
+                DELETE FROM search_versions WHERE collection >= 'document-' AND collection < 'document.'
+                AND collection NOT IN (SELECT collection FROM search_records)
+                AND 'ocr-' || substr(collection, 10) NOT IN (SELECT collection FROM search_records);
+                DELETE FROM search_ocr WHERE next_page IS NULL AND collection NOT IN (SELECT collection FROM search_records)
+                AND 'document-' || substr(collection, 5) NOT IN (SELECT collection FROM search_records);
+                INSERT INTO search_versions VALUES ('file-size', '1');
+                """)
+        }
     }
 
     func withStatement<T>(_ query: String, _ work: (OpaquePointer) throws -> T) throws -> T {
@@ -740,6 +792,26 @@ private final class SearchConnection {
         }
     }
 
+    /// Reads rows until `find` answers, and returns that answer, or nil when no row gave one.
+    func firstRow<T>(_ query: String, _ bindings: [SearchBinding] = [], _ find: (OpaquePointer) throws -> T?) throws -> T? {
+        try withStatement(query) { statement in
+            try bind(bindings, to: statement)
+            while true {
+                let status = sqlite3_step(statement)
+                if status == SQLITE_DONE { return nil }
+                try check(status, expected: SQLITE_ROW)
+                if let found = try find(statement) { return found }
+            }
+        }
+    }
+
+    func rows(_ query: String, _ bindings: [SearchBinding] = [], _ read: (OpaquePointer) throws -> Void) throws {
+        _ = try firstRow(query, bindings) { row -> Never? in
+            try read(row)
+            return nil
+        }
+    }
+
     func scalar(_ query: String) throws -> Int64 {
         try withStatement(query) { statement in
             try check(sqlite3_step(statement), expected: SQLITE_ROW)
@@ -757,6 +829,10 @@ private final class SearchConnection {
     func data(_ statement: OpaquePointer, column: Int32) -> Data {
         guard let bytes = sqlite3_column_text(statement, column) else { return Data() }
         return Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, column)))
+    }
+
+    func text(_ statement: OpaquePointer, column: Int32) -> String {
+        String(decoding: data(statement, column: column), as: UTF8.self)
     }
 
     func transaction(_ work: () throws -> Void) throws {

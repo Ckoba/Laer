@@ -41,19 +41,18 @@ class LaerPDFDocument: PDFDocument {
 
     override init?(url: URL) {
         super.init(url: url)
-        delegate = LaerPDFPageFactory.shared
-        let style = pageStyle
-        scanDecision = ReaderPDFScanDecision(document: documentRef, isCancelled: { [weak style] in
-            style?.isWorkCancelled ?? true
-        })
+        fileOpened()
     }
 
     override init?(data: Data) {
         super.init(data: data)
+        fileOpened()
+    }
+
+    private func fileOpened() {
         delegate = LaerPDFPageFactory.shared
-        let style = pageStyle
-        scanDecision = ReaderPDFScanDecision(document: documentRef, isCancelled: { [weak style] in
-            style?.isWorkCancelled ?? true
+        scanDecision = ReaderPDFScanDecision(document: documentRef, isCancelled: { [weak pageStyle] in
+            pageStyle?.isWorkCancelled ?? true
         })
     }
 
@@ -95,6 +94,7 @@ private final class LaerPDFPageFactory: NSObject, PDFDocumentDelegate, Sendable 
     static let shared = LaerPDFPageFactory()
     func classForPage() -> AnyClass {
         _ = LaerPDFPage.answersPDFKitImages
+        _ = ReaderPDFScanText.isInstalled
         return LaerPDFPage.self
     }
     func `class`(forAnnotationType annotationType: String) -> AnyClass { LaerPDFAnnotation.self }
@@ -281,7 +281,28 @@ final class LaerPDFPage: PDFPage, @unchecked Sendable {
         var mainDrawWaiting = false
         /// An annotation drew nothing on the main thread for want of the map.
         var annotationSkipped = false
+        /// A build failed and was made once more. False again once there is a map.
+        var hasRetriedBuild = false
+        #if DEBUG
+        /// How many of the next builds end without a map, as when the Mac is short of memory.
+        var failingBuildsForTesting = 0
+        #endif
     }
+
+    #if DEBUG
+    func failBuildsForTesting(_ count: Int) {
+        let s = state
+        s.analysisState.withLock { s.failingBuildsForTesting = count }
+    }
+
+    private func failsBuildForTesting() -> Bool {
+        let s = state
+        return s.analysisState.withLock {
+            defer { s.failingBuildsForTesting = max(0, s.failingBuildsForTesting - 1) }
+            return s.failingBuildsForTesting > 0
+        }
+    }
+    #endif
 
     private static let stateLock = OSAllocatedUnfairLock()
     private nonisolated(unsafe) static var stateKey: UInt8 = 0
@@ -312,6 +333,10 @@ final class LaerPDFPage: PDFPage, @unchecked Sendable {
 
     override var rotation: Int {
         didSet { discardAnalysis() }
+    }
+
+    override func bounds(for box: PDFDisplayBox) -> CGRect {
+        ReaderPDFScanText.box(of: self) { super.bounds(for: box) }
     }
 
     private var pageStyle: ReaderPDFPageStyle? {
@@ -385,7 +410,9 @@ final class LaerPDFPage: PDFPage, @unchecked Sendable {
     func pageImage(of size: NSSize, forBox rawBox: Int, withOptions options: NSDictionary?) -> NSImage? {
         let rotated = options?[Self.withRotation] as? Bool ?? true
         if isWorkCancelled { return cancelledPageImage(fitting: size, for: rawBox, withRotation: rotated) }
-        let known = (options?.allKeys ?? []).allSatisfy { ($0 as? String).map(Self.imageOptions.contains) ?? false }
+        // macOS 27.3 says whether to draw a bookmark's ribbon, which only PDFKit can.
+        let known = options?[Self.drawBookmark] as? Bool != true
+            && (options?.allKeys ?? []).allSatisfy { ($0 as? String).map(Self.imageOptions.contains) ?? false }
         let opaqueBackground: Bool = {
             guard let value = options?[Self.backgroundColor] else { return true }
             if let color = value as? NSColor { return color.alphaComponent > 0.99 }
@@ -428,7 +455,8 @@ final class LaerPDFPage: PDFPage, @unchecked Sendable {
     private static let drawAnnotations = "PDFPageImageProperty_DrawAnnotations"
     private static let backgroundColor = "PDFPageImageProperty_BackgroundColor"
     private static let darkModeRendering = "PDFPageImageProperty_DarkModeRendering"
-    private static let imageOptions: Set = [withRotation, drawAnnotations, backgroundColor, darkModeRendering]
+    private static let drawBookmark = "PDFPageImageProperty_DrawBookmark"
+    private static let imageOptions: Set = [withRotation, drawAnnotations, backgroundColor, darkModeRendering, drawBookmark]
     static let imageSelector = NSSelectorFromString("imageOfSize:forBox:withOptions:")
 
     /// PDFKit's own page image, when PDFPage has the private method with the signature this file
@@ -638,14 +666,7 @@ final class LaerPDFPage: PDFPage, @unchecked Sendable {
     func pageMap(for box: PDFDisplayBox, renderer: ReaderPDFDarkRenderer, wait: Bool,
                  notifyWhenReady: Bool = false) -> ReaderPDFDarkRenderer.PageMap? {
         guard !isWorkCancelled else { return nil }
-        let style = pageStyle
-        let hasStyle = style != nil
-        let docGeneration = style?.workGeneration ?? 0
-        let isCancelled: @Sendable () -> Bool = { [weak style] in
-            guard hasStyle else { return false }
-            guard let style else { return true }
-            return !style.isWorkActive(generation: docGeneration)
-        }
+        let (docGeneration, isCancelled) = currentWork
         let s = state
         s.analysisState.lock()
         defer { s.analysisState.unlock() }
@@ -653,7 +674,7 @@ final class LaerPDFPage: PDFPage, @unchecked Sendable {
         guard wait else {
             if isCancelled() { return nil }
             if notifyWhenReady { s.mainDrawWaiting = true }
-            if style?.isHidden == true { return nil }
+            if pageStyle?.isHidden == true { return nil }
             let generation = s.analysisGeneration
             if s.builds[box]?.matches(generation, docGeneration) != true {
                 s.builds[box] = Build(generation: generation, work: docGeneration, running: false)
@@ -686,19 +707,12 @@ final class LaerPDFPage: PDFPage, @unchecked Sendable {
             if isCancelled() { return nil }
             if let analysis = s.analysis, analysis.box == box { return analysis }
             let generation = s.analysisGeneration
-            if let entry = s.builds[box], entry.matches(generation, docGeneration) {
-                if !entry.running {
-                    s.builds[box]?.running = true
-                    let map = buildMap(for: box, generation: generation, work: docGeneration, state: s, renderer: renderer,
-                                       isCancelled: isCancelled)
-                    if generation == s.analysisGeneration { return map }
-                } else {
-                    s.analysisState.wait()
-                    if isCancelled() { return nil }
-                    if s.analysis?.box != box, s.builds[box]?.matches(generation, docGeneration) != true,
-                       generation == s.analysisGeneration {
-                        return nil
-                    }
+            if let entry = s.builds[box], entry.matches(generation, docGeneration), entry.running {
+                s.analysisState.wait()
+                // The build ended without a map.
+                if s.analysis?.box != box, s.builds[box]?.matches(generation, docGeneration) != true,
+                   generation == s.analysisGeneration {
+                    return nil
                 }
             } else {
                 s.builds[box] = Build(generation: generation, work: docGeneration, running: true)
@@ -724,8 +738,11 @@ final class LaerPDFPage: PDFPage, @unchecked Sendable {
         Self.mapBuildStartedForTesting?()
         #endif
         // Metal's command buffers are autoreleased and hold the map's textures until their pool drains.
-        let map = autoreleasepool {
-            renderer.makePageMap(for: self, box: box, isCancelled: isCancelled) { self.drawLight(with: box, to: $0) }
+        let map: ReaderPDFDarkRenderer.PageMap? = autoreleasepool {
+            #if DEBUG
+            if failsBuildForTesting() { return nil }
+            #endif
+            return renderer.makePageMap(for: self, box: box, isCancelled: isCancelled) { self.drawLight(with: box, to: $0) }
         }
         #if DEBUG
         Self.mapBuildEndingForTesting?()
@@ -743,11 +760,27 @@ final class LaerPDFPage: PDFPage, @unchecked Sendable {
         if s.builds[box]?.matches(generation, work) == true {
             s.builds.removeValue(forKey: box)
         }
-        s.analysisState.broadcast()
-        if shouldNotify {
-            DispatchQueue.main.async { NotificationCenter.default.post(name: Self.mapReady, object: self) }
+        // Nothing draws a page at rest again, so what the main thread left out would stay out.
+        if s.analysis != nil {
+            s.hasRetriedBuild = false
+        } else if accepted, s.mainDrawWaiting, !s.hasRetriedBuild {
+            s.hasRetriedBuild = true
+            ReaderPDFDarkRenderer.queue.async { [weak self] in _ = self?.pageMap(for: box, renderer: renderer, wait: false) }
         }
+        s.analysisState.broadcast()
+        if shouldNotify { postMapReady() }
         return accepted ? map : nil
+    }
+
+    private func postMapReady() {
+        DispatchQueue.main.async { NotificationCenter.default.post(name: Self.mapReady, object: self) }
+    }
+
+    /// The document's work generation now, and whether work begun in it has been stopped since or its document has gone.
+    private var currentWork: (generation: UInt64, isCancelled: @Sendable () -> Bool) {
+        guard let style = pageStyle else { return (0, { false }) }
+        let generation = style.workGeneration
+        return (generation, { [weak style] in style?.isWorkActive(generation: generation) != true })
     }
 
     /// Starts building the map ahead of the page coming into view, without blocking the caller on
@@ -755,42 +788,25 @@ final class LaerPDFPage: PDFPage, @unchecked Sendable {
     func prepareMap(for box: PDFDisplayBox, notifyWhenReady: Bool = false) {
         guard drawsDark, !isWorkCancelled else { return }
         switch ReaderPDFDarkRenderer.readyIfAvailable {
-        case .ready(.some(let renderer)):
-            // Built since the caller looked: it drew without the map all the same.
-            if pageMap(for: box, renderer: renderer, wait: false, notifyWhenReady: notifyWhenReady) != nil, notifyWhenReady {
-                DispatchQueue.main.async { NotificationCenter.default.post(name: Self.mapReady, object: self) }
-            }
-        case .ready(.none):
-            if notifyWhenReady {
-                DispatchQueue.main.async { NotificationCenter.default.post(name: Self.mapReady, object: self) }
-            }
+        case .ready(let renderer):
+            askForMap(for: box, renderer: renderer, notifyWhenReady: notifyWhenReady)
         case .pending:
             ReaderPDFDarkRenderer.prepare()
-            let style = pageStyle
-            let hasStyle = style != nil
-            let docGeneration = style?.workGeneration ?? 0
-            ReaderPDFDarkRenderer.queue.async { [weak self, weak style] in
-                guard let self else { return }
-                if hasStyle {
-                    guard let style, style.isWorkActive(generation: docGeneration) else { return }
-                }
-                guard self.drawsDark, !self.isWorkCancelled else { return }
-                guard let renderer = ReaderPDFDarkRenderer.shared else {
-                    if notifyWhenReady {
-                        DispatchQueue.main.async { NotificationCenter.default.post(name: Self.mapReady, object: self) }
-                    }
-                    return
-                }
-                if hasStyle {
-                    guard let style, style.isWorkActive(generation: docGeneration) else { return }
-                }
-                guard self.drawsDark, !self.isWorkCancelled else { return }
-                if self.pageMap(for: box, renderer: renderer, wait: false, notifyWhenReady: notifyWhenReady) != nil,
-                   notifyWhenReady {
-                    DispatchQueue.main.async { NotificationCenter.default.post(name: Self.mapReady, object: self) }
-                }
+            let isCancelled = currentWork.isCancelled
+            ReaderPDFDarkRenderer.queue.async { [weak self] in
+                guard let self, !isCancelled(), drawsDark, !isWorkCancelled else { return }
+                // Can take a while the first time.
+                let renderer = ReaderPDFDarkRenderer.shared
+                guard renderer == nil || (!isCancelled() && drawsDark && !isWorkCancelled) else { return }
+                askForMap(for: box, renderer: renderer, notifyWhenReady: notifyWhenReady)
             }
         }
+    }
+
+    /// Without a renderer there is no map to wait for. One built since the caller looked is news too: it drew without it.
+    private func askForMap(for box: PDFDisplayBox, renderer: ReaderPDFDarkRenderer?, notifyWhenReady: Bool) {
+        if let renderer, pageMap(for: box, renderer: renderer, wait: false, notifyWhenReady: notifyWhenReady) == nil { return }
+        if notifyWhenReady { postMapReady() }
     }
 }
 
@@ -1031,7 +1047,7 @@ final class ReaderPDFDarkRenderer: @unchecked Sendable {
             if let gridKey {
                 // The first tile of a new zoom or scroll position: start the others now.
                 if !page.isWorkCancelled, store.visibleRects.withLock({ $0[gridKey.pageToken] != nil }) {
-                    let shown = store.shownZoom.withLock { $0 }
+                    let shown = store.shownZoom.withLock { $0 }.flatMap { $0.box == box ? $0 : nil }
                     prepareTiles(on: shown.map { TileGrid(pixelsPerPoint: $0.pixels) } ?? TileGrid(ctm: ctm), box: box,
                                  quality: quality, except: gridKey, in: store)
                 }
@@ -1217,8 +1233,13 @@ final class ReaderPDFDarkRenderer: @unchecked Sendable {
         }
 
         private let budget: Budget
+        /// How long a tile waits for PDFKit to ask for it.
+        private let lifetime: CFTimeInterval
 
-        init(sharing budget: Budget = .readers) { self.budget = budget }
+        init(sharing budget: Budget = .readers, lifetime: CFTimeInterval = 5) {
+            self.budget = budget
+            self.lifetime = lifetime
+        }
 
         private func dropOldest() {
             state.withLock {
@@ -1238,7 +1259,7 @@ final class ReaderPDFDarkRenderer: @unchecked Sendable {
         private let state = NSCondition()
         /// Counts the claims, so a tile claimed again is told apart from one begun before it was discarded.
         private var generation: UInt64 = 0
-        private var ready: [TileKey: (tile: Tile?, time: CFTimeInterval)] = [:]
+        private var ready: [TileKey: (tile: Tile, time: CFTimeInterval)] = [:]
         /// Claimed tiles: true once a thread is rendering it, false while it waits in the queue.
         private var pending: [TileKey: (running: Bool, generation: UInt64)] = [:]
         /// Tiles PDFKit already has, so they are not prepared again while they are on screen.
@@ -1261,7 +1282,7 @@ final class ReaderPDFDarkRenderer: @unchecked Sendable {
             let now = CACurrentMediaTime()
             delivered[key] = now
             if delivered.count > 512 { delivered = delivered.filter { now - $0.value < 10 } }
-            guard let entry = ready.removeValue(forKey: key), now - entry.time < 5 else { return nil }
+            guard let entry = ready.removeValue(forKey: key), now - entry.time < lifetime else { return nil }
             return entry.tile
         }
 
@@ -1285,7 +1306,7 @@ final class ReaderPDFDarkRenderer: @unchecked Sendable {
             while needed.contains(where: { pending[$0] != nil }) {
                 guard state.wait(until: deadline) else { return nil }
             }
-            guard needed.allSatisfy({ ready[$0]?.tile != nil }) else { return nil }
+            guard needed.allSatisfy({ ready[$0] != nil }) else { return nil }
             return tiles.compactMap { ready[$0]?.tile }
         }
 
@@ -1332,12 +1353,13 @@ final class ReaderPDFDarkRenderer: @unchecked Sendable {
             }
         }
 
+        /// A tile that could not be rendered is not kept: PDFKit's own request renders it, or a later claim tries again.
         func finish(_ key: TileKey, generation: UInt64, _ tile: Tile?) {
             state.withLock {
                 guard pending[key]?.generation == generation else { return }
                 pending.removeValue(forKey: key)
                 arriving.remove(key)
-                if zoom.map(key.isAtZoom) ?? false { ready[key] = (tile, CACurrentMediaTime()) }
+                if let tile, zoom.map(key.isAtZoom) ?? false { ready[key] = (tile, CACurrentMediaTime()) }
                 state.broadcast()
             }
             budget.trim(after: self)
@@ -1346,11 +1368,11 @@ final class ReaderPDFDarkRenderer: @unchecked Sendable {
         /// The tiles rendered and waiting for PDFKit to ask for them.
         var prepared: Set<TileKey> { state.withLock { Set(ready.keys) } }
 
-        /// Lets go of tiles PDFKit has not asked for in five seconds, which it would no longer be given.
+        /// Lets go of tiles PDFKit has not asked for in their lifetime, which it would no longer be given.
         func dropUnused() {
             state.withLock {
                 let now = CACurrentMediaTime()
-                ready = ready.filter { now - $0.value.time < 5 }
+                ready = ready.filter { now - $0.value.time < lifetime }
             }
         }
 

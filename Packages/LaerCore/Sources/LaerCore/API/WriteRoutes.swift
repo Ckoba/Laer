@@ -107,16 +107,11 @@ extension ReadResponse {
         switch status {
         case 200..<300: break
         case 300..<400: throw WriteError.unconfirmed
-        case 401: throw APIError.signedOut
-        case 403: throw APIError.forbidden
-        case 404: throw APIError.notFound
-        case 429: throw APIError.throttled(retryAfter: retryAfter)
         case 400, 409, 422:
             // The service understood and refused, so nothing changed.
             let reason = String(decoding: body.prefix(500), as: UTF8.self)
             throw reason.contains("ManualByStudent") ? WriteError.notStudentCompletable : WriteError.refused
-        case 500..<600: throw APIError.server(status: status)
-        default: throw APIError.unexpectedStatus(status)
+        default: throw statusError
         }
         if contentType.lowercased().contains("text/html") { throw APIError.signedOut }
         return body
@@ -141,15 +136,6 @@ public struct UploadedTempFile: Codable, Sendable, Hashable {
         case mimeType = "MimeType"
         case sourceType = "SourceType"
         case isTemplate = "IsTemplate"
-    }
-
-    public init(fileRepoId: String, signedFileRepoId: String? = nil, name: String? = nil, mimeType: String? = nil, sourceType: Int? = nil, isTemplate: Bool? = nil) {
-        self.fileRepoId = fileRepoId
-        self.signedFileRepoId = signedFileRepoId
-        self.name = name
-        self.mimeType = mimeType
-        self.sourceType = sourceType
-        self.isTemplate = isTemplate
     }
 
     public init(from decoder: any Decoder) throws {
@@ -203,6 +189,8 @@ public enum WriteError: Error, Equatable, Sendable {
     case uploadRejected
     /// Submission was blocked before any upload or answer request.
     case assignmentUnavailable(String)
+    /// Laer could not check whose sign-in this is, so nothing was sent.
+    case ownerUnconfirmed
     /// This session has no transport that can write.
     case unavailable
 }
@@ -211,45 +199,6 @@ public enum TaskStatus: String, Codable, Sendable {
     case notStarted = "NotStarted"
     case inProgress = "InProgress"
     case completed = "Completed"
-}
-
-/// A file uploaded to the personal file area, before it is saved into a folder.
-public struct UploadedFileModel: Codable, Sendable, Hashable {
-    public var id: String?
-    public var name: String?
-    public var mimeType: String?
-    public var signedFileRepoId: String?
-    public var signature: String?
-    public var error: String?
-
-    enum CodingKeys: String, CodingKey {
-        case id = "Id"
-        case name = "Name"
-        case mimeType = "MimeType"
-        case signedFileRepoId = "SignedFileRepoId"
-        case signature = "Signature"
-        case error = "Error"
-    }
-}
-
-public struct PersonalFile: Codable, Sendable, Hashable, Identifiable {
-    public var fileId: Int
-    public var name: String?
-    public var fileSizeKB: Int64?
-    public var isFolder: Bool?
-    public var folderId: Int?
-    public var lastModified: Date?
-
-    public var id: Int { fileId }
-
-    enum CodingKeys: String, CodingKey {
-        case fileId = "FileId"
-        case name = "Name"
-        case fileSizeKB = "FileSize"
-        case isFolder = "IsFolder"
-        case folderId = "FolderId"
-        case lastModified = "LastModified"
-    }
 }
 
 // MARK: - Writer
@@ -268,6 +217,7 @@ public struct ItslearningWriter: Sendable {
         let unconfirmed = "Laer couldn't confirm whether this went through. Check on the website before trying again."
         return switch error {
         case WriteError.unavailable: "This sign-in can't make changes."
+        case WriteError.ownerUnconfirmed: "Laer couldn't check your sign-in. Nothing was sent."
         case WriteError.missingTarget: "Choose who to send to."
         case WriteError.uploadRejected: "The file was refused."
         case WriteError.assignmentUnavailable(let reason): reason + ". Nothing was sent."
@@ -448,26 +398,6 @@ public struct ItslearningWriter: Sendable {
         _ = try await transport.sendWrite(WriteRequest(
             method: .put, path: "/restapi/personal/courses/\(courseId)/toggleFavorite/v1",
             routeTemplate: "courses/{id}/toggleFavorite/v1")).validatedWrite()
-    }
-
-    // Personal files
-
-    /// Uploads to the personal file area, then saves the uploads into a private folder.
-    public func uploadPersonalFile(_ part: UploadPart, folderId: Int) async throws -> [PersonalFile] {
-        let uploadedData = try await transport.sendWrite(WriteRequest(
-            method: .post, path: "/restapi/personal/yourfiles/files/temp/v1",
-            body: .multipart([part]), routeTemplate: "yourfiles/files/temp/v1")).validatedWrite()
-        // Documented as a list; the sample shows one object.
-        let uploads: [UploadedFileModel]
-        if let list = try? ItslearningClient.decode([UploadedFileModel].self, from: uploadedData, route: "yourfiles/files/temp/v1") {
-            uploads = list
-        } else {
-            uploads = [try ItslearningClient.decode(UploadedFileModel.self, from: uploadedData, route: "yourfiles/files/temp/v1")]
-        }
-        if uploads.contains(where: { !($0.error ?? "").isEmpty }) {
-            throw WriteError.uploadRejected
-        }
-        return try await send(.post, "/restapi/personal/yourfiles/private/folders/\(folderId)/files/v1", json: uploads, route: "yourfiles/private/folders/{id}/files/v1")
     }
 
     // MARK: - Helpers

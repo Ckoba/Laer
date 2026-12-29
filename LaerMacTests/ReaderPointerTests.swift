@@ -36,8 +36,7 @@ import Testing
 
     @Test func aScannedPageShowsTheTextPointerOnlyOverText() throws {
         let view = LaerPDFView(frame: Self.page)
-        let window = NSWindow(contentRect: Self.page, styleMask: .borderless, backing: .buffered, defer: true)
-        window.contentView = view
+        let window = unshownWindow(view, Self.page.width, Self.page.height, .borderless, deferred: true)
         defer { window.contentView = nil }
         view.document = try scan()
         view.layoutSubtreeIfNeeded()
@@ -46,10 +45,7 @@ import Testing
         func pointer(at point: CGPoint) throws -> NSCursor {
             NSCursor.crosshair.set()
             let place = view.convert(view.convert(point, from: page), to: nil)
-            let event = try #require(NSEvent.mouseEvent(
-                with: .mouseMoved, location: place, modifierFlags: [], timestamp: 0,
-                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0
-            ))
+            let event = try NSEvent.mouse(.mouseMoved, at: place, in: window)
             view.mouseMoved(with: event)
             return NSCursor.current
         }
@@ -66,14 +62,15 @@ import Testing
         try await withTestModel { model in
             let url = try writeFindFixturePDF()
             defer { try? FileManager.default.removeItem(at: url) }
-            let suite = "LaerReaderPointer-\(UUID())"
-            let preferences = try #require(UserDefaults(suiteName: suite))
+            let (preferences, suite) = try makeTestDefaults("LaerReaderPointer")
             defer { discardTestDefaults(preferences, suite: suite) }
+            let controller = PDFController(fileId: "pointer")
+            defer { controller.tearDown() }
             let host = NSHostingView(rootView: PDFPanel(
-                url: url, fileId: "pointer", startPage: nil, pageRequest: nil, searchMatch: nil, isCurrent: true, isVisible: true,
-                office: nil, firstPDFPage: nil, matchingPages: [], focusRequest: nil, usesNewUI: true, showsDrawer: false,
-                drawerSection: .constant(.pages), citationReadings: [], isSlideDeck: false, openCitation: { _ in },
-                setFindTarget: { _, _ in }
+                url: url, fileId: "pointer", startPage: nil, pageRequest: nil, searchMatch: nil, isCurrent: true,
+                office: nil, firstPDFPage: nil, matchingPages: [], focusRequest: nil, showsDrawer: false,
+                drawerSection: .constant(.pages), citationReadings: [], isSlideDeck: false, controller: controller,
+                openCitation: { _ in }, setFindTarget: { _, _ in }
             ).environment(model).environment(model.navigation).defaultAppStorage(preferences))
             let size = CGSize(width: 600, height: 700)
             let reader = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: false)
@@ -82,14 +79,10 @@ import Testing
             defer { reader.contentView = nil }
 
             @MainActor func isOpen() -> Bool {
-                AccessibilityTree.first(in: host) { $0.accessibilityIdentifier?() == "viewer.pages.pin" } != nil
+                AccessibilityTree.identified("viewer.pages.pin", in: host) != nil
             }
             @MainActor func settle(until done: @MainActor () -> Bool) async throws {
-                for _ in 0..<60 {
-                    host.layoutSubtreeIfNeeded()
-                    if done() { return }
-                    try await Task.sleep(for: .milliseconds(20))
-                }
+                try await host.layOut(60, until: done())
             }
             /// A slow move onto the ticks at the trailing edge, which opens the pages at once.
             @MainActor func approachTicks(in window: NSWindow, at start: TimeInterval) throws {
@@ -102,7 +95,7 @@ import Testing
                     NSApp.sendEvent(event)
                 }
             }
-            try await settle { AccessibilityTree.first(in: host) { $0.accessibilityIdentifier?() == "viewer.pages.ticks" } != nil }
+            try await settle { AccessibilityTree.identified("viewer.pages.ticks", in: host) != nil }
             try await settle { false }
             try approachTicks(in: settings, at: 10)
             try await settle(until: isOpen)

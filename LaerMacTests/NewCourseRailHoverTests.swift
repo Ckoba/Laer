@@ -4,7 +4,7 @@ import LaerCore
 import Testing
 @testable import Laer
 
-/// Headless: the collapsed Plans rail's hover. Which plan the pointer is on, how far ticks grow and what the
+/// Headless: the Plans rail's hover. Which plan the pointer is on, how far ticks grow and what the
 /// preview says. Synthetic plans on example.itslearning.com.
 @Suite struct NewCourseRailHoverTests {
     typealias F = CoursePlanFixture
@@ -13,7 +13,7 @@ import Testing
     private func ticks(_ count: Int, gapAfter: Int? = nil) -> [NewCourseRailMark] {
         var marks: [NewCourseRailMark] = []
         for id in 1...count {
-            marks.append(.tick(planID: id, isPast: false))
+            marks.append(.tick(planID: id))
             if id == gapAfter { marks.append(.gap) }
         }
         return marks
@@ -75,31 +75,6 @@ import Testing
         #expect(G.planID(atY: gapCentre + 1, marks: marks) == 3)
     }
 
-    @Test func theRedMarkIsNotAPlan() {
-        let marks: [NewCourseRailMark] = [.tick(planID: 1, isPast: true), .now, .tick(planID: 2, isPast: false)]
-        let centre = G.centers(of: marks)[1]
-        #expect(G.planID(atY: centre - 0.5, marks: marks) == 1)
-        #expect(G.planID(atY: centre + 0.5, marks: marks) == 2)
-    }
-
-    /// Owner, 8 Dec 2026: the red mark read as the next plan's tick, so the tick below it seemed to name the
-    /// plan before it. Every mark drawn with a tick's thickness in a tick's slot is a plan; the red mark is a
-    /// thinner line with a topic gap's room around it, as the panel's now line is.
-    @Test func theRedMarkNeverReadsAsATick() {
-        let marks: [NewCourseRailMark] = [
-            .tick(planID: 1, isPast: true), .tick(planID: 2, isPast: true), .now,
-            .tick(planID: 3, isPast: false), .tick(planID: 4, isPast: false),
-        ]
-        #expect(G.drawnThickness(of: .now) < G.tickHeight)
-        #expect(G.height(of: .now) >= G.gapHeight)
-        let centres = G.centers(of: marks)
-        let pitch = centres[1] - centres[0]
-        #expect(centres[3] - centres[1] > 2 * pitch, "the red mark takes more room than a tick's slot")
-        // Counting the marks drawn as ticks from the top gives each plan's own place.
-        let tickLike = marks.filter { G.drawnThickness(of: $0) == G.tickHeight && G.height(of: $0) == G.tickHeight }
-        #expect(tickLike == marks.filter { if case .tick = $0 { true } else { false } })
-    }
-
     @Test func outsideTheColumnIsNoPlan() {
         let marks = ticks(5)
         #expect(G.planID(atY: -1, marks: marks) == nil)
@@ -108,7 +83,7 @@ import Testing
     }
 
     @Test func marksStackAsTheyAreDrawn() {
-        let marks: [NewCourseRailMark] = [.tick(planID: 1, isPast: false), .gap, .tick(planID: 2, isPast: false)]
+        let marks: [NewCourseRailMark] = [.tick(planID: 1), .gap, .tick(planID: 2)]
         #expect(G.centers(of: marks) == [
             G.inset + G.tickHeight / 2,
             G.inset + G.tickHeight + G.spacing + G.gapHeight / 2,
@@ -139,9 +114,9 @@ import Testing
         #expect(G.falloffs(of: marks, hovered: 99) == Array(repeating: 0, count: 5))
     }
 
-    @Test func widthsKeepTheCurrentPlanLongerAtEveryStep() {
+    @Test func widthsKeepTheNextPlanLongerAtEveryStep() {
         for falloff in stride(from: CGFloat(0), through: 1, by: 0.25) {
-            #expect(G.width(isCurrent: true, falloff: falloff) > G.width(isCurrent: false, falloff: falloff))
+            #expect(G.width(isNext: true, falloff: falloff) > G.width(isNext: false, falloff: falloff))
         }
         #expect(G.thickness(falloff: 1) > G.thickness(falloff: 0))
     }
@@ -160,8 +135,7 @@ import Testing
     // MARK: Preview position
 
     @Test func thePreviewSitsLevelWithItsTickAndStaysInsideTheRoom() {
-        // Level with the tick: the rail's header above the ticks column is added.
-        #expect(G.previewTop(tickCenter: 100, previewHeight: 80, available: 600) == G.headerHeight + 100 - 40)
+        #expect(G.previewTop(tickCenter: 100, previewHeight: 80, available: 600) == 60)
         // Kept below the top.
         #expect(G.previewTop(tickCenter: 2, previewHeight: 80, available: 600) == 0)
         // Kept above the bottom.
@@ -169,17 +143,28 @@ import Testing
         // Taller than the room: the top wins.
         #expect(G.previewTop(tickCenter: 20, previewHeight: 700, available: 600) == 0)
         // A rail centred lower in its room carries its previews down with it.
-        #expect(G.previewTop(tickCenter: 100, previewHeight: 80, available: 600, railTop: 150) == 150 + G.headerHeight + 100 - 40)
+        #expect(G.previewTop(tickCenter: 100, previewHeight: 80, available: 600, railTop: 150) == 210)
     }
 
-    /// The ticks sit at the middle of the room, and under the overview button's room when they fill it.
+    /// The ticks sit at the middle of the room, or fill it.
     @Test func theRailSitsAtTheMiddleOfItsRoom() {
         let ticks: CGFloat = 200
         let top = G.railTop(ticksHeight: ticks, room: 600)
-        let drawnTop = top + G.headerHeight
-        let drawnBottom = top + G.headerHeight + ticks
+        let drawnTop = top
+        let drawnBottom = top + ticks
         #expect(abs((drawnTop + drawnBottom) / 2 - 300) <= 0.5)
         #expect(G.railTop(ticksHeight: 600, room: 600) == 0)
+    }
+
+    /// A folded topic's plans show nowhere else, so its one tick says which topic it is and what it holds.
+    @Test func aFoldedTopicIsOneTickThatNamesIt() throws {
+        let layout = F.layout()
+        let section = try #require(layout.sections.first { $0.name != nil && $0.entries.count > 1 })
+        let marks = layout.railMarks(folded: [section.foldKey]), ids = section.entries.map(\.id)
+        #expect(marks.contains(.tick(planID: ids[0], folded: ids, isNext: section.entries.contains { $0.phase == .next })))
+        #expect(marks.count == layout.railMarks().count - ids.count + 1)
+        let preview = NewCourseRailPreview(topic: try #require(section.name), range: section.range, plans: section.entries)
+        #expect(preview.title == section.name && preview.lines.first == section.entries[0].oneLineTitle)
     }
 
     // MARK: Preview text
@@ -200,7 +185,7 @@ import Testing
         let preview = try preview(plan)
         #expect(preview.title == "Session 7 (Politics): The state as an economic actor")
         #expect(preview.when?.hasPrefix("10:15") == true)
-        #expect(preview.when?.hasSuffix("· Oct 27") == true)
+        #expect(preview.when?.hasSuffix("· Tue, Oct 27") == true)
         #expect(preview.isNote)
         #expect(preview.lines == ["Pick one case.", "Read both texts first.", "Bring a question."])
     }
@@ -245,6 +230,6 @@ import Testing
 
     @Test func anAllDayPlanShowsItsDateOnly() throws {
         let plan = F.plan(13, "Reading day", start: "2026-09-22T00:01:00Z", stop: "2026-09-22T23:59:00Z", topic: (1, "Markets"))
-        #expect(try preview(plan).when == "Sep 22")
+        #expect(try preview(plan).when == "Tue, Sep 22")
     }
 }

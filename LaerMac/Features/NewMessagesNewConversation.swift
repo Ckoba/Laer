@@ -13,14 +13,17 @@ struct NewMessagesNewConversation: View {
     @State private var confirmsDiscard = false
     @State private var recipientSearch = RecipientSearch()
     @State private var highlighted = 0
+    @State private var keyboard = MessageKeyboard()
     @FocusState private var toFocused: Bool
     let draft: NewMessageDraft
     let back: (() -> Void)?
+    var takesKeyboard = true
     /// Leaves the message unsent; it waits in the list.
     let onClose: () -> Void
     /// Reads the list again while the message still shows as being sent, so its conversation can take its place.
     var settling: () async -> Void = {}
-    let onSent: (Int) -> Void
+    /// The conversation it started, and whether its reply field may take the keyboard: not from someone typing elsewhere.
+    let onSent: (Int, Bool) -> Void
 
     private var compose: NewMessagesCompose { draft.compose }
     private var recipients: [Recipient] { draft.recipients }
@@ -63,25 +66,25 @@ struct NewMessagesNewConversation: View {
             NewMessagesComposer(
                 compose: compose, text: Bindable(draft).text, placeholder: String(localized: "Message"),
                 sendLabel: recipients.compactMap(\.label).formatted(.list(type: .and)),
-                recipients: recipients.count, needsRecipient: true, draftSaveFailed: navigation.newMessageSaveFailed,
-                missingFiles: draft.missingFiles
+                recipients: recipients.count, draftSaveFailed: model.account?.drafts.newMessageSaveFailed == true,
+                missingFiles: compose.attachments.missing, pageKeyboard: keyboard
             ) { _ in await send() }
         }
         .task(id: query) {
             if await recipientSearch.run(for: query, using: model) { highlighted = 0 }
         }
         .onChange(of: query) { highlighted = 0 }
-        .onChange(of: compose.attachments.files.map(\.name)) { draft.attachedFilesChanged(from: $0, to: $1) }
         // Also when asked for again while it is open. As it appears, the window has not taken the field in yet and gives
         // the keyboard to the first field it knows, the list's Search; so To asks once the window has it.
         .task(id: navigation.newMessageRequests) {
+            guard takesKeyboard else { return }
             toFocused = false
             await Task.yield()
             toFocused = true
         }
         // Kept like a reply: after a pause in typing and on leaving.
-        .onChange(of: draft.saved) { navigation.flushReplyDraftsSoon() }
-        .onDisappear { navigation.flushReplyDrafts() }
+        .onChange(of: draft.saved) { model.account?.drafts.flushSoon() }
+        .onDisappear { model.account?.drafts.flush() }
         .confirmationDialog("Discard this new message?", isPresented: $confirmsDiscard) {
             Button("Discard", role: .destructive) {
                 draft.reset()
@@ -124,17 +127,15 @@ struct NewMessagesNewConversation: View {
                 .frame(minWidth: 90, minHeight: Size.controlSmall)
                 .disabled(compose.action.isRunning)
                 .accessibilityLabel("To")
-                .onMoveCommand { direction in
-                    guard !choices.isEmpty else { return }
-                    if direction == .down { highlighted = min(highlighted + 1, choices.count - 1) }
-                    if direction == .up { highlighted = max(highlighted - 1, 0) }
-                }
+                // Not onMoveCommand: a field being typed in keeps the arrows, so it never came.
+                .onKeyPress(.downArrow) { highlight(1) }
+                .onKeyPress(.upArrow) { highlight(-1) }
                 // Only once this very text is answered: until then a better match may be on its way.
                 .onSubmit { if recipientSearch.hasAnswered(query), choices.indices.contains(highlighted) { add(choices[highlighted]) } }
             if recipientSearch.state.phase == .loading { ProgressView().controlSize(.mini) }
         }
         .padding(.horizontal, Space.s12).padding(.vertical, Space.s6)
-        .frame(maxWidth: .infinity, minHeight: Size.controlGlass, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: Size.controlFloating, alignment: .leading)
         .background(tokens.tint, in: RoundedRectangle(cornerRadius: Radius.m, style: .continuous))
         .overlay { RoundedRectangle(cornerRadius: Radius.m, style: .continuous).strokeBorder(tokens.hairline, lineWidth: 0.5).allowsHitTesting(false) }
         .contentShape(Rectangle())
@@ -154,12 +155,12 @@ struct NewMessagesNewConversation: View {
                         NewHomeButton(selected: index == highlighted, radius: 8, action: { add(person) }) {
                             HStack(spacing: 10) {
                                 Avatar(name: person.label, size: 28,
-                                       colors: tokens.messageAvatar(for: Avatar.tintSeed(person.label)))
+                                       colors: tokens.messageAvatar(for: model.personColor(person.label)))
                                 VStack(alignment: .leading, spacing: 0) {
                                     Text(person.label ?? String(localized: "Unknown name")).font(NewUITokens.font(.menu, .medium)).lineLimit(1)
                                     if let detail = [person.role, person.organization].compactMap({ $0 }).filter({ !$0.isEmpty })
                                         .joined(separator: " · ").nonEmpty {
-                                        Text(detail).font(NewUITokens.font(.secondary)).foregroundStyle(tokens.muted).lineLimit(1)
+                                        Text(detail).font(NewUITokens.font(.secondary)).foregroundStyle(tokens.floatingRowSecondary).lineLimit(1)
                                     }
                                 }
                                 Spacer(minLength: 0)
@@ -175,16 +176,15 @@ struct NewMessagesNewConversation: View {
                 if shown.indices.contains(index) { scroller.scrollTo(shown[index].id) }
             } }
             .frame(maxWidth: 380).frame(height: min(300, CGFloat(shown.count) * 42 + 12))
-            .newMessagesGlass(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .shadow(color: .black.opacity(0.14), radius: 14, y: 8)
+            .floatingSurface(in: RoundedRectangle(cornerRadius: 14, style: .continuous), depth: .panel)
             .transition(.opacity.combined(with: .scale(0.97, anchor: .topLeading)))
         } else if case .failed(let message) = recipientSearch.state.phase {
             Text(message).font(NewUITokens.font(.secondary)).foregroundStyle(tokens.muted)
-                .padding(10).newMessagesGlass(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(10).floatingSurface(in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         } else if trimmed.count >= 2, recipientSearch.state.phase == .idle, recipientSearch.hasAnswered(query) {
             Text("No one matches").font(NewUITokens.font(.menu)).foregroundStyle(tokens.muted)
                 .padding(.horizontal, 12).padding(.vertical, 9)
-                .newMessagesGlass(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .floatingSurface(in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
     }
 
@@ -194,7 +194,14 @@ struct NewMessagesNewConversation: View {
         )
     }
 
+    private func highlight(_ step: Int) -> KeyPress.Result {
+        guard !choices.isEmpty else { return .ignored }
+        highlighted = min(max(highlighted + step, 0), choices.count - 1)
+        return .handled
+    }
+
     private func add(_ person: Recipient) {
+        model.account?.people.meet([person.label])
         NewHomeInput.animate(chipAnimation) {
             draft.add(person)
             query = ""
@@ -205,7 +212,7 @@ struct NewMessagesNewConversation: View {
     }
 
     private func send() async {
-        if let threadId = await draft.send(using: model, settling: settling) { onSent(threadId) }
+        if let threadId = await draft.send(using: model, settling: settling) { onSent(threadId, !keyboard.isElsewhere) }
     }
 }
 

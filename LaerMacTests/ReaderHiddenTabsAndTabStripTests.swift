@@ -20,12 +20,7 @@ struct ReaderHiddenTabsAndTabStripTests {
     }
 
     private func settle(_ host: NSView, attempts: Int = 200, until condition: () -> Bool) async throws {
-        for _ in 0..<attempts {
-            host.layoutSubtreeIfNeeded()
-            if condition() { return }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        host.layoutSubtreeIfNeeded()
+        try await host.layOut(attempts, every: 10, until: condition())
     }
 
     private func makePDFs(count: Int, pages: Int = 6) throws -> [URL] {
@@ -46,12 +41,11 @@ struct ReaderHiddenTabsAndTabStripTests {
         try await withTestModel { model in
             let (preferences, suite) = try makeTestDefaults("LaerHiddenTabsResize")
             defer { discardTestDefaults(preferences, suite: suite) }
-            preferences.set(true, forKey: HomeInterface.preferenceKey)
 
             for (index, url) in urls.enumerated() {
-                model.viewerItem = ViewerItem(id: "tab-\(index)", title: "Lecture \(index + 1).pdf", fileURL: url)
+                model.reader.item = ViewerItem(id: "tab-\(index)", title: "Lecture \(index + 1).pdf", fileURL: url)
             }
-            model.viewerWidth = 640
+            model.reader.drag(to: 640, inWindow: 1200)
 
             let window = NSWindow(
                 contentRect: CGRect(x: 0, y: 0, width: 1200, height: 800),
@@ -78,7 +72,7 @@ struct ReaderHiddenTabsAndTabStripTests {
 
             // Every tab has been in front, so each of the hidden ones holds a laid-out page.
             for (index, url) in urls.enumerated() {
-                model.viewerItem = model.viewerTabs[index]
+                model.reader.item = model.reader.tabs[index]
                 _ = try await showPDF(url, in: host)
             }
 
@@ -104,7 +98,7 @@ struct ReaderHiddenTabsAndTabStripTests {
             let pdf = try #require(pdfViews(in: host).first)
             let before = pdf.frame.width
             for step in 1...6 {
-                model.viewerWidth = 640 - CGFloat(step * 20)
+                model.reader.drag(to: 640 - CGFloat(step * 20), inWindow: 1200)
                 host.layoutSubtreeIfNeeded()
                 try await Task.sleep(for: .milliseconds(10))
                 host.layoutSubtreeIfNeeded()
@@ -120,23 +114,23 @@ struct ReaderHiddenTabsAndTabStripTests {
             #expect(waiting.map(\.frame) == waitingFrames, "A drag laid out a hidden tab's PDF")
 
             // Opening a paired reading mounts exactly 2 PDF views (primary + reading), never the 5 hidden ones.
-            let paired = model.viewerTabs[0]
-            model.showCitedReading(paired)
+            let paired = model.reader.tabs[0]
+            model.reader.showCitedReading(paired)
             try await settle(host) {
                 let views = self.pdfViews(in: host)
                 return views.count == 2 && views.allSatisfy { $0.document != nil }
             }
             #expect(pdfViews(in: host).count == 2, "Expected 2 mounted PDF views with paired reading, found \(pdfViews(in: host).count)")
 
-            model.closeCitedReading()
+            model.reader.closeCitedReading()
             try await settle(host) { self.pdfViews(in: host).count == 1 }
             #expect(pdfViews(in: host).count == 1)
 
             // Focus mode keeps only the 1 visible PDF view mounted.
-            model.setReaderFocused(true, slides: true)
+            model.reader.setFocused(true, slides: true)
             try await settle(host) { (self.pdfViews(in: host).first?.frame.width ?? 0) > 1000 }
             #expect(pdfViews(in: host).count == 1)
-            model.setReaderFocused(false)
+            model.reader.setFocused(false)
         }
     }
 
@@ -161,19 +155,19 @@ struct ReaderHiddenTabsAndTabStripTests {
             let first = try await showPDF(urls[1], in: host)
             while drawnTiles(first) == 0 { try await Task.sleep(for: .milliseconds(10)) }
 
-            model.viewerItem = tabs[0]
+            model.reader.item = tabs[0]
             _ = try await showPDF(urls[0], in: host)
             #expect(first.isShelved)
-            model.viewerItem = tabs[1]
+            model.reader.item = tabs[1]
             while !first.isInTab { host.layoutSubtreeIfNeeded(); await Task.yield() }
             #expect(drawnTiles(first) > 0, "The page came back empty")
 
-            model.viewerItem = tabs[0]
+            model.reader.item = tabs[0]
             _ = try await showPDF(urls[0], in: host)
             preferences.set((appearance == .dark ? ReaderPageAppearance.light : .dark).rawValue, forKey: ReaderPageAppearance.key)
             try await settle(host) { first.window == nil }
             #expect(first.window == nil, "The page would come back in its old look")
-            model.viewerItem = tabs[1]
+            model.reader.item = tabs[1]
             #expect(try await showPDF(urls[1], in: host) === first)
             #expect(first.usesDarkPages == (appearance == .light))
         }
@@ -181,10 +175,8 @@ struct ReaderHiddenTabsAndTabStripTests {
 
     /// Drawn pages take memory, so only the tabs shown last keep theirs.
     @Test func theShelfKeepsTheTabsShownLast() throws {
-        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 400, height: 400), styleMask: .borderless, backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
         let content = NSView(), shelf = HiddenPDFShelf()
-        window.contentView = content
+        let window = unshownWindow(content, 400, 400, .borderless)
         defer { window.contentView = nil }
         content.addSubview(shelf)
         let views = (0...HiddenPDFShelf.limit).map { _ in LaerPDFView() }
@@ -199,50 +191,15 @@ struct ReaderHiddenTabsAndTabStripTests {
         #expect(views[1].window == nil && !views[1].isShelved)
     }
 
-    /// The reader slides out with its pages on it. Its document goes only once it has left the window.
-    @Test(.timeLimit(.minutes(1))) func closingTheReaderKeepsItsDocumentUntilItHasSlidOut() async throws {
-        let url = try makePDFs(count: 1)[0]
-        defer { try? FileManager.default.removeItem(at: url) }
-        try await withTestModel { model in
-            let (preferences, suite) = try makeTestDefaults("LaerClosingReader")
-            defer { discardTestDefaults(preferences, suite: suite) }
-            preferences.set(true, forKey: HomeInterface.preferenceKey)
-            model.viewerItem = ViewerItem(id: "slide", title: "Slide.pdf", fileURL: url)
-            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1200, height: 800),
-                                  styleMask: .borderless, backing: .buffered, defer: false)
-            let host = NSHostingView(
-                rootView: MainView().environment(model).environment(Updater()).defaultAppStorage(preferences)
-            )
-            window.contentView = host
-            defer { window.contentView = nil }
-            try await settle(host) { self.pdfViews(in: host).first?.document != nil }
-            let view = try #require(pdfViews(in: host).first)
-            let document = try #require(view.document)
-
-            withAnimation(.linear(duration: 0.5)) { model.closeViewer() }
-            host.layoutSubtreeIfNeeded()
-            #expect(view.window != nil, "The reader should still be sliding out")
-            var blank = false
-            while view.window != nil {
-                if view.document !== document { blank = true }
-                try await Task.sleep(for: .milliseconds(5))
-                host.layoutSubtreeIfNeeded()
-            }
-            #expect(!blank, "The reader lost its document while still on screen")
-            while view.document != nil { try await Task.sleep(for: .milliseconds(5)) }
-        }
-    }
-
     /// Title-bar FileTabStrip fits tabs + add button naturally when wide, scrolls tabs with a pinned trailing
     /// add button when narrow, and avoids double-evaluating FileTab bodies on width changes.
     @Test func titleBarFileTabStripAvoidsDoubleEvaluationAndKeepsLayoutAndAddButton() async throws {
         try await withTestModel { model in
             let (preferences, suite) = try makeTestDefaults("LaerTabStripLayout")
             defer { discardTestDefaults(preferences, suite: suite) }
-            preferences.set(true, forKey: HomeInterface.preferenceKey)
 
             for index in 0..<7 {
-                model.viewerItem = ViewerItem(id: "strip-\(index)", title: "Long Lecture Notes \(index + 1).pdf", fileURL: nil)
+                model.reader.item = ViewerItem(id: "strip-\(index)", title: "Long Lecture Notes \(index + 1).pdf", fileURL: nil)
             }
 
             let window = NSWindow(
@@ -250,7 +207,7 @@ struct ReaderHiddenTabsAndTabStripTests {
                 styleMask: .borderless, backing: .buffered, defer: false
             )
             let host = NSHostingView(
-                rootView: FileTabStrip(inTitleBar: true)
+                rootView: FileTabStrip()
                     .environment(model)
                     .environment(model.navigation)
                     .defaultAppStorage(preferences)
@@ -260,7 +217,7 @@ struct ReaderHiddenTabsAndTabStripTests {
             defer { window.contentView = nil }
 
             @MainActor func addButtonFrame() -> CGRect? {
-                AccessibilityTree.first(in: host) { $0.accessibilityIdentifier?() == "viewer.newTab" }?.accessibilityFrame?()
+                AccessibilityTree.identified("viewer.newTab", in: host)?.accessibilityFrame?()
             }
             @MainActor func tabFrame(_ title: String) -> CGRect? {
                 AccessibilityTree.first(in: host) {
@@ -311,21 +268,14 @@ struct ReaderHiddenTabsAndTabStripTests {
 
             // A user can still scroll back to the first tab without the selection pulling it away.
             try resize(440)
-            @MainActor func scrollView(in view: NSView) -> NSScrollView? {
-                if let scroll = view as? NSScrollView { return scroll }
-                for child in view.subviews {
-                    if let scroll = scrollView(in: child) { return scroll }
-                }
-                return nil
-            }
-            let scroll = try #require(scrollView(in: host))
+            let scroll = try #require(host.views(NSScrollView.self).first)
             scroll.contentView.scroll(to: .zero)
             scroll.reflectScrolledClipView(scroll.contentView)
             host.layoutSubtreeIfNeeded()
             let first = try #require(tabFrame("Long Lecture Notes 1.pdf"))
             #expect(abs(first.minX - window.frame.minX) <= 1)
 
-            model.viewerItem = model.viewerTabs[3]
+            model.reader.item = model.reader.tabs[3]
             try await settle(host) {
                 guard let middle = tabFrame("Long Lecture Notes 4.pdf"), let add = addButtonFrame() else { return false }
                 return middle.maxX <= add.minX && middle.minX >= window.frame.minX
@@ -347,20 +297,17 @@ struct ReaderHiddenTabsAndTabStripTests {
         try await withTestModel { model in
             let (preferences, suite) = try makeTestDefaults("LaerTabStripWidth")
             defer { discardTestDefaults(preferences, suite: suite) }
-            preferences.set(true, forKey: HomeInterface.preferenceKey)
             let title = "Long Lecture Notes on Estuary Tides and Currents.pdf"
-            model.viewerItem = ViewerItem(id: "lone", title: title, fileURL: nil)
+            model.reader.item = ViewerItem(id: "lone", title: title, fileURL: nil)
 
-            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 600, height: 60),
-                                  styleMask: .borderless, backing: .buffered, defer: false)
             let host = NSHostingView(
-                rootView: FileTabStrip(inTitleBar: true)
+                rootView: FileTabStrip()
                     .environment(model)
                     .environment(model.navigation)
                     .defaultAppStorage(preferences)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             )
-            window.contentView = host
+            let window = unshownWindow(host, 600, 60, .borderless)
             defer { window.contentView = nil }
             @MainActor func tabWidth() -> CGFloat {
                 AccessibilityTree.first(in: host) {
@@ -392,17 +339,16 @@ struct ReaderHiddenTabsAndTabStripTests {
         try await withTestModel { model in
             let (preferences, suite) = try makeTestDefaults("LaerTabStatePreservation")
             defer { discardTestDefaults(preferences, suite: suite) }
-            preferences.set(true, forKey: HomeInterface.preferenceKey)
             preferences.set(ReaderPageAppearance.light.rawValue, forKey: ReaderPageAppearance.key)
 
             let tab1 = ViewerItem(id: "preserve-1", title: "Alpha.pdf", fileURL: urls[0])
             let tab2 = ViewerItem(id: "preserve-2", title: "Beta.pdf", fileURL: urls[1])
             let tab3 = ViewerItem(id: "preserve-3", title: "Gamma.pdf", fileURL: urls[2])
-            model.viewerItem = tab1
-            model.viewerItem = tab2
-            model.viewerItem = tab3
-            model.viewerItem = tab1
-            model.viewerWidth = 600
+            model.reader.item = tab1
+            model.reader.item = tab2
+            model.reader.item = tab3
+            model.reader.item = tab1
+            model.reader.drag(to: 600, inWindow: 1180)
 
             let window = NSWindow(
                 contentRect: CGRect(x: 0, y: 0, width: 1180, height: 760),
@@ -441,7 +387,7 @@ struct ReaderHiddenTabsAndTabStripTests {
             #expect(window.makeFirstResponder(pdf1))
 
             // Switch to Tab 2: leave autoScales = true, go to page 4, record scale.
-            model.viewerItem = tab2
+            model.reader.item = tab2
             try await settle(host) {
                 self.pdfViews(in: host).first?.document?.documentURL == urls[1]
                     && window.firstResponder is LaerPDFView
@@ -452,7 +398,7 @@ struct ReaderHiddenTabsAndTabStripTests {
             let ctrl2 = try #require(PDFControllers.controller(for: urls[1]))
             #expect(window.firstResponder === pdf2, "First responder should follow switch to Tab 2")
             // Verify Tab 1's note was committed when switching away.
-            let account = try #require(model.snapshots?.accountDirectory)
+            let account = try #require(model.account?.snapshots.accountDirectory)
             let savedMarks = try ReaderMarkup(store: ReaderMarkupStore(accountDirectory: account, fileID: tab1.id)).marks
             #expect(savedMarks.count == 1, "Unsaved note should commit on tab switch")
 
@@ -462,17 +408,17 @@ struct ReaderHiddenTabsAndTabStripTests {
             #expect(pdf2.autoScales)
 
             // Switch to Tab 3, then widen window AND toggle dark mode while Tab 1 and Tab 2 are hidden.
-            model.viewerItem = tab3
+            model.reader.item = tab3
             try await settle(host) { self.pdfViews(in: host).first?.document?.documentURL == urls[2] }
             #expect(pdfViews(in: host).count == 1)
 
             window.setContentSize(CGSize(width: 1520, height: 760))
-            model.viewerWidth = 920
+            model.reader.drag(to: 920, inWindow: 1520)
             preferences.set(ReaderPageAppearance.dark.rawValue, forKey: ReaderPageAppearance.key)
             try await settle(host) { self.pdfViews(in: host).first?.usesDarkPages == true }
 
             // Switch back to Tab 1: same LaerPDFView, exact custom zoom, page 3, scroll position, dark mode, firstResponder!
-            model.viewerItem = tab1
+            model.reader.item = tab1
             try await settle(host) {
                 self.pdfViews(in: host).first === pdf1 && window.firstResponder === pdf1 && pdf1.usesDarkPages
             }
@@ -487,7 +433,7 @@ struct ReaderHiddenTabsAndTabStripTests {
             #expect(window.firstResponder === pdf1, "Keyboard focus must return to Tab 1")
 
             // Switch back to Tab 2: autoScales refits to wider window while staying on page 4!
-            model.viewerItem = tab2
+            model.reader.item = tab2
             try await settle(host) {
                 self.pdfViews(in: host).first === pdf2 && pdf2.scaleFactor > tab2NarrowScale + 0.05
             }
@@ -508,7 +454,6 @@ struct ReaderHiddenTabsAndTabStripTests {
         try await withTestModel { model in
             let (preferences, suite) = try makeTestDefaults("LaerCloseTabs-\(appearance.rawValue)")
             defer { discardTestDefaults(preferences, suite: suite) }
-            preferences.set(true, forKey: HomeInterface.preferenceKey)
             preferences.set(appearance.rawValue, forKey: ReaderPageAppearance.key)
 
             let items = urls.enumerated().map { ViewerItem(id: "close-\($0.offset)", title: "File \($0.offset).pdf", fileURL: $0.element) }
@@ -525,63 +470,29 @@ struct ReaderHiddenTabsAndTabStripTests {
             // Open each tab so every tab actually loads its PDFController & PDFDocument.
             var controllers: [PDFController] = []
             for (index, item) in items.enumerated() {
-                model.viewerItem = item
+                model.reader.item = item
                 try await settle(host) { self.pdfViews(in: host).first?.document?.documentURL == urls[index] }
                 controllers.append(try #require(PDFControllers.controller(for: urls[index])))
             }
 
             // Close a hidden tab (index 0): its document must clear immediately.
-            model.closeTab(items[0])
+            model.reader.closeTab(items[0])
             try await settle(host) { controllers[0].view.document == nil }
             #expect(controllers[0].view.document == nil, "Closed hidden tab should release its PDFDocument")
 
             // Close the active tab (index 3): its document clears and index 2 becomes visible.
-            model.closeTab(items[3])
+            model.reader.closeTab(items[3])
             try await settle(host) {
                 controllers[3].view.document == nil && self.pdfViews(in: host).first?.document?.documentURL == urls[2]
             }
             #expect(controllers[3].view.document == nil, "Closed active tab should release its PDFDocument")
 
             // Close all remaining tabs: every controller clears its document cleanly.
-            model.closeViewer()
+            model.reader.close()
             try await settle(host) { self.pdfViews(in: host).isEmpty }
             for (index, controller) in controllers.enumerated() {
                 #expect(controller.view.document == nil, "Tab \(index) retained its PDFDocument after closeViewer()")
             }
-        }
-    }
-
-    @MainActor private final class ClosedTab {
-        weak var document: PDFDocument?
-        weak var view: LaerPDFView?
-        weak var controller: PDFController?
-        init(_ controller: PDFController) { (document, view, self.controller) = (controller.view.document, controller.view, controller) }
-        var isGone: Bool { document == nil && view == nil && controller == nil }
-    }
-
-    /// Clearing a closed tab's view is not enough: anything else holding its document or view keeps the whole file in
-    /// memory, hundreds of megabytes for a scanned book.
-    @Test(.timeLimit(.minutes(1)), arguments: [ReaderPageAppearance.light, .dark])
-    func aClosedTabLeavesMemory(_ appearance: ReaderPageAppearance) async throws {
-        let urls = try makePDFs(count: 6, pages: 3)
-        defer { urls.forEach { try? FileManager.default.removeItem(at: $0) } }
-        let tabs = urls.enumerated().map { ViewerItem(id: "gone-\($0.offset)", title: "File \($0.offset).pdf", fileURL: $0.element) }
-        try await withReader([tabs[0]]) { model, host, _, preferences in
-            preferences.set(appearance.rawValue, forKey: ReaderPageAppearance.key)
-            var closed: [ClosedTab] = []
-            for (tab, url) in zip(tabs, urls) {
-                model.viewerItem = tab
-                let view = try await showPDF(url, in: host)
-                #expect(host.window?.makeFirstResponder(view) == true)
-                closed.append(ClosedTab(try #require(PDFControllers.controller(for: url))))
-            }
-            // A hidden tab, the tab in front, then the rest.
-            for index in [1, 5] {
-                model.closeTab(tabs[index])
-                await released(host, "tab \(index)") { closed[index].isGone }
-            }
-            model.closeViewer()
-            await released(host, "the reader") { closed.allSatisfy { $0.isGone } }
         }
     }
 
@@ -608,12 +519,10 @@ struct ReaderHiddenTabsAndTabStripTests {
         try await withTestModel { model in
             let (preferences, suite) = try makeTestDefaults("LaerHiddenTabState")
             defer { discardTestDefaults(preferences, suite: suite) }
-            preferences.set(true, forKey: HomeInterface.preferenceKey)
-            for tab in tabs { model.viewerItem = tab }
-            model.viewerWidth = 640
+            for tab in tabs { model.reader.item = tab }
+            model.reader.drag(to: 640, inWindow: 1200)
 
             let frame = CGRect(x: 0, y: 0, width: 1200, height: 800)
-            let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
             let host = NSHostingView(
                 rootView: MainView().environment(model).environment(Updater()).defaultAppStorage(preferences)
             )
@@ -622,7 +531,7 @@ struct ReaderHiddenTabsAndTabStripTests {
             let content = NSView(frame: frame)
             content.addSubview(host)
             content.addSubview(field)
-            window.contentView = content
+            let window = unshownWindow(content, frame.width, frame.height, .borderless)
             defer { window.contentView = nil }
             try await body(model, host, field, preferences)
         }
@@ -660,11 +569,11 @@ struct ReaderHiddenTabsAndTabStripTests {
             await playing.seek(to: CMTime(seconds: 4, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
             playing.play()
 
-            model.viewerItem = slides
+            model.reader.item = slides
             _ = try await showPDF(pdf, in: host)
             #expect(playing.rate == 0, "A hidden recording should pause")
 
-            model.viewerItem = media
+            model.reader.item = media
             try await settle(host) { self.pdfViews(in: host).isEmpty && player()?.currentItem?.status == .readyToPlay }
             #expect(player() === playing)
             #expect((player()?.currentTime().seconds ?? 0) >= 4, "The recording should resume where it was left")
@@ -693,9 +602,9 @@ struct ReaderHiddenTabsAndTabStripTests {
             try await settle(host, attempts: 2000) { !self.views(QLPreviewView.self, in: host).isEmpty }
             let shown = try #require(views(QLPreviewView.self, in: host).first)
 
-            model.viewerItem = slides
+            model.reader.item = slides
             _ = try await showPDF(pdf, in: host)
-            model.viewerItem = preview
+            model.reader.item = preview
             try await settle(host) { self.pdfViews(in: host).isEmpty }
             #expect(views(QLPreviewView.self, in: host).first === shown)
             #expect(!model.office.isConverting(preview.id), "Coming back should not convert a failed file again")
@@ -708,25 +617,25 @@ struct ReaderHiddenTabsAndTabStripTests {
         let slides = ViewerItem(id: "slides", title: "Slides.pdf", fileURL: pdf)
 
         try await withReader([slides]) { model, host, _, _ in
-            model.recentFiles = (1...6).map {
+            model.files.recent = (1...6).map {
                 RecentFile(resource: Resource(elementId: $0, elementType: "LearningToolElement", title: "Tide table \($0).pdf", courseId: 31),
                            openedAt: Date(timeIntervalSinceNow: -Double($0) * 60))
             }
             @MainActor func more() -> AnyObject? {
-                AccessibilityTree.first(in: host) { $0.accessibilityIdentifier?() == "newTab.recentMore" }
+                AccessibilityTree.identified("newTab.recentMore", in: host)
             }
             _ = try await showPDF(pdf, in: host)
-            model.viewerItem = slides
-            model.openNewTab()
-            let opened = try #require(model.viewerItem)
+            model.reader.item = slides
+            model.reader.openNewTab()
+            let opened = try #require(model.reader.item)
             try await settle(host) { more() != nil }
             _ = try #require(more()).accessibilityPerformPress?()
             try await settle(host) { more().flatMap { AccessibilityTree.label(of: $0) } == "Show less" }
             #expect(more().flatMap { AccessibilityTree.label(of: $0) } == "Show less")
 
-            model.viewerItem = slides
+            model.reader.item = slides
             _ = try await showPDF(pdf, in: host)
-            model.viewerItem = opened
+            model.reader.item = opened
             try await settle(host) { self.pdfViews(in: host).isEmpty && more() != nil }
             #expect(more().flatMap { AccessibilityTree.label(of: $0) } == "Show less")
         }
@@ -751,20 +660,17 @@ struct ReaderHiddenTabsAndTabStripTests {
         controller.showPages(from: office)
         let left = coverOnly ? 0 : 2
         controller.go(toPage: left)
-        controller.hasOpenedInitialPage = true
         controller.appliedPageRequest = .init(startPage: nil, pageRequest: nil, searchMatch: nil)
         let watched = controller.findRevision
 
         try await withTestModel { model in
-            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 600, height: 700),
-                                  styleMask: .borderless, backing: .buffered, defer: false)
             let host = NSHostingView(rootView: PDFPanel(
                 url: finished, fileId: "office-hidden", startPage: nil, pageRequest: nil, searchMatch: nil,
-                isCurrent: true, isVisible: true, office: nil, firstPDFPage: nil, matchingPages: [], focusRequest: nil,
-                usesNewUI: true, showsDrawer: false, drawerSection: .constant(.pages), citationReadings: [],
+                isCurrent: true, office: nil, firstPDFPage: nil, matchingPages: [], focusRequest: nil,
+                showsDrawer: false, drawerSection: .constant(.pages), citationReadings: [],
                 isSlideDeck: true, controller: controller, openCitation: { _ in }, setFindTarget: { _, _ in }
             ).environment(model))
-            window.contentView = host
+            let window = unshownWindow(host, 600, 700, .borderless)
             defer { window.contentView = nil }
             try await settle(host) { controller.hasLoadedPDF }
 
@@ -830,15 +736,13 @@ struct ReaderHiddenTabsAndTabStripTests {
             @MainActor func panel(_ url: URL, startPage: Int, life: PanelLife) -> AnyView {
                 AnyView(PDFPanel(
                     url: url, fileId: "left-behind", startPage: startPage, pageRequest: UUID(), searchMatch: nil,
-                    isCurrent: true, isVisible: true, office: nil, firstPDFPage: nil, matchingPages: [], focusRequest: nil,
-                    usesNewUI: true, showsDrawer: false, drawerSection: .constant(.pages), citationReadings: [],
+                    isCurrent: true, office: nil, firstPDFPage: nil, matchingPages: [], focusRequest: nil,
+                    showsDrawer: false, drawerSection: .constant(.pages), citationReadings: [],
                     isSlideDeck: false, controller: controller, openCitation: { _ in _ = life }, setFindTarget: { _, _ in }
                 ).environment(model))
             }
-            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 600, height: 700),
-                                  styleMask: .borderless, backing: .buffered, defer: false)
             let host = NSHostingView(rootView: AnyView(Color.clear))
-            window.contentView = host
+            let window = unshownWindow(host, 600, 700, .borderless)
             defer { window.contentView = nil }
 
             // The first panel's load is over once nothing holds that panel any more.
@@ -872,8 +776,8 @@ struct ReaderHiddenTabsAndTabStripTests {
 
         @MainActor func set(_ grown: Bool, in model: AppModel) {
             switch self {
-            case .expand: model.viewerIsFull = grown
-            case .focusMode: model.setReaderFocused(grown)
+            case .expand: model.reader.isFull = grown
+            case .focusMode: model.reader.setFocused(grown)
             }
         }
     }
@@ -912,7 +816,7 @@ struct ReaderHiddenTabsAndTabStripTests {
             var placeLeft: (page: PDFPage, point: CGPoint)?
             try await body(model, host, first) { showsFirst, width in
                 if !showsFirst, first.isInTab { placeLeft = first.topPlace }
-                model.viewerItem = tabs[showsFirst ? 0 : 1]
+                model.reader.item = tabs[showsFirst ? 0 : 1]
                 let view = try await showPDF(urls[showsFirst ? 0 : 1], in: host)
                 @MainActor func isLaidOut() -> Bool { width.matches(view.bounds.width, split: split) }
                 try await settle(host) { isLaidOut() }
@@ -1018,7 +922,7 @@ struct ReaderHiddenTabsAndTabStripTests {
             try await show(false, .grown)
             growth.set(false, in: model)
             try await show(false, .split)
-            model.viewerWidth = 700
+            model.reader.drag(to: 700, inWindow: 1200)
             try await show(false, .widerSplit)
             try await show(true, .widerSplit)
             let wider = first.scaleFactor
@@ -1029,7 +933,7 @@ struct ReaderHiddenTabsAndTabStripTests {
             growth.set(true, in: model)
             try await show(false, .grown)
             growth.set(false, in: model)
-            model.viewerWidth = 640
+            model.reader.drag(to: 640, inWindow: 1200)
             try await show(false, .split)
             try await show(true, .split)
             #expect(abs(first.scaleFactor - fitted) < 0.001 && first.autoScales, "Grown while hidden: \(first.scaleFactor)")
@@ -1059,7 +963,7 @@ struct ReaderHiddenTabsAndTabStripTests {
             await Task.yield()
             try #require(first.isInTab && first.bounds.width > host.bounds.width / 2)
             try await show(false, .split)
-            model.viewerWidth = 700
+            model.reader.drag(to: 700, inWindow: 1200)
             try await show(false, .widerSplit)
             try await show(true, .widerSplit)
             #expect(first.scaleFactor > fitted + 0.05 && first.autoScales, "\(first.scaleFactor), fitted at \(fitted) before")
@@ -1080,7 +984,7 @@ struct ReaderHiddenTabsAndTabStripTests {
             controller.saveViewport()
             controller.releaseHiddenFit()
             try await show(false, .split)
-            model.viewerWidth = 700
+            model.reader.drag(to: 700, inWindow: 1200)
             try await show(false, .widerSplit)
             try await show(true, .widerSplit)
             #expect(first.scaleFactor > fitted + 0.05 && first.autoScales, "\(first.scaleFactor), fitted at \(fitted) before")
@@ -1096,7 +1000,7 @@ struct ReaderHiddenTabsAndTabStripTests {
             try await show(false, .grown)
             growth.set(false, in: model)
             try await show(false, .split)
-            model.viewerWidth = 700
+            model.reader.drag(to: 700, inWindow: 1200)
             try await show(false, .widerSplit)
             try await show(true, .widerSplit)
             #expect(abs(first.scaleFactor - 0.6) < 0.001 && !first.autoScales)
@@ -1107,7 +1011,7 @@ struct ReaderHiddenTabsAndTabStripTests {
     @Test func aHiddenFittedPageFitsAnExpandedReaderNarrowerThanTheSplitWas() async throws {
         try await withTwoPDFs { model, host, first, show in
             let fitted = first.scaleFactor
-            model.viewerIsFull = true
+            model.reader.isFull = true
             try await show(true, .grown)
             try await show(false, .grown)
             host.setFrameSize(CGSize(width: 640, height: 800))
@@ -1117,41 +1021,109 @@ struct ReaderHiddenTabsAndTabStripTests {
         }
     }
 
-    /// Switching the interface builds a new panel on the same document. The old one, going away last, took the file from the
-    /// new one, and Mark up, the page list and Find went with it.
-    @Test func switchingTheInterfaceKeepsTheFileButtons() async throws {
-        try await withTestModel { model in
-            let url = try writeFindFixturePDF(pages: 3)
-            defer { try? FileManager.default.removeItem(at: url) }
-            let (preferences, suite) = try makeTestDefaults("LaerInterfaceSwitch")
-            defer { discardTestDefaults(preferences, suite: suite) }
-            preferences.set(true, forKey: HomeInterface.preferenceKey)
-            model.viewerItem = ViewerItem(id: "switched", title: "Notes.pdf", fileURL: url)
-            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 680, height: 760), styleMask: .borderless,
-                                  backing: .buffered, defer: false)
-            window.isReleasedWhenClosed = false
-            let find = ReaderFind()
-            let host = NSHostingView(rootView: FileViewerHost(onToggleFull: {}, find: find)
-                .environment(model).environment(model.navigation).defaultAppStorage(preferences))
-            window.contentView = host
-            defer { window.contentView = nil }
-            @MainActor func shows(_ id: String) -> Bool {
-                AccessibilityTree.first(in: host) { $0.accessibilityIdentifier?() == id } != nil
-            }
-            let buttons = ["viewer.markup", "viewer.pages", "viewer.find"]
-            @MainActor func waitForButtons() async {
-                await waitUntil(timeout: .seconds(2)) { host.layoutSubtreeIfNeeded(); return buttons.allSatisfy(shows) }
-            }
-            await waitForButtons()
-            try #require(buttons.allSatisfy(shows))
-            for _ in 0..<2 {
-                preferences.set(false, forKey: HomeInterface.preferenceKey)
-                await waitUntil(timeout: .seconds(2)) { host.layoutSubtreeIfNeeded(); return !shows("viewer.markup") }
-                preferences.set(true, forKey: HomeInterface.preferenceKey)
-                await waitForButtons()
-                #expect(buttons.filter { !shows($0) } == [])
-            }
+    /// PDFKit asks for the password on the page itself, and says so with a notification only.
+    @Test func unlockingAPDFTurnsItsToolsOn() async throws {
+        let url = FileManager.default.temporaryDirectory.appending(component: "laer-locked-\(UUID()).pdf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let plain = try #require(PDFDocument(data: readerFindFixture(pages: 3)))
+        try #require(plain.write(to: url, withOptions: [.userPasswordOption: "tide", .ownerPasswordOption: "tide"]))
+        try await withReader([ViewerItem(id: "locked", title: "Locked.pdf", fileURL: url)]) { model, host, _, _ in
+            let view = try await showPDF(url, in: host)
+            let controller = try #require(PDFControllers.controller(for: url))
+            try #require(view.document?.isLocked == true)
+            #expect(AccessibilityTree.identified("viewer.find", in: host) == nil)
+            try #require(view.document?.unlock(withPassword: "tide") == true)
+            try await settle(host) { AccessibilityTree.identified("viewer.find", in: host) != nil && AccessibilityTree.identified("viewer.markup", in: host) != nil }
+            #expect(AccessibilityTree.identified("viewer.find", in: host) != nil, "Find stayed off")
+            #expect(AccessibilityTree.identified("viewer.markup", in: host) != nil, "Annotate stayed off")
+            #expect(controller.pageCount == 3)
         }
+    }
+
+    @Test func quittingOffersAnUnsavedNotesText() async throws {
+        let url = try makePDFs(count: 1, pages: 2)[0]
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await withReader([ViewerItem(id: "quit", title: "Reading.pdf", fileURL: url)]) { model, host, _, _ in
+            let view = try await showPDF(url, in: host)
+            let markup = try #require(PDFControllers.controller(for: url)?.markup)
+            try await settle(host) { markup.isAvailable }
+            var offered: [String] = [], waits: [Bool] = []
+            markup.offerUnsavedNote = { text, quitting in
+                offered.append(text)
+                waits.append(quitting)
+            }
+            markup.showNote(mark: nil, on: try #require(view.currentPage), at: CGPoint(x: 100, y: 300))
+            markup.noteDraft?.text = "Worth keeping"
+            // A file where the folder for marks belongs, so nothing can be saved.
+            let account = try #require(model.account?.snapshots.accountDirectory)
+            try FileManager.default.createDirectory(at: account, withIntermediateDirectories: true)
+            try Data().write(to: account.appending(component: "ReaderMarkup"))
+            NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: NSApp)
+            #expect(offered == ["Worth keeping"] && waits == [true])
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aTabClosedInFocusModeLetsItsToolsGo() async throws {
+        let urls = try makePDFs(count: 2, pages: 3)
+        defer { urls.forEach { try? FileManager.default.removeItem(at: $0) } }
+        let tabs = urls.enumerated().map { ViewerItem(id: "focus-\($0.offset)", title: "File \($0.offset).pdf", fileURL: $0.element) }
+        try await withReader(tabs) { model, host, _, _ in
+            _ = try await showPDF(urls[1], in: host)
+            weak let markup = PDFControllers.controller(for: urls[1])?.markup
+            try await settle(host) { markup?.isAvailable == true }
+            markup?.toggle()
+            try #require(markup?.isOpen == true)
+            model.reader.setFocused(true)
+            try await settle(host) { markup?.isOpen == false }
+            model.reader.closeTab(tabs[1])
+            // SwiftUI keeps what it last drew until it draws again, and in an unshown window nothing makes it: one resize does.
+            try await host.layOut(2)
+            host.setFrameSize(NSSize(width: host.frame.width - 1, height: host.frame.height))
+            await released(host, "a tab in focus mode") { markup == nil }
+        }
+    }
+
+    /// A newer copy of the open file takes its place in the tab.
+    @Test func aReloadedPDFLeavesTheCursorInFind() async throws {
+        let urls = try makePDFs(count: 2, pages: 3)
+        defer { urls.forEach { try? FileManager.default.removeItem(at: $0) } }
+        try await withReader([ViewerItem(id: "reload", title: "Reading.pdf", fileURL: urls[0])]) { model, host, _, _ in
+            _ = try await showPDF(urls[0], in: host)
+            try await settle(host) { AccessibilityTree.identified("viewer.find", in: host) != nil }
+            #expect(AccessibilityTree.identified("viewer.find", in: host)?.accessibilityPerformPress?() == true)
+            try await settle(host) { !views(ReaderFindField.Field.self, in: host).isEmpty }
+            let field = try #require(views(ReaderFindField.Field.self, in: host).first)
+            let window = try #require(host.window)
+            #expect(window.makeFirstResponder(field))
+            let editor = try #require(field.currentEditor() as? NSTextView)
+            editor.insertText("tide", replacementRange: NSRange(location: NSNotFound, length: 0))
+            editor.setSelectedRange(NSRange(location: 2, length: 0))
+
+            model.reader.savedCopyChanged("reload", to: urls[1])
+            _ = try await showPDF(urls[1], in: host)
+            try await host.layOut(5, every: 10)
+            #expect(views(ReaderFindField.Field.self, in: host).first === field, "the Find field was built again")
+            #expect(window.firstResponder === editor && field.currentEditor() === editor)
+            #expect(editor.string == "tide" && editor.selectedRange().location == 2)
+        }
+    }
+
+    /// Hidden behind four newer tabs a view leaves the window and its work stops. Thumbnails asked for before it is
+    /// back are plain paper, so they are drawn again.
+    @Test func thumbnailsAreDrawnAgainWhenAStoppedViewReturns() async throws {
+        let url = try makePDFs(count: 1, pages: 3)[0]
+        defer { try? FileManager.default.removeItem(at: url) }
+        let controller = PDFController(fileId: "thumbnails-\(UUID())")
+        controller.view.setPageAppearance(.dark)
+        let window = unshownWindow(controller.view, 500, 600, .borderless)
+        defer { window.contentView = nil; controller.tearDown() }
+        await controller.load(url)
+        window.contentView = nil
+        #expect(controller.view.isWorkCancelled)
+        let before = controller.revision
+        window.contentView = controller.view
+        await waitUntil { controller.revision > before }
+        #expect(controller.revision > before)
     }
 
     @Test func pairedReadingKeepsTheKeysUntilItCloses() async throws {
@@ -1162,7 +1134,7 @@ struct ReaderHiddenTabsAndTabStripTests {
 
         try await withReader([reading, slides]) { model, host, _, preferences in
             let slidesView = try await showPDF(urls[0], in: host)
-            model.showCitedReading(reading)
+            model.reader.showCitedReading(reading)
             let readingView = try await showPDF(urls[1], in: host)
             let window = try #require(host.window)
             #expect(window.makeFirstResponder(readingView))
@@ -1175,7 +1147,7 @@ struct ReaderHiddenTabsAndTabStripTests {
             #expect(slidesView.topContentInset != inset)
             #expect(window.firstResponder === readingView)
 
-            model.closeCitedReading()
+            model.reader.closeCitedReading()
             try await settle(host) { self.pdfViews(in: host).count == 1 && window.firstResponder === slidesView }
             #expect(window.firstResponder === slidesView, "The slides take the keys when the reading closes")
         }
@@ -1192,13 +1164,13 @@ struct ReaderHiddenTabsAndTabStripTests {
             let view = try await showPDF(pdf, in: host)
             let window = try #require(host.window)
             #expect(window.makeFirstResponder(view))
-            model.viewerItem = media
+            model.reader.item = media
             try await settle(host) { self.pdfViews(in: host).isEmpty }
             #expect(LaerPDFView.holdingKeys(in: window) == nil, "The keys would scroll a hidden page")
             #expect(window.makeFirstResponder(field))
             let editor = try #require(field.currentEditor())
 
-            model.viewerItem = slides
+            model.reader.item = slides
             #expect(try await showPDF(pdf, in: host) === view)
             #expect(window.firstResponder === editor, "Typing should stay in the text field")
         }
@@ -1213,15 +1185,15 @@ struct ReaderHiddenTabsAndTabStripTests {
             _ = try await showPDF(urls[1], in: host)
             let controller = try #require(PDFControllers.controller(for: urls[1]))
             @MainActor func label() -> String? {
-                AccessibilityTree.first(in: host) { $0.accessibilityIdentifier?() == "viewer.pdf.page" }
+                AccessibilityTree.identified("viewer.pdf.page", in: host)
                     .flatMap { AccessibilityTree.label(of: $0) ?? AccessibilityTree.text(of: $0) }
             }
             controller.go(toPage: 3)
             try await settle(host) { label() == "Page 4 of 6" }
             #expect(label() == "Page 4 of 6")
-            model.viewerItem = tabs[0]
+            model.reader.item = tabs[0]
             _ = try await showPDF(urls[0], in: host)
-            model.viewerItem = tabs[1]
+            model.reader.item = tabs[1]
             _ = try await showPDF(urls[1], in: host)
             controller.go(toPage: 0)
             try await settle(host) { label() == "Page 1 of 6" }

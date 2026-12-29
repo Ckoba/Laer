@@ -1,119 +1,111 @@
 import AppKit
 import SwiftUI
 
-/// A plan's description. Its first line is a row like the files under it, and stays that row whether the rest is
-/// folded or not: the same place, type and click target, so a second click where the first one landed always
-/// undoes it. Opening only adds the lines below. (Owner, 22 Dec 2026: "the button should never change place once
-/// clicked".) Dragging selects the words; only a plain click on the first line folds them away.
+/// A plan's description: one line, with "more" at its end when there is more. A click anywhere on it opens it, and a click
+/// on the open text folds it again, so the second click never needs another place than the first (owner, 22 Dec 2026: "the
+/// button should never change place once clicked"). Dragging selects the words.
 struct NewCourseDescription: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var overRow = false
+    @State private var isOver = false
+    /// The line's, for the words that fit it with "more" right after them.
+    @State private var width: CGFloat?
+    let tokens: NewUITokens
 
     let planID: Int
     let text: String
+    /// The text without its line breaks.
+    let oneLine: String
     let ink: Color
-    let strongInk: Color
+    let quietInk: Color
+    var marks: NewCourseSearchMarks?
+    /// It is longer than a line.
+    let folds: Bool
     let isOpen: Bool
-    /// Nil while measuring an offscreen plan: skips the disclosure button, hover tracking and selectable text.
+    /// Nil while measuring an offscreen plan: skips the button, hover tracking and selectable text.
     let hover: NewHoverFlag?
     /// Nil when a search shows the text because it matched there.
     let toggle: (() -> Void)?
 
-    /// A file row's height, its icon column and the gap to its name.
-    static let rowHeight = Size.listRowCompact
-    private static let iconSlot: CGFloat = 18
-    static let lineSpacing: CGFloat = 3
-    static let lineHeight = ceil(NSLayoutManager().defaultLineHeight(for: NewUITokens.nativeFont(.body)))
-    static let textLeading = Space.rowInset + iconSlot + Space.s8
-    private static let textTop = (rowHeight - lineHeight) / 2
+    static let less = "\u{A0} " + String(localized: "less")
+    private static let font = Font.system(size: TypeScale.control)
+    private static let native = NSFont.systemFont(ofSize: TypeScale.control)
+    private static let more = String(localized: "more")
+    private static let moreWidth = ceil((more as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: TypeScale.control, weight: .medium)]).width) + 1
 
     var body: some View {
-        if fitsOneLineAtMost {
-            // Nothing to unfold where the whole text already shows, so no control offers to, and the words start on
-            // the title's edge, like the time above them.
-            ViewThatFits(in: .horizontal) {
-                Text(verbatim: text)
-                    .font(NewUITokens.font(.body))
-                    .foregroundStyle(ink)
-                    .fixedSize()
-                    .modifier(NewCourseSelectableOnceHovered(hover: hover))
-                    .padding(.leading, Space.rowInset)
-                    .padding(.trailing, Space.rowInset)
-                    .frame(height: Self.rowHeight)
-                folding
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        } else {
-            folding
-        }
-    }
-
-    private var fitsOneLineAtMost: Bool {
-        !text.contains(where: \.isNewline)
-            && (text as NSString).size(withAttributes: [.font: NewUITokens.nativeFont(.body)]).width <= NewUITokens.proseMeasure
-    }
-
-    @ViewBuilder private var folding: some View {
-        let base = ZStack(alignment: .topLeading) {
-            if toggle != nil {
-                if hover != nil {
-                    row
-                } else {
-                    Color.clear.frame(height: Self.rowHeight)
-                }
-            }
-            words
-                .frame(maxWidth: NewUITokens.proseMeasure, alignment: .topLeading)
-                .padding(.top, Self.textTop)
-                .padding(.bottom, Self.textTop)
-                .padding(.leading, toggle == nil ? Space.rowInset : Self.textLeading)
-                .padding(.trailing, Space.rowInset)
-        }
-        .frame(maxWidth: .infinity, alignment: .topLeading)
-        .clipped()
-        if hover != nil {
-            base.onContinuousHover { phase in
-                let over = if case .active(let point) = phase { point.y <= Self.rowHeight } else { false }
-                if over != overRow { overRow = over }
-            }
-        } else {
-            base
-        }
-    }
-
-    /// The row under the words. Open, it takes no hover fill, which would mark one line of a paragraph; the chevron
-    /// darkens instead.
-    private var row: some View {
-        NewHomeButton(shaped: isOpen, radius: Radius.m, action: { act() }) {
-            Image(systemName: Symbol.disclosure)
-                .font(.system(size: GlyphSize.micro, weight: .semibold))
-                .foregroundStyle(overRow ? strongInk : ink)
-                .rotationEffect(.degrees(isOpen ? 90 : 0))
-                .frame(width: Self.iconSlot)
-                .padding(.leading, Space.rowInset)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .frame(height: Self.rowHeight)
-        }
-        .accessibilityLabel(isOpen ? "Hide description" : "Show description")
-        .accessibilityIdentifier("course.description.\(planID)")
-    }
-
-    @ViewBuilder private var words: some View {
-        if isOpen, hover?.holdsText == true {
-            NewCourseDescriptionText(
-                text: text, ink: NSColor(ink),
-                fold: toggle.map { _ in FoldClick(height: Self.rowHeight - Self.textTop, action: { act() }) }
-            )
-        } else {
-            Text(verbatim: text)
-                .font(NewUITokens.font(.body))
+        if !folds {
+            Text(tokens.marking(marks?.places(in: oneLine), in: oneLine))
+                .font(Self.font)
                 .foregroundStyle(ink)
-                .lineSpacing(Self.lineSpacing)
-                .lineLimit(isOpen ? nil : 1)
-                .truncationMode(.tail)
-                .fixedSize(horizontal: false, vertical: true)
-                .allowsHitTesting(false)
+                .lineLimit(1)
+                .modifier(NewCourseSelectableOnceHovered(hover: hover))
+        } else if isOpen || toggle == nil {
+            open
+        } else {
+            closed
         }
+    }
+
+    private var closed: some View {
+        let words = HStack(alignment: .firstTextBaseline, spacing: Space.s8) {
+            Text(verbatim: width.map { WholeWordText.cut(oneLine, font: Self.native, width: $0 - Self.moreWidth - Space.s8) } ?? oneLine)
+                .foregroundStyle(ink)
+                .lineLimit(1)
+                .accessibilityLabel(oneLine)
+            // Its weight tells it from the words it follows; in full ink it was louder than they are.
+            Text(Self.more).fontWeight(.medium).foregroundStyle(isOver ? tokens.text : tokens.muted).fixedSize()
+        }
+        .font(Self.font)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        return Group {
+            if hover != nil {
+                button(label: "Show description") { words }.highlightOnHover { isOver = $0 }
+            } else {
+                words
+            }
+        }
+    }
+
+    private func button<Label: View>(label: LocalizedStringKey, @ViewBuilder _ content: @escaping () -> Label) -> some View {
+        NewHomeButton(shaped: true, radius: Radius.chip, chromeInset: -Space.s4, action: act, label: content)
+            .accessibilityLabel(label)
+            .accessibilityIdentifier("course.description.\(planID)")
+    }
+
+    @ViewBuilder private var open: some View {
+        let words = Group {
+            if hover?.holdsText == true {
+                NewCourseDescriptionText(
+                    text: text, marks: marks?.places(in: text) ?? [], markInk: NSColor(tokens.courseMark), less: toggle == nil ? "" : Self.less, ink: NSColor(ink), quietInk: NSColor(quietInk),
+                    fold: toggle.map { _ in FoldClick(height: .greatestFiniteMagnitude, action: { act() }) }
+                )
+            } else {
+                Text(whole)
+                    .font(Self.font)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .allowsHitTesting(false)
+            }
+        }
+        .frame(maxWidth: NewCoursePlanLook.noteMeasure, alignment: .topLeading)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        if hover != nil, toggle != nil {
+            words.background {
+                // The keyboard's and VoiceOver's way to fold it.
+                button(label: "Hide description") { Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity) }
+            }
+        } else {
+            words
+        }
+    }
+
+    private var marked: AttributedString { tokens.marking(marks?.places(in: text), in: text) }
+
+    private var whole: AttributedString {
+        var words = marked, less = AttributedString(toggle == nil ? "" : Self.less)
+        words.foregroundColor = ink
+        less.foregroundColor = quietInk
+        return words + less
     }
 
     private func act() {
@@ -122,10 +114,16 @@ struct NewCourseDescription: View {
 }
 
 /// The open description's words as AppKit text, which tells a click from a drag: SwiftUI's selectable text keeps
-/// every click for itself, so nothing under or over it could fold the description from its own first line.
+/// every click for itself, so nothing under or over it could fold the description.
 struct NewCourseDescriptionText: NSViewRepresentable {
     let text: String
+    /// What a search found, in UTF-16.
+    var marks: [Range<Int>] = []
+    var markInk = NSColor.clear
+    /// Follows the text, and is not part of it.
+    var less = ""
     let ink: NSColor
+    var quietInk = NSColor.secondaryLabelColor
     let fold: FoldClick?
 
     func makeNSView(context: Context) -> TextView {
@@ -143,13 +141,12 @@ struct NewCourseDescriptionText: NSViewRepresentable {
 
     func updateNSView(_ view: TextView, context: Context) {
         view.fold = fold
-        guard view.shown?.text != text || view.shown?.ink != ink else { return }
-        view.shown = (text, ink)
-        let style = NSMutableParagraphStyle()
-        style.lineSpacing = NewCourseDescription.lineSpacing
-        view.textStorage?.setAttributedString(NSAttributedString(string: text, attributes: [
-            .font: NewUITokens.nativeFont(.body), .foregroundColor: ink, .paragraphStyle: style
-        ]))
+        let words = NSMutableAttributedString(string: text, attributes: [.font: NewCoursePlanLook.font, .foregroundColor: ink])
+        for mark in marks { words.addAttribute(.backgroundColor, value: markInk, range: NSRange(mark)) }
+        words.append(NSAttributedString(string: less, attributes: [.font: NewCoursePlanLook.font, .foregroundColor: quietInk]))
+        guard view.shown != words else { return }
+        view.shown = words
+        view.textStorage?.setAttributedString(words)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: TextView, context: Context) -> CGSize? {
@@ -162,9 +159,9 @@ struct NewCourseDescriptionText: NSViewRepresentable {
 
     final class TextView: NSTextView {
         var fold: FoldClick?
-        var shown: (text: String, ink: NSColor)?
+        var shown: NSAttributedString?
 
-        /// Tab goes on to the next file; the row under the text is the keyboard's way in.
+        /// Tab goes on to the next file; the button under the text is the keyboard's way in.
         override var canBecomeKeyView: Bool { false }
 
         override func mouseDown(with event: NSEvent) {

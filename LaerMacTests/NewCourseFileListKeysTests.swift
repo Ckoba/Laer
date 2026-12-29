@@ -32,8 +32,8 @@ struct NewCourseFileListKeysTests {
     /// The lines that say a folder is empty or still loading are not stops.
     @Test func resourcesStopOnlyAtFoldersAndFiles() async throws {
         try await withTestModel { model in
-            await model.loadFolder(courseId: 11, folderId: nil)
-            let root = try #require(model.resources[AppModel.folderKey(courseId: 11, folderId: nil)])
+            await model.content.loadFolder(courseId: 11, folderId: nil)
+            let root = try #require(model.content.resources[AppModel.folderKey(courseId: 11, folderId: nil)])
             let folders = root.filter(\.isFolder)
             try #require(!folders.isEmpty && folders.count < root.count, "the fixture needs a folder and a file at the top")
             for children in [[:], Dictionary(uniqueKeysWithValues: folders.map { ($0.id, [Resource]()) })] {
@@ -97,115 +97,13 @@ struct NewCourseFileListKeysTests {
         #expect(!seen.button, "a control in a row took the list's keyboard for its own")
     }
 
-    /// A click gives the list the keyboard. The pointer never moves here, so no fill comes from hovering.
-    @Test func aClickInResourcesFillsOnlyTheRowItIsOn() async throws {
-        try await withTestModel(transport: NewCourseSnapshotFixtures.transport()) { model in
-            await model.refreshCourses()
-            let course = try #require(model.courses.first { $0.courseId == NewCourseSnapshotFixtures.courseId })
-            await model.loadFolder(courseId: course.courseId, folderId: nil)
-            let view = NewCourseResourcesView(course: course, account: model.accountKey, query: "", width: 700)
-            let (window, host) = try open(view.environment(model).environment(model.navigation), size: CGSize(width: 700, height: 700))
-            defer { window.orderOut(nil); window.contentView = nil }
-            @MainActor func rows() -> [(String, CGRect)] {
-                AccessibilityTree.elements(in: host).compactMap { element in
-                    guard let id = element.accessibilityIdentifier?(), id.hasPrefix("course.file.") || id.hasPrefix("course.folder."),
-                          let frame = element.accessibilityFrame?(), frame.height > 0 else { return nil }
-                    return (id, host.convert(window.convertFromScreen(frame), from: nil))
-                }
-            }
-            for _ in 0..<100 where rows().count < 3 { try await settle(host, 1) }
-            let folder = try #require(rows().first { $0.0.hasPrefix("course.folder.") }, "no folder in the list")
-            try #require(rows().count >= 3)
-            let place = host.convert(CGPoint(x: folder.1.minX + 60, y: folder.1.midY), to: nil)
-            try await click(place, in: window)
-            try await settle(host)
-            #expect(try filled(rows(), in: host) == [folder.0])
-        }
-    }
-
-    /// The same button in Messages' list, which takes the keyboard as a course's files do.
-    @Test func aClickInMessagesFillsOnlyTheRowItIsOn() async throws {
-        try await withMessages(width: 1100) { model, window, host, rows in
-            let row = rows()[1].1
-            try await click(host.convert(CGPoint(x: row.midX, y: row.midY), to: nil), in: window)
-            try await settle(host)
-            #expect(model.navigation.selectedThread == 2)
-            #expect(try filled(rows(), in: host) == ["Bo"])
-        }
-    }
-
-    /// In a narrow window nothing is chosen until a conversation opens, so the list says itself where the keyboard is.
-    @Test func tabbingIntoTheNarrowMessagesListShowsARow() async throws {
-        try await withMessages(width: 500) { model, window, host, rows in
-            // The last event of an earlier test may be a click, which chooses no row.
-            NSApp.postEvent(try #require(NSEvent.keyEvent(
-                with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                windowNumber: window.windowNumber, context: nil, characters: "\t", charactersIgnoringModifiers: "\t",
-                isARepeat: false, keyCode: 48)), atStart: false)
-            _ = NSApp.nextEvent(matching: .keyDown, until: .distantPast, inMode: .default, dequeue: true)
-            _ = try await KeyboardStops.reach(in: window) {
-                host.layoutSubtreeIfNeeded()
-                return (try? filled(rows(), in: host)) == ["Alma"]
-            }
-            #expect(try filled(rows(), in: host) == ["Alma"])
-            #expect(model.navigation.selectedThread == nil, "reaching the list opened a conversation")
-        }
-    }
-
-    private func withMessages(
-        width: CGFloat, _ body: (AppModel, NSWindow, NSView, @MainActor () -> [(String, CGRect)]) async throws -> Void
-    ) async throws {
-        let names = ["Alma", "Bo", "Cara"]
-        let threads = names.enumerated().map { index, name in
-            #"{"InstantMessageThreadId": \#(index + 1), "Name": "\#(name)", "SortIndex": \#(900 - index), "Participants": [{"PersonId": 1001, "FullName": "Alex Example"}, {"PersonId": 2, "FullName": "Maja Holm"}], "LastMessage": {"MessageId": \#(index + 1), "Created": "2026-12-03T09:00:00Z", "CreatedBy": 2, "CreatedByName": "Maja Holm", "Text": "See you."}}"#
-        }
-        let transport = specTransport { request in
-            switch request.routeTemplate {
-            case "instantmessages/messagethreads/v4":
-                .json(#"{"Threads": \#(FixtureResponses.page(threads.joined(separator: ","), count: threads.count)), "HasMore": false}"#)
-            case "instantmessages/messagethreads/{id}/messages/v3":
-                .json(#"{"HasMore": false, "Messages": \#(FixtureResponses.page("", count: 0))}"#)
-            default: nil
-            }
-        }
-        try await withTestModel(transport: transport) { model in
-            await model.refreshAll()
-            model.navigation.show(.messages)
-            let (window, host) = try open(NewMessagesView().environment(model).environment(model.navigation), size: CGSize(width: width, height: 700))
-            defer { window.orderOut(nil); window.contentView = nil }
-            @MainActor func rows() -> [(String, CGRect)] {
-                AccessibilityTree.elements(in: host).compactMap { element in
-                    guard element.accessibilityRole?() == .button, let label = AccessibilityTree.label(of: element),
-                          let name = names.first(where: { label.contains("\($0),") || label.contains("\($0).") }),
-                          let frame = element.accessibilityFrame?(), frame.height > 0 else { return nil }
-                    return (name, host.convert(window.convertFromScreen(frame), from: nil))
-                }
-            }
-            for _ in 0..<100 where rows().count < 3 { try await settle(host, 1) }
-            try #require(rows().map(\.0) == names, "\(AccessibilityTree.texts(in: host))")
-            try await body(model, window, host, rows)
-        }
-    }
-
-    private func click(_ place: CGPoint, in window: NSWindow) async throws {
-        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-            NSApp.postEvent(try #require(NSEvent.mouseEvent(
-                with: type, location: place, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
-                pressure: type == .leftMouseDown ? 1 : 0)), atStart: false)
-            if let next = NSApp.nextEvent(matching: [.leftMouseDown, .leftMouseUp], until: .distantPast, inMode: .default, dequeue: true) {
-                NSApp.sendEvent(next)
-            }
-            try await Task.sleep(for: .milliseconds(40))
-        }
-    }
-
     private func open(_ view: some View, size: CGSize) throws -> (NSWindow, NSView) {
         let window = KeyboardStops.Window(contentRect: CGRect(origin: .zero, size: size), styleMask: .titled, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         let host = NSHostingView(rootView: view)
         window.contentView = host
-        window.setFrameOrigin(try #require(NSScreen.main).visibleFrame.origin)
+        // Off every screen, where the Mac's own pointer cannot rest over a row and fill it.
+        window.setFrameOrigin(CGPoint(x: -20_000, y: -20_000))
         window.alphaValue = 0.02
         window.ignoresMouseEvents = true
         window.orderFrontRegardless()

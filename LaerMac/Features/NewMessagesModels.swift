@@ -7,56 +7,43 @@ import SwiftUI
 @MainActor
 @Observable
 final class NewMessagesCompose {
-    var attachments = AttachmentDraft()
+    var attachments: AttachmentDraft
     /// The reply being typed. Kept here, not in the shared drafts, so typing does not redraw the thread list.
     var replyText = ""
-    let action = WriteAction()
+    let action: WriteAction
 
-    func canSend(text: String, recipients: Int = 0, needsRecipient: Bool = false) -> Bool {
-        guard !action.isRunning, !attachments.isLoading else { return false }
-        if needsRecipient, recipients == 0 { return false }
+    init(action: WriteAction = WriteAction(), missingFiles: [String] = []) {
+        self.action = action
+        attachments = AttachmentDraft(missing: missingFiles)
+    }
+
+    /// `recipients` is how many a new message has; a reply gives none.
+    func canSend(text: String, recipients: Int? = nil) -> Bool {
+        guard !action.isRunning, !attachments.isLoading, recipients != 0 else { return false }
         return !text.isBlank || !attachments.files.isEmpty
     }
 
     /// Sends into an existing conversation and clears the sent draft after confirmation.
     func sendReply(text: String, threadId: Int, using model: AppModel) async -> Bool {
         guard canSend(text: text) else { return false }
-        let session = CollectionSession(model)
+        let drafts = model.account?.drafts
         let parts = attachments.files.map(\.part)
         let sent = await action.run {
+            // Before it goes: after a crash its draft must say that it may have gone.
+            drafts?.flush()
             _ = try await model.write { try await $0.sendMessage(text: text, threadId: threadId, attachments: parts) }
         }
         if sent {
             attachments.clear()
-            let navigation = model.navigation
-            if session.matches(model), navigation.replyCompose(for: threadId).replyText == text {
-                navigation.setRedesignedReplyDraft("", threadId: threadId)
-            }
+            drafts?.forget(.reply(text, threadId: threadId), current: model.account?.drafts)
+        } else {
+            drafts?.flush()
         }
         return sent
     }
-
-    /// Starts a conversation with `people`; the new conversation's id on success. `settling` runs before the send
-    /// counts as finished, so the message stays on screen until its conversation can take its place.
-    func sendNew(
-        text: String, to people: [Int], using model: AppModel, settling: () async -> Void = {}
-    ) async -> Int? {
-        guard canSend(text: text, recipients: people.count, needsRecipient: true) else { return nil }
-        let parts = attachments.files.map(\.part)
-        var threadId: Int?
-        let sent = await action.run {
-            threadId = try await model.write {
-                try await $0.sendMessage(text: text, toPersonIds: people, attachments: parts).threadId
-            }
-            await settling()
-        }
-        guard sent else { return nil }
-        attachments.clear()
-        return threadId
-    }
 }
 
-/// An unsent new message: who it is for, the text and the files. `Navigation` keeps the one there is.
+/// An unsent new message: who it is for, the text and the files. `AccountDrafts` keeps the one there is.
 @MainActor
 @Observable
 final class NewMessageDraft {
@@ -70,30 +57,24 @@ final class NewMessageDraft {
 
     private(set) var recipients: [Recipient]
     var text: String
-    let compose = NewMessagesCompose()
-    /// Files it had when Laer quit, to be attached again.
-    private(set) var missingFiles: [String]
+    let compose: NewMessagesCompose
     /// The site has it. What still shows while its conversation loads is no longer a draft to keep.
     private var hasGone = false
 
-    /// Where its account keeps it.
-    @ObservationIgnored private let file: URL?
-
-    init(_ saved: Saved? = nil, file: URL? = nil) {
-        self.file = file
+    init(_ saved: Saved? = nil, action: WriteAction = WriteAction()) {
+        compose = NewMessagesCompose(action: action, missingFiles: saved?.files ?? [])
         recipients = saved?.recipients ?? []
         text = saved?.text ?? ""
-        missingFiles = saved?.files ?? []
     }
 
     var saved: Saved? {
         guard !hasGone, hasContent else { return nil }
-        let files = missingFiles + compose.attachments.files.map(\.name)
+        let files = compose.attachments.names
         return Saved(recipients: recipients, text: text, files: files.isEmpty ? nil : files)
     }
 
     var hasContent: Bool {
-        !text.isBlank || !recipients.isEmpty || !compose.attachments.files.isEmpty || !missingFiles.isEmpty
+        !text.isBlank || !recipients.isEmpty || !compose.attachments.names.isEmpty
     }
 
     /// Who it goes to is fixed once it is on its way.
@@ -107,42 +88,43 @@ final class NewMessageDraft {
         recipients.removeAll { $0.id == person.id }
     }
 
-    /// Forgets the reminder for each file just attached. Two files from different folders can share a name, so each
-    /// one answers for one reminder, once.
-    func attachedFilesChanged(from old: [String], to names: [String]) {
-        var added = names
-        for name in old {
-            if let index = added.firstIndex(of: name) { added.remove(at: index) }
-        }
-        for name in added {
-            if let index = missingFiles.firstIndex(of: name) { missingFiles.remove(at: index) }
-        }
-    }
-
-    /// Sends it once and empties it only when it went; the new conversation's id on success. The saved copy goes as
+    /// Sends it once and empties it only when it went; the new conversation's id on success. `settling` runs before the
+    /// send counts as finished, so it stays on screen until its conversation can take its place. The saved copy goes as
     /// soon as the site has the message, so quitting then never brings it back as unsent.
     func send(using model: AppModel, settling: () async -> Void = {}) async -> Int? {
-        guard !compose.action.isRunning else { return nil }
-        let copy = saved
-        let sent = await compose.sendNew(text: text, to: recipients.map(\.recipientId), using: model) {
+        guard compose.canSend(text: text, recipients: recipients.count), let copy = saved else { return nil }
+        let drafts = model.account?.drafts
+        let people = recipients.map(\.recipientId), parts = compose.attachments.files.map(\.part)
+        var threadId: Int?
+        let sent = await compose.action.run {
+            drafts?.flush()
+            threadId = try await model.write { [text = copy.text] in
+                try await $0.sendMessage(text: text, toPersonIds: people, attachments: parts).threadId
+            }
             hasGone = true
-            if let copy { model.navigation.forgetSentMessage(copy, keptAt: file) }
+            drafts?.forget(.newMessage(copy), current: model.account?.drafts)
             await settling()
         }
         hasGone = false
-        guard let sent else { return nil }
+        guard sent else {
+            drafts?.flush()
+            return nil
+        }
         reset()
-        return sent
+        return threadId
     }
 
     /// Does nothing while it is being sent: what may still fail is not thrown away.
     func reset() {
         guard !compose.action.isRunning else { return }
+        empty()
+        compose.action.clearError()
+    }
+
+    func empty() {
         recipients = []
         text = ""
-        missingFiles = []
         compose.attachments.clear()
-        compose.action.clearError()
     }
 }
 
@@ -164,6 +146,8 @@ final class NewMessagesTranscriptLoader {
     private var unbroken: ClosedRange<Int64>?
     private var me: Int?
     private var threadId: Int?
+    /// The one the conversation was first read in.
+    private var session: CollectionSession?
     /// Reads can end in another order than they began, and one begun before a star or a delete still carries the
     /// message as it was. So each message keeps the number of the read it came from, or of the first read after the
     /// person changed it, and an earlier read never replaces it.
@@ -172,6 +156,9 @@ final class NewMessagesTranscriptLoader {
     /// Messages the person starred or deleted here. The list's own copy has no such number, so it never replaces these.
     private var changedHere: Set<Int64> = []
 
+    /// What the pages' texts read as, by their HTML. The shared cache lets go of them when it is full or memory is short,
+    /// and a row built without its text grows once it is read again, which moves the message being read.
+    @ObservationIgnored private(set) var texts: [String: [RichBlock]] = [:]
     @ObservationIgnored private var works: [Int64: NewMessageWork] = [:]
     /// The first of the messages whose rows are all built at once; nil while that is every message.
     @ObservationIgnored private(set) var builtFrom: Int64?
@@ -192,10 +179,12 @@ final class NewMessagesTranscriptLoader {
     func show(_ thread: MessageThread, me: Int?) {
         if threadId != thread.threadId {
             threadId = thread.threadId
+            session = nil
             history = [:]
             unbroken = nil
             readNumbers = [:]
             changedHere = []
+            texts = [:]
             works = [:]
             builtFrom = nil
             placements = []
@@ -211,31 +200,19 @@ final class NewMessagesTranscriptLoader {
         rebuild()
     }
 
-    func loadLatest(
-        using model: AppModel, threadId id: Int, animation: Animation? = nil,
-        willAnimateNewest: () -> Void = {}
-    ) async {
+    /// `showsSent` runs just before a new message of the person's own shows.
+    func loadLatest(using model: AppModel, threadId id: Int, showsSent: () -> Void = {}) async {
         guard !Task.isCancelled else { return }
         state.phase = .loading
         switch await fetchPage(using: model, threadId: id, before: nil) {
         case .success(let list):
             join(list)
             state = CollectionState(phase: .idle, lastSuccess: Date())
-            if animation != nil {
-                let updated = shown
-                let newest = updated.last
-                let receivedOwnMessage = newest?.isMine == true && newest?.id != placements.last?.id
-                if receivedOwnMessage {
-                    willAnimateNewest()
-                    // The message takes its room at once; its row and the scroll to it have the motion. With room that
-                    // grows, the scroll ends where the end was before, and the message stays behind the reply field.
-                    place(updated)
-                } else {
-                    NewHomeInput.animate(nil) { place(updated) }
-                }
-            } else {
-                rebuild()
-            }
+            let updated = shown
+            if let newest = updated.last, newest.isMine, newest.id != placements.last?.id { showsSent() }
+            // A sent message takes its room at once; its row and the scroll to it have the motion. With room that grows,
+            // the scroll ends where the end was before, and the message stays behind the reply field.
+            place(updated)
         case .failure(let error):
             state.phase = .failed(model.message(for: error))
         case nil:
@@ -299,8 +276,12 @@ final class NewMessagesTranscriptLoader {
         }
     }
 
-    /// Reads one page and drops the result if the task was cancelled or another conversation opened.
+    /// Reads one page and drops the result if the task was cancelled or another conversation opened. Reads nothing once
+    /// another account is signed in, as after a send that ends that late: reading marks the conversation read.
     private func fetchPage(using model: AppModel, threadId id: Int, before: Int64?) async -> Result<MessageList, any Error>? {
+        let session = self.session ?? CollectionSession(model)
+        self.session = session
+        guard !session.isLeftBehind(in: model) else { return nil }
         let size = Self.pageSize
         let read = pageReads
         pageReads += 1
@@ -312,10 +293,13 @@ final class NewMessagesTranscriptLoader {
             }
             // Rows are built as they scroll into view. With their text read beforehand they have their full height
             // at once, and what is being read stays where it is.
+            var texts: [String: [RichBlock]] = [:]
             for text in list.messages.compactMap(\.text) {
-                _ = await RichTextCache.loadBlocks(text, key: RichTextCache.key(for: text))
+                texts[text] = await RichTextCache.loadBlocks(text, key: RichTextCache.key(for: text))
             }
             guard !Task.isCancelled, threadId == id else { return nil }
+            self.texts.merge(texts) { _, new in new }
+            model.account?.people.meet(PeopleColors.senders(list.messages, me: me))
             for (index, message) in list.messages.enumerated() {
                 if read >= readNumbers[message.id, default: 0] {
                     readNumbers[message.id] = read

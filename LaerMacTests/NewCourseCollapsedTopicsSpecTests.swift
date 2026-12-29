@@ -15,10 +15,16 @@ import Testing
         #expect(NewCourseCollapsedTopics.decode(NewCourseCollapsedTopics.expanding("nthe markets", in: stored)).isEmpty)
     }
 
-    @Test func aLayoutFindsTheSectionOfAPlanAndTheTopicsThatCanFold() {
+    @Test func aLayoutFindsTheSectionOfAPlan() {
         let layout = F.layout()
         #expect(layout.section(containing: 20)?.topicKey == "t3")
         #expect(layout.section(containing: 1) == nil)
-        #expect(layout.foldableKeys() == ["t1", "t2", "t3"])
+    }
+}
+
+extension NewCoursePlansLayout {
+    /// The fold keys of sections a person can fold: only those under a header.
+    func foldableKeys() -> Set<String> {
+        Set(sections.filter { $0.name != nil }.map(\.foldKey))
     }
 }

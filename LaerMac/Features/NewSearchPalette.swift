@@ -1,16 +1,15 @@
 import LaerCore
 import SwiftUI
 
-/// The redesigned search palette's pieces: floating glass, results as rows on the glass and a
-/// field that never moves. `CommandPalette` owns the query, focus and selection and draws these
-/// when the new interface is on; the classic palette keeps its own drawing.
+/// The search palette's pieces: a floating panel, results as rows on it and a
+/// field that never moves. `CommandPalette` owns the query, focus and selection and draws these.
 enum NewSearchPalette {
     static let width: CGFloat = 660
     /// The field's fixed distance from the window's top edge, so it never jumps while results grow.
     static let topOffset: CGFloat = 78
     static let maxResultsHeight: CGFloat = 520
     static let cornerRadius: CGFloat = 22
-    /// Rows sit this far inside the glass; their icons then start 20 pt in, under the field's icon.
+    /// Rows sit this far inside the panel; their icons then start 20 pt in, under the field's icon.
     static let inset: CGFloat = 10
     static let iconColumn: CGFloat = 30
     static let iconGap: CGFloat = 12
@@ -29,6 +28,33 @@ enum NewSearchPalette {
         ]
     }
 
+    static func isLink(_ hit: SearchHit) -> Bool {
+        guard hit.kind == .material, let resource = hit.resource else { return false }
+        return FileOpen.Classification(resource).isSearchLink(fileExtension: hit.fileExtension)
+    }
+
+    /// Folders, links (no file behind them) and files each get their own icon, as in Files.
+    static func symbol(for hit: SearchHit) -> String {
+        if hit.document != nil { return Symbol.file(extension: hit.fileExtension ?? "") }
+        guard hit.kind == .material, let resource = hit.resource else { return symbol(for: hit.kind) }
+        if resource.isFolder { return Symbol.folder }
+        if isLink(hit) { return Symbol.link }
+        let ext = hit.fileExtension ?? (hit.title as NSString).pathExtension
+        return Symbol.file(extension: ext)
+    }
+
+    static func symbol(for kind: SearchKind) -> String {
+        switch kind {
+        case .course: Symbol.course
+        case .plan: Symbol.plan
+        case .material: Symbol.material
+        case .task: Symbol.task
+        case .message: Symbol.message
+        case .event: Symbol.lecture
+        case .announcement: Symbol.update
+        }
+    }
+
     static func hue(for hit: SearchHit) -> Hue {
         switch hit.kind {
         case .plan: return .plan
@@ -40,7 +66,7 @@ enum NewSearchPalette {
         case .material:
             if hit.document == nil, let resource = hit.resource {
                 if resource.isFolder { return .folder }
-                if CommandPalette.isLink(hit) { return .link }
+                if isLink(hit) { return .link }
             }
             let ext = hit.fileExtension ?? (hit.title as NSString).pathExtension
             switch ext.lowercased() {
@@ -115,7 +141,7 @@ enum NewSearchPalette {
     static func displayTitle(for hit: SearchHit) -> String {
         guard hit.kind == .material, SearchHit.fileExtension(of: hit.title) != nil else { return hit.title }
         if let resource = hit.resource, resource.isFolder { return hit.title }
-        if CommandPalette.isLink(hit) { return hit.title }
+        if isLink(hit) { return hit.title }
         let name = (hit.title as NSString).deletingPathExtension
         return name.isEmpty ? hit.title : name
     }
@@ -131,8 +157,8 @@ enum NewSearchPalette {
         let position = hit.document
         let key = position?.resourceKey ?? hit.resource?.id
         let saved: Bool
-        if let key, let asset = model.savedAssets[key], position == nil || position?.version == asset.relativePath {
-            saved = model.downloads?.fileURLIfPresent(for: asset) != nil
+        if let key, let asset = model.account?.files.saved[key], position == nil || position?.version == asset.relativePath {
+            saved = model.account?.files.store.fileURLIfPresent(for: asset) != nil
         } else {
             saved = false
         }
@@ -144,35 +170,26 @@ enum NewSearchPalette {
 
     /// A result's date in the user's locale, with the year only when it is not this year.
     static func dateText(_ date: Date, now: Date = .now, locale: Locale = .current, calendar: Calendar = .current) -> String {
-        var style = Date.FormatStyle(date: .omitted, time: .omitted, locale: locale, calendar: calendar)
-            .month(.abbreviated).day()
-        if !calendar.isDate(date, equalTo: now, toGranularity: .year) { style = style.year() }
-        return date.formatted(style)
+        date.formatted(Date.FormatStyle(date: .omitted, time: .omitted, locale: locale, calendar: calendar, timeZone: calendar.timeZone)
+            .month(.abbreviated).day().namingYear(of: date, now: now, calendar: calendar))
     }
 
     /// Tab glyphs; the All tab is a grid, the rest are the app's own symbols for the kind.
     static func tabSymbol(_ kind: SearchKind?) -> String {
         guard let kind else { return "square.grid.2x2" }
-        return CommandPalette.symbol(for: kind)
+        return symbol(for: kind)
     }
 }
 
 // MARK: - Surface
 
-/// Thick floating glass: a material under a veil, a hairline and two soft shadows.
+/// The floating panel, with its content cut to the panel's corners.
 struct NewPaletteSurface: ViewModifier {
-    @Environment(\.colorScheme) private var scheme
-
     func body(content: Content) -> some View {
-        let tokens = NewUITokens(scheme: scheme)
         let shape = RoundedRectangle(cornerRadius: NewSearchPalette.cornerRadius, style: .continuous)
         content
-            .background { shape.fill(tokens.paletteGlass) }
-            .newUIGlass(in: shape, liquid: false, edged: false)
             .clipShape(shape)
-            .overlay { shape.strokeBorder(tokens.glassHairline, lineWidth: 0.5) }
-            .shadow(color: .black.opacity(scheme == .dark ? 0.55 : 0.18), radius: 24, y: 16)
-            .shadow(color: .black.opacity(scheme == .dark ? 0.30 : 0.06), radius: 3, y: 1)
+            .floatingSurface(in: shape, depth: .panel)
     }
 }
 
@@ -202,7 +219,7 @@ struct NewPaletteField: View {
                 .frame(width: NewSearchPalette.iconColumn, height: 30)
                 .accessibilityHidden(true)
             if let scope { token(scope, tokens: tokens) }
-            TextField(placeholder, text: $text)
+            TextField(placeholder, text: $text, prompt: Text(placeholder).foregroundStyle(tokens.muted))
                 .textFieldStyle(.plain)
                 .font(.system(size: TypeScale.subheading))
                 .foregroundStyle(tokens.text)
@@ -338,7 +355,6 @@ struct NewPaletteTabs<Trailing: View>: View {
 
 /// Reveal a clipped edge only while there are more rows beyond it.
 struct NewPaletteScrollEdges: ViewModifier {
-    let enabled: Bool
     let edges: Visibility
 
     struct Visibility: Equatable, Sendable {
@@ -347,22 +363,18 @@ struct NewPaletteScrollEdges: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        if enabled {
-            content.mask {
-                VStack(spacing: 0) {
-                    if edges.top {
-                        LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-                            .frame(height: 16)
-                    }
-                    Rectangle()
-                    if edges.bottom {
-                        LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                            .frame(height: Space.s24)
-                    }
+        content.mask {
+            VStack(spacing: 0) {
+                if edges.top {
+                    LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 16)
+                }
+                Rectangle()
+                if edges.bottom {
+                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                        .frame(height: Space.s24)
                 }
             }
-        } else {
-            content
         }
     }
 }
@@ -389,6 +401,7 @@ struct NewPaletteRow: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
     @Environment(\.locale) private var locale
+    @Environment(\.calendar) private var calendar
     let hit: SearchHit
     let subtitle: String?
     let showsCourseDot: Bool
@@ -407,7 +420,7 @@ struct NewPaletteRow: View {
         let hue = NewSearchPalette.hue(for: hit)
         let markers = NewSearchPalette.fileMarkers(for: hit, in: model)
         return HStack(alignment: .top, spacing: NewSearchPalette.iconGap) {
-            Image(systemName: CommandPalette.symbol(for: hit))
+            Image(systemName: NewSearchPalette.symbol(for: hit))
                 .font(.system(size: TypeScale.subheading, weight: .regular))
                 .foregroundStyle(glyphColor(hue, tokens: tokens))
                 // The glyph stands alone, centred on the title's line in the field icon's column.
@@ -422,15 +435,15 @@ struct NewPaletteRow: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                         if markers.saved {
-                            fileMarker(Symbol.saved, label: "Saved on this Mac", ink: tokens.muted)
+                            fileMarker(Symbol.saved, label: "Saved on this Mac")
                         }
                         if markers.recognizedText {
-                            fileMarker(Symbol.recognizedText, label: "Recognised text", ink: tokens.muted)
+                            fileMarker(Symbol.recognizedText, label: "Recognised text")
                         }
                     }
                     Spacer(minLength: 0)
                     if let date = hit.date {
-                        Text(NewSearchPalette.dateText(date, locale: locale))
+                        Text(NewSearchPalette.dateText(date, locale: locale, calendar: calendar))
                             .font(Type.caption.monospacedDigit())
                             .foregroundStyle(tokens.muted)
                             .lineLimit(1)
@@ -477,10 +490,10 @@ struct NewPaletteRow: View {
         return NewSearchPalette.glyphColor(hue)
     }
 
-    private func fileMarker(_ symbol: String, label: LocalizedStringKey, ink: Color) -> some View {
+    private func fileMarker(_ symbol: String, label: LocalizedStringKey) -> some View {
         Image(systemName: symbol)
             .font(.system(size: GlyphSize.micro, weight: .medium))
-            .foregroundStyle(ink)
+            .foregroundStyle(NewUITokens(scheme: scheme).muted)
             .accessibilityLabel(label)
     }
 
@@ -558,7 +571,7 @@ struct NewPaletteUnsearched: View {
             Text("\(fileCountLabel(count)) not searched inside")
                 .accessibilityIdentifier("search.unsearched")
             control
-                .disabled(model.offlineFileSaves.progress != nil)
+                .disabled(model.account?.files.offline.progress != nil)
                 .help("Search looks inside files saved on this Mac")
                 .accessibilityHint("Shows the size and asks before downloading")
                 .accessibilityIdentifier("search.unsearched.download")

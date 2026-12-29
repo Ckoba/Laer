@@ -14,13 +14,16 @@ import SwiftUI
     let width: CGFloat
     let isExpanded: Bool
     let lines: Lines
-    let model: AppModel
 
     private var entry: NewCoursePlanEntry { block.entry }
 
+    private typealias Look = NewCoursePlanLook
+
     var value: CGFloat? {
-        guard let title, let time, let description, let materials else { return nil }
-        return Self.wholePixels(title + time + description + materials, scale: lines.scale)
+        guard let title, let description, let materials else { return nil }
+        let caption = block.topicAbove
+        let words = caption + (block.hasDateLine ? Look.dateLine : 0) + title + description + materials
+        return Self.wholePixels(max(words, block.leastHeight + caption), scale: lines.scale)
     }
 
     /// The room a plan of this height gets. A title beside its buttons can end on half a point, which a screen of scale 1
@@ -31,84 +34,79 @@ import SwiftUI
     }
 
     private var title: CGFloat? {
-        let buttons = CGFloat(block.titleButtons) * (Size.controlSmall + block.titleGap)
-        let size = block.titleSize
-        return count(entry.displayTitle, font: .systemFont(ofSize: size, weight: block.isTitleStrong ? .semibold : .medium), less: buttons)
-            .map { lines.height(.title(size: size, strong: block.isTitleStrong, buttons: block.titleButtons, gap: block.titleGap), $0) }
-    }
-
-    private var time: CGFloat? {
-        let time = entry.when
-        guard !time.line.isEmpty, !(block.showsSpine && time.time == nil) else { return 0 }
-        guard let count = count(block.showsSpine ? time.time ?? "" : time.line,
-                                font: .monospacedDigitSystemFont(ofSize: TypeScale.caption, weight: .regular)),
-              count == 1 || !block.isNarrow else { return nil }
-        return Space.s4 + lines.height(.caption, count)
+        let isStrong = block.isTitleStrong
+        return count(entry.displayTitle, font: .systemFont(ofSize: Look.titleSize, weight: isStrong ? .semibold : .medium), room: width - block.titleReserve)
+            .map { lines.height(.title(strong: isStrong), $0) }
     }
 
     private var description: CGFloat? {
         let text = entry.descriptionText
         guard !text.isEmpty else { return 0 }
-        guard isExpanded || entry.revealsDescription else {
-            return Self.isPlain(text) ? Space.s4 + lines.height(.foldedDescription, 1) : nil
+        guard block.arrangement.noteFolds, isExpanded || entry.revealsDescription else {
+            return Self.isPlain(text) ? Look.aboveNote + lines.height(.body, 1) : nil
         }
-        let font = NewUITokens.nativeFont(.body)
-        if !text.contains(where: \.isNewline) {
-            let wide = Self.width(text, font)
-            if wide <= NewUITokens.proseMeasure {
-                // It may stand on one line of the plan's own width; see `NewCourseDescription.fitsOneLineAtMost`.
-                if wide <= width - Self.slack, Self.isPlain(text) {
-                    return Space.s4 + NewCourseDescription.rowHeight
-                }
-                guard wide > width + Self.slack else { return nil }
-            }
-        }
-        let folds = !entry.revealsDescription && block.slot != nil
-        let insets = (folds ? NewCourseDescription.textLeading : Space.rowInset) + Space.rowInset
-        return count(text, font: font, less: insets - 2 * Space.rowInset, atMost: NewUITokens.proseMeasure)
-            .map { Space.s4 + lines.height(.openDescription(folds: folds), $0) }
+        let isFoldable = !entry.revealsDescription && block.slot != nil
+        return count(isFoldable ? text + NewCourseDescription.less : text, font: Look.font, room: min(width, Look.noteMeasure)).map { Look.aboveNote + lines.height(.body, $0) }
     }
 
     private var materials: CGFloat? {
-        if entry.elements.isEmpty, entry.noteLink == nil, entry.readings.isEmpty {
+        let materials = entry.materials
+        if materials.isEmpty, entry.noteLink == nil {
             guard entry.showsEmptyLine else { return 0 }
-            return count(String(localized: "No materials posted."), font: NewUITokens.nativeFont(.body)).map { Space.s8 + lines.height(.body, $0) }
+            return block.aboveEmptyLine + Look.line
         }
-        var sum = Space.s8
-        func add(_ height: CGFloat?) -> Bool {
-            guard let height else { return false }
-            sum += height
-            return true
+        let arrangement = block.arrangement
+        var sum = Look.aboveMaterials, isCertain = true
+        func add(_ height: CGFloat?) {
+            if let height { sum += height } else { isCertain = false }
         }
-        if entry.noteLink != nil, !add(row(String(localized: "Open link"), limit: block.fileLines)) { return nil }
-        for (index, reading) in entry.readings.enumerated() {
-            if reading.isLabel {
-                let height = count(reading.title, font: NewUITokens.nativeFont(.body)).map {
-                    (index == 0 ? 0 : Space.s8) + lines.height(.body, $0) + Space.s2
-                }
-                guard add(height) else { return nil }
-            } else if !add(row(reading.title, limit: nil)) { return nil }
+        if entry.noteLink != nil { add(row(.init(name: String(localized: "Open link"), icon: nil, isHomework: false, reserve: block.nameReserve), room: width)) }
+        for reading in materials.readings {
+            add(row(.init(reading, icon: nil, slot: block.nameReserve), room: width))
+            let room = width - Look.aroundIcon
+            if reading.partsShareLine {
+                add(flow(reading.parts, lines: arrangement.parts[reading.id] ?? [], room: room))
+            } else {
+                for part in reading.parts { add(row(name(part), room: room)) }
+            }
         }
-        for element in entry.elements where !add(file(element)) { return nil }
+        if !materials.files.isEmpty, !materials.readings.isEmpty || entry.noteLink != nil { sum += Look.betweenGroups }
+        for (place, set) in materials.files.enumerated() {
+            let file = NewCoursePlanMaterials.Part(element: set.element, label: entry.name(ofElement: set.element))
+            add(set.others.isEmpty ? row(name(file), room: width) : flow([file] + set.others, lines: arrangement.sets[place], room: width))
+        }
+        return isCertain ? sum : nil
+    }
+
+    private func name(_ part: NewCoursePlanMaterials.Part, reserve: CGFloat? = nil) -> NewCoursePlanLine {
+        .init(name: part.label, icon: nil, isHomework: entry.elements[part.element].isHomework == true, reserve: reserve ?? block.nameReserve)
+    }
+
+    /// Files beside one another: each has the room its name asks for, but one longer than the plan is wide.
+    private func flow(_ parts: [NewCoursePlanMaterials.Part], lines: [Int], room: CGFloat) -> CGFloat? {
+        var sum: CGFloat = 0, from = 0
+        for count in lines {
+            let parts = parts[from..<(from + count)]
+            from += count
+            guard parts.allSatisfy({ Self.isPlain($0.label) }) else { return nil }
+            if count > 1 || entry.piece(parts[parts.startIndex]) <= room - Self.slack {
+                sum += self.lines.height(.body, 1) + 2 * Look.filePad
+            } else {
+                // Its row reaches past the words on either side.
+                guard let row = row(name(parts[parts.startIndex], reserve: block.pieceReserve), room: room) else { return nil }
+                sum += row
+            }
+        }
         return sum
     }
 
-    /// A link's or reading's row: a name beside an icon.
-    private func row(_ name: String, limit: Int?, longest: String? = nil, less: CGFloat = 0) -> CGFloat? {
-        count(name, longest: longest, font: NewUITokens.nativeFont(.body), less: NewCourseMaterialLabel.aroundName + less - 2 * Space.rowInset, limit: limit)
-            .map { lines.height(.row, $0) }
-    }
-
-    private func file(_ element: PlanPreview.Element) -> CGFloat? {
-        let resource = Resource(planElement: element, courseId: block.course.courseId)
-        let room = NewCourseFileRow.Room(resource.id, model: model)
-        // Whether a saved file is still there takes a look at the disk, and a download's wheel comes and goes.
-        guard !room.isSaved, !room.isSaving, !room.isDownloading else { return nil }
-        let file = NewCourseFile(resource: resource, element: element)
-        let name = NewCourseFileRow.title(of: file, resource, isSaved: false)
-        let hasSave = element.isResource != false && NewFileSaveActions.isOffered(for: resource, isSaved: false, model: model)
-        return row(name, limit: block.fileLines, longest: file.isHomework ? name + "\u{00A0}\u{00A0}WW" : nil,
-                   less: hasSave ? NewFileSaveActions.width : 0)
+    /// A material's row, whose words start after the icon.
+    private func row(_ line: NewCoursePlanLine, room: CGFloat) -> CGFloat? {
+        let room = room - (line.isOnTitleEdge ? 0 : Look.aroundIcon) - line.reserve
+        let words = line.words
+        guard let count = count(words, longest: line.isHomework ? words + "\u{00A0}\u{00A0}WW" : nil, font: Look.font, room: room, limit: line.limit) else { return nil }
+        let total = line.total == nil ? 0 : Look.aboveTotal(ofSeveral: line.totalsSeveral) + lines.height(.body, 1), height = lines.height(line.isSource ? .source : .body, count)
+        return height + total + 2 * line.pad
     }
 
     // MARK: Lines
@@ -119,11 +117,10 @@ import SwiftUI
     /// How many lines a text takes, or nil when a hair more or less room would change it. `longest`: the text with the
     /// widest mark that may follow it.
     private func count(
-        _ text: String, longest: String? = nil, font: NSFont, less: CGFloat = 0, atMost: CGFloat = .infinity, limit: Int? = nil
+        _ text: String, longest: String? = nil, font: NSFont, room: CGFloat, limit: Int? = nil
     ) -> Int? {
         let longest = longest ?? text
         guard Self.isPlain(text) else { return nil }
-        let room = min(width - less, atMost)
         let low = room - Self.slack, high = room + Self.slack
         guard low > 0 else { return nil }
         let most = Self.count(longest, font: font, width: low, limit: limit ?? .max)
@@ -162,17 +159,13 @@ import SwiftUI
         return setter
     }
 
-    private static func width(_ text: String, _ font: NSFont) -> CGFloat {
-        (text as NSString).size(withAttributes: [.font: font]).width
-    }
-
     /// Letters the system's own font draws, which all stand on lines of one height: Latin, Greek and Cyrillic, with the
     /// usual punctuation. An emoji, combining mark or another script brings a font, and a height, of its own.
     static func isPlain(_ text: String) -> Bool {
         text.unicodeScalars.allSatisfy {
             switch $0.value {
             case 0x0A, 0x20...0x7E, 0xA0...0xAC, 0xAE...0x24F, 0x370...0x52F, 0x1E00...0x1EFF,
-                 0x2010...0x2015, 0x2018...0x201E, 0x2022, 0x2026, 0x202F, 0x20AC: true
+                 0x2010...0x2015, 0x2018...0x201E, 0x2022, 0x2026, 0x202F, 0x2060, 0x20AC: true
             default: false
             }
         }
@@ -181,9 +174,9 @@ import SwiftUI
     /// What lines of each kind of text take, laid out once by SwiftUI in the list's own type and language.
     @MainActor final class Lines {
         enum Kind: Hashable {
-            case title(size: CGFloat, strong: Bool, buttons: Int, gap: CGFloat)
-            case caption, body, row, foldedDescription
-            case openDescription(folds: Bool)
+            case title(strong: Bool)
+            case body
+            case source
         }
 
         private struct Key: Hashable {
@@ -252,19 +245,11 @@ import SwiftUI
 
         @ViewBuilder private func view(_ kind: Kind, text: String) -> some View {
             switch kind {
-            case .title(let size, let strong, let buttons, let gap):
-                HStack(alignment: .firstTextBaseline, spacing: gap) {
-                    Text(verbatim: text).font(.system(size: size, weight: strong ? .semibold : .medium))
-                    NewCoursePlanBlock.ButtonRoom(count: buttons, gap: gap)
-                }
-            case .caption: Text(verbatim: text).font(NewUITokens.font(.caption)).monospacedDigit()
-            case .body: Text(verbatim: text).font(NewUITokens.font(.body))
-            case .row: NewCourseMaterialLabel(title: text, symbol: Symbol.course, tint: .primary, titleLines: nil)
-            case .foldedDescription, .openDescription:
-                NewCourseDescription(
-                    planID: 0, text: text, ink: .primary, strongInk: .primary, isOpen: kind != .foldedDescription, hover: nil,
-                    toggle: kind == .openDescription(folds: false) ? nil : {}
-                )
+            case .title(let strong):
+                Text(verbatim: text).font(.system(size: NewCoursePlanLook.titleSize, weight: strong ? .semibold : .medium))
+                    .lineSpacing(2).padding(.vertical, 1)
+            case .body: Text(verbatim: text).font(.system(size: TypeScale.control))
+            case .source: Text(verbatim: text).font(.system(size: TypeScale.control)).lineSpacing(NewCoursePlanLook.sourceSpacing)
             }
         }
     }

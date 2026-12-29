@@ -195,13 +195,11 @@ import LaerFixtures
                 {"NotificationId": 1, "Text": "New update", "PublishedDate": "2026-10-30T10:00:00Z", "IsRead": false,
                  "PublishedBy": {"PersonId": 2, "FullName": "Sam Teacher"}, "Type": "Bulletin", "Url": "/n/1"}
                 """#, count: 1),
-            "notifications/unread/count/v1": "4",
         ])
         let client = ItslearningClient(transport: transport)
         let items = try await client.notifications()
         #expect(items.first?.isRead == false)
         #expect(items.first?.publishedBy?.fullName == "Sam Teacher")
-        #expect(try await client.unreadNotificationCount() == 4)
     }
 
     @Test func bulletinsAndElementsDecode() async throws {
@@ -256,7 +254,6 @@ import LaerFixtures
 
     @Test func filePathsAreRouteShaped() {
         #expect(ParityFilePaths.assignmentFile(elementId: 1, fileId: 2) == "/restapi/personal/assignments/1/files/2/v1")
-        #expect(ParityFilePaths.pageFile(elementId: 1, blockId: 2, fileId: 3) == "/restapi/personal/pages/1/contentblocks/2/files/3/v1")
     }
 }
 

@@ -46,7 +46,6 @@ enum Symbol {
     static let attach = "paperclip"
     static let add = "plus"
     static let send = "arrow.up"
-    static let moveUp = "arrow.up"
     static let reorder = "line.3.horizontal"
     static let compose = "square.and.pencil"
     static let star = "star"
@@ -69,7 +68,6 @@ enum Symbol {
     static let gradesFilled = "chart.bar.fill"
     static let pin = "pin"
     static let pinFilled = "pin.fill"
-    static let unpin = "pin.slash"
     static let moveDrawerLeft = "arrow.left.to.line"
     static let moveDrawerRight = "arrow.right.to.line"
     /// Plans' pin beside a plan title: a round badge reads as a button and sits on the title's line better
@@ -81,7 +79,6 @@ enum Symbol {
     /// From a plan found by searching to where it sits in the course.
     static let showInCourse = "arrow.right.circle"
     static let lecture = "clock"
-    static let edit = "pencil"
     static let markup = "pencil.tip.crop.circle"
     static let highlight = "highlighter"
     static let erase = "eraser"
@@ -93,11 +90,10 @@ enum Symbol {
     static let resetRotation = "arrow.counterclockwise"
     static let checkmark = "checkmark"
     static let swatch = "circle.fill"
+    static let swatchRim = "circle"
     static let filter = "line.3.horizontal.decrease.circle"
     static let filterFilled = "line.3.horizontal.decrease.circle.fill"
     static let sort = "arrow.up.arrow.down"
-    /// The plan overview: one line per plan, nested under its topic.
-    static let overview = "list.bullet.indent"
 
     // Things
     static let course = "book.closed"
@@ -106,11 +102,8 @@ enum Symbol {
     static var material: String {
         if #available(macOS 15, *) { "document" } else { "doc" }
     }
-    static var materialFilled: String {
-        if #available(macOS 15, *) { "document.fill" } else { "doc.fill" }
-    }
     static var pdf: String {
-        if #available(macOS 15, *) { "richtext.page" } else { "doc.richtext" }
+        if #available(macOS 15, *) { "text.document" } else { "doc.text" }
     }
     static var document: String {
         if #available(macOS 15, *) { "text.document" } else { "doc.text" }
@@ -140,7 +133,7 @@ enum Symbol {
     static let person = "person"
     static let personFilled = "person.fill"
     static let people = "person.2"
-    static let room = "mappin.and.ellipse"
+    static let room = "mappin"
     static let sparkles = "sparkles"
     static let tray = "tray"
     static let trayFilled = "tray.fill"
@@ -153,7 +146,6 @@ enum Symbol {
     static let saved = "checkmark.circle.fill"
     static let savedOutline = "checkmark.circle"
     static let unchecked = "circle"
-    static let brief = "list.bullet.rectangle"
     /// Calendar's list of what is due.
     static let agenda = "list.bullet"
     static let appUpdate = "arrow.down.to.line.circle"

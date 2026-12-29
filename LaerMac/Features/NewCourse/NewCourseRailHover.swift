@@ -1,11 +1,9 @@
 import CoreGraphics
 import Foundation
 
-/// Where the collapsed Plans rail's ticks sit, which plan the pointer is on, how far a tick grows and where
+/// Where the Plans rail's ticks sit, which plan the pointer is on, how far a tick grows and where
 /// its preview goes. Pure, so it is specified without a view.
 enum NewCourseRailGeometry {
-    /// The room kept above the first tick for the overview button.
-    static let headerHeight: CGFloat = 34
     /// Space above the first tick and below the last, inside the hover area.
     static let inset: CGFloat = 3
     static let tickHeight: CGFloat = 2
@@ -13,36 +11,26 @@ enum NewCourseRailGeometry {
     static let spacing: CGFloat = 4
     static let gapHeight: CGFloat = 6
 
-    /// How wide a tick is at rest, and the current plan's.
-    static let restWidth: CGFloat = 10
-    static let currentWidth: CGFloat = 18
+    /// How wide a tick is at rest, and the next plan's.
+    static let restWidth: CGFloat = 6
+    static let nextWidth: CGFloat = 10
+    /// From the pane's edge.
+    static let leadingInset: CGFloat = 8
+    /// What the pointer reaches, clear of the topics' fold arrows, which hang beside the list.
+    static let railWidth: CGFloat = 24
     /// How much wider the tick under the pointer grows.
     static let growth: CGFloat = 12
     /// How much thicker it grows.
     static let thickening: CGFloat = 1
-    /// The widest a tick can be: the current plan's with the pointer on it.
-    static var widest: CGFloat { currentWidth + growth }
+    /// How far across the pane a tick can reach: the next plan's with the pointer on it.
+    static var widest: CGFloat { leadingInset + width(isNext: true, falloff: 1) }
     /// The pointer's reach, in points: how quickly the growth falls off with distance.
     static let reach: CGFloat = 9
-
-    /// The red now mark: a thin line with a topic gap's room around it, as the panel's now line, so it never
-    /// reads as a plan's tick (owner, 8 Dec 2026).
-    static let nowWidth: CGFloat = 18
-    static let nowThickness: CGFloat = 1
 
     static func height(of mark: NewCourseRailMark) -> CGFloat {
         switch mark {
         case .tick: tickHeight
-        case .now, .gap: gapHeight
-        }
-    }
-
-    /// How thick a mark is drawn at rest, inside its slot.
-    static func drawnThickness(of mark: NewCourseRailMark) -> CGFloat {
-        switch mark {
-        case .tick: tickHeight
-        case .now: nowThickness
-        case .gap: 0
+        case .gap: gapHeight
         }
     }
 
@@ -75,7 +63,7 @@ enum NewCourseRailGeometry {
         guard y >= 0, y <= contentHeight(of: marks, spacing: spacing) else { return nil }
         var best: (id: Int, distance: CGFloat)?
         for (mark, centre) in zip(marks, centers(of: marks, spacing: spacing)) {
-            guard case .tick(let id, _) = mark else { continue }
+            guard case .tick(let id, _, _) = mark else { continue }
             let distance = abs(centre - y)
             if best == nil || distance < best!.distance { best = (id, distance) }
         }
@@ -90,8 +78,8 @@ enum NewCourseRailGeometry {
     }
 
     /// A tick's width with the pointer on `hovered`, or at rest when it is nil.
-    static func width(isCurrent: Bool, falloff: CGFloat) -> CGFloat {
-        (isCurrent ? currentWidth : restWidth) + growth * falloff
+    static func width(isNext: Bool, falloff: CGFloat) -> CGFloat {
+        (isNext ? nextWidth : restWidth) + growth * falloff
     }
 
     static func thickness(falloff: CGFloat) -> CGFloat { tickHeight + thickening * falloff }
@@ -100,7 +88,7 @@ enum NewCourseRailGeometry {
     static func falloffs(of marks: [NewCourseRailMark], hovered: Int?, spacing: CGFloat = spacing) -> [CGFloat] {
         let centres = centers(of: marks, spacing: spacing)
         guard let hovered,
-              let index = marks.firstIndex(where: { if case .tick(let id, _) = $0 { id == hovered } else { false } })
+              let index = marks.firstIndex(where: { if case .tick(let id, _, _) = $0 { id == hovered } else { false } })
         else { return Array(repeating: 0, count: marks.count) }
         return centres.map { falloff(distance: abs($0 - centres[index])) }
     }
@@ -108,20 +96,20 @@ enum NewCourseRailGeometry {
     /// The centre of the tick for `planID` in the ticks column.
     static func center(of planID: Int, marks: [NewCourseRailMark], spacing: CGFloat = spacing) -> CGFloat? {
         zip(marks, centers(of: marks, spacing: spacing)).first { mark, _ in
-            if case .tick(let id, _) = mark { id == planID } else { false }
+            if case .tick(let id, _, _) = mark { id == planID } else { false }
         }?.1
     }
 
-    /// How far down its room the rail starts, so the ticks sit at the room's middle (owner, 8 Dec 2026), or right
-    /// under the overview button's room when they fill it. `ticksHeight` is the ticks column's, inset included.
+    /// How far down its room the rail starts, so the ticks sit at the room's middle (owner, 8 Dec 2026).
+    /// `ticksHeight` is the ticks column's, inset included.
     static func railTop(ticksHeight: CGFloat, room: CGFloat) -> CGFloat {
-        max(0, (room - ticksHeight) / 2 - headerHeight)
+        max(0, (room - ticksHeight) / 2)
     }
 
     /// The top of the preview in the room's coordinates: centred on the tick of a rail starting `railTop` down
     /// the room, kept inside the room (`available` tall) whenever the preview fits there.
     static func previewTop(tickCenter: CGFloat, previewHeight: CGFloat, available: CGFloat, railTop: CGFloat = 0) -> CGFloat {
-        let wanted = railTop + headerHeight + tickCenter - previewHeight / 2
+        let wanted = railTop + tickCenter - previewHeight / 2
         return max(0, min(wanted, available - previewHeight))
     }
 }
@@ -143,6 +131,14 @@ struct NewCourseRailPreview: Equatable {
         let preview = entry.note.isEmpty ? entry.descriptionText : entry.note
         lines = Self.lines(note: preview, files: entry.elements.compactMap(\.title))
         isNote = !Self.noteLines(preview).isEmpty
+    }
+
+    /// A folded topic's, whose plans show nowhere else.
+    init(topic: String, range: String?, plans: [NewCoursePlanEntry]) {
+        title = topic
+        when = range
+        lines = Self.lines(note: "", files: plans.map(\.oneLineTitle))
+        isNote = false
     }
 
     private static func noteLines(_ note: String) -> [String] {

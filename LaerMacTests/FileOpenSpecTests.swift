@@ -21,11 +21,42 @@ struct FileOpenSpecTests {
             }
             let savedBytes = try Data(contentsOf: url)
             #expect(savedBytes == bytes)
-            #expect(model.viewerItem?.fileURL == url)
-            #expect(model.savedAssets[resource.id]?.byteCount == Int64(bytes.count))
-            #expect(model.downloadStates[resource.id] == .idle)
+            #expect(model.reader.item?.fileURL == url)
+            #expect(model.files.saved[resource.id]?.byteCount == Int64(bytes.count))
+            #expect(model.files.states[resource.id] == .idle)
             let stagedFiles = try FileManager.default.contentsOfDirectory(atPath: staging.path)
             #expect(stagedFiles.isEmpty)
+        }
+    }
+
+    /// Quick Look's page with a question mark stood alone there, and nothing said what to do.
+    @Test func aFileOfUnknownTypeSaysSoAndOffersFinder() async throws {
+        try await withFileOpen(fetch: { resource, _, staging in
+            try stage(Data("synthetic".utf8), named: resource.title, type: "application/octet-stream", in: staging)
+        }) { model, _ in
+            let resource = file("Tides and harbours")
+            guard case let .opened(url) = await model.open(resource) else {
+                Issue.record("Expected a saved file in the viewer")
+                return
+            }
+            #expect(url.pathExtension.isEmpty)
+            let item = try #require(model.reader.item)
+            #expect(!item.typeAndSize.contains("·"))
+            let copy = try #require(ViewerFiles.namedCopy(of: url, title: item.title))
+            defer { try? FileManager.default.removeItem(at: copy.deletingLastPathComponent()) }
+            #expect(copy.lastPathComponent == "Tides and harbours")
+            let host = NSHostingView(rootView: FileViewerHost().environment(model).environment(model.navigation))
+            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 600, height: 500), styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            defer { window.contentView = nil; window.close() }
+            @MainActor func shows(_ text: String) -> Bool {
+                AccessibilityTree.first(in: host) { AccessibilityTree.label(of: $0) == text } != nil
+                    || AccessibilityTree.texts(in: host).contains(text)
+            }
+            try await waitUntil { host.layoutSubtreeIfNeeded(); return shows("Laer can’t show this file") }
+            #expect(shows("Laer can’t show this file"))
+            #expect(shows("Show in Finder"))
         }
     }
 
@@ -60,7 +91,7 @@ struct FileOpenSpecTests {
         }) { model, staging in
             let resource = file("Reading.pdf")
             #expect(await model.open(resource) == .websiteOnly)
-            #expect(model.downloadStates[resource.id] == .websiteOnly)
+            #expect(model.files.states[resource.id] == .websiteOnly)
             try await expectNothingSaved(resource, model: model, staging: staging)
         }
     }
@@ -74,7 +105,7 @@ struct FileOpenSpecTests {
             let resource = Resource(elementId: 901, elementType: "WebLink", title: "Course link", url: url.absoluteString)
             #expect(model.navigation.materialDestination(for: resource, courseId: nil) == .website(url))
             let hit = SearchHit(id: resource.id, kind: .material, title: resource.title, resource: resource)
-            #expect(CommandPalette.isLink(hit))
+            #expect(NewSearchPalette.isLink(hit))
             let element = try JSONDecoder().decode(PlanPreview.Element.self, from: Data(#"""
                 {"id":901,"title":"Course link","type":"WebLink","url":"/resource"}
                 """#.utf8))
@@ -87,7 +118,7 @@ struct FileOpenSpecTests {
         try await withFileOpen(fetch: { _, _, _ in throw FileAcquirerError.websiteOnly }) { model, staging in
             let resource = file("Unsupported resource")
             #expect(await model.open(resource) == .websiteOnly)
-            #expect(model.downloadStates[resource.id] == .websiteOnly)
+            #expect(model.files.states[resource.id] == .websiteOnly)
             try await expectNothingSaved(resource, model: model, staging: staging)
 
             let element = try JSONDecoder().decode(PlanPreview.Element.self, from: Data(#"""
@@ -108,15 +139,15 @@ struct FileOpenSpecTests {
             let resource = Resource(elementId: 903, elementType: "LearningToolElement", title: "Field guide.pdf",
                                     courseId: 11, url: "/resource", learningObjectId: 20)
             let website = try #require(URL(string: "https://example.itslearning.com/resource"))
-            #expect(await model.open(resource, interface: .redesigned) == .openedWebsite)
-            #expect(model.viewerItem?.websiteURL == website)
-            #expect(model.viewerItem?.fileURL == nil)
-            #expect(model.savedAssets[resource.id] == nil)
-            #expect(model.downloadStates[resource.id] == .websiteOnly)
+            #expect(await model.open(resource) == .openedWebsite)
+            #expect(model.reader.item?.websiteURL == website)
+            #expect(model.reader.item?.fileURL == nil)
+            #expect(model.files.saved[resource.id] == nil)
+            #expect(model.files.states[resource.id] == .websiteOnly)
 
-            model.closeViewer()
-            #expect(await model.open(resource, interface: .redesigned) == .openedWebsite)
-            #expect(model.viewerTabs.map(\.id) == [resource.id])
+            model.reader.close()
+            #expect(await model.open(resource) == .openedWebsite)
+            #expect(model.reader.tabs.map(\.id) == [resource.id])
             #expect(requests == 1)
         }
     }
@@ -130,21 +161,21 @@ struct FileOpenSpecTests {
         }) { model, _ in
             let resource = Resource(elementId: 903, elementType: "LearningToolElement", title: "Field guide.pdf",
                                     courseId: 11, url: "/resource", learningObjectId: 20)
-            let open = Task { await model.open(resource, interface: .redesigned) }
+            let open = Task { await model.open(resource) }
             defer { response.continuation.finish() }
-            try await waitUntil { model.downloadStates[resource.id] == .downloading }
-            let pending = try #require(model.viewerItem)
+            try await waitUntil { model.files.states[resource.id] == .downloading }
+            let pending = try #require(model.reader.item)
             #expect(pending.websiteURL == nil)
-            model.openNewTab()
-            let selectedID = model.viewerItem?.id
-            if closesTab { model.closeTab(pending) }
+            model.reader.openNewTab()
+            let selectedID = model.reader.item?.id
+            if closesTab { model.reader.closeTab(pending) }
 
             response.continuation.finish()
             let result = await open.value
 
             #expect(result == (closesTab ? .unavailable : .openedWebsite))
-            #expect(model.viewerItem?.id == selectedID)
-            let updated = model.viewerTabs.first { $0.id == resource.id }
+            #expect(model.reader.item?.id == selectedID)
+            let updated = model.reader.tabs.first { $0.id == resource.id }
             if closesTab {
                 #expect(updated == nil)
             } else {
@@ -154,7 +185,7 @@ struct FileOpenSpecTests {
         }
     }
 
-    @Test func commandKWebsiteFallbackRunsWhenAHiddenViewerTabExists() async throws {
+    @Test func aWebsiteOnlySearchResultOpensBesideAHiddenViewerTab() async throws {
         try await withFileOpen(fetch: { resource, _, staging in
             if resource.elementId == 903 { throw FileAcquirerError.websiteOnly }
             return try stage(Data("Saved reading".utf8), named: resource.title, type: "text/plain", in: staging)
@@ -166,8 +197,8 @@ struct FileOpenSpecTests {
             }
             model.navigation.viewerDidChange()
             model.navigation.goBack()
-            try #require(model.viewerItem == nil)
-            try #require(model.viewerTabs.map(\.id) == [saved.id])
+            try #require(model.reader.item == nil)
+            try #require(model.reader.tabs.map(\.id) == [saved.id])
 
             let websiteOnly = Resource(
                 elementId: 903, elementType: "LearningToolElement", title: "Website-only item",
@@ -182,9 +213,8 @@ struct FileOpenSpecTests {
             let task = try #require(model.navigation.openSearchResult(hit, from: state))
             await task.value
 
-            #expect(model.viewerItem == nil)
-            #expect(model.viewerTabs.map(\.id) == [saved.id])
-            #expect(model.navigation.folder(for: 11).reading?.elementId == websiteOnly.elementId)
+            #expect(model.reader.item?.websiteURL != nil)
+            #expect(model.reader.tabs.map(\.id) == [saved.id, websiteOnly.id])
         }
     }
 
@@ -199,7 +229,7 @@ struct FileOpenSpecTests {
                 Issue.record("Expected the saved Office file")
                 return
             }
-            let item = try #require(model.viewerItem)
+            let item = try #require(model.reader.item)
             #expect(item.fileURL == url)
             let savedBytes = try Data(contentsOf: url)
             #expect(savedBytes == Data("Synthetic Office file".utf8))
@@ -213,7 +243,7 @@ struct FileOpenSpecTests {
         }) { model, staging in
             let resource = file("Reading.pdf")
             #expect(await model.open(resource) == .unavailable)
-            #expect(model.downloadStates[resource.id] == .failed("The download failed."))
+            #expect(model.files.states[resource.id] == .failed("The download failed."))
             try await expectNothingSaved(resource, model: model, staging: staging)
         }
     }
@@ -231,18 +261,18 @@ struct FileOpenSpecTests {
             let resource = file("Reading.txt")
             let first = Task { await model.open(resource) }
             defer { release.continuation.finish() }
-            try await waitUntil { model.downloadStates[resource.id] == .downloading }
-            model.viewerItem = ViewerItem(id: "other", title: "Other", fileURL: nil)
+            try await waitUntil { model.files.states[resource.id] == .downloading }
+            model.reader.item = ViewerItem(id: "other", title: "Other", fileURL: nil)
             let second = Task { await model.open(resource) }
-            try await waitUntil { model.viewerItem?.id == resource.id }
+            try await waitUntil { model.reader.item?.id == resource.id }
             if cancelFirst { first.cancel() }
             release.continuation.finish()
             let firstOutcome = await first.value
             let secondOutcome = await second.value
-            let saved = try #require(await model.savedFileURL(for: resource))
+            let saved = try #require(await model.files.savedFileURL(for: resource))
             #expect(firstOutcome == (cancelFirst ? .unavailable : .opened(saved)))
             #expect(secondOutcome == .opened(saved))
-            #expect(model.viewerItem?.fileURL == saved)
+            #expect(model.reader.item?.fileURL == saved)
             #expect(fetchCount == 1)
         }
     }
@@ -261,27 +291,27 @@ struct FileOpenSpecTests {
                 """#.utf8))
             let first = try #require(model.navigation.openPlanElement(element, courseId: 11))
             defer { release.continuation.finish() }
-            try await waitUntil { model.downloadStates[resource.id] == .downloading }
+            try await waitUntil { model.files.states[resource.id] == .downloading }
             let second: Task<Void, Never>?
             if shared {
-                model.openNewTab()
+                model.reader.openNewTab()
                 let opened = try #require(model.navigation.openPlanElement(element, courseId: 11))
                 second = opened
-                try await waitUntil { model.viewerItem?.id == resource.id }
+                try await waitUntil { model.reader.item?.id == resource.id }
             } else {
                 second = nil
             }
             first.cancel()
             await first.value
             if let second {
-                #expect(model.viewerItem?.id == resource.id)
-                #expect(model.viewerItem?.fileURL == nil)
+                #expect(model.reader.item?.id == resource.id)
+                #expect(model.reader.item?.fileURL == nil)
                 release.continuation.finish()
                 await second.value
-                #expect(model.viewerItem?.fileURL != nil)
+                #expect(model.reader.item?.fileURL != nil)
             } else {
-                #expect(model.viewerItem == nil)
-                #expect(model.viewerTabs.isEmpty)
+                #expect(model.reader.item == nil)
+                #expect(model.reader.tabs.isEmpty)
             }
         }
     }
@@ -298,18 +328,18 @@ struct FileOpenSpecTests {
                 """#.utf8))
             let opening = try #require(model.navigation.openPlanElement(element, courseId: 11))
             defer { release.continuation.finish() }
-            try await waitUntil { model.downloadStates[slow.id] == .downloading }
+            try await waitUntil { model.files.states[slow.id] == .downloading }
             let other = Resource(elementId: 901, elementType: "LearningToolElement", title: "Other.txt", learningObjectId: 20)
             guard case .opened = await model.open(other) else {
                 Issue.record("Expected the second file to open")
                 return
             }
-            #expect(model.viewerItem?.id == other.id)
+            #expect(model.reader.item?.id == other.id)
             release.continuation.finish()
             await opening.value
-            let tab = try #require(model.viewerTabs.first { $0.id == slow.id })
+            let tab = try #require(model.reader.tabs.first { $0.id == slow.id })
             #expect(tab.fileURL != nil)
-            #expect(model.viewerItem?.id == other.id, "The finished download took the reader's selection")
+            #expect(model.reader.item?.id == other.id, "The finished download took the reader's selection")
         }
     }
 
@@ -326,21 +356,21 @@ struct FileOpenSpecTests {
             let resource = file("Reading.txt")
             let opening = Task { await model.open(resource) }
             defer { release.continuation.finish() }
-            try await waitUntil { model.downloadStates[resource.id] == .downloading }
+            try await waitUntil { model.files.states[resource.id] == .downloading }
             navigation.viewerDidChange()
-            let tab = try #require(model.viewerItem)
-            model.closeTab(tab)
+            let tab = try #require(model.reader.item)
+            model.reader.closeTab(tab)
             navigation.viewerDidChange()
             if !stillRunning {
                 release.continuation.finish()
                 _ = await opening.value
             }
             navigation.goBack()
-            #expect((model.viewerItem?.id == resource.id) == stillRunning)
-            #expect(model.viewerTabs.contains { $0.id == resource.id } == stillRunning)
+            #expect((model.reader.item?.id == resource.id) == stillRunning)
+            #expect(model.reader.tabs.contains { $0.id == resource.id } == stillRunning)
             release.continuation.finish()
             _ = await opening.value
-            #expect(model.viewerItem == nil)
+            #expect(model.reader.item == nil)
         }
     }
 
@@ -351,13 +381,34 @@ struct FileOpenSpecTests {
             return try stage(Data("Already saved".utf8), named: resource.title, type: "text/plain", in: staging)
         }) { model, _ in
             let resource = file("Reading.txt")
-            await model.download(resource)
-            let saved = try #require(await model.savedFileURL(for: resource))
+            await model.files.download(resource)
+            let saved = try #require(await model.files.savedFileURL(for: resource))
             #expect(await model.open(resource) == .opened(saved))
-            #expect(model.viewerItem?.fileURL == saved)
+            #expect(model.reader.item?.fileURL == saved)
             let savedBytes = try Data(contentsOf: saved)
             #expect(savedBytes == Data("Already saved".utf8))
             #expect(fetchCount == 1)
+        }
+    }
+
+    /// A saved file is looked up, and one without a tab of its own is fetched, before anything shows.
+    @Test(arguments: [true, false]) func aFileFoundLateLeavesTheTabChosenMeanwhile(isSaved: Bool) async throws {
+        let release = AsyncStream<Void>.makeStream()
+        try await withFileOpen(fetch: { resource, _, staging in
+            if !isSaved { for await _ in release.stream {} }
+            return try stage(Data("Reading".utf8), named: "Reading.txt", type: "text/plain", in: staging)
+        }) { model, _ in
+            defer { release.continuation.finish() }
+            let resource = isSaved ? file("Reading.txt") : Resource(elementId: 900, elementType: "Page", title: "Reading")
+            if isSaved { await model.files.download(resource) }
+            let opening = Task { await model.open(resource) }
+            if !isSaved { try await waitUntil { model.files.states[resource.id] == .downloading } }
+            // Runs on the main actor right after the open has begun to wait.
+            await Task { model.reader.item = ViewerItem(id: "other", title: "Other", fileURL: nil) }.value
+            release.continuation.finish()
+            #expect(await opening.value == .unavailable)
+            #expect(model.reader.tabs.map(\.id) == ["other"])
+            #expect(model.files.saved[resource.id] != nil)
         }
     }
 
@@ -367,16 +418,16 @@ struct FileOpenSpecTests {
         }) { model, _ in
             let reading = file("Reading.pdf"), other = file("Other.pdf", id: 902)
             await model.open(reading)
-            #expect(model.viewerItem?.startPage == nil)
-            model.noteReaderPage(reading.id, page: 3, of: 5)
-            let shown = model.viewerItem
+            #expect(model.reader.item?.startPage == nil)
+            model.study.readPage(reading.id, page: 3, of: 5)
+            let shown = model.reader.item
             await model.open(other)
             await model.open(reading)
-            #expect(model.viewerItem?.startPage == shown?.startPage, "The open tab is shown again, not moved")
+            #expect(model.reader.item?.startPage == shown?.startPage, "The open tab is shown again, not moved")
 
-            model.closeViewer()
+            model.reader.close()
             await model.open(reading)
-            #expect(model.viewerItem?.startPage == 3)
+            #expect(model.reader.item?.startPage == 3)
         }
     }
 
@@ -386,23 +437,30 @@ struct FileOpenSpecTests {
         }) { model, _ in
             let files = [file("One.txt", id: 901), file("Two.txt", id: 902), file("Three.txt", id: 903)]
             for item in files { await model.open(item) }
-            #expect(!model.canReopenClosedTab)
+            #expect(!model.reader.canReopenClosedTab)
 
-            model.closeTab(model.viewerTabs[1])
-            model.reopenClosedTab()
-            #expect(model.viewerTabs.map(\.id) == files.map(\.id))
-            #expect(model.viewerItem?.id == files[1].id)
+            model.reader.closeTab(model.reader.tabs[1])
+            model.reader.reopenClosedTab()
+            #expect(model.reader.tabs.map(\.id) == files.map(\.id))
+            #expect(model.reader.item?.id == files[1].id)
 
-            model.closeViewer()
-            model.reopenClosedTab()
-            #expect(model.viewerTabs.map(\.id) == files.map(\.id))
-            #expect(model.viewerItem?.id == files[1].id)
-            #expect(!model.canReopenClosedTab)
+            model.reader.close()
+            model.reader.reopenClosedTab()
+            #expect(model.reader.tabs.map(\.id) == files.map(\.id))
+            #expect(model.reader.item?.id == files[1].id)
+            #expect(!model.reader.canReopenClosedTab)
+
+            // Opening a closed file from its course leaves nothing there for Reopen Closed Tab.
+            model.reader.closeTab(model.reader.tabs[2])
+            #expect(model.reader.canReopenClosedTab)
+            await model.open(files[2])
+            #expect(!model.reader.canReopenClosedTab)
 
             // Removing the saved copy closes the tab for good.
-            await model.removeSavedFile(files[0])
-            model.reopenClosedTab()
-            #expect(model.viewerTabs.map(\.id) == [files[1].id, files[2].id])
+            await model.files.removeSavedFile(files[0])
+            #expect(!model.reader.canReopenClosedTab)
+            model.reader.reopenClosedTab()
+            #expect(model.reader.tabs.map(\.id) == [files[1].id, files[2].id])
         }
     }
 
@@ -415,7 +473,7 @@ struct FileOpenSpecTests {
 
     /// Laer as it starts next time on this Mac, with the tabs left behind by `model`.
     private func withRelaunch(of model: AppModel, settlesAfter: Duration = .seconds(60),
-                                _ body: (AppModel, NSMutableArray) async throws -> Void) async throws {
+                                _ body: @MainActor (AppModel, NSMutableArray) async throws -> Void) async throws {
         let person = try signedInPerson(model)
         let asked = NSMutableArray()
         let next = AppModel(
@@ -429,11 +487,7 @@ struct FileOpenSpecTests {
         next.shortcuts = ShortcutStore(defaults: nil)
         next.openTabsSettleDelay = settlesAfter
         await next.startIsolatedSession(person: person)
-        do { try await body(next, asked) } catch {
-            await next.cleanupForTesting()
-            throw error
-        }
-        await next.cleanupForTesting()
+        try await cleaningUp(next) { try await body($0, asked) }
     }
 
     private func withThreeOpenFiles(_ body: (AppModel, [Resource]) async throws -> Void) async throws {
@@ -447,39 +501,36 @@ struct FileOpenSpecTests {
     }
 
     private func savedTabs(of model: AppModel) -> OpenTabs? {
-        model.accountFile(AppModel.openTabsFile).flatMap { try? Data(contentsOf: $0) }.flatMap(OpenTabs.init(data:))
+        model.accountFile(SavedTabs.fileName).flatMap { try? Data(contentsOf: $0) }.flatMap(OpenTabs.init(data:))
     }
 
     @Test func openTabsComeBackAfterLaerIsGoneWithoutQuitting() async throws {
         try await withThreeOpenFiles { model, files in
             let ids = files.map(\.id)
-            model.studyLog.read(ids[1], page: 6, of: 9, at: Date())
-            model.saveStudyLog()
-            model.flushStudyLog()
-            model.openNewTab()
-            model.viewerItem = model.viewerTabs[1]
+            model.study.log.read(ids[1], page: 6, of: 9, at: Date())
+            model.study.save()
+            model.study.flush()
+            model.reader.openNewTab()
+            model.reader.item = model.reader.tabs[1]
             // Nothing tells Laer it is about to end.
             try await waitUntil { savedTabs(of: model)?.front == 1 }
             try await withRelaunch(of: model) { next, asked in
-                #expect(next.viewerTabs.map(\.id) == ids)
-                #expect(next.viewerTabs.map(\.title) == files.map(\.title))
-                #expect(next.viewerItem?.id == ids[1])
-                #expect(next.viewerItem?.startPage == 6)
+                #expect(next.reader.tabs.map(\.id) == ids)
+                #expect(next.reader.tabs.map(\.title) == files.map(\.title))
+                #expect(next.reader.item?.id == ids[1])
+                #expect(next.reader.item?.startPage == 6)
                 #expect(!next.navigation.canGoBack)
 
                 // Only the file in front is read; another is once it is chosen.
-                let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 600, height: 500), styleMask: .borderless,
-                                      backing: .buffered, defer: false)
-                window.isReleasedWhenClosed = false
-                let host = NSHostingView(rootView: FileViewerHost(onToggleFull: {}).environment(next).environment(next.navigation))
-                window.contentView = host
+                let host = NSHostingView(rootView: FileViewerHost().environment(next).environment(next.navigation))
+                let window = unshownWindow(host, 600, 500, .borderless)
                 defer { window.contentView = nil }
                 @MainActor func previews(_ view: NSView) -> Int {
                     (view is QLPreviewView ? 1 : 0) + view.subviews.reduce(0) { $0 + previews($1) }
                 }
                 try await waitUntil { host.layoutSubtreeIfNeeded(); return previews(host) > 0 }
                 #expect(previews(host) == 1)
-                next.viewerItem = next.viewerTabs[0]
+                next.reader.item = next.reader.tabs[0]
                 try await waitUntil { host.layoutSubtreeIfNeeded(); return previews(host) == 2 }
                 #expect(previews(host) == 2)
                 await next.waitForSearchReadyForTesting()
@@ -490,18 +541,18 @@ struct FileOpenSpecTests {
 
     @Test func aTabWithoutItsSavedFileIsLeftOutAndTheNextOneIsInFront() async throws {
         try await withThreeOpenFiles { model, files in
-            model.viewerItem = model.viewerTabs[1]
-            model.viewerItem = ViewerItem(id: "website", title: "Quiz", fileURL: nil,
+            model.reader.item = model.reader.tabs[1]
+            model.reader.item = ViewerItem(id: "website", title: "Quiz", fileURL: nil,
                                           websiteURL: URL(string: "https://example.itslearning.com/quiz?ticket=synthetic"))
-            model.viewerItem = model.viewerTabs[1]
-            model.flushOpenTabs()
-            let url = try #require(model.accountFile(AppModel.openTabsFile))
+            model.reader.item = model.reader.tabs[1]
+            model.account?.tabs.flush()
+            let url = try #require(model.accountFile(SavedTabs.fileName))
             let text = try String(contentsOf: url, encoding: .utf8)
             #expect(!text.contains("http") && !text.contains("ticket") && !text.contains("website"))
-            try FileManager.default.removeItem(at: try #require(model.viewerTabs[1].fileURL))
+            try FileManager.default.removeItem(at: try #require(model.reader.tabs[1].fileURL))
             try await withRelaunch(of: model) { next, asked in
-                #expect(next.viewerTabs.map(\.id) == [files[0].id, files[2].id])
-                #expect(next.viewerItem?.id == files[2].id)
+                #expect(next.reader.tabs.map(\.id) == [files[0].id, files[2].id])
+                #expect(next.reader.item?.id == files[2].id)
                 #expect(asked.count == 0)
             }
         }
@@ -511,19 +562,19 @@ struct FileOpenSpecTests {
     @Test func aFileLaerDidNotSurviveShowingIsNotShownAgainUntilChosen() async throws {
         try await withThreeOpenFiles { model, files in
             let ids = files.map(\.id)
-            model.flushOpenTabs()
+            model.account?.tabs.flush()
             try await withRelaunch(of: model) { crashed, _ in
-                try #require(crashed.viewerItem?.id == ids[2])
+                try #require(crashed.reader.item?.id == ids[2])
                 // Leaving Laer for another app is no proof that the file is safe.
-                crashed.flushOpenTabs()
+                crashed.account?.tabs.flush()
                 try await withRelaunch(of: crashed) { next, _ in
-                    #expect(next.viewerTabs.map(\.id) == ids)
-                    #expect(next.viewerItem == nil)
-                    #expect(next.unreadTabs == Set(ids))
-                    next.viewerItem = next.viewerTabs[0]
-                    next.flushOpenTabs()
+                    #expect(next.reader.tabs.map(\.id) == ids)
+                    #expect(next.reader.item == nil)
+                    #expect(next.reader.unread == Set(ids))
+                    next.reader.item = next.reader.tabs[0]
+                    next.account?.tabs.flush()
                     // Chosen by hand, it is in front again at the next launch.
-                    try await withRelaunch(of: next) { later, _ in #expect(later.viewerItem?.id == ids[0]) }
+                    try await withRelaunch(of: next) { later, _ in #expect(later.reader.item?.id == ids[0]) }
                 }
             }
         }
@@ -531,30 +582,50 @@ struct FileOpenSpecTests {
 
     @Test(arguments: [true, false]) func aLaunchThatWentWellShowsTheFileAgain(quits: Bool) async throws {
         try await withThreeOpenFiles { model, files in
-            model.flushOpenTabs()
+            model.account?.tabs.flush()
             try await withRelaunch(of: model, settlesAfter: quits ? .seconds(60) : .milliseconds(1)) { next, _ in
-                if quits { next.settleOpenTabs() } else { try await waitUntil { savedTabs(of: next)?.isOpening == nil } }
-                try await withRelaunch(of: next) { later, _ in #expect(later.viewerItem?.id == files[2].id) }
+                if quits { next.account?.tabs.settle() } else { try await waitUntil { savedTabs(of: next)?.isOpening == nil } }
+                try await withRelaunch(of: next) { later, _ in #expect(later.reader.item?.id == files[2].id) }
             }
         }
     }
 
     @Test func aSavedFilesListThatCannotBeReadLeavesTheOpenTabsAlone() async throws {
         try await withThreeOpenFiles { model, files in
-            model.flushOpenTabs()
-            let url = try #require(model.accountFile(AppModel.openTabsFile))
+            model.account?.tabs.flush()
+            let url = try #require(model.accountFile(SavedTabs.fileName))
             let manifest = url.deletingLastPathComponent().appending(path: "download-manifest.json")
             let list = try Data(contentsOf: manifest), tabs = try Data(contentsOf: url)
             try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: manifest.path)
             try await withRelaunch(of: model) { next, _ in
-                #expect(next.viewerTabs.isEmpty)
-                next.settleOpenTabs()
+                #expect(next.reader.tabs.isEmpty)
+                next.account?.tabs.settle()
                 let left = try Data(contentsOf: url)
                 #expect(left == tabs)
-                // Laer moved the list it could not read aside.
-                try? FileManager.default.removeItem(at: manifest)
-                try list.write(to: manifest)
-                try await withRelaunch(of: next) { later, _ in #expect(later.viewerTabs.map(\.id) == files.map(\.id)) }
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: manifest.path)
+                #expect(try Data(contentsOf: manifest) == list)
+                try await withRelaunch(of: next) { later, _ in #expect(later.reader.tabs.map(\.id) == files.map(\.id)) }
+            }
+        }
+    }
+
+    /// Switching to another app saves the tabs, and wrote an empty list over the file.
+    @Test(arguments: [#"{"version": 2, "windows": [{"tabs": []}]}"#, #"{"version": 1, "tabs": [{"id""#])
+    func aTabsFileLaerCannotReadStaysUntilThereAreTabsToSave(contents: String) async throws {
+        try await withThreeOpenFiles { model, files in
+            model.account?.tabs.flush()
+            let url = try #require(model.accountFile(SavedTabs.fileName))
+            try Data(contents.utf8).write(to: url)
+            try await withRelaunch(of: model) { next, _ in
+                #expect(next.reader.tabs.isEmpty)
+                next.account?.tabs.flush()
+                next.reader.openNewTab()
+                next.account?.tabs.settle()
+                let left = try String(contentsOf: url, encoding: .utf8)
+                #expect(left == contents)
+                await next.open(files[0])
+                next.account?.tabs.flush()
+                #expect(savedTabs(of: next)?.tabs.map(\.id) == [files[0].id])
             }
         }
     }
@@ -563,13 +634,13 @@ struct FileOpenSpecTests {
     @Test(arguments: [true, false]) func signingInAfterTheKeychainRefusedKeepsOnlyTheSamePersonsTabs(samePerson: Bool) async throws {
         try await withThreeOpenFiles { model, files in
             let person = try signedInPerson(model)
-            let url = try #require(model.accountFile(AppModel.openTabsFile))
+            let url = try #require(model.accountFile(SavedTabs.fileName))
             model.putAccountAwayForTesting()
-            #expect(model.viewerTabs.isEmpty)
+            #expect(model.reader.tabs.isEmpty)
             var next = person
             if !samePerson { next.personId += 1 }
             await model.startIsolatedSession(person: next)
-            #expect(model.viewerTabs.map(\.id) == (samePerson ? files.map(\.id) : []))
+            #expect(model.reader.tabs.map(\.id) == (samePerson ? files.map(\.id) : []))
             #expect(FileManager.default.fileExists(atPath: url.path) == samePerson)
         }
     }
@@ -579,8 +650,8 @@ struct FileOpenSpecTests {
     @Test(arguments: Leaving.allCases) func leavingAnAccountForgetsItsOpenTabs(how: Leaving) async throws {
         try await withThreeOpenFiles { model, _ in
             let person = try signedInPerson(model)
-            model.flushOpenTabs()
-            let url = try #require(model.accountFile(AppModel.openTabsFile))
+            model.account?.tabs.flush()
+            let url = try #require(model.accountFile(SavedTabs.fileName))
             try #require(FileManager.default.fileExists(atPath: url.path))
             switch how {
             case .signOut: await model.signOut()
@@ -589,12 +660,12 @@ struct FileOpenSpecTests {
                 var other = person
                 other.personId += 1
                 await model.startIsolatedSession(person: other)
-                #expect(model.viewerTabs.isEmpty)
+                #expect(model.reader.tabs.isEmpty)
             }
             #expect(!FileManager.default.fileExists(atPath: url.path))
             await model.startIsolatedSession(person: person)
-            #expect(model.viewerTabs.isEmpty)
-            #expect(model.viewerItem == nil)
+            #expect(model.reader.tabs.isEmpty)
+            #expect(model.reader.item == nil)
         }
     }
 
@@ -602,8 +673,8 @@ struct FileOpenSpecTests {
         try await withThreeOpenFiles { model, files in
             let person = try signedInPerson(model)
             await model.startIsolatedSession(person: person)
-            #expect(model.viewerTabs.map(\.id) == files.map(\.id))
-            #expect(model.viewerItem?.id == files[2].id)
+            #expect(model.reader.tabs.map(\.id) == files.map(\.id))
+            #expect(model.reader.item?.id == files[2].id)
         }
     }
 
@@ -615,13 +686,13 @@ struct FileOpenSpecTests {
     ])
     func openTabsThatCannotBeReadAreIgnored(saved: String) async throws {
         try await withThreeOpenFiles { model, files in
-            model.flushOpenTabs()
-            let url = try #require(model.accountFile(AppModel.openTabsFile))
+            model.account?.tabs.flush()
+            let url = try #require(model.accountFile(SavedTabs.fileName))
             try Data(saved.replacingOccurrences(of: "TAB", with: files[0].id).utf8).write(to: url)
             try await withRelaunch(of: model) { next, _ in
-                #expect(next.viewerTabs.isEmpty)
+                #expect(next.reader.tabs.isEmpty)
                 await next.open(files[0])
-                next.flushOpenTabs()
+                next.account?.tabs.flush()
                 #expect(savedTabs(of: next)?.tabs.map(\.id) == [files[0].id])
             }
         }
@@ -632,14 +703,14 @@ struct FileOpenSpecTests {
             try stage(Data("Reading".utf8), named: resource.title, type: "text/plain", in: staging)
         }) { model, _ in
             let resource = file("Reading.txt")
-            await model.download(resource)
-            let saved = try #require(await model.savedFileURL(for: resource))
+            await model.files.download(resource)
+            let saved = try #require(await model.files.savedFileURL(for: resource))
             try FileManager.default.removeItem(at: saved)
             try FileManager.default.createDirectory(at: saved, withIntermediateDirectories: false)
             let note = saved.appendingPathComponent("Note.txt")
             let bytes = Data("Keep this note".utf8)
             try bytes.write(to: note)
-            await model.download(resource)
+            await model.files.download(resource)
             #expect(try Data(contentsOf: note) == bytes)
         }
     }
@@ -656,25 +727,25 @@ struct FileOpenSpecTests {
             return try stage(Data("Saved reading".utf8), named: resource.title, type: "text/plain", in: staging)
         }) { model, _ in
             let resource = file("Reading.txt")
-            await model.download(resource)
-            let saved = try #require(await model.savedFileURL(for: resource))
-            try #require(model.savedAssets[resource.id] != nil)
+            await model.files.download(resource)
+            let saved = try #require(await model.files.savedFileURL(for: resource))
+            try #require(model.files.saved[resource.id] != nil)
             try FileManager.default.removeItem(at: saved)
             failDownload = true
 
             switch action {
             case .lookup:
-                #expect(await model.savedFileURL(for: resource) == nil)
+                #expect(await model.files.savedFileURL(for: resource) == nil)
             case .open:
                 #expect(await model.open(resource) == .unavailable)
             case .save, .replace:
-                await model.download(resource, replaceExisting: action == .replace)
+                await model.files.download(resource, replaceExisting: action == .replace)
             }
 
             if action != .lookup {
-                #expect(model.downloadStates[resource.id] == .failed("The download failed."))
+                #expect(model.files.states[resource.id] == .failed("The download failed."))
             }
-            #expect(model.savedAssets[resource.id] == nil)
+            #expect(model.files.saved[resource.id] == nil)
         }
     }
 
@@ -689,21 +760,21 @@ struct FileOpenSpecTests {
                 Issue.record("Expected to open the original file")
                 return
             }
-            if backgroundTab { model.openNewTab() }
-            let selectedID = model.viewerItem?.id
+            if backgroundTab { model.reader.openNewTab() }
+            let selectedID = model.reader.item?.id
 
             bytes = Data("Revised reading".utf8)
-            await model.download(resource, replaceExisting: true)
+            await model.files.download(resource, replaceExisting: true)
 
-            let replacement = try #require(await model.savedFileURL(for: resource))
+            let replacement = try #require(await model.files.savedFileURL(for: resource))
             let replacementBytes = try Data(contentsOf: replacement)
             #expect(replacementBytes == bytes)
             #expect(!FileManager.default.fileExists(atPath: original.path))
-            let tab = try #require(model.viewerTabs.first { $0.id == resource.id })
+            let tab = try #require(model.reader.tabs.first { $0.id == resource.id })
             #expect(tab.fileURL == replacement)
             #expect(tab.openingID == nil)
-            #expect(model.viewerItem?.id == selectedID)
-            if !backgroundTab { #expect(model.viewerItem?.fileURL == replacement) }
+            #expect(model.reader.item?.id == selectedID)
+            if !backgroundTab { #expect(model.reader.item?.fileURL == replacement) }
         }
     }
 
@@ -721,14 +792,14 @@ struct FileOpenSpecTests {
             throw DownloadError.invalidResponse
         }) { model, staging in
             let resource = file("Handout.pdf")
-            model.startFileSave(resource)
-            model.startFileSave(resource)
-            try await waitUntil { started && model.downloadStates[resource.id] == .downloading }
-            let save = try #require(model.fileSaves[resource.id])
-            model.stopFileSave(resource)
+            model.files.startFileSave(resource)
+            model.files.startFileSave(resource)
+            try await waitUntil { started && model.files.states[resource.id] == .downloading }
+            let save = try #require(model.files.saving[resource.id])
+            model.files.stopFileSave(resource)
             await save.value
-            try await waitUntil { cancelled && model.downloadStates[resource.id] == .idle }
-            #expect(model.fileSaves[resource.id] == nil)
+            try await waitUntil { cancelled && model.files.states[resource.id] == .idle }
+            #expect(model.files.saving[resource.id] == nil)
             try await expectNothingSaved(resource, model: model, staging: staging)
         }
     }
@@ -738,13 +809,13 @@ struct FileOpenSpecTests {
             try stage(Data("%PDF-1.4\n%%EOF".utf8), named: "Handout.pdf", type: "application/pdf", in: directory)
         }) { model, _ in
             let resource = file("Handout.pdf")
-            model.startFileSave(resource)
-            let save = try #require(model.fileSaves[resource.id])
+            model.files.startFileSave(resource)
+            let save = try #require(model.files.saving[resource.id])
             await save.value
-            let url = try #require(model.localFileURL(for: resource.id))
+            let url = try #require(model.files.localFileURL(for: resource.id))
             #expect(try Data(contentsOf: url) == Data("%PDF-1.4\n%%EOF".utf8))
-            await model.removeSavedFile(resource)
-            #expect(model.localFileURL(for: resource.id) == nil)
+            await model.files.removeSavedFile(resource)
+            #expect(model.files.localFileURL(for: resource.id) == nil)
             #expect(!FileManager.default.fileExists(atPath: url.path))
         }
     }
@@ -754,7 +825,7 @@ struct FileOpenSpecTests {
             let length = resource.courseId == 12 ? 90 : 160
             return try stage(Data(repeating: 65, count: length), named: resource.title, type: "text/plain", in: directory)
         }) { model, _ in
-            await model.refreshCourses()
+            await model.courses.refresh()
             var first = file("Handout.txt")
             first.courseId = 12
             var second = file("Worksheet.txt")
@@ -763,21 +834,20 @@ struct FileOpenSpecTests {
             var missing = file("Missing.txt")
             missing.elementId += 2
             missing.courseId = 12
-            for resource in [first, second, missing] { await model.download(resource) }
-            try FileManager.default.removeItem(at: try #require(model.localFileURL(for: missing.id)))
+            for resource in [first, second, missing] { await model.files.download(resource) }
+            try FileManager.default.removeItem(at: try #require(model.files.localFileURL(for: missing.id)))
 
-            let storage = await model.savedFileStorage()
+            let storage = await model.files.storage()
             #expect(storage.bytes == 250)
             #expect(storage.groups.map(\.id) == [11, 12])
             #expect(storage.groups.map(\.bytes) == [160, 90])
             let remove = try #require(storage.groups.first?.assets)
-            let store = try #require(model.downloads)
-            #expect(await model.removeSavedFiles(remove, in: store))
-            #expect(model.localFileURL(for: second.id) == nil)
-            #expect(model.localFileURL(for: first.id) != nil)
-            #expect(await model.savedFileStorage().bytes == 90)
-            #expect(await model.removeSavedFiles(storage.assets.filter { $0.id == first.id }, in: store))
-            #expect(await model.savedFileStorage().assets.isEmpty)
+            #expect(await model.files.removeSavedFiles(remove))
+            #expect(model.files.localFileURL(for: second.id) == nil)
+            #expect(model.files.localFileURL(for: first.id) != nil)
+            #expect(await model.files.storage().bytes == 90)
+            #expect(await model.files.removeSavedFiles(storage.assets.filter { $0.id == first.id }))
+            #expect(await model.files.storage().assets.isEmpty)
         }
     }
 
@@ -788,7 +858,7 @@ struct FileOpenSpecTests {
             throw DownloadError.invalidResponse
         }) { model in
             let scope = OfflineFileScope(courseId: 12, folderId: 701)
-            let plan = try await model.prepareOfflineFiles(scope)
+            let plan = try await model.files.offline.prepare(scope, using: model)
             #expect(plan.files.map(\.elementId) == [704])
             #expect(plan.files.first?.courseId == scope.courseId)
             #expect(plan.downloadCount == 1)
@@ -810,7 +880,7 @@ struct FileOpenSpecTests {
                 scope: OfflineFileScope(courseId: 12, folderId: 42),
                 session: CollectionSession(model),
                 candidates: [handout, page, handout, slides, noID],
-                canSave: model.canSaveOffline
+                canSave: model.files.canSaveOffline
             )
             #expect(plan.files == [handout, slides])
             #expect(plan.skipped == 2)
@@ -828,7 +898,7 @@ struct FileOpenSpecTests {
             slides.elementId += 1
             var plan = OfflineFilePlan(
                 scope: OfflineFileScope(courseId: 12), session: CollectionSession(model),
-                candidates: [file("Handout.pdf"), slides], canSave: model.canSaveOffline
+                candidates: [file("Handout.pdf"), slides], canSave: model.files.canSaveOffline
             )
             plan.existingBytes = 28_000
             plan.addDownload(size: nil)
@@ -851,16 +921,15 @@ struct FileOpenSpecTests {
             if resource.id == first.id { throw DownloadError.invalidResponse }
             return try stage(Data("Test material".utf8), named: resource.title, type: "text/plain", in: directory)
         }) { model, _ in
-            let plan = OfflineFilePlan(scope: scope, session: CollectionSession(model), candidates: [first, second], canSave: model.canSaveOffline)
+            let plan = OfflineFilePlan(scope: scope, session: CollectionSession(model), candidates: [first, second], canSave: model.files.canSaveOffline)
             #expect(requests.isEmpty)
-            let task = try #require(model.offlineFileSaves.start(plan, using: model))
+            let task = try #require(model.files.offline.start(plan, using: model))
             await task.value
             #expect(requests == [first.id, second.id])
-            #expect(model.offlineFileSaves.incomplete.contains(scope))
-            #expect(model.offlineFileSaves.savedCopies(for: scope, using: model).map(\.id) == [second.id])
-            let saved = try #require(model.localFileURL(for: second.id))
-            let store = try #require(model.downloads)
-            #expect(await model.removeSavedFiles(model.offlineFileSaves.savedCopies(for: scope, using: model), in: store))
+            #expect(model.files.offline.incomplete.contains(scope))
+            #expect(model.files.offline.savedCopies(for: scope).map(\.id) == [second.id])
+            let saved = try #require(model.files.localFileURL(for: second.id))
+            #expect(await model.files.removeSavedFiles(model.files.offline.savedCopies(for: scope)))
             #expect(!FileManager.default.fileExists(atPath: saved.path))
         }
     }
@@ -879,15 +948,15 @@ struct FileOpenSpecTests {
             if resource.id == second.id { try await Task.sleep(for: .seconds(30)) }
             return try stage(Data("Test material".utf8), named: resource.title, type: "text/plain", in: directory)
         }) { model, _ in
-            let plan = OfflineFilePlan(scope: scope, session: CollectionSession(model), candidates: [first, second, third], canSave: model.canSaveOffline)
-            let task = try #require(model.offlineFileSaves.start(plan, using: model))
+            let plan = OfflineFilePlan(scope: scope, session: CollectionSession(model), candidates: [first, second, third], canSave: model.files.canSaveOffline)
+            let task = try #require(model.files.offline.start(plan, using: model))
             try await waitUntil { requests.count == 2 }
-            #expect(model.offlineFileSaves.savedCopies(for: scope, using: model).count == 1)
-            model.offlineFileSaves.stop(scope)
+            #expect(model.files.offline.savedCopies(for: scope).count == 1)
+            model.files.offline.stop(scope)
             await task.value
             #expect(requests == [first.id, second.id])
-            #expect(model.offlineFileSaves.progress == nil)
-            #expect(model.offlineFileSaves.savedCopies(for: scope, using: model).map(\.id) == [first.id])
+            #expect(model.files.offline.progress == nil)
+            #expect(model.files.offline.savedCopies(for: scope).map(\.id) == [first.id])
         }
     }
 
@@ -898,17 +967,53 @@ struct FileOpenSpecTests {
             try stage(Data("Test material".utf8), named: resource.title, type: "text/plain", in: directory)
         }) { model, _ in
             let plan = OfflineFilePlan(scope: scope, session: CollectionSession(model), candidates: [resource],
-                                       canSave: model.canSaveOffline)
-            let task = try #require(model.offlineFileSaves.start(plan, using: model))
+                                       canSave: model.files.canSaveOffline)
+            let task = try #require(model.files.offline.start(plan, using: model))
             await task.value
 
-            let restored = OfflineFileSaves()
+            let restored = OfflineFileSaves(files: model.files)
             await restored.restore(courseId: scope.courseId, using: model)
             let record = try #require(restored.record(for: scope))
-            #expect(record.isReady(with: restored.savedCopies(for: scope, using: model)))
-            let saved = try #require(model.localFileURL(for: resource.id))
+            #expect(record.isReady(with: restored.savedCopies(for: scope)))
+            let saved = try #require(model.files.localFileURL(for: resource.id))
             try FileManager.default.removeItem(at: saved)
-            #expect(!record.isReady(with: restored.savedCopies(for: scope, using: model)))
+            #expect(!record.isReady(with: restored.savedCopies(for: scope)))
+        }
+    }
+
+    /// Two institutions can each have a person with the same number. Up to 0.1.14 they shared one list, so it says whose
+    /// it is only when one account has been on this Mac.
+    @Test(arguments: [["1-77"], ["1-77", "2-77"], ["2-77"], []])
+    func recentFilesBelongToOneAccount(wereHere: [String]) async throws {
+        let (defaults, suite) = try makeTestDefaults("LaerRecentFiles")
+        defer { discardTestDefaults(defaults, suite: suite) }
+        try await withTestModel(transport: specTransport { _ in nil }) { model in
+            let root = model.localDataRoot.appending(path: "Recent files")
+            @MainActor func files(_ key: String) -> AccountFiles {
+                AccountFiles(folder: AccountDirectory.url(root: root, accountKey: key),
+                             store: DownloadStore(rootDirectory: root, accountKey: key), content: model.content, model: model)
+            }
+            for key in wereHere {
+                try FileManager.default.createDirectory(at: AccountDirectory.url(root: root, accountKey: key), withIntermediateDirectories: true)
+            }
+            let old = [RecentFile(resource: file("Shoreline notes.pdf"), openedAt: Date(timeIntervalSince1970: 1_000))]
+            defaults.set(try JSONEncoder().encode(old), forKey: "recentFiles-77")
+
+            let first = files("1-77")
+            first.adoptRecent(personId: 77, isOnlyAccount: AccountDirectory.isOnly("1-77", root: root), from: defaults)
+            let expected = wereHere == ["1-77"] ? old : []
+            #expect(first.recent == expected && files("1-77").recent == expected)
+            #expect(defaults.object(forKey: "recentFiles-77") == nil, "settled by the first to sign in")
+
+            let second = files("2-77")
+            second.adoptRecent(personId: 77, isOnlyAccount: AccountDirectory.isOnly("2-77", root: root), from: defaults)
+            #expect(second.recent.isEmpty)
+
+            first.noteRecent(file("Tide table.pdf", id: 901))
+            #expect(files("1-77").recent.map(\.resource.title) == ["Tide table.pdf"] + expected.map(\.resource.title))
+            #expect(files("2-77").recent.isEmpty)
+            first.forgetRecent()
+            #expect(files("1-77").recent.isEmpty)
         }
     }
 
@@ -920,49 +1025,9 @@ struct FileOpenSpecTests {
         #expect(link.learningObjectInstanceId == 0)
         #expect(FileAcquirer.canAttempt(link))
         #expect(!FileOpen.Classification(link).showsFileActions)
-        #expect(CommandPalette.isLink(SearchHit(resource: link, courseId: 12, context: nil)))
+        #expect(NewSearchPalette.isLink(SearchHit(resource: link, courseId: 12, context: nil)))
         #expect(FileOpen.Classification(pdf).showsFileActions)
-        #expect(!CommandPalette.isLink(SearchHit(resource: pdf, courseId: 12, context: nil)))
-    }
-
-    @Test func courseLinkContextMenuDoesNotOfferSave() async throws {
-        try await withTestModel { model in
-            let resources = try await ItslearningClient(transport: FixtureTransport()).rootResources(courseId: 12).items
-            let link = try #require(resources.first { $0.elementId == 703 })
-            let pdf = try #require(resources.first { $0.elementId == 702 })
-
-            let linkItems = try contextMenuTitles(for: ResourceRow(resource: link, open: {}).environment(model))
-            let pdfItems = try contextMenuTitles(for: ResourceRow(resource: pdf, open: {}).environment(model))
-            #expect(!linkItems.contains("Save"))
-            #expect(linkItems.contains("Open on the website"))
-            #expect(pdfItems.contains("Save"))
-        }
-    }
-
-    private func contextMenuTitles<V: View>(for view: V) throws -> [String] {
-        let size = CGSize(width: 400, height: 44)
-        let host = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
-        let window = NSWindow(
-            contentRect: NSRect(origin: .zero, size: size),
-            styleMask: [.borderless], backing: .buffered, defer: true
-        )
-        window.contentView = host
-        defer { window.contentView = nil }
-        host.layoutSubtreeIfNeeded()
-        let event = try #require(NSEvent.mouseEvent(
-            with: .rightMouseDown, location: NSPoint(x: size.width / 2, y: size.height / 2),
-            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
-            context: nil, eventNumber: 0, clickCount: 1, pressure: 1
-        ))
-        func findMenu(in view: NSView) -> NSMenu? {
-            if let menu = view.menu(for: event), !menu.items.isEmpty { return menu }
-            for subview in view.subviews.reversed() {
-                if let menu = findMenu(in: subview) { return menu }
-            }
-            return nil
-        }
-        let menu = try #require(findMenu(in: host))
-        return menu.items.map(\.title)
+        #expect(!NewSearchPalette.isLink(SearchHit(resource: pdf, courseId: 12, context: nil)))
     }
 
     private func waitUntil(_ condition: () -> Bool) async throws {
@@ -996,12 +1061,12 @@ struct FileOpenSpecTests {
     }
 
     private func expectNothingSaved(_ resource: Resource, model: AppModel, staging: URL) async throws {
-        #expect(model.savedAssets[resource.id] == nil)
-        #expect(await model.savedFileURL(for: resource) == nil)
-        #expect(!model.viewerTabs.contains { $0.id == resource.id })
+        #expect(model.files.saved[resource.id] == nil)
+        #expect(await model.files.savedFileURL(for: resource) == nil)
+        #expect(!model.reader.tabs.contains { $0.id == resource.id })
         let stagedFiles = try FileManager.default.contentsOfDirectory(atPath: staging.path)
         #expect(stagedFiles.isEmpty)
-        let store = try #require(model.downloads)
+        let store = try #require(model.account?.files.store)
         #expect(await store.allAssets().isEmpty)
     }
 }

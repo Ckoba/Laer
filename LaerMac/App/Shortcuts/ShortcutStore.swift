@@ -170,10 +170,13 @@ final class ShortcutStore {
         }
     }
 
-    /// The other commands that have `binding` now and can run where `command` can.
+    /// The other commands that have `binding` now and can run where `command` can. On the keyboard in use two that are
+    /// stored apart may be one key: Back's ⌘[ is ⌘Æ on a Danish one.
     func commands(using binding: ShortcutBinding, besides command: ShortcutCommand) -> [ShortcutCommand] {
-        ShortcutCommand.allCases.filter { other in
-            other != command && self.binding(for: other) == binding && Self.overlap(command, other)
+        let pressed = MenuKeys.shared.shown(binding)
+        return ShortcutCommand.allCases.filter { other in
+            guard other != command, let taken = self.binding(for: other), Self.overlap(command, other) else { return false }
+            return taken == binding || MenuKeys.shared.shown(taken) == pressed
         }
     }
 

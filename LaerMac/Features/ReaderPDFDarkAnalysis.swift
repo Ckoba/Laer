@@ -29,8 +29,6 @@ struct ReaderPDFDarkAnalysis: Sendable {
     /// How many pairs of shapes the search for large titles compared: the work it did, for tests.
     var letteringComparisons = 0
 
-    typealias Role = ReaderPDFDarkKernel.Role
-
     /// The same analysis without its pixels, kept once they are on the GPU.
     var withoutPixels: Self {
         Self(width: width, height: height, map: [], scale: scale, origin: origin, paper: paper, noise: noise, photos: photos,

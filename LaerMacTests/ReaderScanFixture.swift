@@ -28,6 +28,55 @@ enum ReaderScanFixture {
         return output as Data
     }
 
+    /// A4 pages that each draw the same scanned sheet, `/Im`, with the given operators. `extra` goes into every page.
+    /// A drawing can show the `forms` as `/Fm0`, `/Fm1` and so on, and they can show each other.
+    static func pages(_ drawings: [String], extra: String = "", forms: [String] = [], firstLine: String? = nil) throws -> Data {
+        let page = CGSize(width: 595, height: 842)
+        let width = Int(page.width * 2.5), height = Int(page.height * 2.5)
+        let scan = try #require(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
+                                          space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue))
+        scan.scaleBy(x: 2.5, y: 2.5)
+        scan.setFillColor(gray: 0.95, alpha: 1)
+        scan.fill(CGRect(origin: .zero, size: page))
+        for line in 0..<30 {
+            let words = "Line \(line + 1): tide gauges record the level of the water every minute."
+            let text = NSAttributedString(string: line == 0 ? firstLine ?? words : words,
+                                          attributes: [.font: NSFont(name: "Times New Roman", size: 14) ?? .systemFont(ofSize: 14)])
+            scan.textPosition = CGPoint(x: 60, y: page.height - 60 - 24 * CGFloat(line))
+            CTLineDraw(CTLineCreateWithAttributedString(text), scan)
+        }
+        let picture = try #require(scan.makeImage())
+        let jpeg = try #require(NSBitmapImageRep(cgImage: picture)
+            .representation(using: .jpeg, properties: [.compressionFactor: 0.8]))
+
+        var file = Data("%PDF-1.4\n".utf8)
+        var offsets: [Int] = []
+        func object(_ dictionary: String, stream: Data? = nil) {
+            offsets.append(file.count)
+            file += Data("\(offsets.count) 0 obj\n<<\(dictionary)\(stream.map { "/Length \($0.count)" } ?? "")>>\n".utf8)
+            if let stream { file += Data("stream\n".utf8) + stream + Data("\nendstream\n".utf8) }
+            file += Data("endobj\n".utf8)
+        }
+        object("/Type/Catalog/Pages 2 0 R")
+        object("/Type/Pages/Count \(drawings.count)/Kids[\(drawings.indices.map { "\(5 + 2 * $0) 0 R" }.joined(separator: " "))]")
+        object("/Type/XObject/Subtype/Image/Width \(width)/Height \(height)/ColorSpace/DeviceGray/BitsPerComponent 8/Filter/DCTDecode",
+               stream: jpeg)
+        object("/Type/Font/Subtype/Type1/BaseFont/Helvetica")
+        let names = forms.indices.map { "/Fm\($0) \(5 + 2 * drawings.count + $0) 0 R" }.joined()
+        let resources = "/Resources<</XObject<</Im 3 0 R\(names)>>/Font<</F 4 0 R>>>>"
+        for (index, drawing) in drawings.enumerated() {
+            object("/Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]\(extra)\(resources)"
+                + "/Contents \(6 + 2 * index) 0 R")
+            object("", stream: Data(drawing.utf8))
+        }
+        for form in forms { object("/Type/XObject/Subtype/Form/BBox[-9999 -9999 9999 9999]\(resources)", stream: Data(form.utf8)) }
+        let table = file.count
+        file += Data("xref\n0 \(offsets.count + 1)\n0000000000 65535 f \n".utf8)
+        for offset in offsets { file += Data(String(format: "%010d 00000 n \n", offset).utf8) }
+        file += Data("trailer\n<</Size \(offsets.count + 1)/Root 1 0 R>>\nstartxref\n\(table)\n%%EOF".utf8)
+        return file
+    }
+
     private static func sheet(_ number: Int, _ fontSize: CGFloat) throws -> CGImage {
         let scale: CGFloat = 2.5
         let width = Int(size.width * scale), height = Int(size.height * scale)

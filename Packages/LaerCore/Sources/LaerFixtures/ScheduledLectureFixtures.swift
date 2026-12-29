@@ -2,7 +2,8 @@
 import Foundation
 import LaerCore
 
-/// Two lectures of the same course on different days of the app's default schedule week.
+/// Two lectures of the same course on different days of the app's default schedule week, with enough plans between them
+/// that a window shows only one of the two.
 enum ScheduledLectureFixtures {
     private static let lectures = {
         let calendar = Calendar.current
@@ -18,10 +19,17 @@ enum ScheduledLectureFixtures {
             {"EventId": \#(eventId), "EventTitle": "\#(name) lecture", "CourseId": 11, "EventType": "Course",
              "LocationFriendlyName": "Room \#(eventId)", "FromDate": "\#(at(12).ISO8601Format())", "ToDate": "\#(at(14).ISO8601Format())"}
             """#
-            let plans = [
+            var plans = [
                 FixturePlans.plan(id: planId, title: "\(name) plan", start: at(11, 45), stop: at(14)),
                 FixturePlans.plan(id: planId + 100, title: "\(name) overview", start: at(0), stop: at(23, 59)),
             ]
+            if name == "Monday" {
+                let next = calendar.date(byAdding: .day, value: 1, to: day)!
+                plans += (1...14).map { number in
+                    let start = calendar.date(bySettingHour: 7 + number, minute: 0, second: 0, of: next)!
+                    return FixturePlans.plan(id: 800 + number, title: "Seminar \(number)", start: start, stop: start.addingTimeInterval(1800))
+                }
+            }
             return (event: event, plans: plans)
         }
     }()

@@ -13,17 +13,19 @@ final class ReaderCitationLinks: NSObject, @preconcurrency PDFViewDelegate {
     private var readings: [Resource] = []
     private var isSlideDeck = false
     private var open: ((ReaderCitation) -> Void)?
-    private var visiblePagesObserver: NSObjectProtocol?
+    private var observers: [NSObjectProtocol] = []
     private var processedPages: Set<PDFPage> = []
     private var annotations: [PDFAnnotation] = []
     private var destinations: [URL: ReaderCitation] = [:]
 
     init(view: LaerPDFView) { self.view = view }
 
+    static func isCitation(_ annotation: PDFAnnotation) -> Bool { annotation.url?.scheme == scheme }
+
     var hasLinks: Bool { !annotations.isEmpty }
 
     isolated deinit {
-        if let visiblePagesObserver { NotificationCenter.default.removeObserver(visiblePagesObserver) }
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
     }
 
     func configure(readings: [Resource], isSlideDeck: Bool, open: @escaping (ReaderCitation) -> Void) {
@@ -40,22 +42,29 @@ final class ReaderCitationLinks: NSObject, @preconcurrency PDFViewDelegate {
             self.isSlideDeck = isSlideDeck
         }
 
-        if visiblePagesObserver == nil {
+        if observers.isEmpty {
             view.delegate = self
-            visiblePagesObserver = NotificationCenter.default.addObserver(
-                forName: .PDFViewVisiblePagesChanged, object: view, queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.addVisibleLinks() }
-            }
+            let center = NotificationCenter.default
+            observers = [
+                center.addObserver(forName: .PDFViewVisiblePagesChanged, object: view, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.addVisibleLinks() }
+                },
+                // A scan gets its text some time after it is shown, and the student may stay on that page.
+                center.addObserver(forName: ReaderPDFScanText.textAdded, object: nil, queue: .main) { [weak self] note in
+                    nonisolated(unsafe) let page = note.object as? PDFPage
+                    MainActor.assumeIsolated {
+                        guard let self, let page, let document = self.document, page.document === document else { return }
+                        self.addLinks(to: [page])
+                    }
+                },
+            ]
         }
         addVisibleLinks()
     }
 
     func remove() {
-        if let observer = visiblePagesObserver {
-            NotificationCenter.default.removeObserver(observer)
-            visiblePagesObserver = nil
-        }
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        observers = []
         if let view, view.delegate === self { view.delegate = view.linkPolicy }
         open = nil
         document = nil
@@ -108,10 +117,20 @@ final class ReaderCitationLinks: NSObject, @preconcurrency PDFViewDelegate {
         let center = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
         let pages = view.visiblePages + [view.currentPage, view.page(for: center, nearest: true), document.page(at: 0)]
             .compactMap { $0 }
+        addLinks(to: pages)
+    }
+
+    private func addLinks(to pages: [PDFPage]) {
+        guard let view, let document, document === view.document else { return }
         var added = false
-        for page in pages where processedPages.insert(page).inserted {
+        for page in pages where !processedPages.contains(page) {
             let bounds = page.bounds(for: view.displayBox)
-            guard isSlideDeck || bounds.width > bounds.height, let text = page.string else { continue }
+            let canHaveLinks = isSlideDeck || bounds.width > bounds.height
+            // A scan gets its text some time after it is shown, so a page without text is asked again. PDFKit keeps the
+            // count, so that costs next to nothing as the reader scrolls.
+            if canHaveLinks, page.numberOfCharacters == 0 { continue }
+            processedPages.insert(page)
+            guard canHaveLinks, let text = page.string else { continue }
             let originalLinks = page.annotations.filter { $0.type == "Link" }.map(\.bounds)
             var changed = false
             for reference in ReaderCitation.links(in: text, among: readings) {

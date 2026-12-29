@@ -88,10 +88,10 @@ struct PlansScrollProbeTests {
 
     @Test func list() async throws {
         try await withTestModel(transport: LongCourse.transport(readings: "Example handbook, ch. 4\\nSecond citation, pp. 12-48")) { model in
-            await model.refreshCourses()
-            let course = try #require(model.courses.first)
-            await model.loadTopics(courseId: course.courseId)
-            await model.loadPlans(courseId: course.courseId)
+            await model.courses.refresh()
+            let course = try #require(model.courses.all.first)
+            await model.content.loadTopics(courseId: course.courseId)
+            await model.content.loadPlans(courseId: course.courseId)
             model.navigation.openPlans(courseId: course.courseId)
             let size = CGSize(width: 1180, height: 760)
             let host = NSHostingView(rootView: NewCourseView(course: course).environment(model).environment(model.navigation)

@@ -9,18 +9,15 @@ struct MainView: View {
 
     #if DEBUG
     var onWindowLayout: (() -> Void)?
+    /// Told each time the open page is made, so a spec can count it.
+    var onPageBuild: (() -> Void)?
     #endif
 
     /// The person's own choice, kept between launches.
     @AppStorage("showsSidebar") private var savedSidebarPreference = true
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
-    @State private var expandsSidebarOnNarrowHome = false
-    @State private var expandsSidebarOnNarrowUpdates = false
-    @State private var expandsSidebarOnNarrowCalendar = false
-    @State private var expandsSidebarOnNarrowAssignments = false
-    @State private var calendarPosition = NewCalendarPosition()
-    @State private var expandsSidebarOnNarrowMessages = false
-    @State private var expandsSidebarOnNarrowCourse = false
+    /// The screens whose sidebar the person opened in a narrow window. Each has a choice of its own, and starts without each
+    /// time the window becomes narrow: kept from last time, the sidebar left the course beside a file some 100 pt.
+    @State private var narrowSidebars: Set<SidebarScreen> = []
     @State private var homeActivity: NewHomeActivity
     @State private var updatesLoader: UpdatesFeedLoader
     /// Fixtures start expanded and keep changes local to the window.
@@ -55,9 +52,7 @@ struct MainView: View {
     }
 
     private var clampedSidebarWidth: CGFloat {
-        // A damaged preference must not reach layout or the `Int` in the resize handle's value.
-        guard sidebarWidth.isFinite else { return Size.sidebar }
-        return min(max(CGFloat(sidebarWidth), Size.sidebarMin), Size.sidebarMax)
+        CGFloat(SidebarResizeHandle.clamped(sidebarWidth))
     }
 
     var body: some View {
@@ -73,22 +68,18 @@ struct MainView: View {
                         .transition(.opacity)
                 }
             }
-            .motion(usesNewUI ? nil : Motion.base, value: navigation.isPaletteOpen)
+            .motion(nil, value: navigation.isPaletteOpen)
         }
-        .motion(Motion.base, value: model.viewerItem == nil)
+        .motion(Motion.base, value: model.reader.paneSlideCount)
         .onChange(of: model.authGeneration) { _, _ in
-            calendarPosition = NewCalendarPosition()
+            navigation.calendarPosition = NewCalendarPosition()
             updatesLoader = UpdatesFeedLoader()
         }
-        .onChange(of: redesignedReaderFocusPage, initial: true) { _, page in
-            model.setReaderFocusOnOpen(page != nil)
+        .onChange(of: readerFocusPage, initial: true) { _, page in
+            model.reader.setKeyFocusOnOpen(page != nil)
         }
-        .onDisappear {
-            model.setReaderFocusOnOpen(false)
-            navigation.resetWindow()
-        }
-        .onChange(of: model.viewerItem?.id) { navigation.viewerDidChange() }
-        .onChange(of: model.viewerItem?.startPage) { navigation.viewerDidChange() }
+        .onChange(of: model.reader.item?.id) { navigation.viewerDidChange() }
+        .onChange(of: model.reader.item?.startPage) { navigation.viewerDidChange() }
         .onPreferenceChange(UnsentDraftKey.self) { @Sendable [navigation] hasDraft in
             if Thread.isMainThread {
                 MainActor.assumeIsolated { navigation.hasDraft = hasDraft }
@@ -125,12 +116,16 @@ struct MainView: View {
             back: { navigation.goBack() }, forward: { navigation.goForward() }
         )
         .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).receive(on: RunLoop.main)) { _ in
-            model.updateSearchOCR()
+            model.account?.search.updateOCR()
         }
         .paletteAction { navigation.openPalette() }
     }
 
-    private var windowContent: some View {
+    @ViewBuilder private var windowContent: some View {
+        // Made outside the changing layout. They hold closures, so made at every step of a resize they never equal the
+        // last ones, and the whole page would be built again.
+        let page = coursePane
+        let bell = NewHomeBell(activity: homeActivity, hidesForWideHome: isHome, showUpdates: showUpdates)
         GeometryReader { geometry in
             #if DEBUG
             let _ = onWindowLayout?()
@@ -138,67 +133,65 @@ struct MainView: View {
             // An open file keeps the sidebar, even maximised, so a student never loses their place;
             // only the person's own toggle hides it.
             let isNarrow = geometry.size.width < 820
-            let narrowSidebar = isNarrow ? narrowSidebarPreference : nil
-            let expanded = narrowSidebar?.wrappedValue ?? prefersSidebar
+            let expanded = isNarrow ? narrowSidebars.contains(sidebarScreen) : prefersSidebar
             let sidebarWidth = expanded ? clampedSidebarWidth : Sidebar.compactWidth
             // Focus mode lifts the reader over the top bar and the sidebar slides out, so it fills the window. The
             // layout is focus mode's own from the first frame; only the drawing travels.
             // The sidebar needs the last split only when it toggles. Observing the divider here would rebuild
             // the entire window on every drag, including the course and the reader controls.
             let resting = sweep(windowWidth: geometry.size.width - Size.frameEdge, sidebarWidth: sidebarWidth,
-                                progress: model.viewerIsFull ? 1 : 0, preferredWidth: unfocused.split?.preferredReaderWidth)
+                                progress: model.reader.isFull ? 1 : 0, preferredShare: unfocused.split?.preferredReaderShare)
             let focus = focusSlide(readerEdge: resting.readerEdge, sidebarWidth: sidebarWidth)
             let widths = Sidebar.compactWidth...clampedSidebarWidth
             let change = SidebarChange.following(unfocused.sidebarChange, isExpanded: expanded, resting: resting, widths: widths)
             let slide = change.slide(widths: widths).during(focus)
             VStack(spacing: 0) {
-                topBar(showsSidebar: expanded)
+                topBar(showsSidebar: expanded, bell: bell)
                     .focusFade(focus)
-                    .allowsHitTesting(!model.readerIsFocused)
-                    .accessibilityHidden(model.readerIsFocused)
-                readerShell(windowWidth: geometry.size.width, sidebarWidth: sidebarWidth, slide: slide, focus: focus)
-                    .padding(.top, model.readerIsFocused ? -Size.topBar : 0)
+                    .allowsHitTesting(!model.reader.isFocused)
+                    .accessibilityHidden(model.reader.isFocused)
+                readerShell(windowWidth: geometry.size.width, sidebarWidth: sidebarWidth, slide: slide, focus: focus, page: page)
+                    .padding(.top, model.reader.isFocused ? -Size.topBar : 0)
                     .focusSlide(focus, from: Size.topBar, axis: .vertical)
             }
             .overlayPreferenceValue(ReaderTitleBarBounds.self) { bounds in
                 titleBarTabs(bounds, slide: slide)
                     .focusFade(focus)
-                    .allowsHitTesting(!model.readerIsFocused)
+                    .allowsHitTesting(!model.reader.isFocused)
             }
             .background(Color.rail)
             .background(WindowButtonWatch(
                 firstButtonCenterX: Size.firstWindowButtonCenter, centerY: Size.topBar / 2,
-                aligns: !model.readerIsFocused
+                aligns: !model.reader.isFocused
             ))
             .onChange(of: expanded, initial: true) { unfocused.sidebarChange = change }
-            .onChange(of: isNarrow, initial: true) { unfocused.isNarrow = isNarrow }
+            .onChange(of: isNarrow, initial: true) {
+                unfocused.isNarrow = isNarrow
+                if !isNarrow, !narrowSidebars.isEmpty { narrowSidebars = [] }
+            }
         }
-        .environment(\.usesRedesignedFocus, usesNewUI)
-        .task(id: usesNewUI ? CollectionSession(model) : nil) {
-            if usesNewUI { await homeActivity.load(using: model) }
+        .task(id: CollectionSession(model)) {
+            await homeActivity.load(using: model)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            guard usesNewUI else { return }
             Task { await homeActivity.refreshOnActivation(using: model) }
         }
         .onChange(of: model.refreshAllCount) {
-            guard usesNewUI, !isRedesignedHome else { return }
+            guard !isHome else { return }
             Task { await homeActivity.load(using: model, refreshing: true) }
         }
-        .onChange(of: model.activeCourses.map(\.courseId)) {
-            guard usesNewUI else { return }
+        .onChange(of: (model.account?.courses.active ?? []).map(\.courseId)) {
             Task { await homeActivity.coursesChanged(using: model) }
         }
-        .onChange(of: usesNewUI) { homeActivity.popoverIsOpen = false }
         .onChange(of: model.selection) { homeActivity.popoverIsOpen = false }
     }
 
     private func focusSlide(readerEdge: CGFloat, sidebarWidth: CGFloat) -> ReaderFocusSlide {
         let current = ReaderFocusSlide(readerEdge: readerEdge, sidebarWidth: sidebarWidth)
-        guard model.readerIsFocused else { return current }
+        guard model.reader.isFocused else { return current }
         var slide = unfocused.split.map { ReaderFocusSlide(readerEdge: $0.readerEdge, sidebarWidth: $0.sidebarWidth) } ?? current
         slide.isFocused = true
-        slide.slides = model.readerFocusSlides
+        slide.slides = model.reader.focusSlides
         return slide
     }
 
@@ -206,7 +199,7 @@ struct MainView: View {
     @ViewBuilder private func titleBarTabs(
         _ bounds: [ReaderTitleBarBounds.Region: Anchor<CGRect>], slide: SidebarSlide
     ) -> some View {
-        if usesNewUI, let reader = bounds[.reader], let space = bounds[.available] {
+        if let reader = bounds[.reader], let space = bounds[.available] {
             GeometryReader { proxy in
                 let available = proxy[space]
                 let panel = proxy[reader]
@@ -215,8 +208,8 @@ struct MainView: View {
                     CGRect(x: panel.minX, y: available.minY, width: panel.width, height: available.height)
                 )
                 // Focus mode hides the tabs where they are; following the reader would lay them out again.
-                let tabs = model.readerIsFocused ? unfocused.tabs ?? placed : placed
-                let edge = model.readerIsFocused ? tabs.minX : panel.minX
+                let tabs = model.reader.isFocused ? unfocused.tabs ?? placed : placed
+                let edge = model.reader.isFocused ? tabs.minX : panel.minX
                 if !tabs.isEmpty {
                     // The strip's trailing edge is the window's, so only its leading edge follows the sidebar, where the
                     // reader's own edge is drawn. The row of tabs is not laid out again, only the width it shows through,
@@ -224,13 +217,13 @@ struct MainView: View {
                     SlideSample(progress: slide.readerProgress, isFraction: false) { place in
                         let start = max(available.minX, edge + slide.panelTravel * (place - slide.readerPlace))
                         let width = max(0, tabs.maxX - start)
-                        FileTabStrip(inTitleBar: true)
+                        FileTabStrip()
                             .frame(width: width, height: tabs.height, alignment: .leading)
                             .position(x: tabs.maxX - width / 2, y: tabs.midY)
                     }
                         .motion(slide.animation, value: slide.isExpanded)
                         .onChange(of: tabs, initial: true) { _, tabs in
-                            if !model.readerIsFocused { unfocused.tabs = tabs }
+                            if !model.reader.isFocused { unfocused.tabs = tabs }
                         }
                 }
             }
@@ -238,53 +231,54 @@ struct MainView: View {
     }
 
     private func sweep(
-        windowWidth: CGFloat, sidebarWidth: CGFloat, progress: CGFloat, preferredWidth: CGFloat? = nil
+        windowWidth: CGFloat, sidebarWidth: CGFloat, progress: CGFloat, preferredShare: CGFloat? = nil
     ) -> ReaderSweepLayout {
         ReaderSweepLayout(
             windowWidth: max(0, windowWidth), sidebarWidth: sidebarWidth,
-            preferredReaderWidth: preferredWidth, progress: progress,
-            detailIsEmpty: model.homeColumnIsEmpty && (model.selection == .home || model.selection == nil)
+            preferredReaderShare: preferredShare, progress: progress,
+            detailIsEmpty: model.homeColumnIsEmpty && model.selection == .home
         )
     }
 
     private func readerShell(
-        windowWidth: CGFloat, sidebarWidth: CGFloat, slide: SidebarSlide, focus: ReaderFocusSlide
+        windowWidth: CGFloat, sidebarWidth: CGFloat, slide: SidebarSlide, focus: ReaderFocusSlide, page: some View
     ) -> some View {
-        let target: CGFloat = model.viewerIsFull ? 1 : 0
-        let pane = coursePane
+        let target: CGFloat = model.reader.isFull ? 1 : 0
         return ReaderExpansion(progress: target) { sample in
             let progress = readerDrag.startWidth == nil ? sample : target
             shell(
                 sidebarWidth: sidebarWidth,
                 sweep: sweep(windowWidth: windowWidth - (focus.isFocused ? 0 : Size.frameEdge),
                              sidebarWidth: sidebarWidth, progress: focus.isFocused ? 1 : progress),
-                slide: slide, focus: focus, pane: pane
+                slide: slide, focus: focus, page: page
             )
             .transaction(value: progress) { transaction in
                 // Each sample already places the moving edge.
-                if model.viewerItem != nil { transaction.animation = nil }
+                if model.reader.item != nil { transaction.animation = nil }
             }
         }
-        .motion(Motion.readerExpansion, value: model.readerSlideCount)
+        .motion(Motion.readerExpansion, value: model.reader.fullSlideCount)
     }
 
     /// A button's shortcut keeps the action the button was first drawn with, so everything is looked up when it runs: what
     /// shows now, how wide the window is and which screen is open.
     private func toggleSidebar() {
-        if unfocused.isNarrow, let narrowSidebarPreference {
-            narrowSidebarPreference.wrappedValue.toggle()
+        if unfocused.isNarrow {
+            narrowSidebars.formSymmetricDifference([sidebarScreen])
         } else {
             prefersSidebar.toggle()
         }
     }
 
     /// The wider top edge of the frame: room for the window buttons, then the sidebar toggle.
-    private func topBar(showsSidebar: Bool) -> some View {
+    private func topBar(showsSidebar: Bool, bell: some View) -> some View {
         HStack(spacing: Space.s4) {
             IconButton(Symbol.sidebar, label: showsSidebar ? "Hide sidebar" : "Show sidebar", symbolSize: 16) {
                 toggleSidebar()
             }
             .shortcut(.toggleSidebar)
+            // The View menu's item does the same. The window answers the keys first, so they never work twice.
+            .sidebarAction(isShown: showsSidebar) { toggleSidebar() }
             .accessibilityIdentifier("topbar.sidebar")
             // ⌘[ and ⌘] live on the Go menu's Back and Forward, which call the same moves.
             IconButton(Symbol.back, label: "Back", help: model.shortcuts.hint("Back", .back), symbolSize: 15) { navigation.goBack() }
@@ -296,29 +290,8 @@ struct MainView: View {
             Spacer(minLength: 0)
                 .frame(maxHeight: .infinity)
                 .anchorPreference(key: ReaderTitleBarBounds.self, value: .bounds) { [.available: $0] }
-            let showsChip = model.onboarding.shown == .whatsNew(2)
-            if showsChip {
-                WhatsNewChip()
-                    .environment(\.onboardingIsSuspended, navigation.isPaletteOpen)
-                    .transition(.scale(scale: 0.96).combined(with: .opacity))
-            }
-            if !usesNewUI || showsChip {
-                // While the chip switches the interface it stays put, so the chip does not slide sideways.
-                SearchFieldButton { navigation.openPalette() }
-                    .opacity(usesNewUI ? 0 : 1)
-                    .allowsHitTesting(!usesNewUI)
-                    .accessibilityHidden(usesNewUI)
-            }
             RefreshButton()
-            if ParityGate.notifications {
-                Group {
-                    if usesNewUI {
-                        NewHomeBell(activity: homeActivity, hidesForWideHome: isRedesignedHome, showUpdates: showUpdates)
-                    } else {
-                        NotificationsButton()
-                    }
-                }
-            }
+            bell
         }
         // Clears the window's close, minimise and zoom buttons.
         .padding(.leading, 84)
@@ -329,11 +302,11 @@ struct MainView: View {
 
     /// The sidebar and the rounded container holding the screen and the file.
     private func shell(
-        sidebarWidth: CGFloat, sweep: ReaderSweepLayout, slide: SidebarSlide, focus: ReaderFocusSlide, pane: some View
+        sidebarWidth: CGFloat, sweep: ReaderSweepLayout, slide: SidebarSlide, focus: ReaderFocusSlide, page: some View
     ) -> some View {
         SidebarSplit(width: sidebarWidth, expandedWidth: clampedSidebarWidth, sweep: sweep, slide: slide, focus: focus,
-                     fill: model.viewerItem == nil ? courseFill : .stage) {
-            Sidebar(showsLabels: slide.isExpanded, expandedWidth: clampedSidebarWidth, usesNewUI: usesNewUI)
+                     fill: model.reader.item == nil ? courseFill : .readerStage) {
+            Sidebar(showsLabels: slide.isExpanded, expandedWidth: clampedSidebarWidth)
                 .overlay(alignment: .trailing) {
                     if slide.isExpanded {
                         SidebarResizeHandle(width: $sidebarWidth)
@@ -342,120 +315,87 @@ struct MainView: View {
                 }
         } panel: { layout in
             ViewerSplit(
-                focusesDocument: redesignedReaderFocusPage != nil, sweep: layout, slide: slide, focus: focus,
+                focusesDocument: readerFocusPage != nil, sweep: layout, slide: slide, focus: focus,
                 courseFill: courseFill,
                 drag: readerDrag, onRestingSplit: { unfocused.split = $0 }
-            ) { pane }
+            ) { page }
             .overlay { HistorySwipeOverlay() }
         }
     }
 
     /// The colour behind the open screen, for the strips a slide leaves uncovered.
-    private var courseFill: Color { usesNewUI ? NewUITokens(scheme: scheme).canvas : .stage }
+    private var courseFill: Color { NewUITokens(scheme: scheme).canvas }
 
-    private var coursePane: some View {
+    @ViewBuilder private var coursePane: some View {
+        #if DEBUG
+        let _ = onPageBuild?()
+        #endif
         VStack(spacing: 0) {
             if let notice = model.sessionNotice {
-                SessionBanner(message: notice, usesNewUI: usesNewUI)
-                    .transition(usesNewUI ? .offset(y: -Space.s8).combined(with: .opacity) : .identity)
+                SessionBanner(message: notice)
+                    .transition(.offset(y: -Space.s8).combined(with: .opacity))
             }
             detail
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .id(model.selection ?? .home)
+                .id(model.selection)
                 .transition(.identity)
         }
-        .motion(usesNewUI ? Motion.base : nil, value: model.sessionNotice != nil)
+        .motion(Motion.base, value: model.sessionNotice != nil)
         .background(Color.stage)
-        .overlay(alignment: .bottomLeading) {
-            // In the content area's own corner, clear of the sidebar and its seam.
-            if model.onboarding.shown == .whatsNew(1) {
-                WhatsNewNote()
-                    .environment(\.onboardingIsSuspended, navigation.isPaletteOpen)
-                    .padding(Space.s16)
-                    .transition(.offset(y: 12).combined(with: .opacity))
-            }
-        }
         .modifier(HistorySwipeShift())
     }
 
     @ViewBuilder private var detail: some View {
         switch model.selection {
-        case .home, nil:
-            switch homeInterface {
-            case .redesigned:
-                NewHomeView(activity: homeActivity, showUpdates: showUpdates, fixedNow: fixedNow)
-            case .classic:
-                HomeView()
-            }
+        case .home:
+            NewHomeView(activity: homeActivity, showUpdates: showUpdates, fixedNow: fixedNow)
         case .upcoming:
             UpcomingView().accessibilityIdentifier("screen.assignments")
         case .messages:
-            if usesNewUI {
-                NewMessagesView().accessibilityIdentifier("screen.messages")
-            } else {
-                MessagesView().accessibilityIdentifier("screen.messages")
-            }
+            NewMessagesView().accessibilityIdentifier("screen.messages")
         case .calendar:
-            if usesNewUI {
-                NewCalendarView(position: $calendarPosition)
-            } else {
-                PersonalCalendarView()
-            }
+            NewCalendarView(position: Bindable(navigation).calendarPosition)
         case .updates:
-            if usesNewUI {
-                NewUpdatesView(loader: updatesLoader)
-            } else {
-                Color.clear
-                    .task { navigation.showClassicUpdatesFromFeed() }
-            }
+            NewUpdatesView(loader: updatesLoader)
         case .course(let id):
-            if let course = model.courses.first(where: { $0.courseId == id }) {
+            if let course = model.account?.courses.all.first(where: { $0.courseId == id }) {
                 CourseDetailView(course: course)
-            } else if usesNewUI {
-                // The redesign's one empty state, centred in the page like every other.
+            } else {
+                // The one empty state, centred in the page like every other.
                 NewUIEmptyState(icon: Symbol.course, title: "This course is no longer in your list") {
                     NewUIEmptyAction(title: "Home") { navigation.show(.home) }
                         .padding(.top, Space.s4)
                         .accessibilityIdentifier("missing-course.home")
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                PageScroll(spacing: Space.s4) {
-                    EmptyLine("This course is no longer in your list")
-                }
             }
         }
     }
 
-    private var homeInterface: HomeInterface {
-        HomeInterface(usesNewUI: usesNewUI)
+    private var isHome: Bool { model.selection == .home }
+
+    /// The screens whose files take keyboard focus when they open.
+    private var readerFocusPage: AppModel.Selection? {
+        switch model.selection {
+        case .home: .home
+        case .updates: .updates
+        case .calendar: .calendar
+        case .messages, .upcoming, .course: nil
+        }
     }
 
-    private var isRedesignedHome: Bool {
-        (model.selection == .home || model.selection == nil) && homeInterface == .redesigned
-    }
+    /// A screen as the narrow window's sidebar tells them apart: the courses share one choice.
+    private enum SidebarScreen { case home, updates, calendar, messages, assignments, course }
 
-    private var isRedesignedUpdates: Bool { usesNewUI && model.selection == .updates }
-    private var isRedesignedCalendar: Bool { usesNewUI && model.selection == .calendar }
-
-    private var redesignedReaderFocusPage: AppModel.Selection? {
-        if isRedesignedHome { return .home }
-        if isRedesignedUpdates { return .updates }
-        if isRedesignedCalendar { return .calendar }
-        return nil
-    }
-
-    private var isRedesignedMessages: Bool { usesNewUI && model.selection == .messages }
-    private var isRedesignedAssignments: Bool { usesNewUI && model.selection == .upcoming }
-
-    private var narrowSidebarPreference: Binding<Bool>? {
-        if isRedesignedHome { return $expandsSidebarOnNarrowHome }
-        if isRedesignedUpdates { return $expandsSidebarOnNarrowUpdates }
-        if isRedesignedCalendar { return $expandsSidebarOnNarrowCalendar }
-        if isRedesignedMessages { return $expandsSidebarOnNarrowMessages }
-        if isRedesignedAssignments { return $expandsSidebarOnNarrowAssignments }
-        if usesNewUI, case .course = model.selection { return $expandsSidebarOnNarrowCourse }
-        return nil
+    private var sidebarScreen: SidebarScreen {
+        switch model.selection {
+        case .home: .home
+        case .updates: .updates
+        case .calendar: .calendar
+        case .messages: .messages
+        case .upcoming: .assignments
+        case .course: .course
+        }
     }
 
     private func showUpdates() {
@@ -585,7 +525,7 @@ private struct SidebarResizeHandle: View {
                     .onChanged { value in
                         let start = startWidth ?? width
                         startWidth = start
-                        width = min(max(start + Double(value.translation.width), Double(Size.sidebarMin)), Double(Size.sidebarMax))
+                        width = Self.clamped(start + Double(value.translation.width))
                     }
                     .onEnded { _ in startWidth = nil }
             )
@@ -593,13 +533,13 @@ private struct SidebarResizeHandle: View {
             .help("Drag to resize the sidebar; double-click to reset")
             .accessibilityElement()
             .accessibilityLabel("Resize sidebar")
-            .accessibilityValue("\(Int(clamped(width).rounded())) points")
+            .accessibilityValue("\(Int(Self.clamped(width).rounded())) points")
             .accessibilityHint("Swipe up or down to widen or narrow the sidebar")
             // VoiceOver and keyboard users step the width without a mouse, as with Home's tiles.
             .accessibilityAdjustableAction { direction in
                 switch direction {
-                case .increment: width = clamped(width + Self.step)
-                case .decrement: width = clamped(width - Self.step)
+                case .increment: width = Self.clamped(width + Self.step)
+                case .decrement: width = Self.clamped(width - Self.step)
                 @unknown default: break
                 }
             }
@@ -610,7 +550,8 @@ private struct SidebarResizeHandle: View {
     /// How far one accessibility increment moves the edge.
     private static let step: Double = 24
 
-    private func clamped(_ value: Double) -> Double {
+    /// A damaged preference must not reach layout or the `Int` in the handle's value.
+    static func clamped(_ value: Double) -> Double {
         guard value.isFinite else { return Double(Size.sidebar) }
         return min(max(value, Double(Size.sidebarMin)), Double(Size.sidebarMax))
     }
@@ -623,15 +564,15 @@ private struct Sidebar: View {
     private static let inset = Space.s8
     // The same gutters and leading icon column fit in the compact sidebar.
     static let compactWidth = 2 * (inset + Space.s8) + Size.sidebarIconSlot
-    static let courseRowPadding = Space.s4
     /// The redesigned source list is one pitch (owner, 10 Dec 2026: "zoomed out a little"): every row's
     /// fill is `Size.sidebarRow` tall and rows sit `Space.s4` apart, destinations and courses alike.
     static let newRowPadding = (Size.sidebarRow - Size.sidebarIconSlot) / 2
     static let newRowGap = Space.s4
+    /// Regular at rest and medium for where you are, so only one row speaks up.
+    static func labelFont(selected: Bool) -> Font { .system(size: TypeScale.control, weight: selected ? .medium : .regular) }
 
     let showsLabels: Bool
     let expandedWidth: CGFloat
-    let usesNewUI: Bool
 
     @Environment(AppModel.self) private var model
     @Environment(Updater.self) private var updater
@@ -641,34 +582,32 @@ private struct Sidebar: View {
     @State private var activeAction = WriteAction()
     /// The course whose menu asked to save it.
     @State private var savingCourse: Int?
-    @State private var isUpdateOpen = false
 
     var body: some View {
-        let activeCourses = model.activeCourses
-        let badges = usesNewUI ? SidebarCourseInitials.make(for: model.courses, locale: locale) : [:]
+        let activeCourses = model.account?.courses.active ?? []
+        let badges = SidebarCourseInitials.make(for: model.account?.courses.all ?? [], locale: locale)
         VStack(alignment: .leading, spacing: 0) {
             // The app's own places stay put; only the courses scroll.
-            VStack(alignment: .leading, spacing: usesNewUI ? Self.newRowGap : Space.s8) { destinations }
-                .environment(\.rowVerticalPadding, usesNewUI ? Self.newRowPadding : Space.s6)
+            VStack(alignment: .leading, spacing: Self.newRowGap) { destinations }
                 .padding(.horizontal, Self.inset)
                 // The first row starts where the content's top corner stops curving, as the last row
                 // ends where the bottom corner starts to.
                 .padding(.top, Radius.panel)
             if !activeCourses.isEmpty {
                 Rectangle()
-                    .fill(Color.borderStrong)
-                    .frame(height: 1)
+                    .fill(NewUITokens(scheme: scheme).scheduleLine)
+                    .frame(height: 0.5)
                     .padding(.horizontal, Self.inset)
-                    .padding(.top, usesNewUI ? Space.s8 : Space.s12)
+                    .padding(.top, Space.s8)
                     .accessibilityHidden(true)
             }
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: usesNewUI ? Self.newRowGap : Space.s4) {
-                        if model.courses.isEmpty {
+                    LazyVStack(alignment: .leading, spacing: Self.newRowGap) {
+                        if (model.account?.courses.all ?? []).isEmpty {
                             courseListState
                                 // Status text wraps on the label line rather than truncating at the icon column.
-                                .padding(.horizontal, usesNewUI ? Space.s16 : Space.s8)
+                                .padding(.horizontal, Space.s16)
                                 .sidebarDetails(showsLabels)
                         }
                         ForEach(activeCourses) { course in
@@ -676,11 +615,10 @@ private struct Sidebar: View {
                         }
                         if case .failed(let message) = activeAction.phase {
                             ErrorLine(message)
-                                .padding(.horizontal, usesNewUI ? Space.s16 : Space.s8)
+                                .padding(.horizontal, Space.s16)
                                 .sidebarDetails(showsLabels)
                         }
                     }
-                    .undividedRows()
                     // The tab reveal already follows the animated width.
                     .animation(nil, value: showsLabels)
                     .padding(.horizontal, Self.inset)
@@ -692,81 +630,53 @@ private struct Sidebar: View {
                 .scrollBounceBehavior(.basedOnSize)
                 // Keyboard moves (Go menu) keep the chosen row in view.
                 .onChange(of: model.selection) { _, selection in
-                    if let selection { proxy.scrollTo(selection) }
+                    proxy.scrollTo(selection)
                 }
             }
             footer
         }
         // The icon slot sets the height, even when the text is hidden.
-        .environment(\.rowsCompact, true)
-        .environment(\.rowVerticalPadding, usesNewUI ? Self.newRowPadding : Self.courseRowPadding)
+        .environment(\.rowVerticalPadding, Self.newRowPadding)
         // Rows sit on the frame colour, so their fills are the stronger sidebar pair over it.
         .environment(\.rowSurface, Color.rail)
         .environment(\.rowSelectedFill, Color.sidebarSelected)
         .environment(\.rowHoverFill, Color.sidebarHover)
+        .environment(\.rowFillFitsIcon, true)
         .environment(\.sidebarMovingLabelWidth, expandedWidth - Self.compactWidth)
         .background(Color.rail)
-        .updateCheckAction {
-            isUpdateOpen = true
-            switch updater.phase {
-            case .available, .checking: break
-            case .failed: updater.update()
-            default: updater.checkNow()
-            }
-        }
+        .updateCheckAction { updater.checkAndAnswer() }
     }
 
     /// App-wide controls above the courses.
     @ViewBuilder private var destinations: some View {
-        if usesNewUI {
-            // Same row as the destinations below, so the label lines up with theirs.
-            RowButton(selected: false, action: { navigation.openPalette() }) {
-                SidebarRowLabel(showsLabel: showsLabels) {
-                    SidebarSymbol(name: Symbol.search, color: Color.textMuted, usesNewUI: true)
-                } label: {
-                    Text("Search")
-                        .font(Type.t13)
-                        .foregroundStyle(Color.text)
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                }
+        // Same row as the destinations below, so the label lines up with theirs.
+        RowButton(selected: false, action: { navigation.openPalette() }) {
+            SidebarRowLabel(showsLabel: showsLabels) {
+                SidebarSymbol(name: Symbol.search, color: Color.textMuted)
+            } label: {
+                Text("Search")
+                    .font(Self.labelFont(selected: false))
+                    .foregroundStyle(Color.text)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
             }
-            .help(model.shortcuts.hint("Search", .search))
-            .accessibilityLabel("Search")
-            .accessibilityIdentifier("rail.search")
         }
+        .help(model.shortcuts.hint("Search", .search))
+        .accessibilityLabel("Search")
+        .accessibilityIdentifier("rail.search")
         DestinationRow(
-            symbol: Symbol.home, selectedSymbol: Symbol.homeFilled, destinationColor: .home,
-            title: "Home", identifier: "rail.home", selection: .home, showsLabel: showsLabels, usesNewUI: usesNewUI
+            symbol: Symbol.home, destinationColor: .home,
+            title: "Home", identifier: "rail.home", selection: .home, showsLabel: showsLabels
         )
-        if !usesNewUI {
-            DestinationRow(
-                symbol: Symbol.task, selectedSymbol: Symbol.task, destinationColor: nil,
-                title: "Assignments", identifier: "rail.upcoming", selection: .upcoming,
-                showsLabel: showsLabels, usesNewUI: false, count: dueSoon
-            )
-        }
-        if ParityGate.personalCalendar {
-            DestinationRow(
-                symbol: Symbol.plan, selectedSymbol: Symbol.plan, destinationColor: .calendar,
-                title: "Calendar", identifier: "rail.calendar", selection: .calendar,
-                showsLabel: showsLabels, usesNewUI: usesNewUI
-            )
-        }
-        if ParityGate.messages {
-            MessagesDestinationRow(showsLabel: showsLabels, usesNewUI: usesNewUI)
-        }
-    }
-
-    private var dueSoon: Int {
-        let sections = UpcomingList.sections(
-            model.tasks, activeCourseIds: Set(model.activeCourses.map(\.courseId)), now: currentMinute(), calendar: .current
+        DestinationRow(
+            symbol: Symbol.plan, destinationColor: .calendar,
+            title: "Calendar", identifier: "rail.calendar", selection: .calendar,
+            showsLabel: showsLabels
         )
-        return sections.overdue.count + sections.today.count + sections.thisWeek.count
+        MessagesDestinationRow(showsLabel: showsLabels)
     }
 
     private var updateLabel: LocalizedStringKey {
-        if !usesNewUI, updater.isVisible { return "Update available" }
         if case .available = updater.phase { return "Update available" }
         return "App update"
     }
@@ -774,9 +684,9 @@ private struct Sidebar: View {
     /// With the file filling the window the course pane, and the banner it carries, is out of sight; the
     /// sidebar says the session has ended and offers the same Sign in, so recovery is never hidden.
     @ViewBuilder private var sessionRecovery: some View {
-        if usesNewUI, SessionCue.place(
-            full: model.viewerIsFull, focused: model.readerIsFocused,
-            detailClosed: model.homeColumnIsEmpty && (model.selection == .home || model.selection == nil) && model.viewerWidth == nil
+        if SessionCue.place(
+            full: model.reader.isFull, focused: model.reader.isFocused,
+            detailClosed: model.homeColumnIsEmpty && model.selection == .home && model.reader.share == nil
         ) == .sidebar,
            let notice = model.sessionNotice {
             Group {
@@ -819,9 +729,9 @@ private struct Sidebar: View {
     private var footer: some View {
         VStack(alignment: .leading, spacing: Space.s2) {
             sessionRecovery
-            if updater.isVisible || isUpdateOpen {
+            if updater.isVisible || updater.isAnswerOpen {
                 HStack(spacing: 0) {
-                    UpdateRailButton(usesNewUI: usesNewUI, isOpen: $isUpdateOpen)
+                    UpdateRailButton(isOpen: Bindable(updater).isAnswerOpen)
                     Text(updateLabel)
                         .font(Type.t12)
                         .foregroundStyle(Color.textMuted)
@@ -834,43 +744,34 @@ private struct Sidebar: View {
                 }
                 .padding(.horizontal, Self.inset + Space.s4)
             }
-            if !model.archivedCourses.isEmpty {
+            if !(model.account?.courses.archived ?? []).isEmpty {
+                // An open archived course has no row of its own here.
                 let archiveSelected = navigation.isArchiveOpen
+                    || (model.account?.courses.archived ?? []).contains { model.selection == .course($0.courseId) }
                 let archiveColor = archiveSelected ? Color.text : Color.textMuted
                 RowButton(selected: archiveSelected, action: { navigation.isArchiveOpen.toggle() }) {
                     SidebarRowLabel(showsLabel: showsLabels) {
                         SidebarSymbol(
-                            name: archiveSelected ? Symbol.archiveFilled : Symbol.archive,
-                            color: archiveColor, usesNewUI: usesNewUI
+                            name: Symbol.archive,
+                            color: archiveColor
                         )
                     } label: {
                         Text("Archived courses")
-                            .font(Type.t13)
-                            .foregroundStyle(Color.textMuted)
+                            .font(Self.labelFont(selected: archiveSelected))
+                            .foregroundStyle(archiveColor)
                         Spacer(minLength: 0)
                         // Beside Messages' unread count, a number here reads as something waiting.
-                        if !usesNewUI {
-                            Text("\(model.archivedCourses.count)")
-                                .font(Type.t12)
-                                .monospacedDigit()
-                                .foregroundStyle(Color.textFaint)
-                        }
                     }
                 }
                 .help("Archived courses")
-                .accessibilityLabel(usesNewUI ? "Archived courses" : "Archived courses, \(model.archivedCourses.count)")
+                .accessibilityLabel("Archived courses")
                 .accessibilityIdentifier("rail.archive")
-                .environment(\.rowVerticalPadding, usesNewUI ? Self.newRowPadding : Space.s6)
                 .popover(isPresented: Bindable(navigation).isArchiveOpen, arrowEdge: .trailing) {
-                    if usesNewUI {
-                        NewArchivePopover().environment(navigation)
-                    } else {
-                        ArchiveList().environment(navigation)
-                    }
+                    NewArchivePopover().environment(navigation)
                 }
                 .padding(.horizontal, Self.inset)
             }
-            FreshnessLine(state: model.coursesState)
+            FreshnessLine(state: model.account?.courses.state ?? CollectionState())
                 .frame(width: expandedWidth - Space.s32, alignment: .leading)
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, Space.s16)
@@ -884,18 +785,16 @@ private struct Sidebar: View {
     private func courseRow(_ course: Course, badge: SidebarCourseInitials?) -> some View {
         CourseSidebarRow(
             course: course, badge: badge, showsLabels: showsLabels,
-            expandedRowWidth: expandedWidth - 2 * Self.inset, usesNewUI: usesNewUI
+            expandedRowWidth: expandedWidth - 2 * Self.inset
         )
             .contextMenu {
-                if ParityGate.writes {
-                    // A child view reads the active list itself, because macOS keeps a context menu
-                    // built for a row's first state.
-                    ActiveMenuItem(courseId: course.courseId, action: activeAction) {
-                        await toggleActive(course)
-                    }
+                // A child view reads the active list itself, because macOS keeps a context menu
+                // built for a row's first state.
+                ActiveMenuItem(courseId: course.courseId, action: activeAction) {
+                    await toggleActive(course)
                 }
                 // Its progress and Stop are in the redesigned Resources.
-                if usesNewUI { SaveCourseMenuItem { savingCourse = course.courseId } }
+                SaveCourseMenuItem { savingCourse = course.courseId }
                 if let url = model.absoluteURL(course.url) {
                     Button("Open on the website") { NSWorkspace.shared.open(url) }
                 }
@@ -906,16 +805,16 @@ private struct Sidebar: View {
                 OfflineFilesPreview(scope: .init(courseId: course.courseId)) { savingCourse = nil }
             }
             .id(AppModel.Selection.course(course.courseId))
-            .transition(usesNewUI ? .offset(y: -Space.s4).combined(with: .opacity) : .identity)
+            .transition(.offset(y: -Space.s4).combined(with: .opacity))
     }
 
     private func toggleActive(_ course: Course) async {
-        _ = await activeAction.run { try await model.toggleActive(course) }
+        _ = await activeAction.run { try await model.account?.courses.toggleActive(course) }
     }
 
     private var courseListState: some View {
-        EmptyState(state: model.coursesState, empty: "This account has no courses", wraps: usesNewUI,
-                   quietUnderSessionBanner: usesNewUI)
+        EmptyState(state: model.account?.courses.state ?? CollectionState(), empty: "This account has no courses", wraps: true,
+                   quietUnderSessionBanner: true)
     }
 }
 
@@ -928,7 +827,6 @@ private struct CourseSidebarRow: View {
     let badge: SidebarCourseInitials?
     let showsLabels: Bool
     let expandedRowWidth: CGFloat
-    let usesNewUI: Bool
     @State private var isHovering = false
     @FocusState private var chevronFocused: Bool
 
@@ -941,15 +839,12 @@ private struct CourseSidebarRow: View {
                 SidebarRowLabel(showsLabel: showsLabels, clearsChevron: isHovering || isExpanded || chevronFocused) {
                     if let badge {
                         SidebarCourseBadgeView(badge: badge, courseID: course.id)
-                    } else {
-                        SidebarCourseBadge(course: course, isSelected: isSelected)
                     }
                 } label: {
-                    Text(course.shortTitle)
-                        .font(Type.t13)
-                        .foregroundStyle(Color.text)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    WholeWordName(name: course.shortTitle, native: .systemFont(ofSize: TypeScale.control, weight: isSelected ? .medium : .regular)) {
+                        Text(verbatim: $0).foregroundStyle(Color.text)
+                    }
+                    .font(Sidebar.labelFont(selected: isSelected))
                     Spacer(minLength: 0)
                 }
             }
@@ -965,26 +860,24 @@ private struct CourseSidebarRow: View {
             // The icon rail shows courses only: tab icons without their names would read as more courses.
             if isExpanded {
                 let available = navigation.availableCourseTabs(for: course.courseId)
-                let tabs = usesNewUI ? CourseTab.redesigned.filter(available.contains) : available
-                let metrics = SidebarTabMetrics(usesNewUI: usesNewUI)
+                let tabs = CourseTab.redesigned.filter(available.contains)
+                let metrics = SidebarTabMetrics()
                 SidebarTabReveal(
                     fullHeight: metrics.fullHeight(tabCount: tabs.count), showsLabels: showsLabels,
                     expandedRowWidth: expandedRowWidth
                 ) {
-                    VStack(alignment: .leading, spacing: metrics.gap) {
+                    VStack(alignment: .leading, spacing: 0) {
                         ForEach(tabs, id: \.self) { tab in
-                            let title = usesNewUI ? tab.redesignedTitle : tab.title
+                            let title = tab.redesignedTitle
                             let tabSelected = isSelected && navigation.tab(for: course.courseId) == tab
                             RowButton(selected: tabSelected, action: { open(tab) }) {
                                 SidebarRowLabel(showsLabel: true, iconSlot: metrics.iconSlot) {
                                     Image(systemName: tab.symbol(selected: tabSelected))
                                         .symbolRenderingMode(.hierarchical)
-                                        .font(.system(
-                                            size: usesNewUI ? GlyphSize.control : 14, weight: usesNewUI ? .medium : .regular
-                                        ))
+                                        .font(.system(size: GlyphSize.control))
                                 } label: {
                                     Text(title)
-                                        .font(Type.t13)
+                                        .font(Sidebar.labelFont(selected: tabSelected))
                                         .lineLimit(1)
                                 }
                                 .padding(.leading, metrics.indent)
@@ -998,7 +891,7 @@ private struct CourseSidebarRow: View {
                     }
                     .padding(.top, metrics.top)
                     .overlay(alignment: .topLeading) {
-                        if usesNewUI { SidebarTreeGuide() }
+                        SidebarTreeGuide()
                     }
                 }
             }
@@ -1007,15 +900,7 @@ private struct CourseSidebarRow: View {
     }
 
     private var chevron: some View {
-        Group {
-            if usesNewUI {
-                NewHomeButton(radius: Radius.s, action: toggleDisclosure) { chevronLabel }
-            } else {
-                Button(action: toggleDisclosure) { chevronLabel }
-                    .buttonStyle(FocusRingButtonStyle())
-                    .focusEffectDisabled()
-            }
-        }
+        NewHomeButton(radius: Radius.small, action: toggleDisclosure) { chevronLabel }
         .focused($chevronFocused)
         .padding(.trailing, Space.s4)
         .opacity(isHovering || isExpanded || chevronFocused ? 1 : 0)
@@ -1050,23 +935,17 @@ private struct CourseSidebarRow: View {
 
 /// The geometry of an open course's tab rows, shared by the rows and their reveal's height.
 private struct SidebarTabMetrics {
-    let usesNewUI: Bool
 
-    /// Redesigned: a smaller icon slot, rows that touch, and the whole row one native step (16 pt) in from
-    /// the course's row, under a tree guide (owner, 10 Dec 2026). Classic: the child icon sits where the
-    /// course's label starts.
-    var iconSlot: CGFloat { usesNewUI ? Size.sidebarChildIconSlot : Size.sidebarIconSlot }
-    var rowPadding: CGFloat {
-        usesNewUI ? (Size.sidebarChildRow - Size.sidebarChildIconSlot) / 2 : Sidebar.courseRowPadding
-    }
-    var gap: CGFloat { usesNewUI ? 0 : Space.s2 }
+    /// A smaller icon slot, rows that touch, and the whole row one native step (16 pt) in from
+    /// the course's row, under a tree guide (owner, 10 Dec 2026).
+    var iconSlot: CGFloat { Size.sidebarChildIconSlot }
+    var rowPadding: CGFloat { (Size.sidebarChildRow - Size.sidebarChildIconSlot) / 2 }
     var top: CGFloat { Space.s2 }
-    var indent: CGFloat { usesNewUI ? Size.sidebarChildIndent : Size.sidebarIconSlot + Space.s8 }
+    var indent: CGFloat { Size.sidebarChildIndent }
 
     func fullHeight(tabCount: Int) -> CGFloat {
         guard tabCount > 0 else { return 0 }
-        let rows = CGFloat(tabCount) * (iconSlot + 2 * rowPadding)
-        return top + rows + CGFloat(tabCount - 1) * gap
+        return top + CGFloat(tabCount) * (iconSlot + 2 * rowPadding)
     }
 }
 
@@ -1141,7 +1020,7 @@ struct ActiveMenuItem: View {
 
     var body: some View {
         // The star itself: with nothing starred every course counts as active, but none has been made active.
-        let isActive = model.starredIds.contains(courseId)
+        let isActive = model.account?.courses.starred.contains(courseId) == true
         Button(isActive ? "Remove from active" : "Make active") { Task { await toggle() } }
             .disabled(action.isRunning)
     }
@@ -1153,7 +1032,7 @@ private struct SaveCourseMenuItem: View {
     let ask: () -> Void
 
     var body: some View {
-        Button("Save course", action: ask).disabled(model.offlineFileSaves.progress != nil)
+        Button("Save course", action: ask).disabled(model.account?.files.offline.progress != nil)
     }
 }
 
@@ -1191,13 +1070,12 @@ struct SidebarRowLabel<Icon: View, Label: View>: View {
 
 private struct SidebarSymbol: View {
     let name: String
-    var color: Color = Color.textMuted
-    var usesNewUI = false
+    let color: Color
 
     var body: some View {
         Image(systemName: name)
             .symbolRenderingMode(.hierarchical)
-            .font(.system(size: usesNewUI ? GlyphSize.sidebar : Size.sidebarSymbol, weight: usesNewUI ? .medium : .regular))
+            .font(.system(size: name == Symbol.home ? GlyphSize.sidebarHome : GlyphSize.sidebar))
             .foregroundStyle(color)
     }
 }
@@ -1233,28 +1111,22 @@ private struct DestinationRow: View {
     @Environment(Navigation.self) private var navigation
     @Environment(\.colorScheme) private var scheme
     let symbol: String
-    let selectedSymbol: String
-    let destinationColor: NewUITokens.SidebarDestination?
+    let destinationColor: NewUITokens.SidebarDestination
     let title: String
     let identifier: String
     let selection: AppModel.Selection
     let showsLabel: Bool
-    let usesNewUI: Bool
     var count: Int = 0
 
     var body: some View {
-        let isSelected = model.selection == selection || (selection == .home && model.selection == nil)
-        let iconColor: Color = if usesNewUI, let destinationColor {
-            NewUITokens(scheme: scheme).sidebarDestinationColor(destinationColor)
-        } else {
-            isSelected ? Color.text : Color.textMuted
-        }
+        let isSelected = model.selection == selection
+        let iconColor = NewUITokens(scheme: scheme).sidebarDestinationColor(destinationColor)
         RowButton(selected: isSelected, action: { navigation.show(selection) }) {
             SidebarRowLabel(showsLabel: showsLabel) {
-                SidebarSymbol(name: isSelected ? selectedSymbol : symbol, color: iconColor, usesNewUI: usesNewUI)
+                SidebarSymbol(name: symbol, color: iconColor)
             } label: {
                 Text(title)
-                    .font(Type.t13)
+                    .font(Sidebar.labelFont(selected: isSelected))
                     .foregroundStyle(Color.text)
                     .lineLimit(1)
                 Spacer(minLength: 0)
@@ -1272,13 +1144,12 @@ private struct DestinationRow: View {
 private struct MessagesDestinationRow: View {
     @Environment(AppModel.self) private var model
     let showsLabel: Bool
-    let usesNewUI: Bool
 
     var body: some View {
         DestinationRow(
-            symbol: Symbol.message, selectedSymbol: Symbol.messageFilled, destinationColor: .messages,
+            symbol: Symbol.message, destinationColor: .messages,
             title: "Messages", identifier: "rail.messages", selection: .messages,
-            showsLabel: showsLabel, usesNewUI: usesNewUI, count: model.unreadThreadCount ?? 0
+            showsLabel: showsLabel, count: model.unreadThreadCount ?? 0
         )
         .task(id: model.selection) { await model.refreshUnreadThreadCount() }
     }
@@ -1296,11 +1167,12 @@ private struct RefreshButton: View {
         guard case .course(let id) = model.navigation.selection else { return nil }
         switch model.navigation.tab(for: id) {
         case .plans:
-            guard model.plans[id]?.isEmpty == false, let state = model.plansState[id], case .failed = state.phase else { return nil }
+            guard let plans = model.account?.content.plans[id], let state = model.account?.content.plansState[id],
+                  case .failed = state.phase, !plans.isEmpty || state.lastSuccess != nil else { return nil }
             guard let read = state.lastSuccess else { return String(localized: "Plans couldn’t be refreshed. These are an earlier copy.") }
             return String(localized: "Plans couldn’t be refreshed. These are from \(read.formatted(.relative(presentation: .named))).")
         case .materials:
-            guard let read = model.oldestStaleListing(courseId: id) else { return nil }
+            guard let read = model.account?.content.oldestStaleListing(courseId: id) else { return nil }
             return String(localized: "Resources couldn’t be refreshed. These are from \(read.formatted(.relative(presentation: .named))).")
         default: return nil
         }
@@ -1310,7 +1182,7 @@ private struct RefreshButton: View {
         let stale = staleNote
         IconButton(
             stale == nil ? Symbol.refresh : Symbol.refreshFailed, label: "Refresh",
-            help: stale ?? String(localized: "Refresh"), rotateValue: spins
+            help: stale ?? String(localized: "Refresh"), symbolSize: 14, rotateValue: spins
         ) {
             if NewHomeInput.isPointer { spins += 1 }
             let current = refreshCurrent

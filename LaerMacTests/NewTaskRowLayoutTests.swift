@@ -28,8 +28,7 @@ struct NewTaskRowLayoutTests {
             )
             let size = CGSize(width: width, height: 200)
             let host = NSHostingView(rootView: row.environment(model).frame(width: size.width, height: size.height, alignment: .topLeading))
-            let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: true)
-            window.contentView = host
+            let window = unshownWindow(host, size.width, size.height, .borderless, deferred: true)
             defer { window.contentView = nil }
             for _ in 0..<100 where !found.contains(where: { $0.label.contains("Overdue") }) {
                 host.layoutSubtreeIfNeeded()

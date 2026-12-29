@@ -8,7 +8,7 @@ import Testing
 @MainActor
 struct RenderWorkTests {
     @Test func fileStateChangesOnlyInvalidateMatchingRows() {
-        let values = FileValues<AppModel.DownloadState>()
+        let values = FileValues<AccountFiles.DownloadState>()
         let changed = OSAllocatedUnfairLock(initialState: Set<String>())
         for key in ["reading", "notes"] {
             withObservationTracking {
@@ -41,7 +41,6 @@ struct RenderWorkTests {
 
         #expect(placements.map(\.id) == [1, 2, 3])
         #expect(placements.map(\.isMine) == [false, true, true])
-        #expect(placements.map(\.startsGroup) == [true, true, false])
         #expect(placements[1].message.text == "Edited")
     }
 

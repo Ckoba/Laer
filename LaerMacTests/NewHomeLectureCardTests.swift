@@ -7,12 +7,6 @@ import Testing
 
 @MainActor
 @Suite struct NewHomeLectureCardTests {
-    private func plan() throws -> PlanPreview {
-        try JSONDecoder().decode(PlanPreview.self, from: Data(
-            #"{"id":7,"title":"Tidal pools","elements":[{"id":8,"title":"Handout.pdf","isResource":true}]}"#.utf8
-        ))
-    }
-
     @Test func newMaterialMarkClearsAfterOpeningTheLastFile() async throws {
         let plan = try JSONDecoder().decode(PlanPreview.self, from: Data(
             #"{"id":7,"title":"Tidal pools","elements":[{"id":702,"title":"Field guide.pdf","type":"LearningToolElement","isResource":true},{"id":704,"title":"Worksheet.pdf","type":"LearningToolElement","isResource":true}]}"#.utf8
@@ -22,12 +16,16 @@ import Testing
             let rows = lecture.fileRows(in: model.navigation)
             for remaining in [2, 1, 0] {
                 try await withCard(lecture, model: model) { host in
-                    let labels = AccessibilityTree.elements(in: host).compactMap { AccessibilityTree.label(of: $0) }
-                    #expect(labels.contains("New material") == (remaining > 0))
+                    let labels = AccessibilityTree.elements(in: host).flatMap { element in
+                        [AccessibilityTree.label(of: element), element.accessibilityValue?() as Any? as? String].compactMap { $0 }
+                    }
+                    let count = remaining == 0 ? nil : remaining == 1 ? "1 new file" : "\(remaining) new files"
+                    #expect(labels.contains { $0.contains("new file") } == (count != nil))
+                    if let count { #expect(labels.contains { $0.contains(count) }) }
                 }
                 if remaining > 0 {
-                    if case .opened = await model.open(rows[2 - remaining].resource, interface: .redesigned) {
-                        model.viewerItem = nil
+                    if case .opened = await model.open(rows[2 - remaining].resource) {
+                        model.reader.item = nil
                     } else {
                         Issue.record("The fixture file did not open")
                     }
@@ -36,11 +34,79 @@ import Testing
         }
     }
 
+    /// An invented reading list: one citation whose PDF is attached, one with none, and the slides.
+    private static func readingLecture() throws -> NewHomeLecture {
+        var plan = try JSONDecoder().decode(PlanPreview.self, from: Data(#"""
+            {"id":7,"title":"Tidal pools","elements":[
+                {"id":702,"title":"Slides 7.pptx","type":"LearningToolElement","isResource":true},
+                {"id":704,"title":"Skua 2014 Who owns the beach.pdf","type":"LearningToolElement","isResource":true}]}
+            """#.utf8))
+        plan.columns = [.init(heading: "Literature", text: "Readings:\nSkua, R. (2014). Who owns the beach? Shore Review, pp. 3-9\nHeron (2020), ch. 13 (T 18 pp)")]
+        return NewHomeLecture(courseTitle: "Ecology", courseId: 12, plan: plan, event: nil, room: nil)
+    }
+
+    @Test func aReadingAndItsAttachedFileAreOneRowThatOpensTheFile() async throws {
+        let lecture = try Self.readingLecture()
+        try await withTestModel { model in
+            try await withCard(lecture, model: model) { host in
+                let names = AccessibilityTree.elements(in: host).filter { $0.accessibilityRole?() == .button }
+                    .compactMap { AccessibilityTree.label(of: $0) }
+                #expect(names.count { $0.contains("Skua") } == 1, "\(names)")
+                // The citation is what is clicked, not a second row with the file's name.
+                #expect(names.contains { $0.contains("Shore Review") }, "\(names)")
+                #expect(names.contains { $0.contains("Slides 7") })
+                let reading = try #require(AccessibilityTree.first(in: host) {
+                    $0.accessibilityRole?() == .button && AccessibilityTree.label(of: $0)?.contains("Skua") == true
+                })
+                #expect(reading.accessibilityPerformPress?() == true)
+            }
+            for _ in 0..<40 where model.reader.item == nil { try await Task.sleep(for: .milliseconds(50)) }
+            #expect(model.reader.item?.id == "LearningToolElement-704")
+        }
+    }
+
+    @Test func aReadingSaysItsPagesQuietlyAndTheTotalOnItsOwn() throws {
+        let readings = try Self.readingLecture().materials(site: nil).readings
+        let line = NewCoursePlanLine(try #require(readings.last), icon: nil)
+        #expect(line.words == "Heron (2020), ch.\u{A0}13")
+        #expect(line.total == "Total 18 pp.")
+        let tokens = NewUITokens(scheme: .light)
+        let inks = line.styled(ink: .red, quiet: .blue, tokens: tokens).runs.map(\.foregroundColor)
+        #expect(inks == [.red, .blue])
+    }
+
+    /// The icon before a link's name says it is one; a second mark after the name said it twice.
+    @Test func aLinkCarriesNoSecondLinkMark() async throws {
+        struct Row: View {
+            let element: PlanPreview.Element
+            @FocusState private var focus: String?
+            var body: some View {
+                NewHomeLectureFile(element: element, resource: Resource(planElement: element, courseId: 12), focusedFile: $focus, isPiece: true) {}
+            }
+        }
+        try await withTestModel { model in
+            @MainActor func width(_ title: String, _ type: String) throws -> CGFloat {
+                let element = try JSONDecoder().decode(PlanPreview.Element.self, from: Data(#"{"id":9,"title":"\#(title)","type":"\#(type)"}"#.utf8))
+                let row = Row(element: element).fixedSize().environment(model).environment(model.navigation)
+                return NSHostingView(rootView: row).fittingSize.width
+            }
+            let link = try width("Questions", "WebLink"), file = try width("Questions.pdf", "LearningToolElement")
+            #expect(link == file)
+        }
+    }
+
+    @Test func theKeyboardReturnsToTheReadingThatOpenedTheFile() {
+        let opened = NewHomeLectureMaterials.Opened(row: "reading/a", resource: "a")
+        #expect(NewHomeLectureMaterials.focus(afterClosing: "a", opened: opened, rows: ["a", "b"]) == "reading/a")
+        #expect(NewHomeLectureMaterials.focus(afterClosing: "b", opened: opened, rows: ["a", "b"]) == "b")
+        #expect(NewHomeLectureMaterials.focus(afterClosing: nil, opened: nil, rows: ["a"]) == nil)
+    }
+
     @Test func lectureTitleOpensThatLecturesPlan() async throws {
         try await withTestModel { model in
-            await model.refreshCourses()
-            await model.loadPlans(courseId: 11)
-            let plan = try #require(model.plans[11]?.first)
+            await model.courses.refresh()
+            await model.content.loadPlans(courseId: 11)
+            let plan = try #require(model.content.plans[11]?.first)
             let lecture = NewHomeLecture(courseTitle: "Ecology", courseId: 11, plan: plan, event: nil, room: nil)
             model.navigation.show(.messages)
             try await withCard(lecture, model: model) { host in
@@ -55,9 +121,9 @@ import Testing
 
     @Test func courseNameOpensThatCoursesPlansTab() async throws {
         try await withTestModel { model in
-            await model.refreshCourses()
-            await model.loadPlans(courseId: 11)
-            let plan = try #require(model.plans[11]?.first)
+            await model.courses.refresh()
+            await model.content.loadPlans(courseId: 11)
+            let plan = try #require(model.content.plans[11]?.first)
             let lecture = NewHomeLecture(courseTitle: "Ecology", courseId: 11, plan: plan, event: nil, room: "204")
             // A plan already open in that course, and another tab last used, must not survive the click.
             model.navigation.open(plan, courseId: 11)
@@ -76,9 +142,9 @@ import Testing
     /// The room was cut to "N…4" on a card with half its line empty.
     @Test func roomIsWholeWhenTheLineHasSpace() async throws {
         try await withTestModel { model in
-            await model.refreshCourses()
-            await model.loadPlans(courseId: 11)
-            let plan = try #require(model.plans[11]?.first)
+            await model.courses.refresh()
+            await model.content.loadPlans(courseId: 11)
+            let plan = try #require(model.content.plans[11]?.first)
             let room = "Northport C4"
             let lecture = NewHomeLecture(courseTitle: "Political Economy", courseId: 11, plan: plan, event: nil, room: room)
             try await withCard(lecture, model: model) { host in
@@ -97,9 +163,9 @@ import Testing
 
     @Test func timeAndRoomStayPlainText() async throws {
         try await withTestModel { model in
-            await model.refreshCourses()
-            await model.loadPlans(courseId: 11)
-            let plan = try #require(model.plans[11]?.first)
+            await model.courses.refresh()
+            await model.content.loadPlans(courseId: 11)
+            let plan = try #require(model.content.plans[11]?.first)
             let lecture = NewHomeLecture(courseTitle: "Ecology", courseId: 11, plan: plan, event: nil, room: "Lab 204")
             try await withCard(lecture, model: model) { host in
                 let names = AccessibilityTree.elements(in: host)
@@ -130,24 +196,11 @@ import Testing
         }
     }
 
-    @Test func courseNameIsPlainWhenTheCourseIsNotInTheList() async throws {
-        try await withTestModel { model in
-            #expect(!model.courses.contains { $0.courseId == 999 })
-            let lecture = NewHomeLecture(
-                courseTitle: "Archived", courseId: 999, plan: nil,
-                event: CalendarEvent(eventId: 5, title: "Old seminar", courseId: 999), room: nil
-            )
-            try await withCard(lecture, model: model) { host in
-                #expect(Self.link(named: "Open plans for Archived", in: host) == nil)
-            }
-        }
-    }
-
     @Test func titleAndCourseAreLinksOnlyWhenTheyHaveSomewhereToGo() async throws {
         try await withTestModel { model in
-            await model.refreshCourses()
-            await model.loadPlans(courseId: 11)
-            let plan = try #require(model.plans[11]?.first)
+            await model.courses.refresh()
+            await model.content.loadPlans(courseId: 11)
+            let plan = try #require(model.content.plans[11]?.first)
             let eventOnly = NewHomeLecture(
                 courseTitle: "Ecology", courseId: 11, plan: nil,
                 event: CalendarEvent(eventId: 3, title: "Field trip", courseId: 11), room: nil
@@ -163,6 +216,15 @@ import Testing
             try await withCard(noCourse, model: model) { host in
                 #expect(Self.link(named: "Open plans for Personal", in: host) == nil)
                 #expect(Self.link(named: "Open plan: \(noCourse.title)", in: host) == nil)
+            }
+            // A course that is not in the person's list has no page to open.
+            #expect(!model.courses.all.contains { $0.courseId == 999 })
+            let unlisted = NewHomeLecture(
+                courseTitle: "Archived", courseId: 999, plan: nil,
+                event: CalendarEvent(eventId: 5, title: "Old seminar", courseId: 999), room: nil
+            )
+            try await withCard(unlisted, model: model) { host in
+                #expect(Self.link(named: "Open plans for Archived", in: host) == nil)
             }
         }
     }
@@ -187,7 +249,7 @@ import Testing
     ) async throws -> CGFloat {
         var height: CGFloat = 0
         try await withCard(lecture, model: model, briefInitiallyExpanded: expanded) { host in
-            let scroll = try #require(Self.scrollViews(in: host).first)
+            let scroll = try #require(host.views(NSScrollView.self).first)
             height = scroll.documentView?.frame.height ?? 0
         }
         return height
@@ -211,7 +273,7 @@ import Testing
             #expect(needed > 6 * 17, "the fixture must be long enough to need far more than 3 lines")
             #expect(whole - short >= needed * 0.9, "the description is cut: grew \(whole - short) of \(needed)")
             try await withCard(lecture(description: long), model: model) { host in
-                let scroll = try #require(Self.scrollViews(in: host).first)
+                let scroll = try #require(host.views(NSScrollView.self).first)
                 #expect(scroll.frame.height == NewUITokens.lectureHeight, "the card must keep its fixed size")
                 #expect((scroll.documentView?.frame.height ?? 0) > scroll.contentView.bounds.height)
                 #expect(AccessibilityTree.first(in: host) { AccessibilityTree.label(of: $0) == "Open plan: Tidal pools" } != nil)
@@ -281,20 +343,31 @@ import Testing
 
     private func settle(_ host: NSView, until condition: () -> Bool) async throws {
         // Ends on the condition; the bound is only for one that never comes, as a busy Mac takes over a second.
-        for _ in 0..<400 where !condition() {
-            try await Task.sleep(for: .milliseconds(25))
-            host.layoutSubtreeIfNeeded()
-        }
+        try await host.layOut(400, every: 25, until: condition())
     }
 
-    @Test func openingTheBriefOnALongCardScrollsItIntoView() async throws {
+    /// Makes this the app's current event: only a click opens the Brief with motion.
+    private func makeCurrent(_ type: NSEvent.EventType, in window: NSWindow) throws {
+        let event = try #require(type == .leftMouseUp
+            ? NSEvent.mouseEvent(with: type, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                                 context: nil, eventNumber: 0, clickCount: 1, pressure: 0)
+            : NSEvent.otherEvent(with: type, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                                 context: nil, subtype: 0, data1: 0, data2: 0))
+        NSApp.postEvent(event, atStart: true)
+        _ = try #require(NSApp.nextEvent(matching: .init(type: type), until: .distantPast, inMode: .default, dequeue: true))
+        try #require(NewHomeInput.isPointer == (type == .leftMouseUp))
+    }
+
+    /// With a click the card grew with the motion, and the scroll went by its closed height: it never moved.
+    @Test(arguments: [true, false]) func openingTheBriefOnALongCardScrollsItIntoView(clicked: Bool) async throws {
         try await withTestModel { model in
             let lecture = try await briefFixture(files: 4, concepts: 4, model: model)
             try await withCard(lecture, model: model) { host in
-                let scroll = try #require(Self.scrollViews(in: host).first)
+                let scroll = try #require(host.views(NSScrollView.self).first)
                 let document = try #require(scroll.documentView)
                 let closed = document.frame.height
                 #expect(scroll.contentView.bounds.minY == 0, "nothing may scroll on initial display")
+                try makeCurrent(clicked ? .leftMouseUp : .applicationDefined, in: try #require(host.window))
                 try pressBrief(in: host)
                 try await settle(host) {
                     scroll.contentView.bounds.minY > 0 && scroll.contentView.bounds.maxY >= document.frame.height - 1
@@ -328,7 +401,7 @@ import Testing
         try await withTestModel { model in
             let lecture = try await briefFixture(files: 4, concepts: 18, model: model)
             try await withCard(lecture, model: model) { host in
-                let scroll = try #require(Self.scrollViews(in: host).first)
+                let scroll = try #require(host.views(NSScrollView.self).first)
                 let clip = scroll.contentView
                 try pressBrief(in: host)
                 try await settle(host) { clip.bounds.minY > 0 }
@@ -347,17 +420,17 @@ import Testing
 
     @Test func revealMovesOnlyAsFarAsTheOpenedBriefNeeds() {
         let reveal = NewHomeLectureCard.briefReveal
-        // 368 pt card, 24 pt inset: the Brief's end must reach 344 or higher.
-        #expect(reveal(200, 340, 368, 24) == nil, "already in view")
-        #expect(reveal(250, 420, 368, 24) == .bottom, "short enough to show whole")
-        #expect(reveal(250, 700, 368, 24) == .top, "taller than the card: its heading leads")
+        // 300 pt card, 24 pt inset: the Brief's end must reach 276 or higher.
+        #expect(reveal(150, 270, 300, 24) == nil, "already in view")
+        #expect(reveal(250, 420, 300, 24) == .bottom, "short enough to show whole")
+        #expect(reveal(250, 700, 300, 24) == .top, "taller than the card: its heading leads")
     }
 
     @Test func aBriefShownOpenOnFirstDisplayDoesNotScroll() async throws {
         try await withTestModel { model in
             let lecture = try await briefFixture(files: 4, concepts: 4, model: model)
             try await withCard(lecture, model: model, briefInitiallyExpanded: true) { host in
-                let scroll = try #require(Self.scrollViews(in: host).first)
+                let scroll = try #require(host.views(NSScrollView.self).first)
                 #expect(scroll.contentView.bounds.minY == 0, "the card must start at its top")
             }
         }
@@ -372,10 +445,6 @@ import Testing
         #expect(try text(" \n\n ") == nil)
     }
 
-    private static func scrollViews(in view: NSView) -> [NSScrollView] {
-        ((view as? NSScrollView).map { [$0] } ?? []) + view.subviews.flatMap { scrollViews(in: $0) }
-    }
-
     private func withCard(
         _ lecture: NewHomeLecture, model: AppModel, briefInitiallyExpanded: Bool = false,
         body: (NSView) async throws -> Void
@@ -386,9 +455,7 @@ import Testing
         let size = CGSize(width: 640, height: 420)
         let host = NSHostingView(rootView: card.frame(width: size.width, height: size.height)
             .environment(model).environment(model.navigation))
-        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size),
-                              styleMask: .titled, backing: .buffered, defer: false)
-        window.contentView = host
+        let window = unshownWindow(host, size.width, size.height)
         defer { window.contentView = nil }
         host.layoutSubtreeIfNeeded()
         try await Task.sleep(for: .milliseconds(50))
@@ -405,29 +472,20 @@ import Testing
 }
 
 @Suite struct PlanTitleNormalisationTests {
-    private func name(_ title: String) throws -> String? {
+    @Test(arguments: [
+        ("Session 3 (Tides):\nTidal pools and reefs\n", "Session 3 (Tides):\nTidal pools and reefs"),
+        ("\r\n  Tidal pools \r\n\r\n", "Tidal pools"),
+        ("Tidal pools\u{00A0}\n\u{2028}", "Tidal pools"),
+        ("Session 3:\n\n\nTidal pools", "Session 3:\nTidal pools"),
+        ("Session 3: \r\n \r\n  Tidal pools", "Session 3:\nTidal pools"),
+        // One intended break and a plain title stay as written, and a blank one is no title.
+        ("Session 3:\nTidal pools", "Session 3:\nTidal pools"),
+        ("Tidal  pools, part 2", "Tidal  pools, part 2"),
+        (" \n\n ", nil),
+    ] as [(String, String?)])
+    func aTitleLosesItsBlankLinesAndEdges(title: String, name: String?) throws {
         let json = try JSONSerialization.data(withJSONObject: ["id": 1, "title": title])
-        return try JSONDecoder().decode(PlanPreview.self, from: json).name
-    }
-
-    @Test func trailingAndLeadingBreaksAreTrimmed() throws {
-        #expect(try name("Session 3 (Tides):\nTidal pools and reefs\n") == "Session 3 (Tides):\nTidal pools and reefs")
-        #expect(try name("\r\n  Tidal pools \r\n\r\n") == "Tidal pools")
-        #expect(try name("Tidal pools\u{00A0}\n\u{2028}") == "Tidal pools")
-    }
-
-    @Test func blankLinesAndEdgeSpacesInsideCollapseToOneBreak() throws {
-        #expect(try name("Session 3:\n\n\nTidal pools") == "Session 3:\nTidal pools")
-        #expect(try name("Session 3: \r\n \r\n  Tidal pools") == "Session 3:\nTidal pools")
-    }
-
-    @Test func oneIntendedBreakAndPlainTitlesStayAsWritten() throws {
-        #expect(try name("Session 3:\nTidal pools") == "Session 3:\nTidal pools")
-        #expect(try name("Tidal  pools, part 2") == "Tidal  pools, part 2")
-    }
-
-    @Test func blankTitleCountsAsNoTitle() throws {
-        #expect(try name(" \n\n ") == nil)
+        #expect(try JSONDecoder().decode(PlanPreview.self, from: json).name == name)
     }
 
     @Test func lectureCardTitleUsesTheNormalisedName() throws {

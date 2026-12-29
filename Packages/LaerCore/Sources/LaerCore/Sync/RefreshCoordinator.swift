@@ -116,10 +116,6 @@ public actor RefreshCoordinator {
         return latestGeneration
     }
 
-    public func resume() {
-        pausedUntil = nil
-    }
-
     func waiterCount(key: String, generation: Int, type: Any.Type) -> Int {
         flights[Key(key: key, generation: generation, type: ObjectIdentifier(type))]?.waiters.count ?? 0
     }

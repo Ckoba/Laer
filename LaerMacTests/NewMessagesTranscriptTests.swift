@@ -48,10 +48,20 @@ struct NewMessagesTranscriptTests {
 
     @Test func messagesTallerThanTheRoomAboveTheComposerStayVisible() {
         let room: CGFloat = 300 - 62
-        let fits = CGRect(x: 0, y: -8, width: 200, height: room)
         let tall = CGRect(x: 0, y: -8, width: 200, height: room + 1)
-        #expect(NewMessagesTranscript.rowOpacity(frame: fits, visibleHeight: 300, bottomClearance: 62) == 0)
         #expect(NewMessagesTranscript.rowOpacity(frame: tall, visibleHeight: 300, bottomClearance: 62) == 1)
+    }
+
+    /// One that fits the room goes as a whole, but only when no more than a short row's height of it is left.
+    @Test func aLongMessageStaysWhileMostOfItIsInView() {
+        func opacity(left: CGFloat) -> Double {
+            NewMessagesTranscript.rowOpacity(frame: CGRect(x: 0, y: left - 200, width: 200, height: 200), visibleHeight: 300, bottomClearance: 62)
+        }
+        let short = NewMessagesTranscript.wholeRowFadeHeight
+        #expect(opacity(left: 192) == 1)
+        #expect(opacity(left: short) == 1)
+        #expect(opacity(left: short - 4) == 0.5)
+        #expect(opacity(left: short - 8) == 0)
     }
 
     @Test func aTranscriptThatFitsBelowTheHeaderHasNothingToFade() {
@@ -122,6 +132,22 @@ struct NewMessagesTranscriptTests {
         }
         #expect(marks == ["stamp", "m1", "new", "m2", "m3"])
         #expect(entries(result).map(\.position) == [.only, .first, .last])
+    }
+
+    @Test func theNewLineTakesTheTimeStampThatWouldStandUnderIt() {
+        let result = items([
+            Fixture.message(1, by: 2, text: "Read", at: "2026-12-03T09:00:00Z"),
+            Fixture.message(2, by: 2, text: "Unread", at: "2026-12-04T09:00:00Z"),
+        ], firstUnread: 2)
+        let marks = result.map { item -> String in
+            switch item {
+            case .stamp(let date): "stamp \(date.ISO8601Format())"
+            case .newDivider(let date): "new \(date?.ISO8601Format() ?? "-")"
+            case .notice: "notice"
+            case .message(let entry): "m\(entry.placement.id)"
+            }
+        }
+        #expect(marks == ["stamp 2026-12-03T09:00:00Z", "m1", "new 2026-12-04T09:00:00Z", "m2"])
     }
 
     @Test func theFirstUnreadMessageIsTheFirstOneFromSomeoneElseAfterTheLastRead() {

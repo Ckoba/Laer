@@ -2,6 +2,8 @@ import XCTest
 
 /// Thin smoke checks wired strictly by stable accessibility identifiers.
 /// Behavioral and state coverage lives in `LaerMacTests` and `LaerCoreTests`.
+/// Each launch sets its window size: a window otherwise comes back at the size the last run left, and a narrow one folds
+/// the sidebar.
 @MainActor
 final class LaerSmokeUITests: XCTestCase {
     override func setUp() async throws {
@@ -10,7 +12,7 @@ final class LaerSmokeUITests: XCTestCase {
 
     func testFirstRunAsksForInstitution() {
         let app = XCUIApplication()
-        app.launchArguments += ["-ApplePersistenceIgnoreState", "YES", "-LaerUITestReset", "YES", "-LaerUseNewUI", "NO"]
+        app.launchArguments += ["-ApplePersistenceIgnoreState", "YES", "-LaerUITestReset", "YES"]
         app.launch()
         XCTAssertTrue(app.textFields["redesigned-institution-search"].waitForExistence(timeout: 10))
     }
@@ -18,21 +20,30 @@ final class LaerSmokeUITests: XCTestCase {
     func testHomeScheduleOpensEachLecturesOwnPlan() {
         let nodes = launchScheduledLectureFixtures().descendants(matching: .any)
 
-        let monday = nodes["calendar.event.71"].firstMatch
+        let monday = lecture(room: 71, in: nodes)
         XCTAssertTrue(monday.waitForExistence(timeout: 10), "Monday lecture should appear")
-        XCTAssertTrue(monday.label.contains("Monday lecture · Room 71"), "The block names the kind and room (\(monday.label))")
-        openLecture(71, expecting: 611, named: "Monday", in: nodes)
-        nodes["topbar.back"].firstMatch.click()
-        openLecture(72, expecting: 612, named: "Thursday", in: nodes)
+        XCTAssertTrue(monday.label.contains("Monday lecture · Room 71"), "The event names the kind and room (\(monday.label))")
+        for (room, plan, day) in [(71, 611, "Monday"), (72, 612, "Thursday")] {
+            let event = lecture(room: room, in: nodes)
+            XCTAssertTrue(event.waitForExistence(timeout: 10), "\(day) lecture should appear")
+            event.click()
+            // The lecture card's title opens the plan.
+            openPlan(plan, with: nodes["Open plan: \(day) plan"].firstMatch, named: day, in: nodes)
+            nodes["topbar.back"].firstMatch.click()
+        }
     }
 
     func testCalendarOpensTheLecturesOwnPlan() {
-        let nodes = launchScheduledLectureFixtures().descendants(matching: .any)
+        let app = launchScheduledLectureFixtures()
+        let nodes = app.descendants(matching: .any)
         let calendar = nodes["rail.calendar"].firstMatch
         XCTAssertTrue(calendar.waitForExistence(timeout: 10))
         calendar.click()
         XCTAssertTrue(nodes["screen.calendar"].firstMatch.waitForExistence(timeout: 5))
-        openLecture(72, expecting: 612, named: "Thursday", in: nodes)
+        let event = lecture(room: 72, in: nodes)
+        XCTAssertTrue(event.waitForExistence(timeout: 10), "Thursday lecture should appear")
+        event.click()
+        openPlan(612, with: app.popovers.buttons["Open plan"].firstMatch, named: "Thursday", in: nodes)
     }
 
     /// Decision 0018: Back from a search result reopens the palette with the same query, tab and results.
@@ -40,8 +51,9 @@ final class LaerSmokeUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments += [
             "-ApplePersistenceIgnoreState", "YES",
-            "-LaerUITestReset", "YES", "-LaerUseNewUI", "NO",
+            "-LaerUITestReset", "YES",
             "-LaerFixtureMode", "YES",
+            "-LaerUITestWindowSize", "1180x760",
         ]
         app.launch()
         let nodes = app.descendants(matching: .any)
@@ -54,7 +66,7 @@ final class LaerSmokeUITests: XCTestCase {
         let result = nodes["search.result.course-12"].firstMatch
         XCTAssertTrue(result.waitForExistence(timeout: 10), "result before opening")
         result.click()
-        XCTAssertTrue(nodes["course.plans"].firstMatch.waitForExistence(timeout: 10), "course opened")
+        XCTAssertTrue(nodes["course.plan.601"].firstMatch.waitForExistence(timeout: 10), "course opened")
         XCTAssertFalse(nodes["palette"].firstMatch.exists)
 
         XCTAssertTrue(nodes["topbar.back"].firstMatch.isEnabled, "Back enabled")
@@ -69,8 +81,9 @@ final class LaerSmokeUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments += [
             "-ApplePersistenceIgnoreState", "YES",
-            "-LaerUITestReset", "YES", "-LaerUseNewUI", "NO",
+            "-LaerUITestReset", "YES",
             "-LaerFixtureMode", "YES",
+            "-LaerUITestWindowSize", "1180x760",
             "-LaerFixtureStress", "YES",
         ]
         app.launch()
@@ -105,31 +118,39 @@ final class LaerSmokeUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments += [
             "-ApplePersistenceIgnoreState", "YES",
-            "-LaerUITestReset", "YES", "-LaerUseNewUI", "NO",
+            "-LaerUITestReset", "YES",
             "-LaerFixtureMode", "YES",
             "-LaerFixtureScheduledLectures", "YES",
             "-LaerUITestWindowSize", "1180x760",
-            // Hosted CI displays are 1024pt wide; the narrowest sidebar keeps Home's week strip (4 columns).
+            // Hosted CI displays are 1024pt wide; the narrowest sidebar leaves Home's schedule the most room.
             "-sidebarWidth", "180",
         ]
         app.launch()
         return app
     }
 
-    private func openLecture(_ eventId: Int, expecting planId: Int, named day: String, in nodes: XCUIElementQuery) {
-        let event = nodes["calendar.event.\(eventId)"].firstMatch
-        XCTAssertTrue(event.waitForExistence(timeout: 10), "\(day) lecture should appear")
-        event.click()
-        let plan = nodes["search.plan.\(planId)"].firstMatch
-        XCTAssertTrue(plan.waitForExistence(timeout: 5), "\(day) lecture should open its single-plan page")
+    /// Schedule events have no identifier of their own: their label ends with the room and the time.
+    private func lecture(room: Int, in nodes: XCUIElementQuery) -> XCUIElement {
+        nodes.matching(NSPredicate(format: "label CONTAINS %@", " · Room \(room) · ")).firstMatch
+    }
+
+    private func openPlan(_ planId: Int, with opener: XCUIElement, named day: String, in nodes: XCUIElementQuery) {
+        XCTAssertTrue(opener.waitForExistence(timeout: 5), "\(day) lecture should offer its plan")
+        opener.click()
+        XCTAssertTrue(nodes["course.plan.\(planId)"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(nodes["course.plan.\(planId)"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 5),
+                      "\(day) lecture should open on its own plan")
+        // The two lectures are too far apart for one window: a list that opened anywhere else would show the other, or neither.
+        XCTAssertFalse(nodes["course.plan.\(planId == 611 ? 612 : 611)"].firstMatch.isHittable)
     }
 
     func testRefreshedPageAttachmentCanPlayIndependently() {
         let app = XCUIApplication()
         app.launchArguments += [
             "-ApplePersistenceIgnoreState", "YES",
-            "-LaerUITestReset", "YES", "-LaerUseNewUI", "NO",
+            "-LaerUITestReset", "YES",
             "-LaerFixtureMode", "YES",
+            "-LaerUITestWindowSize", "1180x760",
             "-LaerFixturePageMediaRefresh", "YES",
             "-AppleLocale", "en_US",
             "-AppleLanguages", "(en)",
@@ -142,7 +163,7 @@ final class LaerSmokeUITests: XCTestCase {
         let files = nodes["tab.Files"].firstMatch
         XCTAssertTrue(files.waitForExistence(timeout: 5))
         files.click()
-        let page = nodes["materials.resource.LearningToolElement-703"].firstMatch
+        let page = nodes["course.file.LearningToolElement-703"].firstMatch
         XCTAssertTrue(page.waitForExistence(timeout: 5))
         page.click()
 
@@ -160,7 +181,7 @@ final class LaerSmokeUITests: XCTestCase {
 
         app.typeKey("r", modifierFlags: .command)
         let updatedHeader = nodes.matching(identifier: "material.page.header")
-            .matching(NSPredicate(format: "label == %@", "Second page")).firstMatch
+            .matching(NSPredicate(format: "value == %@", "Second page")).firstMatch
         XCTAssertTrue(updatedHeader.waitForExistence(timeout: 10), "The revised page arrived")
         XCTAssertTrue(play.waitForExistence(timeout: 5), "The new attachment offers its own Play button")
         XCTAssertTrue(play.label.contains("Second clip.mp4"))
@@ -177,23 +198,27 @@ final class LaerSmokeUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments += [
             "-ApplePersistenceIgnoreState", "YES",
-            "-LaerUITestReset", "YES", "-LaerUseNewUI", "NO",
+            "-LaerUITestReset", "YES",
             "-LaerFixtureMode", "YES",
+            "-LaerUITestWindowSize", "1180x760",
             "-LaerFixtureAssignmentDrafts", "YES",
         ]
         app.launch()
         let nodes = app.descendants(matching: .any)
-        let assignments = nodes["rail.upcoming"].firstMatch
-        XCTAssertTrue(assignments.waitForExistence(timeout: 15))
-        assignments.click()
+        XCTAssertTrue(nodes["sidebar.course.12"].firstMatch.waitForExistence(timeout: 15))
+        openAssignments(in: app)
 
         let bell = nodes["topbar.notifications"].firstMatch
         let text = nodes["Answer text"].firstMatch
-        func openAssignment(_ notification: Int, element: Int) {
+        func openAssignment(_ title: String, element: Int) {
             bell.click()
-            let row = nodes["notification.\(notification)"].firstMatch
+            let row = app.popovers.buttons[title].firstMatch
             XCTAssertTrue(row.waitForExistence(timeout: 5))
-            row.click()
+            // The bell keeps the row opened last time open.
+            if !row.isSelected { row.click() }
+            let open = app.popovers.buttons["Open"].firstMatch
+            XCTAssertTrue(open.waitForExistence(timeout: 5))
+            open.click()
             XCTAssertTrue(nodes["assignment.header.\(element)"].firstMatch.waitForExistence(timeout: 5))
             XCTAssertTrue(text.waitForExistence(timeout: 5))
         }
@@ -206,14 +231,14 @@ final class LaerSmokeUITests: XCTestCase {
         text.typeText("First draft")
         XCTAssertEqual(text.value as? String, "First draft")
 
-        openAssignment(2, element: 71)
+        openAssignment("Second assignment", element: 71)
         XCTAssertNotEqual(text.value as? String, "First draft")
         text.click()
         text.typeText("Second draft")
 
-        openAssignment(1, element: 70)
+        openAssignment("First assignment", element: 70)
         XCTAssertEqual(text.value as? String, "First draft")
-        openAssignment(2, element: 71)
+        openAssignment("Second assignment", element: 71)
         XCTAssertEqual(text.value as? String, "Second draft")
     }
 
@@ -221,9 +246,9 @@ final class LaerSmokeUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments += [
             "-ApplePersistenceIgnoreState", "YES",
-            "-LaerUITestReset", "YES", "-LaerUseNewUI", "NO",
+            "-LaerUITestReset", "YES",
             "-LaerFixtureMode", "YES",
-            "-viewerPagesLocked", "NO",
+            "-LaerUITestWindowSize", "1180x760",
         ]
         app.launch()
 
@@ -240,20 +265,20 @@ final class LaerSmokeUITests: XCTestCase {
         XCTAssertTrue(activeCourse.waitForExistence(timeout: 5))
 
         activeCourse.click()
-        XCTAssertTrue(nodes["course.plans"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(nodes["course.plan.601"].firstMatch.waitForExistence(timeout: 10))
 
         for (control, destination) in [
-            ("tab.Updates", "course.updates"),
-            ("tab.Files", "course.files"),
+            ("tab.Updates", "course.updates.filter.all"),
+            ("tab.Files", "course.folder.Folder-701"),
             ("rail.messages", "screen.messages"),
             ("rail.calendar", "screen.calendar"),
-            ("rail.upcoming", "screen.assignments"),
         ] {
             let button = nodes[control].firstMatch
             XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 5), control)
             button.click()
             XCTAssertTrue(nodes[destination].firstMatch.waitForExistence(timeout: 5), destination)
         }
+        openAssignments(in: app)
 
         app.typeKey("k", modifierFlags: .command)
         let palette = nodes["palette"].firstMatch
@@ -266,9 +291,19 @@ final class LaerSmokeUITests: XCTestCase {
         let filesTab = nodes["tab.Files"].firstMatch
         XCTAssertTrue(filesTab.wait(for: \.isHittable, toEqual: true, timeout: 5), "Files tab after reopening the course")
         if !filesTab.isSelected { filesTab.click() }
-        let reading = nodes["materials.resource.LearningToolElement-702"].firstMatch
+        let folder = nodes["course.folder.Folder-701"].firstMatch
+        XCTAssertTrue(folder.waitForExistence(timeout: 10))
+        folder.click()
+        let reading = nodes["course.file.LearningToolElement-704"].firstMatch
         XCTAssertTrue(reading.waitForExistence(timeout: 10))
         reading.click()
         XCTAssertTrue(nodes["viewer.pdf"].firstMatch.waitForExistence(timeout: 10))
+    }
+
+    /// Assignments has no place in the sidebar; the Go menu opens it.
+    private func openAssignments(in app: XCUIApplication) {
+        app.menuBars.menuBarItems["Go"].click()
+        app.menuBars.menuItems["Assignments"].firstMatch.click()
+        XCTAssertTrue(app.descendants(matching: .any)["screen.assignments"].firstMatch.waitForExistence(timeout: 5))
     }
 }

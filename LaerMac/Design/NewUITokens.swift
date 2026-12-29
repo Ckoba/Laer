@@ -7,7 +7,7 @@ struct NewUITokens: Equatable {
 
     /// Increase Contrast: hairlines and borders reach 3:1 and muted text steps up.
     let increaseContrast: Bool
-    /// Reduce Transparency: glass tints become their solid surface.
+    /// Reduce Transparency: see-through fills become solid.
     let reduceTransparency: Bool
 
     @MainActor init(
@@ -26,23 +26,23 @@ struct NewUITokens: Equatable {
     var primaryFill: Color { dark ? Color(white: 0.94) : Color(white: 0.11) }
     var primaryInk: Color { dark ? .black : .white }
     // Home uses the stage’s --panel and scoped --card.
-    var canvas: Color { dark ? color(0x1E1E20) : color(0xF5F5F4) }
-    var card: Color { dark ? color(0x38383B) : .white }
-    var updatesCanvas: Color { dark ? color(0x161617) : color(0xF1F1F0) }
-    var updatesPost: Color { dark ? color(0x232325) : .white }
+    var canvas: Color { dark ? color(0x1C1C1E) : color(0xFBFBFA) }
+    var card: Color { dark ? color(0x28282B) : .white }
     var text: Color { dark ? color(0xF2F2F4) : color(0x1C1C1E) }
     var muted: Color {
         if increaseContrast { return dark ? color(0xD8D8DC) : color(0x3A3A3E) }
         return dark ? color(0xB8B8BC) : color(0x56565B)
     }
+    /// A step behind `muted`, for what Laer says itself where nothing is: 4.5:1 on the canvas and on a card.
+    var quiet: Color { increaseContrast ? muted : dark ? color(0x98989D) : color(0x6E6E73) }
     var cardMuted: Color { dark ? color(increaseContrast ? 0xE0E0E4 : 0xC9C9CD) : muted }
     var schoolLinkInk: Color { dark ? color(0x9CC2F5) : color(0x3064A0) }
 
-    func fileKindColor(fileName: String, isFolder: Bool = false, isLink: Bool = false, past: Bool = false) -> Color {
+    func fileKindColor(fileName: String, isFolder: Bool = false, isLink: Bool = false) -> Color {
         var kind = NewCourseFileKind(fileName: fileName, isFolder: isFolder, isLink: isLink)
         // A name with no extension is an unknown file, not a purple page, as its icon says.
         if kind == .page { kind = .other }
-        return courseKindColor(kind, past: past)
+        return courseKindColor(kind)
     }
     var hairline: Color { increaseContrast ? contrastLine : ink.opacity(dark ? 0.07 : 0.06) }
     /// Under Increase Contrast every hairline and border reaches 3:1 on the canvas, cards and the popover.
@@ -53,6 +53,9 @@ struct NewUITokens: Equatable {
     var hover: Color { ink.opacity(dark ? 0.06 : 0.045) }
     var press: Color { ink.opacity(dark ? 0.10 : 0.08) }
     var tint: Color { ink.opacity(dark ? 0.07 : 0.05) }
+    /// A flat switch: the track all segments share, faint enough that the chosen segment's fill on it stands clear.
+    var switchTrack: Color { ink.opacity(dark ? 0.055 : 0.04) }
+    var switchChosen: Color { ink.opacity(dark ? 0.12 : 0.085) }
     /// Keyboard focus is a hover-like fill and never outranks a selection: a focused row stays lighter than
     /// the selected one beside it (docs/ui-redesign.md, "No rings"; lead, 10 Dec 2026, over the mockup's 12%).
     var focus: Color { hover }
@@ -66,16 +69,27 @@ struct NewUITokens: Equatable {
     /// The document's dark text stays on top of both.
     var findMatch: Color { color(0xFFFF54) }
     var findCurrentMatch: Color { color(0xF19B4A) }
-    var glass: Color { glassSolid.opacity(reduceTransparency ? 1 : dark ? 0.62 : 0.66) }
-    /// What glass stands for when Reduce Transparency turns it solid.
+    /// The tint over the sign-in rows' material.
+    var signInFill: Color { glassSolid.opacity(reduceTransparency ? 1 : dark ? 0.62 : 0.66) }
+    /// What a see-through surface stands for when Reduce Transparency turns it solid.
     var glassSolid: Color { dark ? color(0x2C2C2E) : color(0xFAFAFA) }
     var glassHairline: Color { increaseContrast ? contrastLine : ink.opacity(dark ? 0.12 : 0.10) }
-    /// The light tint under a text-heavy floating panel's glass (the plan overview, the rail preview): at most
-    /// a little under half, so plans scrolling beneath show through "a lil" while the text stays readable (owner,
-    /// 8 Dec 2026; a fifth let plan text compete with the panel's own).
-    var glassPanelTint: Color { glassSolid.opacity(reduceTransparency ? 1 : dark ? 0.46 : 0.44) }
-    // The search palette floats over busy content, so its glass is thicker than a control's.
-    var paletteGlass: Color { (dark ? color(0x262629) : color(0xF9F9F8)).opacity(reduceTransparency ? 1 : 0.9) }
+    /// The fill of `FloatingSurface`. At nine tenths, muted text keeps 4.5:1 over a white page and over black.
+    var floatingFill: Color { (dark ? color(0x2A2A2D) : .white).opacity(reduceTransparency ? 1 : 0.9) }
+    /// The same on the bell's panel, in the panel's own colour, so the bar isn't a dark strip on a lighter panel.
+    var floatingPopoverFill: Color { notificationPopoverSurface.opacity(reduceTransparency ? 1 : 0.9) }
+    /// Secondary text on rows of a floating panel that can be selected and pressed: there `muted` falls below 4.5:1.
+    var floatingRowSecondary: Color { increaseContrast ? muted : dark ? color(0xD0D0D4) : color(0x4E4E53) }
+    /// The rim round a highlight colour in the reader's tools. The dot keeps the colour it gives the page, which in Light
+    /// is far below 3:1 on the bar, so the rim carries the contrast: a deeper tone of the same hue, a lighter blue in Dark.
+    func markupSwatchRim(_ ink: ReaderMark.Ink) -> Color {
+        switch ink {
+        case .yellow: color(dark ? 0xFFD60A : 0x7D6000)
+        case .green: color(dark ? 0x30D158 : 0x187032)
+        case .blue: color(dark ? 0x7AADFF : 0x0B5FCC)
+        }
+    }
+
     var paletteScrim: Color { dark ? .black.opacity(0.44) : color(0x141416).opacity(0.20) }
     /// The highlighted result; the field always has focus, so there is no unfocused state.
     var paletteSelection: Color { text.opacity(dark ? 0.11 : 0.085) }
@@ -87,15 +101,11 @@ struct NewUITokens: Equatable {
 
     var notificationSearchSeparator: Color { dark && !increaseContrast ? ink.opacity(0.20) : glassHairline }
 
-    /// The filter bar's unselected icons. The dark popover's glass is lighter than Home's, so they take its rows'
+    /// The filter bar's unselected icons. The dark popover is lighter than Home, so they take its rows'
     /// stronger ink there.
     func notificationBarIcon(inPopover: Bool) -> Color {
         dark && inPopover ? notificationRowSecondary(inPopover: true) : muted
     }
-
-    /// How strongly rows show while they pass under the notification filter bar. Its glass lets them through, and
-    /// Dark's light text at full strength leaves the bar's icons under 3:1 where they cross.
-    var notificationRowUnderBar: Double { dark ? 0.45 : 1 }
 
     var now: Color { dark ? color(0xE0443B) : color(0xD72C20) }
     var nowOverEvent: Color { dark ? color(0xFF8A80) : now }
@@ -143,12 +153,12 @@ struct NewUITokens: Equatable {
                                     blue: pressedChannel(base.blue, fill.blue)))
     }
 
-    func notificationFilterFill(selected: Bool, focused: Bool, pressed: Bool, hovered: Bool) -> Color {
+    func notificationFilterFill(selected: Bool, focused: Bool, pressed: Bool) -> Color {
         // The course tabs' selected fill, a step deeper with focus.
         if selected { return focused ? focusedSelection : selection }
         if pressed && !dark { return press }
         // Focus is the filter's own hover, never a raised pill (docs/ui-redesign.md).
-        if focused || hovered { return hover }
+        if focused { return hover }
         return pressed ? press : .clear
     }
 
@@ -156,8 +166,10 @@ struct NewUITokens: Equatable {
         selected || focused || (dark && hovered) ? text : muted
     }
 
-    func notificationSearchClearFill(focused: Bool) -> Color {
-        dark ? color(focused ? 0xBDBDC2 : 0xA1A1A8) : muted
+    func notificationSearchClearFill(focused: Bool, inPopover: Bool) -> Color {
+        guard dark else { return muted }
+        if inPopover { return focused ? text : notificationBarIcon(inPopover: true) }
+        return color(focused ? 0xBDBDC2 : 0xA1A1A8)
     }
 
     struct FocusAppearance {
@@ -193,7 +205,7 @@ struct NewUITokens: Equatable {
     static var inset: CGFloat { 24 }
     /// A screen's one raised card (`Radius.card`).
     static var lectureRadius: CGFloat { Radius.card }
-    static var lectureHeight: CGFloat { 368 }
+    static var lectureHeight: CGFloat { 300 }
     static var proseMeasure: CGFloat {
         ("0" as NSString).size(withAttributes: [.font: nativeFont(.content)]).width * 68
     }
@@ -203,32 +215,20 @@ struct NewUITokens: Equatable {
     /// The top of a card's edge: in dark a faint light rim, which Increase Contrast turns into the 3:1 hairline.
     var cardTopEdge: Color { dark && !increaseContrast ? .white.opacity(0.08) : hairline }
 
+    /// A crisp card: its hairline draws the edge and two small shadows lift it a little off the page. In Dark the lighter
+    /// surface does the lifting.
     func cardBackground(radius: CGFloat, compact: Bool = false) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        return ZStack {
-            if dark {
-                shape.fill(card).shadow(color: .black.opacity(0.25), radius: 2, y: 2)
-                shape.fill(card).padding(compact ? 4 : 12)
-                    .shadow(color: .black.opacity(compact ? 0.25 : 0.48), radius: compact ? 6 : 20, y: compact ? 4 : 18)
-            } else {
-                shape.fill(card).padding(compact ? 6 : 16)
-                    .shadow(color: .black.opacity(0.10), radius: compact ? 9 : 26, y: compact ? 7 : 20)
-                shape.fill(card).padding(compact ? 2 : 5)
-                    .shadow(color: .black.opacity(0.07), radius: compact ? 5 : 14, y: compact ? 4 : 12)
-                shape.fill(card).shadow(color: .black.opacity(0.04), radius: 3, y: 2)
-                shape.fill(card).shadow(color: .black.opacity(0.03), radius: 1, y: 1)
-            }
-            shape.fill(card).overlay {
-                shape.strokeBorder(
-                    LinearGradient(colors: [cardTopEdge, hairline],
-                                   startPoint: .top, endPoint: .bottom),
-                    lineWidth: 0.5
-                )
-            }
-        }
+        return shape.fill(card)
+            .shadow(color: .black.opacity(dark ? 0.24 : 0.045), radius: compact ? 6 : 10, y: compact ? 3 : 4)
+            .shadow(color: .black.opacity(dark ? 0.20 : 0.04), radius: 1, y: 1)
+            .overlay { shape.strokeBorder(cardEdge, lineWidth: 0.5) }
     }
 
-    private func color(_ rgb: UInt32) -> Color {
+    /// Round a card: a step stronger than `hairline`, as white on the light canvas needs it.
+    var cardEdge: Color { increaseContrast ? contrastLine : ink.opacity(dark ? 0.10 : 0.12) }
+
+    func color(_ rgb: UInt32) -> Color {
         Color(red: Double(rgb >> 16 & 255) / 255,
               green: Double(rgb >> 8 & 255) / 255,
               blue: Double(rgb & 255) / 255)
@@ -247,6 +247,15 @@ struct NewUITokens: Equatable {
         return swatches.map { CourseColors(hue: color($0.0), tint: color($0.1)) }
     }
 
+    /// People's circles: the courses' hues and three more, as with four most of a class shared one (design council, 28 Dec
+    /// 2026). No red, which marks now and overdue.
+    var personPalette: [CourseColors] {
+        let more: [(UInt32, UInt32)] = dark
+            ? [(0xF08CC0, 0x4A2D3C), (0x93C56B, 0x2C3D22), (0xA9B4C4, 0x353B44)]
+            : [(0xB0387F, 0xF7DCEB), (0x3B7A22, 0xDDEBCF), (0x5B6472, 0xE2E5EA)]
+        return coursePalette + more.map { CourseColors(hue: color($0.0), tint: color($0.1)) }
+    }
+
     func courseColors(for courseID: Int) -> CourseColors {
         courseSwatch(at: courseColorSlots[courseID] ?? courseID)
     }
@@ -263,7 +272,11 @@ struct NewUITokens: Equatable {
 
     /// Initials in the course hue, taken 15% toward black (light) or white (dark) so they pass 4.5:1 on the tint.
     func sidebarCourseBadgeInk(for courseID: Int) -> Color {
-        let hue = NSColor(courseColors(for: courseID).hue)
+        badgeInk(courseColors(for: courseID).hue)
+    }
+
+    func badgeInk(_ hue: Color) -> Color {
+        let hue = NSColor(hue)
         return Color(nsColor: hue.blended(withFraction: 0.15, of: dark ? .white : .black) ?? hue)
     }
 
@@ -285,14 +298,6 @@ struct NewUITokens: Equatable {
         case upcoming, past, selected
     }
 
-    func eventBackground(_ state: EventState) -> Color {
-        switch state {
-        case .upcoming: color(dark ? 0x2E2E32 : 0xE3E3E1)
-        case .past: color(dark ? 0x202022 : 0xEDEDEC)
-        case .selected: dark ? color(0x48484D) : card
-        }
-    }
-
     func eventHairline(_ state: EventState) -> Color {
         guard dark, !increaseContrast else { return hairline }
         return ink.opacity(state == .selected ? 0.10 : 0.06)
@@ -300,23 +305,22 @@ struct NewUITokens: Equatable {
 
     func eventSecondary(_ state: EventState) -> Color {
         switch state {
-        case .selected: dark ? color(0xE5E5E9) : muted
+        // Clear of the title's ink, and still 4.5:1 on the lighter fill under the keyboard's.
+        case .selected: dark ? color(increaseContrast ? 0xE5E5E9 : 0xCDCDD1) : muted
         case .upcoming, .past: muted
         }
+    }
+
+    /// An event's name: a step quieter once it is over, but still ahead of its time and room.
+    func eventTitle(_ state: EventState) -> Color {
+        guard state == .past, !increaseContrast else { return text }
+        return dark ? color(0xD5D5D8) : color(0x39393D)
     }
 
     var eventFocus: Color { text.opacity(0.08) }
 
     func eventPress(_ state: EventState) -> Color {
         state == .selected ? .black.opacity(0.08) : press
-    }
-
-    func eventStripeOverlay(_ state: EventState) -> Color {
-        switch state {
-        case .upcoming: .clear
-        case .past: eventBackground(state).opacity(dark ? 0.20 : 0.08)
-        case .selected: dark ? .white.opacity(0.18) : .clear
-        }
     }
 
     /// The owner's ladder on the one type scale (`TypeScale`). `title`, `content`, `secondary` and `menu`
@@ -349,7 +353,7 @@ struct NewUITokens: Equatable {
 
 extension AppModel {
     func newUITokens(scheme: ColorScheme) -> NewUITokens {
-        NewUITokens(scheme: scheme, courseColorSlots: courseColorSlots)
+        NewUITokens(scheme: scheme, courseColorSlots: account?.courses.colorSlots ?? [:])
     }
 }
 
@@ -480,7 +484,8 @@ struct NewHomeButton<Label: View>: View {
                 .background { shape.inset(by: style.chromeInset).fill(fill(pressed: pressed)) }
                 .scaleEffect(pressed && !reduced ? style.pressScale : 1)
                 .animation(reduced ? nil : Motion.press, value: pressed)
-                .contentShape(shape)
+                // A fill that reaches past the label takes the click there too; one drawn inside it keeps the larger target.
+                .contentShape(shape.inset(by: min(style.chromeInset, 0)))
                 .onChange(of: configuration.isPressed) { _, down in
                     heldByPointer = down && (pressInput?.isPointer() ?? NewHomeInput.isPointer)
                 }
@@ -551,7 +556,6 @@ struct NewHomeIcon: View {
     var body: some View {
         NewHomeButton(selected: selected, pressScale: 0.97, action: action) {
             Image(systemName: symbol)
-                .symbolRenderingMode(.hierarchical)
                 .symbolRotateEffect(value: rotateValue, reduceMotion: reduceMotion)
                 .font(.system(size: 13, weight: .medium))
                 .frame(width: 30, height: 28)

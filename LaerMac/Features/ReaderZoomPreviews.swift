@@ -64,7 +64,10 @@ final class ReaderZoomPreviews {
     private(set) var idleTask: Task<Void, Never>?
     private var needsIdleWork = false
     private let generation = OSAllocatedUnfairLock(initialState: UInt64(0))
-    private var lastViewport: (origin: CGPoint, scale: CGFloat, dark: Bool, box: PDFDisplayBox)?
+    private struct Viewport: Equatable {
+        let origin: CGPoint, scale: CGFloat, dark: Bool, box: PDFDisplayBox
+    }
+    private var lastViewport: Viewport?
     /// The index of the page that came into view last.
     private var newestPage = 0
 
@@ -133,18 +136,14 @@ final class ReaderZoomPreviews {
             }
         }
 
-        let origin = view.documentScrollView?.contentView.bounds.origin ?? .zero
-        let scale = view.scaleFactor
         let dark = view.usesDarkPages
         let box = view.displayBox
-        let appearanceOrBoxChanged = lastViewport.map { $0.dark != dark || $0.box != box } ?? false
-        let scaleChanged = lastViewport.map { $0.scale != scale } ?? false
-        let moved = lastViewport.map {
-            $0.origin != origin || $0.scale != scale || $0.dark != dark || $0.box != box
-        } ?? true
-        lastViewport = (origin, scale, dark, box)
+        let viewport = Viewport(origin: view.documentScrollView?.contentView.bounds.origin ?? .zero,
+                                scale: view.scaleFactor, dark: dark, box: box)
+        let last = lastViewport
+        lastViewport = viewport
 
-        if appearanceOrBoxChanged {
+        if let last, last.dark != dark || last.box != box {
             detachMismatched(dark: dark, box: box)
         }
 
@@ -157,11 +156,11 @@ final class ReaderZoomPreviews {
 
         // During a zoom or pinch, immediately re-attach any already-cached previews (zero rasterization)
         // so zooming out exposes ink without a blank flash.
-        if view.isPinching || scaleChanged {
+        if view.isPinching || (last != nil && last?.scale != viewport.scale) {
             attachCachedPreviews(in: view)
         }
 
-        if moved {
+        if viewport != last {
             generation.withLock { $0 &+= 1 }
             idleTask?.cancel()
             idleTask = nil
@@ -177,7 +176,6 @@ final class ReaderZoomPreviews {
     }
 
     private func scheduleIdlePreviews() {
-        idleTask?.cancel()
         let delay = idleDelay
         idleTask = Task { [weak self] in
             try? await Task.sleep(for: delay)
@@ -195,9 +193,7 @@ final class ReaderZoomPreviews {
 
     private func prepareDarkLookahead(in view: LaerPDFView, box: PDFDisplayBox) {
         var live: Set<DarkPageKey> = []
-        for pageView in view.documentView?.subviews ?? [] {
-            guard let layer = pageView.layer, LaerPDFView.isPageLayer(layer) else { continue }
-            guard let page = Self.page(for: pageView, in: view) else { continue }
+        for (_, page) in Self.mountedPages(in: view) {
             let key = DarkPageKey(page: page.tileToken, rotation: page.rotation, box: box)
             live.insert(key)
             if !seenDarkPages.contains(key) {
@@ -209,9 +205,7 @@ final class ReaderZoomPreviews {
 
     private func attachCachedPreviews(in view: LaerPDFView) {
         let colorSpace = Self.displayColorSpace(for: view)
-        for pageView in view.documentView?.subviews ?? [] {
-            guard let layer = pageView.layer, LaerPDFView.isPageLayer(layer) else { continue }
-            guard let page = Self.page(for: pageView, in: view) else { continue }
+        for (layer, page) in Self.mountedPages(in: view) {
             let key = Key(page: page.tileToken, rotation: page.rotation, box: view.displayBox,
                           dark: view.usesDarkPages, colorSpace: colorSpace)
             guard let preview = previews[key], preview.image != nil else { continue }
@@ -291,8 +285,8 @@ final class ReaderZoomPreviews {
 
         // Detach previews whose host layer is no longer mounted or whose appearance/box changed.
         for (key, preview) in previews {
-            let superID = preview.host?.superlayer.map(ObjectIdentifier.init)
-            if key.dark != dark || key.box != box || (superID != nil && !mountedLayers.contains(superID!)) {
+            let isUnmounted = preview.host?.superlayer.map { !mountedLayers.contains(ObjectIdentifier($0)) } ?? false
+            if key.dark != dark || key.box != box || isUnmounted {
                 preview.attach(to: nil)
             }
         }
@@ -311,12 +305,17 @@ final class ReaderZoomPreviews {
 
     private func attach(_ preview: Preview, for key: Key) {
         guard let view, key.dark == view.usesDarkPages, key.box == view.displayBox else { return }
-        for pageView in view.documentView?.subviews ?? [] {
-            guard let layer = pageView.layer, LaerPDFView.isPageLayer(layer) else { continue }
-            guard let page = Self.page(for: pageView, in: view),
-                  page.tileToken == key.page, page.rotation == key.rotation else { continue }
-            mount(preview, on: layer)
-            return
+        for (layer, page) in Self.mountedPages(in: view) where page.tileToken == key.page && page.rotation == key.rotation {
+            return mount(preview, on: layer)
+        }
+    }
+
+    /// The page layers PDFKit has up and their pages, each looked up as it is reached.
+    private static func mountedPages(in view: LaerPDFView) -> some Sequence<(CALayer, LaerPDFPage)> {
+        (view.documentView?.subviews ?? []).lazy.compactMap { pageView in
+            guard let layer = pageView.layer, LaerPDFView.isPageLayer(layer),
+                  let page = page(for: pageView, in: view) else { return nil }
+            return (layer, page)
         }
     }
 
@@ -349,9 +348,7 @@ final class ReaderZoomPreviews {
     /// next few the way the reader is going, side by side, so a fast scroll does not catch up with them.
     private func prepareMaps(from page: LaerPDFPage, box: PDFDisplayBox) {
         page.prepareMap(for: box)
-        guard let document = view?.document else { return }
-        let index = document.index(for: page)
-        guard index != NSNotFound else { return }
+        guard let document = view?.document, let index = document.number(of: page) else { return }
         let step = index < newestPage ? -1 : 1
         newestPage = index
         for ahead in 1...4 where (0..<document.pageCount).contains(index + step * ahead) {

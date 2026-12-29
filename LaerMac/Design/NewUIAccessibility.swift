@@ -1,8 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// The display settings the new interface answers to: Increase Contrast and Reduce Transparency (lead, 10 Dec 2026).
-/// They live in one place, read by `NewUITokens` and `newUIGlass(in:)`, so no view checks them on its own. The app's
+/// The display settings the interface answers to: Increase Contrast and Reduce Transparency (lead, 10 Dec 2026).
+/// They live in one place, read by `NewUITokens`, `FloatingSurface` and `newUIGlass(in:)`, so no view checks them on its own. The app's
 /// window copies SwiftUI's own values in with `newUIAccessibility()`; tests set them directly.
 @MainActor @Observable
 final class NewUIAccessibility {
@@ -10,7 +10,7 @@ final class NewUIAccessibility {
 
     /// Hairlines and borders reach 3:1 and muted text steps up.
     var increaseContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
-    /// Glass and materials fall back to their solid token surface.
+    /// See-through surfaces fall back to their solid token colour.
     var reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
 }
 
@@ -59,6 +59,7 @@ extension View {
         modifier(NewUIAccessibilityBridge())
     }
 
+    /// Only for the Plans rail's preview; everything else floats on `FloatingSurface`.
     /// Liquid Glass behind what floats over content (the system material before macOS 26, or always when `liquid`
     /// is false); with Reduce Transparency on, the solid surface the glass stands for. `edged: false` when the
     /// caller draws its own rim, so the solid surface isn't edged twice.

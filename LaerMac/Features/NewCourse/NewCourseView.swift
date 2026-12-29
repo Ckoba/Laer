@@ -15,17 +15,15 @@ struct NewCourseView: View {
     @State private var headLayout = NewCourseHeadLayout()
 
     let course: Course
-    /// Where a snapshot starts; a person starts with an empty field, the overview open and no folder open.
-    let initialOverviewOpen: Bool
+    /// Where a snapshot starts; a person starts with an empty field and no folder open.
     let initialOpenFolders: Set<String>
     let initialUpdatesShowTasks: Bool
 
     init(
-        course: Course, initialQuery: String = "", initialOverviewOpen: Bool = true, initialOpenFolders: Set<String> = [],
+        course: Course, initialQuery: String = "", initialOpenFolders: Set<String> = [],
         initialUpdatesShowTasks: Bool = false, initialDescriptionsExpanded: Bool = false
     ) {
         self.course = course
-        self.initialOverviewOpen = initialOverviewOpen
         self.initialOpenFolders = initialOpenFolders
         self.initialUpdatesShowTasks = initialUpdatesShowTasks
         _showDescriptions = AppStorage(wrappedValue: initialDescriptionsExpanded, Self.showDescriptionsKey)
@@ -38,14 +36,14 @@ struct NewCourseView: View {
 
     /// The plans are read, or failed, and there is nothing for Today to go to.
     private var hasNoPlans: Bool {
-        guard (model.plans[course.courseId] ?? []).isEmpty, let state = model.plansState[course.courseId] else { return false }
+        guard (model.account?.content.plans[course.courseId] ?? []).isEmpty, let state = model.account?.content.plansState[course.courseId] else { return false }
         if case .failed = state.phase { return true }
         return state.lastSuccess != nil
     }
 
     private var isFinished: Bool {
-        let plans = model.localPlans(courseId: course.courseId)
-        guard !plans.isEmpty, model.plansState[course.courseId]?.lastSuccess != nil else { return false }
+        let plans = model.account?.content.localPlans(courseId: course.courseId) ?? []
+        guard !plans.isEmpty, model.account?.content.plansState[course.courseId]?.lastSuccess != nil else { return false }
         return !PlanOrder.hasPlanAhead(plans, now: Date())
     }
 
@@ -80,10 +78,10 @@ struct NewCourseView: View {
                     hasToday: !isFinished,
                     hasWebsite: model.absoluteURL(course.url) != nil,
                     openWebsite: { if let url = model.absoluteURL(course.url) { NSWorkspace.shared.open(url) } },
-                    edge: NewCourseMetrics.edge(for: width), findsOnCommandF: selected == .plans,
+                    findsOnCommandF: selected == .plans,
                     searchInMenu: selected == .plans, showDescriptions: selected == .plans ? $showDescriptions : nil,
                     paletteIsOpen: navigation.isPaletteOpen, paletteDismissals: navigation.paletteDismissals,
-                    layout: selected == .plans ? headLayout : nil
+                    layout: selected == .plans ? headLayout : nil, margins: .head(in: width)
                 )
                 .zIndex(3)
             }
@@ -92,6 +90,12 @@ struct NewCourseView: View {
         // A tab with no search field cannot show or clear its text, so it never carries over to Plans or Resources.
         .onChange(of: selected) { _, tab in
             if searchLabel(for: tab) == nil { query = "" }
+        }
+        // A page covers the files, but the course's search field still searches those files.
+        .onChange(of: query) {
+            if selected == .materials, isSearching, navigation.folder(for: course.id).reading != nil {
+                navigation.closePage(courseId: course.id)
+            }
         }
         .navigationTitle(course.shortTitle)
         // The open search palette uses ⌘1–6 for its own tabs, so the course tabs step aside.
@@ -113,7 +117,7 @@ struct NewCourseView: View {
         }
     }
 
-    /// The head's soft edge: content scrolls under the head and shows through its glass controls, softened
+    /// The head's soft edge: content scrolls under the head and shows between its controls, softened
     /// toward the top so it never competes with them. There is no solid band (owner, 8 Dec 2026: the
     /// controls are the only objects, like Music's floating bar).
     private var scrim: some View {
@@ -137,8 +141,8 @@ struct NewCourseView: View {
         case .plans:
             NewCoursePlansView(
                 course: course, query: query, width: width, height: height, todayRequests: todayRequests,
-                overviewOpen: initialOverviewOpen, showDescriptions: showDescriptions, headLayout: headLayout,
-                endSearch: { query = ""; searchEndings += 1 }
+                showDescriptions: showDescriptions, headLayout: headLayout,
+                endSearch: { query = ""; searchEndings += 1 }, search: { query = $0 }
             )
         case .materials:
             let reading = navigation.folder(for: course.id).reading
@@ -147,6 +151,9 @@ struct NewCourseView: View {
                 .opacity(reading == nil ? 1 : 0)
                 .allowsHitTesting(reading == nil)
                 .accessibilityHidden(reading != nil)
+                .disabled(reading != nil)
+                // The page open over the list takes the window's Refresh, as an open task does in Updates.
+                .environment(\.courseTabActive, reading == nil && navigation.tab(for: course.courseId) == .materials)
                 .overlay {
                     if let reading {
                         PageReaderView(resource: reading) { navigation.closePage(courseId: course.id) }
@@ -154,10 +161,11 @@ struct NewCourseView: View {
                             .padding(.top, NewCourseHead.band)
                     }
                 }
+                .accessibilityElement(children: .contain)
         case .updates:
-            NewCourseUpdatesView(course: course, width: width, showTasks: initialUpdatesShowTasks)
+            NewCourseUpdatesView(course: course, showTasks: initialUpdatesShowTasks)
         case .calendar:
-            NewCourseCalendarView(course: course, width: width)
+            NewCourseCalendarView(course: course)
         case .grades:
             legacy { GradesView(course: course) }
         case .participants:
@@ -195,7 +203,7 @@ struct NewCourseTabState: View {
             case .message(let title):
                 NewUIEmptyState(icon: icon, title: title, titleSize: .content) {}
             case .collection(let state, let empty, let failed):
-                if state.lastSuccess != nil {
+                if state.isWhole {
                     NewUIEmptyState(icon: icon, title: empty, titleSize: .content) {}
                 } else {
                     switch state.phase {
@@ -204,7 +212,10 @@ struct NewCourseTabState: View {
                     case .failed(AppModel.signedOutMessage):
                         // The session banner says it, with its own Sign in.
                         EmptyView()
-                    case .failed:
+                    case .idle where state.lastSuccess == nil:
+                        NewUIEmptyState(icon: icon, title: "Unavailable until the next refresh", titleSize: .content) {}
+                    // Idle after a read that stopped before the first row: whether there are any is not known.
+                    case .failed, .idle:
                         NewUIEmptyState(icon: icon, title: failed, titleSize: .content) {
                             if let retry {
                                 NewUIEmptyAction(title: "Retry") {
@@ -217,8 +228,6 @@ struct NewCourseTabState: View {
                         }
                         .accessibilityElement(children: .contain)
                         .accessibilityIdentifier("course.failed")
-                    case .idle:
-                        NewUIEmptyState(icon: icon, title: "Unavailable until the next refresh", titleSize: .content) {}
                     }
                 }
             }

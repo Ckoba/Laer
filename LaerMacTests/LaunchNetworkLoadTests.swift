@@ -45,22 +45,22 @@ struct LaunchNetworkLoadTests {
         let delay = Duration.milliseconds(Int(ProcessInfo.processInfo.environment["LAER_LAUNCH_DELAY_MS"] ?? "") ?? 20)
         let network = Self.site(delay: delay)
         try await withTestModel(transport: network) { model in
-            await model.refreshCourses()
-            model.starredIds = Set(Self.planCounts.keys)
+            await model.courses.refresh()
+            model.courses.starred = Set(Self.planCounts.keys)
             model.navigation.show(.course(101))
             let clock = ContinuousClock()
             let start = clock.now
             async let plans: Duration = {
-                await model.loadActivePlans()
+                await model.content.loadActivePlans()
                 return clock.now - start
             }()
-            async let prefetch: Void = model.prefetchActiveCourses()
+            async let prefetch: Void = model.content.prefetchActiveCourses()
             async let refresh: Void = model.refreshIfStale()
             let plansReady = await plans
             _ = await (prefetch, refresh)
             let total = clock.now - start
 
-            for (id, count) in Self.planCounts { #expect(model.plans[id]?.count == count) }
+            for (id, count) in Self.planCounts { #expect(model.content.plans[id]?.count == count) }
             #expect(network.peakInFlight <= RequestLimitTransport.defaultLimit)
             #expect(network.backgroundPeak <= RequestLimitTransport.defaultLimit / 2)
             print("launch-load delay=\(delay) plansReady=\(plansReady) total=\(total) peak=\(network.peakInFlight) reads=\(network.routes.count)")
@@ -71,15 +71,15 @@ struct LaunchNetworkLoadTests {
     @Test func aCourseNeverReadBeforeShowsItsPlansBeforeTheirReadingLists() async throws {
         let network = Self.site(delay: .zero) { $0.routeTemplate == "course/{id}/plans/{planId}/v2" }
         try await withTestModel(transport: network) { model in
-            await model.refreshCourses()
-            let load = Task { await model.loadPlans(courseId: 103) }
+            await model.courses.refresh()
+            let load = Task { await model.content.loadPlans(courseId: 103) }
             await network.waitUntilHeld(1)
-            #expect(model.plans[103]?.count == 16)
-            #expect(model.plansState[103]?.phase == .loading)
-            #expect(model.plansState[103]?.lastSuccess == nil, "an unfinished read counts as none")
+            #expect(model.content.plans[103]?.count == 16)
+            #expect(model.content.plansState[103]?.phase == .loading)
+            #expect(model.content.plansState[103]?.lastSuccess == nil, "an unfinished read counts as none")
             network.releaseHeld()
             await load.value
-            #expect(model.plansState[103]?.lastSuccess != nil)
+            #expect(model.content.plansState[103]?.lastSuccess != nil)
         }
     }
 
@@ -87,19 +87,19 @@ struct LaunchNetworkLoadTests {
     @Test func aCourseLeftHalfReadGivesWayToItsSavedCopy() async throws {
         let network = Self.site(delay: .zero) { $0.routeTemplate == "course/{id}/plans/{planId}/v2" }
         try await withTestModel(transport: network) { model in
-            await model.refreshCourses()
-            let load = Task { await model.loadPlans(courseId: 103) }
+            await model.courses.refresh()
+            let load = Task { await model.content.loadPlans(courseId: 103) }
             await network.waitUntilHeld(1)
             load.cancel()
             network.releaseHeld()
             await load.value
-            var plans = try #require(model.plans[103])
+            var plans = try #require(model.content.plans[103])
             try #require(plans.allSatisfy { $0.columns == nil })
             for index in plans.indices { plans[index].columns = [] }
-            _ = await model.snapshots?.commit(PagedResult(items: plans, isComplete: true), to: .plans(courseId: 103), at: Date())
+            _ = await model.account?.snapshots.commit(PagedResult(items: plans, isComplete: true), to: .plans(courseId: 103), at: Date())
             let reads = network.routes.count
-            await model.loadPlans(courseId: 103)
-            #expect(model.plans[103]?.allSatisfy { $0.columns != nil } == true)
+            await model.content.loadPlans(courseId: 103)
+            #expect(model.content.plans[103]?.allSatisfy { $0.columns != nil } == true)
             #expect(network.routes.count == reads, "the fresh saved copy needs no read")
         }
     }
@@ -109,9 +109,9 @@ struct LaunchNetworkLoadTests {
     @Test func prefetchReadsSeveralCoursesAtOnceInTheBackground() async throws {
         let network = Self.site(delay: .zero) { $0.routeTemplate == "courses/{id}/topics/v1" }
         try await withTestModel(transport: network) { model in
-            await model.refreshCourses()
-            model.starredIds = Set(Self.planCounts.keys)
-            let prefetch = Task { await model.prefetchActiveCourses() }
+            await model.courses.refresh()
+            model.courses.starred = Set(Self.planCounts.keys)
+            let prefetch = Task { await model.content.prefetchActiveCourses() }
             await network.waitUntilHeld(Self.planCounts.count)
             #expect(network.heldCount == Self.planCounts.count)
             #expect(network.heldBackground == network.heldCount)
@@ -126,14 +126,14 @@ struct LaunchNetworkLoadTests {
     func openingACourseThePrefetchIsWaitingForReadsItAtOnce(route: String) async throws {
         let network = Self.site(delay: .zero) { $0.routeTemplate == "courses/{id}/topics/v1" }
         try await withTestModel(transport: network) { model in
-            await model.refreshCourses()
+            await model.courses.refresh()
             @MainActor func open() async {
-                if route.hasSuffix("resources/v1") { await model.loadFolder(courseId: 101, folderId: nil) }
-                else { await model.loadPlans(courseId: 101) }
+                if route.hasSuffix("resources/v1") { await model.content.loadFolder(courseId: 101, folderId: nil) }
+                else { await model.content.loadPlans(courseId: 101) }
             }
             let slots = RequestLimitTransport.defaultLimit / 2
             let background = (0..<slots).map { index in
-                Task { await RequestLane.$current.withValue(.background) { await model.loadTopics(courseId: 110 + index) } }
+                Task { await RequestLane.$current.withValue(.background) { await model.content.loadTopics(courseId: 110 + index) } }
             }
             await network.waitUntilHeld(slots)
             let prefetch = Task { await RequestLane.$current.withValue(.background) { await open() } }

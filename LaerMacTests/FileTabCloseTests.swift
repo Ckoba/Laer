@@ -10,18 +10,13 @@ struct FileTabCloseTests {
     /// and the target sits on top of the tab's own button, so a click around the glyph closes rather than selects.
     @Test func closeButtonTargetIsAtLeast24PointsAndCentredOnTheGlyphBox() async throws {
         try await withTestModel { model in
-            model.viewerItem = ViewerItem(id: "tab-a", title: "Alpha.pdf", fileURL: nil)
-            model.viewerItem = ViewerItem(id: "tab-b", title: "Beta.pdf", fileURL: nil)
-            model.viewerItem = model.viewerTabs.first { $0.id == "tab-a" }
-            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 480, height: 80),
-                                  styleMask: .titled, backing: .buffered, defer: false)
+            model.reader.item = ViewerItem(id: "tab-a", title: "Alpha.pdf", fileURL: nil)
+            model.reader.item = ViewerItem(id: "tab-b", title: "Beta.pdf", fileURL: nil)
+            model.reader.item = model.reader.tabs.first { $0.id == "tab-a" }
             let host = NSHostingView(rootView: FileTabStrip().environment(model).environment(model.navigation).padding(20))
-            window.contentView = host
+            let window = unshownWindow(host, 480, 80)
             defer { window.contentView = nil }
-            for _ in 0..<3 {
-                host.layoutSubtreeIfNeeded()
-                try await Task.sleep(for: .milliseconds(30))
-            }
+            try await host.layOut(3, every: 30)
             let elements = AccessibilityTree.elements(in: host)
             let close = try #require(elements.first { AccessibilityTree.label(of: $0) == "Close Alpha.pdf" })
             let tab = try #require(elements.first {
@@ -40,13 +35,11 @@ struct FileTabCloseTests {
     /// for accessibility, they were on screen but missing from what VoiceOver reads.
     @Test func titleBarTabsAreReadWhateverTheWindowHasHeardYet() async throws {
         try await withTestModel { model in
-            model.viewerItem = ViewerItem(id: "tab-a", title: "Alpha.pdf", fileURL: nil)
-            model.viewerItem = ViewerItem(id: "tab-b", title: "Beta.pdf", fileURL: nil)
-            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 700, height: 80),
-                                  styleMask: .titled, backing: .buffered, defer: false)
-            let host = NSHostingView(rootView: FileTabStrip(inTitleBar: true)
+            model.reader.item = ViewerItem(id: "tab-a", title: "Alpha.pdf", fileURL: nil)
+            model.reader.item = ViewerItem(id: "tab-b", title: "Beta.pdf", fileURL: nil)
+            let host = NSHostingView(rootView: FileTabStrip()
                 .environment(\.accessibilityEnabled, false).environment(model).environment(model.navigation))
-            window.contentView = host
+            let window = unshownWindow(host, 700, 80)
             defer { window.contentView = nil }
             @MainActor func readTabs() -> [String] {
                 host.layoutSubtreeIfNeeded()
@@ -57,18 +50,58 @@ struct FileTabCloseTests {
         }
     }
 
+    /// The only tab has no close button to see, and none for VoiceOver or the Tab key either.
+    @Test func theOnlyTabHasNoCloseButton() async throws {
+        try await withTestModel { model in
+            model.reader.item = ViewerItem(id: "tab-a", title: "Alpha.pdf", fileURL: nil)
+            let window = KeyboardStops.Window(contentRect: CGRect(x: 0, y: 0, width: 480, height: 80), styleMask: .titled, backing: .buffered, defer: false)
+            let host = NSHostingView(rootView: FileTabStrip().environment(model).environment(model.navigation))
+            window.contentView = host
+            window.orderBack(nil)
+            defer { window.orderOut(nil); window.contentView = nil }
+            @MainActor func reads(_ label: String) -> Bool {
+                host.layoutSubtreeIfNeeded()
+                return AccessibilityTree.elements(in: host).contains { AccessibilityTree.label(of: $0) == label }
+            }
+            await waitUntil { reads("Alpha.pdf") }
+            #expect(reads("Alpha.pdf") && !reads("Close Alpha.pdf"))
+            // The tab itself and New tab.
+            await waitUntil { KeyboardStops.all(in: host).count >= 2 }
+            #expect(KeyboardStops.all(in: host).count == 2)
+        }
+    }
+
+    @Test func theReadersDividerCanBeAdjusted() async throws {
+        try await withTestModel { model in
+            model.reader.item = ViewerItem(id: "tab-a", title: "Alpha.pdf", fileURL: nil)
+            let host = NSHostingView(rootView: ReaderResizeHandle(total: 1000, panel: 600, drag: ReaderDrag()).environment(model))
+            let window = unshownWindow(host, 200, 80)
+            defer { window.contentView = nil }
+            @MainActor func divider() -> AnyObject? {
+                host.layoutSubtreeIfNeeded()
+                return AccessibilityTree.elements(in: host).first { AccessibilityTree.label(of: $0) == "Resize file panel" }
+            }
+            await waitUntil { divider() != nil }
+            let handle = try #require(divider())
+            _ = handle.accessibilityPerformIncrement?()
+            #expect(model.reader.share == 0.624)
+            _ = handle.accessibilityPerformDecrement?()
+            #expect(model.reader.share == 0.576)
+            #expect(!model.reader.isFull)
+        }
+    }
+
     #if DEBUG
     /// In some launches SwiftUI hands the strip on at every step of a divider drag, with nothing in it changed.
     @Test func titleBarTabsHandedOnUnchangedAreLeftAlone() async throws {
         try await withTestModel { model in
             for name in ["Alpha", "Beta", "Gamma"] {
-                model.viewerItem = ViewerItem(id: name, title: "\(name).pdf", fileURL: nil)
+                model.reader.item = ViewerItem(id: name, title: "\(name).pdf", fileURL: nil)
             }
             var environment = EnvironmentValues()
             environment[AppModel.self] = model
             let view = TitleBarScrollingTabs.TabScrollView(frame: CGRect(x: 0, y: 0, width: 600, height: 28))
-            let window = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: false)
-            window.contentView = view
+            let window = unshownWindow(view, view.frame.width, view.frame.height, .borderless)
             defer { window.contentView = nil }
             /// Whether the row was made anew, for an array of its own as SwiftUI's is.
             @MainActor func makesRow(_ tabs: [ViewerItem], selected: String = "Gamma") -> Bool {
@@ -77,7 +110,7 @@ struct FileTabCloseTests {
                 view.layoutSubtreeIfNeeded()
                 return view.rowsMade > before
             }
-            var tabs = model.viewerTabs
+            var tabs = model.reader.tabs
             #expect(makesRow(tabs))
             for _ in 1...6 { #expect(!makesRow(tabs)) }
 
@@ -88,6 +121,30 @@ struct FileTabCloseTests {
             tabs.removeLast()
             #expect(makesRow(tabs, selected: "Alpha"))
             #expect(view.host.frame.width < width, "The row should be shorter without the closed tab")
+        }
+    }
+
+    @Test func closingAnotherTabLeavesTheRowWhereItWasScrolled() async throws {
+        try await withTestModel { model in
+            var tabs = (0..<10).map { ViewerItem(id: "tab-\($0)", title: "Long lecture name \($0).pdf", fileURL: nil) }
+            var environment = EnvironmentValues()
+            environment[AppModel.self] = model
+            let view = TitleBarScrollingTabs.TabScrollView(frame: CGRect(x: 0, y: 0, width: 400, height: 28))
+            let window = unshownWindow(view, view.frame.width, view.frame.height, .borderless)
+            defer { window.contentView = nil }
+            view.show(tabs, selectedID: "tab-9", in: environment)
+            await waitUntil { view.layoutSubtreeIfNeeded(); return view.contentView.bounds.minX > 0 }
+            try #require(view.contentView.bounds.minX > 0, "the tab in front is brought into view")
+            view.contentView.scroll(to: .zero)
+            let place = try #require(view.selection)
+            tabs.remove(at: 1)
+            view.show(tabs, selectedID: "tab-9", in: environment)
+            await waitUntil { view.layoutSubtreeIfNeeded(); return view.selection != place }
+            #expect(view.selection != place)
+            #expect(view.contentView.bounds.minX == 0, "the row went back to the tab in front")
+            view.show(tabs, selectedID: "tab-8", in: environment)
+            await waitUntil { view.layoutSubtreeIfNeeded(); return view.contentView.bounds.minX > 0 }
+            #expect(view.contentView.bounds.minX > 0)
         }
     }
 
@@ -120,26 +177,21 @@ struct FileTabCloseTests {
             let surrounding: Surrounding
             var body: some View {
                 let changed = surroundings.changed
-                FileTabStrip(inTitleBar: true)
+                FileTabStrip()
                     .transformEnvironment(\.self) { if changed { surrounding.change(&$0) } }
             }
         }
         try await withTestModel { model in
-            model.viewerItem = ViewerItem(id: "tab-a", title: "Alpha.pdf", fileURL: nil)
-            model.viewerItem = ViewerItem(id: "tab-b", title: "Beta.pdf", fileURL: nil)
-            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 700, height: 80),
-                                  styleMask: .titled, backing: .buffered, defer: false)
+            model.reader.item = ViewerItem(id: "tab-a", title: "Alpha.pdf", fileURL: nil)
+            model.reader.item = ViewerItem(id: "tab-b", title: "Beta.pdf", fileURL: nil)
             let surroundings = Surroundings()
             let host = NSHostingView(rootView: Strip(surroundings: surroundings, surrounding: surrounding)
                 .environment(model).environment(model.navigation))
-            window.contentView = host
+            let window = unshownWindow(host, 700, 80)
             defer { window.contentView = nil }
-            @MainActor func strip(in view: NSView) -> TitleBarScrollingTabs.TabScrollView? {
-                view as? TitleBarScrollingTabs.TabScrollView ?? view.subviews.lazy.compactMap(strip).first
-            }
             @MainActor func rowsMade() -> Int {
                 host.layoutSubtreeIfNeeded()
-                return strip(in: host)?.rowsMade ?? 0
+                return host.views(TitleBarScrollingTabs.TabScrollView.self).first?.rowsMade ?? 0
             }
             await waitUntil { rowsMade() > 0 }
             for _ in 0..<5 {
@@ -170,10 +222,7 @@ struct FileTabCloseTests {
             MainActor.assumeIsolated { bubble = popover }
         }
         defer { NotificationCenter.default.removeObserver(observer) }
-        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 480, height: 80),
-                              styleMask: .titled, backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.contentView = NSHostingView(rootView: Tab())
+        let window = unshownWindow(NSHostingView(rootView: Tab()), 480, 80)
         window.orderBack(nil)
         defer { window.close() }
         await waitUntil { bubble?.isShown == true }

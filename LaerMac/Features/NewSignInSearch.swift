@@ -108,7 +108,7 @@ struct NewSignInSearch {
     /// with spaces is a name, so its top suggestion opens. Otherwise the text is looked up as a short name, so a
     /// site missing from the list still opens, and the top suggestion opens only when no site has that short name.
     func submission(in matches: [Site]) -> Submission {
-        let canLookUp = request == nil && lookupError != .noMatch && lookupInput != nil
+        let canLookUp = request == nil && canLookUp
         guard let top = matches.first else { return canLookUp ? .lookUp(fallback: nil) : .nothing }
         if movedHighlight { return .choose(matches[min(highlighted, matches.count - 1)]) }
         let typed = lookupInput?.shortName ?? trimmed

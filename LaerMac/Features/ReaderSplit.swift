@@ -10,15 +10,14 @@ struct ViewerSplit<Detail: View>: View {
     var focus = ReaderFocusSlide()
     var courseFill = Color.stage
     var drag = ReaderDrag()
-    var onToggleFull: (() -> Void)? = nil
     var onRestingSplit: ((ReaderSweepLayout) -> Void)? = nil
     @ViewBuilder var detail: () -> Detail
     @State private var resting = RestingDetail()
 
     var body: some View {
-        let hasFile = model.viewerItem != nil
+        let hasFile = model.reader.item != nil
         // Build the document and its controls outside the changing layout. A step only gives them a new frame.
-        let viewer = hasFile ? FileViewerHost(focusesDocument: focusesDocument, onToggleFull: onToggleFull) : nil
+        let viewer = hasFile ? FileViewerHost(focusesDocument: focusesDocument) : nil
         let held = focus.isFocused ? resting.unfocused : nil
         GeometryReader { proxy in
             let sweep = layout()
@@ -63,10 +62,10 @@ struct ViewerSplit<Detail: View>: View {
                     .accessibilityHidden(visibleDetailWidth < 1)
                 if let viewer {
                     VStack(spacing: 0) {
-                        if SessionCue.place(full: model.viewerIsFull, focused: model.readerIsFocused,
+                        if SessionCue.place(full: model.reader.isFull, focused: model.reader.isFocused,
                                             detailClosed: sweep.closesDetail) == .readerPanel,
                            let notice = model.sessionNotice {
-                            SessionBanner(message: notice, usesNewUI: true)
+                            SessionBanner(message: notice)
                         }
                         viewer
                             // The page is centred, so it moves half as far as the reader's edge.
@@ -74,9 +73,9 @@ struct ViewerSplit<Detail: View>: View {
                             .readerSlide(slide, travel: -slide.panelTravel / 2)
                     }
                         .frame(width: readerWidth)
-                        .background(Color.stage)
+                        .background(Color.readerStage)
                         .overlay(alignment: .leading) {
-                            if !model.readerIsFocused {
+                            if !model.reader.isFocused {
                                 ReaderResizeHandle(total: total, panel: restingWidth, drag: drag)
                             }
                         }
@@ -96,7 +95,7 @@ struct ViewerSplit<Detail: View>: View {
             }
             .onChange(of: sweep.hiddenDetailLayoutWidth, initial: true) { holdDetailWidth(sweep) }
             .onChange(of: sweep.isSliding) { holdDetailWidth(sweep) }
-            .onChange(of: sweep.resting(full: model.viewerIsFull), initial: true) { _, split in
+            .onChange(of: sweep.resting(full: model.reader.isFull), initial: true) { _, split in
                 if !focus.isFocused { onRestingSplit?(split) }
             }
         }
@@ -105,7 +104,7 @@ struct ViewerSplit<Detail: View>: View {
     /// Observe the drag here, so the sidebar, title bar and course keep their view trees as their frames move.
     private func layout() -> ReaderSweepLayout {
         var layout = sweep
-        if layout.preferredReaderWidth == nil { layout.preferredReaderWidth = model.viewerWidth }
+        if layout.preferredReaderShare == nil { layout.preferredReaderShare = model.reader.share }
         return layout
     }
 
@@ -158,11 +157,12 @@ enum SessionCue {
 struct ReaderSweepLayout: Equatable {
     /// Dragging within this distance of the far edge fills the available space.
     static let snapToFull: CGFloat = 200
-    private static let minimumReaderWidth: CGFloat = 320
+    static let minimumReaderWidth: CGFloat = 320
 
     let windowWidth: CGFloat
     private(set) var sidebarWidth: CGFloat
-    var preferredReaderWidth: CGFloat?
+    /// The reader's share of the split, where the person has chosen one.
+    var preferredReaderShare: CGFloat?
     private(set) var progress: CGFloat
     /// The course column has nothing to show, so with no width chosen by dragging it closes and the reader takes
     /// the whole content area. The session cue then sits across the top of the reader (`SessionCue`).
@@ -172,10 +172,10 @@ struct ReaderSweepLayout: Equatable {
 
     var isSliding: Bool { progress > 0 && progress < 1 }
     private var splitWidth: CGFloat { max(0, windowWidth - sidebarWidth) }
-    private var splitReaderWidth: CGFloat { Self.splitReaderWidth(in: splitWidth, preferred: preferredReaderWidth, detailIsEmpty: detailIsEmpty) }
+    private var splitReaderWidth: CGFloat { Self.splitReaderWidth(in: splitWidth, preferredShare: preferredReaderShare, detailIsEmpty: detailIsEmpty) }
     var detailWidth: CGFloat { splitWidth - splitReaderWidth }
     /// An empty course column, with no width dragged, is closed: the reader fills the split.
-    var closesDetail: Bool { detailIsEmpty && preferredReaderWidth == nil }
+    var closesDetail: Bool { detailIsEmpty && preferredReaderShare == nil }
     /// The width the course is laid out at while it is hidden, so closing it never reflows it.
     var hiddenDetailLayoutWidth: CGFloat { closesDetail ? splitWidth * (1 - Self.usualReaderShare) : detailWidth }
     var readerWidth: CGFloat {
@@ -199,12 +199,12 @@ struct ReaderSweepLayout: Equatable {
         return layout
     }
 
-    private static func splitReaderWidth(in total: CGFloat, preferred: CGFloat?, detailIsEmpty: Bool) -> CGFloat {
+    private static func splitReaderWidth(in total: CGFloat, preferredShare: CGFloat?, detailIsEmpty: Bool) -> CGFloat {
         let minimum = min(minimumReaderWidth, total)
         let maximum = max(minimum, total - (detailIsEmpty ? 0 : snapToFull))
-        // An empty column closes, so the reader fills the split; a dragged width still wins.
-        let resting = detailIsEmpty ? total : total * usualReaderShare
-        return min(max(preferred ?? resting, minimum), maximum)
+        // An empty column closes, so the reader fills the split; a share chosen by dragging still wins.
+        let share = preferredShare ?? (detailIsEmpty ? 1 : usualReaderShare)
+        return min(max(total * share, minimum), maximum)
     }
 }
 
@@ -291,7 +291,34 @@ struct ReaderResizeHandle: View {
             // The file can close, or focus mode begin, with the divider still held.
             .onDisappear(perform: endDrag)
             .help("Drag the divider to resize the reader")
+            .accessibilityElement()
             .accessibilityLabel("Resize file panel")
+            .accessibilityValue("\(Int(panel.rounded())) points")
+            .accessibilityHint("Swipe up or down to widen or narrow the file panel")
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment: adjust(by: Self.step)
+                case .decrement: adjust(by: -Self.step)
+                @unknown default: break
+                }
+            }
+    }
+
+    /// How far one VoiceOver step moves the divider, as at the sidebar's.
+    private static let step: CGFloat = 24
+
+    /// Stops where a drag would fill the window; Expand reader does that.
+    private func adjust(by distance: CGFloat) {
+        let widest = max(ReaderSweepLayout.minimumReaderWidth, total - ReaderSweepLayout.snapToFull)
+        take(min(max(panel + distance, ReaderSweepLayout.minimumReaderWidth), widest))
+        model.reader.isFull = false
+    }
+
+    /// Kept as a share of the split. It is of the width that is shown: one below the least would come out in a wider window
+    /// as less than the person ever saw.
+    private func take(_ width: CGFloat) {
+        guard total > 0 else { return }
+        model.reader.share = max(width, min(ReaderSweepLayout.minimumReaderWidth, total)) / total
     }
 
     private func isMoved(by value: DragGesture.Value) -> Bool {
@@ -318,8 +345,8 @@ struct ReaderResizeHandle: View {
         drag.startWidth = start
         let width = start - distance
         let isFull = total - width < ReaderSweepLayout.snapToFull
-        if !isFull { model.viewerWidth = width }
-        model.viewerIsFull = isFull
+        if !isFull { take(width) }
+        model.reader.isFull = isFull
     }
 
     private func endDrag() {

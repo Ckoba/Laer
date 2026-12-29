@@ -74,29 +74,25 @@ struct HostedFilesTests {
                              hostedNetwork: StubNetwork.network, courseFileFetch: FixtureFiles.fetch,
                              restoreInjectedSession: {})
         await model.startIsolatedSession(person: person)
-        do {
-            await model.openContentFile(files[0], blockId: 7)
-            let firstURL = try #require(model.viewerItem?.fileURL)
+        try await cleaningUp(model) { model in
+            await model.files.openContentFile(files[0], blockId: 7)
+            let firstURL = try #require(model.reader.item?.fileURL)
             #expect(try Data(contentsOf: firstURL) == first)
 
-            await model.openContentFile(files[1], blockId: 7)
-            let secondURL = try #require(model.viewerItem?.fileURL)
+            await model.files.openContentFile(files[1], blockId: 7)
+            let secondURL = try #require(model.reader.item?.fileURL)
             #expect(try Data(contentsOf: secondURL) == second)
             #expect(firstURL != secondURL)
-            #expect(model.viewerTabs.count == 2)
-            for tab in model.viewerTabs {
+            #expect(model.reader.tabs.count == 2)
+            for tab in model.reader.tabs {
                 #expect(!tab.id.contains("attachment="))
                 #expect(!tab.id.contains("synthetic-"))
             }
 
-            await model.openContentFile(files[0], blockId: 7)
-            #expect(model.viewerItem?.fileURL == firstURL)
+            await model.files.openContentFile(files[0], blockId: 7)
+            #expect(model.reader.item?.fileURL == firstURL)
             #expect(StubNetwork.requests.count == 2)
-        } catch {
-            await model.cleanupForTesting()
-            throw error
         }
-        await model.cleanupForTesting()
     }
 
     @Test func attachmentOnTheResourceHostArrivesWithOnlyItsOwnCookies() async throws {

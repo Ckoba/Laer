@@ -9,7 +9,6 @@ struct CourseMediaView: View {
     let media: CourseMedia
     let website: URL?
     var title: String? = nil
-    var openSiteViewer: (() -> Void)? = nil
     var refreshSignedLink: ((String) async -> String?)? = nil
 
     private enum Playback {
@@ -99,9 +98,7 @@ struct CourseMediaView: View {
     private func fallback(_ reason: String) -> some View {
         VStack(alignment: .leading, spacing: Space.s6) {
             EmptyLine(reason)
-            if let openSiteViewer {
-                TextButton("Open the site view in Laer", role: .primary, action: openSiteViewer)
-            } else if let website {
+            if let website {
                 TextButton("Open on the website", role: .primary) { NSWorkspace.shared.open(website) }
             }
         }

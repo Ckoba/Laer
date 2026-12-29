@@ -444,9 +444,8 @@ final class OfficePDFConverter: NSObject, WKNavigationDelegate {
 
     private static func localOnlyRules() async -> WKContentRuleList? {
         if let localOnlyRuleList { return localOnlyRuleList }
-        let store = WKContentRuleListStore.default()
+        guard let store = WKContentRuleListStore.default() else { return nil }
         let identifier = "LaerOfficeLocalOnly-2"
-        guard let store else { return nil }
         let list = try? await store.compileContentRuleList(forIdentifier: identifier, encodedContentRuleList: localOnlyRuleSource)
         localOnlyRuleList = list
         return list

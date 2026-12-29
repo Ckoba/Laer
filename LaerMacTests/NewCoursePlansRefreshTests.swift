@@ -20,7 +20,7 @@ struct NewCoursePlansRefreshTests {
         let search: Search
         var body: some View {
             NewCoursePlansView(course: course, query: search.query, width: Self.size.width, height: Self.size.height,
-                               todayRequests: 0, overviewOpen: false, endSearch: { search.query = "" })
+                               todayRequests: 0, endSearch: { search.query = "" })
         }
     }
 
@@ -51,7 +51,7 @@ struct NewCoursePlansRefreshTests {
             switch change {
             case .added, .removed, .moved:
                 isChanged.withLock { $0 = true }
-                await model.loadPlans(courseId: course.courseId, force: true)
+                await model.content.loadPlans(courseId: course.courseId, force: true)
             case .pinned: UserDefaults.standard.set(NewCoursePins.encode([LongTopics.changing]), forKey: pins)
             case .folded: UserDefaults.standard.set(NewCourseCollapsedTopics.encode(["t701"]), forKey: folds)
             case .searched: search.query = LongTopics.word
@@ -110,7 +110,7 @@ struct NewCoursePlansRefreshTests {
         let isChanged = OSAllocatedUnfairLock(initialState: false)
         try await withTestModel(transport: LongTopics.transport { isChanged.withLock { $0 } ? .added : nil }) { model in
             let course = try await loadedCourse(model)
-            let (host, window, positions) = try await host(NewCourseView(course: course, initialOverviewOpen: false), model: model)
+            let (host, window, positions) = try await host(NewCourseView(course: course), model: model)
             defer { window.contentView = nil }
             let list = try #require(positions.scrollView)
             let read = try #require(positions.current), top = try #require(positions.top(of: read))
@@ -133,7 +133,7 @@ struct NewCoursePlansRefreshTests {
             }
             defer { NewCoursePlanPositions.willSettle = nil }
             isChanged.withLock { $0 = true }
-            await model.loadPlans(courseId: course.courseId, force: true)
+            await model.content.loadPlans(courseId: course.courseId, force: true)
             await waitUntil { turns > 0 }
             try await settle(host, positions)
             #expect(turns > 0 && positions.tops[LongTopics.added] != nil)
@@ -153,11 +153,109 @@ struct NewCoursePlansRefreshTests {
         }
     }
 
+    enum Departure: CaseIterable { case scrolledAway, ontoAnotherPlan, ontoTheHead, outOfTheList, ontoAnotherTab }
+
+    /// AppKit does not always tell a plan's own view that the pointer has left it: not after a scroll, nor after a fast move
+    /// over the head or out of the window. What the pointer had lit in it goes all the same.
+    @Test(arguments: Departure.allCases) func aPlanThePointerHasLeftIsNotLit(departure: Departure) async throws {
+        try await withTestModel(transport: LongTopics.transport { nil }) { model in
+            var flags: [NewHoverFlag] = []
+            NewHoverFlag.made = { flags.append($0) }
+            defer { NewHoverFlag.made = nil }
+            let course = try await loadedCourse(model)
+            let (host, window, positions) = try await host(NewCourseView(course: course), model: model)
+            defer { window.contentView = nil }
+            // Away from every screen, and so from the Mac's own pointer.
+            window.setFrameOrigin(CGPoint(x: -20_000, y: -20_000))
+            let list = try #require(positions.scrollView)
+            let plans = Self.rows(in: host).filter {
+                let frame = $0.convert($0.bounds, to: nil)
+                return $0.drawnBlock?.entry.elements.isEmpty == false && frame.minY > 0 && frame.maxY < host.bounds.height - 140
+            }
+            try #require(plans.count > 1)
+            /// On the first file's row, under the title.
+            @MainActor func enter(_ plan: NewCoursePlanHostView) async throws {
+                let place = plan.convert(CGPoint(x: 300, y: plan.bounds.height - 24), to: nil)
+                plan.subviews.first?.enterPointer(at: place)
+                try await host.layOut(3)
+            }
+            @MainActor func lit() -> Int { flags.filter { $0.isOn }.count }
+            try await enter(plans[0])
+            let onOne = lit()
+            try #require(onOne > 0, "the pointer lit nothing")
+            switch departure {
+            case .scrolledAway:
+                positions.liveScroll(true)
+                list.contentView.scroll(to: CGPoint(x: 0, y: list.contentView.bounds.minY + 400))
+                list.reflectScrolledClipView(list.contentView)
+                positions.liveScroll(false)
+            case .ontoAnotherPlan:
+                try await enter(plans[1])
+                #expect(lit() > 0)
+                plans[1].subviews.first?.leavePointer(to: .zero)
+            case .ontoTheHead:
+                // The plan reaches up under the head, where the pointer is still over it.
+                list.contentView.scroll(to: CGPoint(x: 0, y: plans[0].convert(CGPoint.zero, to: list.documentView).y - 10))
+                list.reflectScrolledClipView(list.contentView)
+                let place = plans[0].convert(CGPoint(x: 300, y: 25), to: nil)
+                plans[0].subviews.first?.mouseMoved(with: try .mouse(.mouseMoved, at: place, in: window))
+            case .outOfTheList:
+                for case let owner as NSResponder in list.trackingAreas.compactMap(\.owner) where owner !== list {
+                    owner.mouseExited(with: try .mouse(.mouseMoved, at: CGPoint(x: 400, y: host.bounds.height + 8), in: window))
+                }
+            case .ontoAnotherTab:
+                model.navigation.selectCourseTab(.materials, courseId: course.courseId)
+                try await quietRenders(in: host)
+            }
+            try await host.layOut(5)
+            #expect(lit() == 0, "\(lit()) still lit")
+        }
+    }
+
+    /// Behind another tab Plans is kept as it was, still under the pointer: its rows name no file there.
+    @Test func plansBehindAnotherTabShowsNoTooltip() async throws {
+        try await withTestModel(transport: LongTopics.transport { nil }) { model in
+            let course = try await loadedCourse(model)
+            let (host, window, positions) = try await host(NewCourseView(course: course), model: model)
+            defer { window.contentView = nil }
+            let list = try #require(positions.scrollView)
+            let plan = try #require(Self.rows(in: host).first {
+                let frame = $0.convert($0.bounds, to: nil)
+                return $0.drawnBlock?.entry.elements.isEmpty == false && frame.minY > 0 && frame.maxY < host.bounds.height - 140
+            })
+            /// What AppKit is told to show at any height of the plan. It asks no view that is hidden.
+            @MainActor func tooltips() -> Set<String> {
+                guard let view = plan.subviews.first, !view.isHiddenOrHasHiddenAncestor else { return [] }
+                return Set(stride(from: 2, to: view.bounds.height, by: 4).compactMap { Self.tooltip(of: view, at: CGPoint(x: 200, y: $0)) })
+            }
+            try #require(tooltips().contains { $0.hasPrefix("Example reading") }, "the plan's file has no tooltip: \(tooltips())")
+            model.navigation.selectCourseTab(.materials, courseId: course.courseId)
+            try await quietRenders(in: host)
+            try await host.layOut(5)
+            #expect(tooltips() == [])
+            #expect(list.visibleRect.isEmpty)
+            model.navigation.selectCourseTab(.plans, courseId: course.courseId)
+            try await quietRenders(in: host)
+            try await host.layOut(5)
+            #expect(!tooltips().isEmpty && !list.isHiddenOrHasHiddenAncestor, "Plans came back without its tooltips")
+        }
+    }
+
+    /// The words SwiftUI hands AppKit for a tooltip at a place in one of its views.
+    private static func tooltip(of view: NSView, at place: CGPoint) -> String? {
+        let manager = NSSelectorFromString("_dynamicToolTipManager"), ask = NSSelectorFromString("dynamicToolTipStringAtPoint:trackingRect:")
+        guard view.responds(to: manager), let source = view.perform(manager)?.takeUnretainedValue() as? NSObject, source.responds(to: ask) else { return nil }
+        typealias Ask = @convention(c) (NSObject, Selector, CGPoint, UnsafeMutablePointer<CGRect>) -> Unmanaged<AnyObject>?
+        var rect = CGRect.zero
+        let answer = unsafeBitCast(source.method(for: ask), to: Ask.self)(source, ask, place, &rect)?.takeUnretainedValue()
+        return answer as? String ?? (answer as? NSAttributedString)?.string
+    }
+
     private func loadedCourse(_ model: AppModel) async throws -> Course {
-        await model.refreshCourses()
-        let course = try #require(model.courses.first { $0.courseId == LongTopics.courseId })
-        await model.loadPlans(courseId: course.courseId)
-        await model.loadTopics(courseId: course.courseId)
+        await model.courses.refresh()
+        let course = try #require(model.courses.all.first { $0.courseId == LongTopics.courseId })
+        await model.content.loadPlans(courseId: course.courseId)
+        await model.content.loadTopics(courseId: course.courseId)
         model.navigation.openPlans(courseId: course.courseId)
         return course
     }

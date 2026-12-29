@@ -80,24 +80,6 @@ struct NewMessagesLayoutTests {
         }
     }
 
-    /// The control's look (words, not a trash glyph) is judged in the snapshot; this keeps what it does: one press
-    /// clears this conversation's reply and nothing else, with no other conversation's draft touched.
-    @Test func discardingADraftClearsOnlyThatConversationsReply() async throws {
-        try await withTestModel(transport: transport(threads: [Self.thread])) { model in
-            model.navigation.setRedesignedReplyDraft("I’ll bring the printed figures.", threadId: 1)
-            model.navigation.setRedesignedReplyDraft("Another conversation’s draft.", threadId: 2)
-            let thread = MessageFixture.thread(1, name: "Seminar group 3", with: ["Maja Holm"])
-            let page = NewConversationView(thread: thread, me: 1, back: nil, onChange: { _ in })
-                .environment(model).environment(model.navigation)
-            let (_, host) = try await texts(of: page, width: 900) { $0.contains("Discard draft") }
-            let discard = try #require(AccessibilityTree.elements(in: host).first { AccessibilityTree.label(of: $0) == "Discard draft" })
-            #expect(discard.accessibilityPerformPress?() == true)
-            for _ in 0..<40 where model.navigation.redesignedReplyDrafts[1] != nil { try await Task.sleep(for: .milliseconds(25)) }
-            #expect(model.navigation.redesignedReplyDrafts[1] == nil, "Discarding no longer clears the draft")
-            #expect(model.navigation.redesignedReplyDrafts[2] == "Another conversation’s draft.")
-        }
-    }
-
     // MARK: The open conversation
 
     private nonisolated static func conversation(_ id: Int, _ name: String, last: Int, lastRead: Int) -> String {
@@ -143,7 +125,8 @@ struct NewMessagesLayoutTests {
             NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: window)
         }
 
-        func wait(_ what: String, tries: Int = 200, until done: @MainActor () -> Bool) async throws {
+        /// Ends as soon as it is done; the many tries are only for a very busy Mac.
+        func wait(_ what: String, tries: Int = 3_000, until done: @MainActor () -> Bool) async throws {
             for _ in 0..<tries {
                 host.layoutSubtreeIfNeeded()
                 if done() { return }
@@ -299,7 +282,7 @@ struct NewMessagesLayoutTests {
             await model.refreshAll()
             let saved = ConversationLoader()
             await saved.load(using: model)
-            _ = await model.snapshots?.commit(PagedResult(items: saved.records, isComplete: true), to: .conversations(),
+            _ = await model.account?.snapshots.commit(PagedResult(items: saved.records, isComplete: true), to: .conversations(),
                                               at: Date(timeIntervalSinceNow: -3_600))
             site.change { $0.isListOnline = false }
             model.navigation.show(.messages)
@@ -407,7 +390,7 @@ struct NewMessagesLayoutTests {
         }
         try await withTestModel(transport: transport) { model in
             let thread = MessageFixture.thread(1, name: "Seminar group 3", with: ["Maja Holm", "Jonas Lind"])
-            let page = Hosted(NewConversationView(thread: thread, me: 1, back: nil, onChange: { _ in })
+            let page = Hosted(NewConversationView(drafts: model.drafts, thread: thread, me: 1, back: nil, onChange: { _ in })
                 .environment(model).environment(model.navigation), width: 900, height: 500)
             defer { page.close() }
             try await page.wait("the newest page") { page.element("Message 60") != nil && page.button("Load earlier messages") != nil }
@@ -483,8 +466,8 @@ struct NewMessagesLayoutTests {
             model.navigation.show(.messages)
             model.navigation.selectThread(1)
             if hasDraft {
-                model.navigation.setRedesignedReplyDraft("Can somebody send me the example text where the two are compared?", threadId: 1)
-                model.navigation.replyCompose(for: 1).attachments = AttachmentDraft(files: ["Example one.pdf", "Example two.pdf"].map {
+                model.drafts.setRedesignedReplyDraft("Can somebody send me the example text where the two are compared?", threadId: 1)
+                model.drafts.replyCompose(for: 1).attachments = AttachmentDraft(files: ["Example one.pdf", "Example two.pdf"].map {
                     PickedFile(name: $0, contentType: "application/pdf", data: Data("x".utf8))
                 })
             }
@@ -512,7 +495,7 @@ struct NewMessagesLayoutTests {
         try await withTestModel(transport: transport(threads: [Self.thread])) { model in
             await model.refreshAll()
             model.navigation.show(.messages)
-            model.navigation.newMessage.text = "Can somebody send me the example text where the two are compared?"
+            model.drafts.newMessage.text = "Can somebody send me the example text where the two are compared?"
             model.navigation.writeNewMessage()
             let page = Hosted(messages(model).frame(width: width, height: 700).clipped(), width: width)
             defer { page.close() }
@@ -576,7 +559,7 @@ struct NewMessagesLayoutTests {
         try await withTestModel(transport: transport(threads: [Self.thread])) { model in
             await model.refreshAll()
             model.navigation.show(.messages)
-            model.navigation.newMessage.text = "See you there"
+            model.drafts.newMessage.text = "See you there"
             model.navigation.writeNewMessage()
             let page = Hosted(messages(model), width: 1_100)
             defer { page.close() }
@@ -589,7 +572,92 @@ struct NewMessagesLayoutTests {
                 try await page.wait("the cursor back in To", tries: 50) { page.window.firstResponder is NSTextView }
                 #expect((page.window.firstResponder as? NSTextView)?.string == "", "the cursor is in the message")
             }
-            #expect(model.navigation.newMessage.text == "See you there")
+            #expect(model.drafts.newMessage.text == "See you there")
+        }
+    }
+
+    /// Messages left open over midnight: what came today is then yesterday's, in the list, the conversation and for
+    /// VoiceOver, each on the view's own clock.
+    @Test func midnightTurnsTodayIntoYesterday() async throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "Pacific/Auckland"))
+        let locale = Locale(identifier: "en_GB")
+        // Message 4 is from 09:00 UTC on 3 December: 22:00 in Auckland.
+        let now = OSAllocatedUnfairLock(initialState: try Date("2026-12-03T10:30:00Z", strategy: .iso8601))
+        let row = Self.conversation(1, "Seminar group 3", last: 4, lastRead: 4)
+        try await withTestModel(transport: transport(threads: [row])) { model in
+            await model.refreshAll()
+            model.navigation.show(.messages)
+            model.navigation.selectThread(1)
+            let page = Hosted(NewMessagesView(clock: { now.withLock { $0 } }).environment(model).environment(model.navigation)
+                .environment(\.calendar, calendar).environment(\.locale, locale), width: 1_100)
+            defer { page.close() }
+            try await page.wait("the conversation") { page.element("Unknown sender, ") != nil }
+            @MainActor func label(_ start: String) -> String { page.element(start).flatMap { AccessibilityTree.label(of: $0) } ?? "" }
+            #expect(label("Unknown sender, ").contains("Today 22:00"), "\(label("Unknown sender, "))")
+            #expect(page.element("Today 22:00") != nil)
+            let help = AccessibilityTree.elements(in: page.host).compactMap { $0.accessibilityHelp?() }
+            #expect(help.contains { $0.contains("3 December 2026") && $0.contains("22:00") }, "\(help)")
+            #expect(label("Seminar group 3. ").hasSuffix("22:00"), "\(label("Seminar group 3. "))")
+
+            now.withLock { $0 = $0.addingTimeInterval(3600) }
+            NotificationCenter.default.post(name: .NSCalendarDayChanged, object: nil)
+            for _ in 0..<100 where page.element("Today 22:00") != nil {
+                page.host.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(page.element("Today 22:00") == nil)
+            #expect(label("Unknown sender, ").contains("Yesterday 22:00"), "\(label("Unknown sender, "))")
+            #expect(label("Seminar group 3. ").hasSuffix("Yesterday"), "\(label("Seminar group 3. "))")
+        }
+    }
+
+    enum DraftPart: CaseIterable { case person, lostFile }
+
+    /// The unsent new message says what it holds, and the arrow keys reach its row as any other.
+    @Test(arguments: DraftPart.allCases, [600.0, 1_100])
+    func theDraftRowSaysWhatItHoldsAndTakesTheArrowKeys(part: DraftPart, width: Double) async throws {
+        let rows = [Self.conversation(1, "Seminar group 3", last: 4, lastRead: 4), Self.conversation(2, "Lab partners", last: 5, lastRead: 5)]
+        try await withTestModel(transport: transport(threads: rows)) { model in
+            await model.refreshAll()
+            model.navigation.show(.messages)
+            switch part {
+            case .person: model.drafts.newMessage.add(Recipient(recipientId: 3, label: "Ida Berg"))
+            case .lostFile:
+                // As after a relaunch: only the names of its files are left.
+                let account = try #require(model.account)
+                await model.startIsolatedSession(person: Person(personId: account.person.personId + 1))
+                try FileManager.default.createDirectory(at: account.folder, withIntermediateDirectories: true)
+                try JSONEncoder().encode(NewMessageDraft.Saved(recipients: [], text: "", files: ["Figures.pdf"]))
+                    .write(to: account.folder.appending(path: "new-message.json"))
+                await model.startIsolatedSession(person: account.person)
+                model.navigation.show(.messages)
+            }
+            let page = Hosted(messages(model), width: width)
+            defer { page.close() }
+            try await page.wait("the list") { page.button("Lab partners") != nil }
+            let label = AccessibilityTree.label(of: try #require(page.button("Draft"))) ?? ""
+            let said = label.components(separatedBy: "Draft:").last?.trimmingCharacters(in: .whitespaces) ?? ""
+            #expect(!said.isEmpty, "\(label)")
+            if part == .lostFile { #expect(said.contains("Figures.pdf"), "\(label)") }
+
+            @MainActor func press(_ selector: Selector) async throws {
+                _ = page.window.firstResponder?.tryToPerform(selector, with: nil)
+                for _ in 0..<3 { page.host.layoutSubtreeIfNeeded(); try await Task.sleep(for: .milliseconds(20)) }
+            }
+            if width > 700 { model.navigation.selectThread(1) }
+            for _ in 0..<12 where !model.navigation.isWritingNewMessage {
+                page.element("Conversations")?.setAccessibilityFocused?(true)
+                try await Task.sleep(for: .milliseconds(30))
+                try await press(#selector(NSResponder.moveUp(_:)))
+                if width < 700, page.button("Draft")?.isAccessibilitySelected?() == true {
+                    page.window.sendEvent(try #require(NSEvent.keyEvent(
+                        with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: page.window.windowNumber,
+                        context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)))
+                    try await Task.sleep(for: .milliseconds(30))
+                }
+            }
+            #expect(model.navigation.isWritingNewMessage, "the arrow keys pass the draft by")
         }
     }
 

@@ -1,3 +1,5 @@
+import CoreGraphics
+import CoreText
 import Foundation
 import SQLite3
 import Testing
@@ -16,8 +18,8 @@ import Testing
         let reopened = try await SnapshotStore(rootDirectory: root, accountKey: "north:42").searchDatabase()
         let b = try await SnapshotStore(rootDirectory: root, accountKey: "south:42").searchDatabase()
 
-        #expect(try await reopened.search("okono", scope: .everywhere, activeCourseIds: []).map(\.id) == ["1"])
-        #expect(try await b.search("okono", scope: .everywhere, activeCourseIds: []).isEmpty)
+        #expect(try await reopened.search("okono", scope: .everywhere).map(\.id) == ["1"])
+        #expect(try await b.search("okono", scope: .everywhere).isEmpty)
     }
 
     @Test func unchangedGroupsStayReadOnlyAndChangesReachSearch() async throws {
@@ -41,10 +43,10 @@ import Testing
         var changed = first
         changed.title = "Lecture"
         #expect(try await db.update(group: "plans", hits: [changed], complete: false))
-        #expect(try await db.search("Lecture", scope: .everywhere, activeCourseIds: []).first?.id == changed.id)
+        #expect(try await db.search("Lecture", scope: .everywhere).first?.id == changed.id)
         #expect(try await db.count() == 2)
         #expect(try await db.update(group: "plans", hits: [changed], complete: true))
-        #expect(try await db.search("Workshop", scope: .everywhere, activeCourseIds: []).isEmpty)
+        #expect(try await db.search("Workshop", scope: .everywhere).isEmpty)
     }
 
     @Test func completeRefreshRepairsAnUnreadablePayload() async throws {
@@ -58,7 +60,7 @@ import Testing
 
         let repaired = try await db.update(group: "plans", hits: [hit], complete: true)
         #expect(repaired)
-        #expect(try await db.search("Seminar", scope: .everywhere, activeCourseIds: []).first?.id == hit.id)
+        #expect(try await db.search("Seminar", scope: .everywhere).first?.id == hit.id)
     }
 
     @Test func partialRefreshPreservesOlderHitsAndContexts() async throws {
@@ -73,7 +75,7 @@ import Testing
         try await db.update(group: "folder", hits: [SearchHit(resource: resource, courseId: 12, context: "Archive")], complete: true)
         #expect(try await !db.update(group: "plans", hits: [first], complete: false))
 
-        let hits = try await db.search("notes", scope: .activeCourses, activeCourseIds: [12])
+        let hits = try await db.search("notes", scope: .course(12))
         #expect(hits.count == 2)
         #expect(hits.first(where: { $0.id == first.id })?.contexts == ["Archive", "Week 3", "Week 4"])
         try await db.update(group: "plans", hits: [], complete: true)
@@ -89,7 +91,7 @@ import Testing
         try await db.update(group: "folder", hits: titles.enumerated().map { index, title in
             SearchHit(id: "material-\(index)", kind: .material, title: title, detail: index == 0 ? "A long note about many other things than this one" : nil, courseId: 12)
         }, complete: true)
-        let hits = try await db.search("reading guide", scope: .everywhere, activeCourseIds: [])
+        let hits = try await db.search("reading guide", scope: .everywhere)
         #expect(Set(hits.prefix(2).map(\.title)) == ["Reading guide", "Reading guide.pdf"])
     }
 
@@ -101,7 +103,7 @@ import Testing
         hit.author = "Robin Teacher"
         try await db.update(group: "bulletins-12", hits: [hit], complete: true)
 
-        let found = try await db.search("robin", scope: .everywhere, activeCourseIds: [])
+        let found = try await db.search("robin", scope: .everywhere)
         #expect(found.map(\.id) == [hit.id])
         #expect(found.first?.author == "Robin Teacher")
         #expect(found.first?.detail == "Field trip on Friday")
@@ -119,10 +121,10 @@ import Testing
         unknown.author = ""
         try await db.update(group: "bulletins-12", hits: [legacy, unknown], complete: true)
 
-        let found = try await db.search("field", scope: .everywhere, activeCourseIds: [])
+        let found = try await db.search("field", scope: .everywhere)
         #expect(found.first?.author == "Robin Teacher")
         #expect(found.first?.detail == "Field trip · bring lunch")
-        let current = try await db.search("exam", scope: .everywhere, activeCourseIds: [])
+        let current = try await db.search("exam", scope: .everywhere)
         #expect(current.first?.author == "")
         #expect(current.first?.detail == "Room 4 · Exam at nine")
     }
@@ -143,11 +145,23 @@ import Testing
         try await db.update(group: "plans", hits: [plan(1, weeks: -9), plan(11, weeks: 3), plan(10, weeks: 1), named, plan(9, weeks: -2)],
                             complete: true)
 
-        let byAuthor = try await db.search("hale", scope: .everywhere, activeCourseIds: [], now: now)
+        let byAuthor = try await db.search("hale", scope: .everywhere, now: now)
         #expect(byAuthor.map(\.id) == ["plan-99", "plan-10", "plan-9", "plan-11", "plan-1"])
         // A number typed in full wins over a nearer lecture whose number only starts with it.
-        let byNumber = try await db.search("session 1", scope: .everywhere, activeCourseIds: [], now: now)
+        let byNumber = try await db.search("session 1", scope: .everywhere, now: now)
         #expect(byNumber.map(\.id) == ["plan-1", "plan-10", "plan-11"])
+    }
+
+    @Test func equallyGoodUndatedResultsComeInTheOrderOfTheirNumbers() async throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try await SnapshotStore(rootDirectory: root, accountKey: "a").searchDatabase()
+        let titles = ["Chapter 10 Tides.pdf", "Chapter 4 Coast.pdf", "Dunes chapter.pdf", "Chapter 2 Winds.pdf", "Chapter 12 Rains.pdf"]
+        try await db.update(group: "files", hits: titles.map { SearchHit(id: $0, kind: .material, title: $0, courseId: 12) }, complete: true)
+        #expect(try await db.search("chapter", scope: .everywhere).map(\.title).filter { $0.hasPrefix("Chapter") }
+            == ["Chapter 2 Winds.pdf", "Chapter 4 Coast.pdf", "Chapter 10 Tides.pdf", "Chapter 12 Rains.pdf"])
+        // The number typed in full still comes first.
+        #expect(try await db.search("chapter 1", scope: .everywhere).map(\.title) == ["Chapter 10 Tides.pdf", "Chapter 12 Rains.pdf"])
     }
 
     @Test func phrasesMatchWholeWordsAndOperatorInputIsLiteral() async throws {
@@ -159,9 +173,32 @@ import Testing
             SearchHit(id: "2", kind: .plan, title: "Lineær og multipel regression"),
             SearchHit(id: "3", kind: .plan, title: "Lineær regressionsmodel"),
         ], complete: true)
-        #expect(try await db.search("\"lineær regression\"", scope: .everywhere, activeCourseIds: []).map(\.id) == ["1"])
-        #expect(try await db.search("lineær OR regression*", scope: .everywhere, activeCourseIds: []).isEmpty)
+        #expect(try await db.search("\"lineær regression\"", scope: .everywhere).map(\.id) == ["1"])
+        #expect(try await db.search("lineær OR regression*", scope: .everywhere).isEmpty)
         #expect(try await db.count() == 3)
+    }
+
+    /// Neither language puts spaces between words.
+    @Test func chineseAndJapaneseAreFoundInsideARunOfText() async throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try await SnapshotStore(rootDirectory: root, accountKey: "a").searchDatabase()
+        try await db.update(group: "plans", hits: [
+            SearchHit(id: "inside", kind: .plan, title: "我们学习机器学习 Lecture 3", courseId: 1),
+            SearchHit(id: "start", kind: .plan, title: "机器学习", courseId: 2),
+            SearchHit(id: "detail", kind: .plan, title: "Session", detail: "今日は日本語を勉強する", courseId: 1),
+            SearchHit(id: "other", kind: .plan, title: "学习机器 Prelecture 3", courseId: 1),
+        ], complete: true)
+        func ids(_ query: String, _ scope: SearchScope = .everywhere) async throws -> [String] {
+            try await db.search(query, scope: scope).map(\.id)
+        }
+        #expect(try await ids("机器学习") == ["start", "inside"])
+        #expect(try await ids("机器学习", .course(1)) == ["inside"])
+        #expect(try await ids("日本語") == ["detail"])
+        #expect(try await ids("\"学习机器\"") == ["other", "inside"])
+        // Words in other scripts are still found by how they begin.
+        #expect(try await ids("机器 lect") == ["inside"])
+        #expect(try await ids("ecture").isEmpty)
     }
 
     @Test func aMatchPastTheVisibleLineShowsItsPassage() async throws {
@@ -175,7 +212,7 @@ import Testing
             SearchHit(id: "plan", kind: .plan, title: "Session 10", detail: "Economy › Lectures › " + note), post,
         ], complete: true)
         func hit(_ id: String, _ query: String) async throws -> SearchHit? {
-            try await db.search(query, scope: .everywhere, activeCourseIds: []).first { $0.id == id }
+            try await db.search(query, scope: .everywhere).first { $0.id == id }
         }
         let reading = try await hit("plan", "session winther")
         #expect(reading?.matchedText == "Winther")
@@ -185,6 +222,16 @@ import Testing
         #expect(try await hit("plan", "session")?.excerpt == nil)
         #expect(try await hit("plan", "economy")?.excerpt == nil)
         #expect(try await hit("post", "reading")?.excerpt == nil)
+    }
+
+    /// The quick search must answer as the plain one does, also where the two count letters differently.
+    @Test(arguments: ["læring", "LÆRING", "resume", "e\u{301}", "ss", "ß", "fi", "ﬁ", "i", "İ", "ø", "👩‍👩‍👧", "zzz"])
+    func theQuickSearchFindsWhatThePlainOneFinds(word: String) {
+        let text = "👩‍👩‍👧 Om Læring og læring: re\u{301}sumé, Straße, ﬁlter, İstanbul,\r\nen øvelse"
+        for text in [text, text.uppercased(), text.decomposedStringWithCanonicalMapping, ""] {
+            #expect(SearchDatabase.plainPassage(of: word, in: text)
+                == text.range(of: word, options: [.caseInsensitive, .diacriticInsensitive]), "\(text)")
+        }
     }
 
     /// The index reads "æ" as "ae" and "ø" as "o", so the passage has to be found the same way.
@@ -199,12 +246,36 @@ import Testing
                                byteCount: 1, contentType: "application/pdf", downloadedAt: .distantPast)
         try await db.replaceDocument(asset: asset, resource: nil, pages: [DocumentSearchPage(index: 0, text: text)])
         try await db.update(group: "plans", hits: [SearchHit(id: "plan", kind: .plan, title: "Session 1", detail: text)], complete: true)
-        let hits = try await db.search(query, scope: .everywhere, activeCourseIds: [])
+        let hits = try await db.search(query, scope: .everywhere)
         #expect(hits.count == 2)
         for hit in hits {
             #expect(hit.matchedText == matched)
             #expect(hit.excerpt?.contains("Læring kræver en øvelse for ældre") == true)
         }
+    }
+
+    /// QA, 29 Dec 2026: "marginal rate of transformation" opened the page at "marginal cost", its first word alone.
+    @Test(arguments: [("marginal rate of transformation", "marginal rate\nof transformation"), ("transformation marginal", "transformation")])
+    func aPhraseIsFoundWholeBeforeItsWords(query: String, matched: String) async throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try await SnapshotStore(rootDirectory: root, accountKey: "a").searchDatabase()
+        let text = "The marginal cost of a firm.\nThe marginal rate\nof transformation of a firm."
+        let asset = LocalAsset(id: "LearningToolElement-7", relativePath: "a.pdf", displayName: "Notes.pdf",
+                               byteCount: 1, contentType: "application/pdf", downloadedAt: .distantPast)
+        try await db.replaceDocument(asset: asset, resource: nil, pages: [DocumentSearchPage(index: 0, text: text)])
+        #expect(try await db.search(query, scope: .everywhere).first?.matchedText == matched)
+    }
+
+    /// The index folds the same letters as every other search in Laer.
+    @Test(arguments: [("lukasz", "Łukasz"), ("strasse", "Straße"), ("oeuvre", "Œuvre"), ("thor", "Þor"), ("dakovic", "Đaković")])
+    func lettersAKeyboardLacksAreFoundTypedPlain(plain: String, written: String) async throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try await SnapshotStore(rootDirectory: root, accountKey: "a").searchDatabase()
+        try await db.update(group: "plans", hits: [SearchHit(id: "plan", kind: .plan, title: "Notes by " + written)], complete: true)
+        #expect(try await db.search(plain, scope: .everywhere).map(\.id) == ["plan"])
+        #expect(try await db.search(written, scope: .everywhere).map(\.id) == ["plan"])
     }
 
     @Test func savedDocumentVersionsReplaceTheirTextAndRetainPagePositions() async throws {
@@ -216,15 +287,15 @@ import Testing
         try await db.replaceDocument(asset: asset, resource: nil, pages: [
             DocumentSearchPage(index: 3, text: "Læs om lineær regression i dette afsnit.")
         ])
-        let hits = try await db.search("lineær regression", scope: .everywhere, activeCourseIds: [])
+        let hits = try await db.search("lineær regression", scope: .everywhere)
         #expect(hits.first?.document == SearchDocumentPosition(resourceKey: asset.id, version: "original.pdf", page: 3))
         #expect(hits.first?.excerpt?.contains("Læs om lineær regression") == true)
         #expect(try await db.hasDocument(resourceKey: asset.id, version: "original.pdf"))
 
         asset.relativePath = "updated.pdf"
         try await db.replaceDocument(asset: asset, resource: nil, pages: [DocumentSearchPage(index: 0, text: "Korrelation")])
-        #expect(try await db.search("regression", scope: .everywhere, activeCourseIds: []).isEmpty)
-        #expect(try await db.search("korrelation", scope: .everywhere, activeCourseIds: []).first?.document?.page == 0)
+        #expect(try await db.search("regression", scope: .everywhere).isEmpty)
+        #expect(try await db.search("korrelation", scope: .everywhere).first?.document?.page == 0)
         try await db.removeDocument(resourceKey: asset.id)
         #expect(try await db.count() == 0)
         #expect(!(try await db.hasDocument(resourceKey: asset.id, version: "updated.pdf")))
@@ -244,18 +315,18 @@ import Testing
                              nextPage: nil),
             asset: asset, resource: nil
         )
-        #expect(try await index.search("statistics", scope: .course(42), activeCourseIds: []).isEmpty)
+        #expect(try await index.search("statistics", scope: .course(42)).isEmpty)
         var resource = Resource(elementId: 7, elementType: "LearningToolElement",
                                 title: "Updated Reading.pdf", courseId: 42)
         resource.path = "Course 42 / Week 1"
         #expect(try await index.enrichDocument(asset: asset, resource: resource))
         #expect(!(try await index.enrichDocument(asset: asset, resource: resource)))
-        let embedded = try await index.search("statistics", scope: .course(42), activeCourseIds: [])
+        let embedded = try await index.search("statistics", scope: .course(42))
         #expect(embedded.first?.title == "Updated Reading.pdf")
         #expect(embedded.first?.resource == resource)
         #expect(embedded.first?.document?.page == 0)
         #expect(embedded.first?.excerpt?.contains("Embedded statistics") == true)
-        let ocr = try await index.search("scanned field", scope: .course(42), activeCourseIds: [])
+        let ocr = try await index.search("scanned field", scope: .course(42))
         #expect(ocr.first?.document?.recognizedText == true)
         #expect(ocr.first?.document?.page == 1)
         #expect(try await index.nextOCRPage(resourceKey: asset.id, version: asset.relativePath) == nil)
@@ -327,7 +398,7 @@ import Testing
         #expect(!(try await index.enrichDocument(asset: asset, resource: planResource)))
         #expect(try scalarSQL("SELECT COUNT(*) FROM test_updates", at: url) == 0)
 
-        let preserved = try await index.search("statistics", scope: .course(42), activeCourseIds: [])
+        let preserved = try await index.search("statistics", scope: .course(42))
         #expect(preserved.first?.resource == folderResource)
 
         // Explicit changes still update every page row and stay stable across the next plan pass.
@@ -343,11 +414,11 @@ import Testing
         #expect(!(try await index.enrichDocument(asset: asset, resource: renamedPlan)))
         #expect(try scalarSQL("SELECT COUNT(*) FROM test_updates", at: url) == 8)
 
-        let embedded = try await index.search("statistics", scope: .course(42), activeCourseIds: [])
+        let embedded = try await index.search("statistics", scope: .course(42))
         #expect(embedded.first?.title == "Renamed.pdf")
         #expect(embedded.first?.detail == "Course 42 / Week 2")
         #expect(embedded.first?.resource == updatedResource)
-        let ocr = try await index.search("scanned page seven", scope: .course(42), activeCourseIds: [])
+        let ocr = try await index.search("scanned page seven", scope: .course(42))
         #expect(ocr.first?.title == "Renamed.pdf")
         #expect(ocr.first?.resource == updatedResource)
     }
@@ -404,7 +475,7 @@ import Testing
         )
         #expect(try await index.enrichDocument(asset: asset, resource: folderResource))
         #expect(try scalarSQL("SELECT COUNT(*) FROM test_updates", at: url) == 2)
-        let laterOCR = try await index.search("batch one second", scope: .course(42), activeCourseIds: [])
+        let laterOCR = try await index.search("batch one second", scope: .course(42))
         #expect(laterOCR.first?.resource == folderResource)
         #expect(!(try await index.enrichDocument(asset: asset, resource: planResource)))
         #expect(try scalarSQL("SELECT COUNT(*) FROM test_updates", at: url) == 2)
@@ -443,8 +514,7 @@ import Testing
             asset: asset, resource: nil
         )
         for text in ["statistics", "scanned field"] {
-            #expect(try await index.search(text, scope: .course(42), activeCourseIds: []).first?.courseId == 42)
-            #expect(try await index.search(text, scope: .activeCourses, activeCourseIds: [42]).count == 1)
+            #expect(try await index.search(text, scope: .course(42)).map(\.courseId) == [42])
         }
         try await index.retainCourses([1])
         #expect(try await index.count() == 0)
@@ -460,6 +530,87 @@ import Testing
             DocumentSearchPage(index: nil, text: "Æble, øvelse og årstal 2026")
         ], partial: false))
         #expect(try DocumentSearchText.extract(from: root.appendingPathComponent("notes.doc")) == .unsupported)
+
+        // A damaged file has been read and is done with. One macOS refuses, or that is gone, has not.
+        for format in ["pdf", "docx", "txt"] {
+            let file = root.appendingPathComponent("damaged.\(format)")
+            try Data([0xFF, 0xFE, 0x00, 0xD8]).write(to: file)
+            #expect(try DocumentSearchText.extract(from: file) == .unreadable)
+            try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+            #expect(try DocumentSearchText.extract(from: file) == .notRead)
+            try FileManager.default.removeItem(at: file)
+            #expect(try DocumentSearchText.extract(from: file) == .notRead)
+        }
+    }
+
+    /// Lecture slides full of pictures often are.
+    @Test func aPDFLargerThan24MiBIsReadForItsText() throws {
+        let file = temporaryRoot().appendingPathExtension("pdf")
+        defer { try? FileManager.default.removeItem(at: file) }
+        // Noise does not compress, so the page is as large as its picture.
+        let side = 3_000
+        var noise = Data(count: side * side * 3)
+        noise.withUnsafeMutableBytes { arc4random_buf($0.baseAddress, $0.count) }
+        let provider = try #require(CGDataProvider(data: noise as CFData))
+        let picture = try #require(CGImage(
+            width: side, height: side, bitsPerComponent: 8, bitsPerPixel: 24, bytesPerRow: side * 3,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+        ))
+        var sheet = CGRect(x: 0, y: 0, width: 600, height: 600)
+        let pdf = try #require(CGContext(file as CFURL, mediaBox: &sheet, nil))
+        pdf.beginPDFPage(nil)
+        pdf.draw(picture, in: sheet)
+        let font = CTFontCreateWithName("Helvetica" as CFString, 24, nil)
+        let line = NSAttributedString(string: "Synthetic zebra", attributes: [NSAttributedString.Key(kCTFontAttributeName as String): font])
+        pdf.textPosition = CGPoint(x: 40, y: 40)
+        CTLineDraw(CTLineCreateWithAttributedString(line), pdf)
+        pdf.endPDFPage()
+        pdf.closePDF()
+        let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        try #require(size > 24 * 1024 * 1024)
+
+        guard case .readable(let pages, _) = try DocumentSearchText.extract(from: file) else {
+            Issue.record("The file was not read")
+            return
+        }
+        #expect(pages.first?.text.contains("Synthetic zebra") == true)
+    }
+
+    /// They were marked as read, so nothing would read them now that they are not too large.
+    @Test func filesAnEarlierReleaseSkippedAreReadAgainOnce() async throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("search.sqlite")
+        func asset(_ id: String) -> LocalAsset {
+            LocalAsset(id: id, relativePath: "v1.pdf", displayName: "\(id).pdf", byteCount: 1, contentType: nil, downloadedAt: .distantPast)
+        }
+        let skipped = asset("skipped"), read = asset("read"), scan = asset("scan"), ordinary = asset("ordinary")
+        let page = DocumentSearchPage(index: 0, text: "Synthetic zebra")
+        let earlier = try SearchDatabase(url: url)
+        try await earlier.replaceDocument(asset: skipped, resource: nil, pages: [])
+        try await earlier.appendOCRBatch(DocumentOCRBatch(startPage: 0, pages: [], nextPage: nil), asset: skipped, resource: nil)
+        try await earlier.replaceDocument(asset: read, resource: nil, pages: [page])
+        try await earlier.replaceDocument(asset: scan, resource: nil, pages: [])
+        try await earlier.appendOCRBatch(DocumentOCRBatch(startPage: 0, pages: [page], nextPage: nil), asset: scan, resource: nil)
+        // An ordinary PDF: its pages have text, so there was nothing to recognize.
+        try await earlier.replaceDocument(asset: ordinary, resource: nil, pages: [page])
+        try await earlier.appendOCRBatch(DocumentOCRBatch(startPage: 0, pages: [], nextPage: nil), asset: ordinary, resource: nil)
+        try await earlier.close()
+        try executeSQL("DELETE FROM search_versions WHERE collection = 'file-size'", at: url)
+
+        let updated = try SearchDatabase(url: url)
+        #expect(try await updated.documentKeysNeedingIndex([skipped, read], includeOCR: false) == ["skipped"])
+        #expect(try await updated.nextOCRPage(resourceKey: "skipped", version: "v1.pdf") == 0)
+        #expect(try await updated.nextOCRPage(resourceKey: "scan", version: "v1.pdf") == nil, "A scan with text is not recognized again")
+        #expect(try await updated.documentKeysNeedingIndex([skipped, scan, ordinary], includeOCR: true) == ["skipped"],
+                "A file with text is read again")
+        #expect(try await updated.search("zebra", scope: .everywhere).count == 3)
+        // One that has no text at all is not read at every launch.
+        try await updated.replaceDocument(asset: skipped, resource: nil, pages: [])
+        try await updated.close()
+        let next = try SearchDatabase(url: url)
+        #expect(try await next.documentKeysNeedingIndex([skipped], includeOCR: false).isEmpty)
     }
 
     @Test func completeCourseListRemovesOnlyEntriesWithRevokedCourseAccess() async throws {
@@ -472,7 +623,7 @@ import Testing
             SearchHit(id: "personal", kind: .message, title: "Notes"),
         ], complete: true)
         try await db.retainCourses([2])
-        let results = try await db.search("notes", scope: .everywhere, activeCourseIds: [])
+        let results = try await db.search("notes", scope: .everywhere)
         #expect(Set(results.map(\.id)) == ["allowed", "personal"])
     }
 
@@ -508,15 +659,15 @@ import Testing
         #expect(try await reopened.nextOCRPage(resourceKey: asset.id, version: asset.relativePath) == nil)
         try await reopened.appendOCRBatch(first, asset: asset, resource: nil)
         #expect(try await reopened.nextOCRPage(resourceKey: asset.id, version: asset.relativePath) == nil)
-        let hits = try await reopened.search("field observations", scope: .everywhere, activeCourseIds: [])
+        let hits = try await reopened.search("field observations", scope: .everywhere)
         #expect(hits.first?.document?.page == 1)
         #expect(hits.first?.document?.recognizedText == true)
-        #expect(try await reopened.search("embedded textbook", scope: .everywhere, activeCourseIds: []).first?.document?.page == 0)
+        #expect(try await reopened.search("embedded textbook", scope: .everywhere).first?.document?.page == 0)
 
         try await reopened.removeRecognizedText()
         #expect(try await reopened.nextOCRPage(resourceKey: asset.id, version: asset.relativePath) == 0)
-        #expect(try await reopened.search("field observations", scope: .everywhere, activeCourseIds: []).isEmpty)
-        #expect(try await reopened.search("embedded textbook", scope: .everywhere, activeCourseIds: []).first?.document?.page == 0)
+        #expect(try await reopened.search("field observations", scope: .everywhere).isEmpty)
+        #expect(try await reopened.search("embedded textbook", scope: .everywhere).first?.document?.page == 0)
         try await reopened.appendOCRBatch(first, asset: asset, resource: nil)
 
         let original = asset
@@ -524,7 +675,7 @@ import Testing
         try await reopened.replaceDocument(asset: asset, resource: nil, pages: [])
         try await reopened.appendOCRBatch(first, asset: original, resource: nil)
         #expect(try await reopened.nextOCRPage(resourceKey: asset.id, version: asset.relativePath) == 0)
-        #expect(try await reopened.search("field observations", scope: .everywhere, activeCourseIds: []).isEmpty)
+        #expect(try await reopened.search("field observations", scope: .everywhere).isEmpty)
     }
 
     @Test func launchCheckListsOnlySavedFilesWhoseTextOrScanIsMissingOrOld() async throws {
@@ -574,7 +725,7 @@ import Testing
         }
 
         let migrated = try SearchDatabase(url: url)
-        #expect(try await migrated.search("archived reading", scope: .everywhere, activeCourseIds: []).map(\.id) == ["old"])
+        #expect(try await migrated.search("archived reading", scope: .everywhere).map(\.id) == ["old"])
         #expect(try await migrated.nextOCRPage(resourceKey: "file", version: "original.pdf") == 0)
     }
 
@@ -606,10 +757,48 @@ import Testing
         }
 
         let migrated = try SearchDatabase(url: url)
-        #expect(try await migrated.search("plan", scope: .everywhere, activeCourseIds: []).isEmpty)
-        #expect(try await migrated.search("30", scope: .everywhere, activeCourseIds: []).isEmpty)
-        #expect(try await migrated.search("statistik", scope: .everywhere, activeCourseIds: []).map(\.id) == ["plan-12-34"])
-        #expect(try await migrated.search("opgave 3", scope: .everywhere, activeCourseIds: []).map(\.id) == ["task-3077"])
+        #expect(try await migrated.search("plan", scope: .everywhere).isEmpty)
+        #expect(try await migrated.search("30", scope: .everywhere).isEmpty)
+        #expect(try await migrated.search("statistik", scope: .everywhere).map(\.id) == ["plan-12-34"])
+        #expect(try await migrated.search("opgave 3", scope: .everywhere).map(\.id) == ["task-3077"])
+    }
+
+    @Test func lettersIndexedByAnEarlierReleaseAreSpelledOutOnce() async throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("search.sqlite")
+        let current = try SearchDatabase(url: url)
+        try await current.update(group: "plans-12", hits: [
+            SearchHit(id: "plan", kind: .plan, title: "Notes by Łukasz", detail: "Große Straße"),
+            SearchHit(id: "other", kind: .plan, title: "Statistik"),
+        ], complete: true)
+        try await current.close()
+
+        func change(_ statements: String) throws {
+            var database: OpaquePointer?
+            let opened = sqlite3_open_v2(url.path, &database, SQLITE_OPEN_READWRITE, nil)
+            defer { sqlite3_close(database) }
+            try #require(opened == SQLITE_OK)
+            try #require(sqlite3_exec(database, statements, nil, nil, nil) == SQLITE_OK)
+        }
+        // Earlier releases kept every letter but "ø" and "æ" as it was written.
+        try change("""
+            UPDATE search_records SET title = 'notes by łukasz', detail = 'große straße' WHERE hit_id = 'plan';
+            DELETE FROM search_versions WHERE collection = 'text-fold';
+            CREATE TRIGGER refused BEFORE UPDATE ON search_records BEGIN SELECT RAISE(FAIL, 'full'); END;
+            """)
+
+        // A respelling that fails, as on a full disk, leaves a search that works, and is tried again.
+        let unchanged = try SearchDatabase(url: url)
+        #expect(try await unchanged.search("statistik", scope: .everywhere).map(\.id) == ["other"])
+        try await unchanged.close()
+        try change("DROP TRIGGER refused;")
+
+        let migrated = try SearchDatabase(url: url)
+        for query in ["lukasz", "Łukasz", "strasse", "Straße"] {
+            #expect(try await migrated.search(query, scope: .everywhere).map(\.id) == ["plan"], "\(query)")
+        }
+        #expect(try await migrated.search("statistik", scope: .everywhere).map(\.id) == ["other"])
     }
 
     @Test func everyPageOfOneDocumentCountsAsOneResult() async throws {
@@ -626,7 +815,7 @@ import Testing
             SearchHit(id: "plan-b", kind: .plan, title: "Regression, uge 6"),
         ], complete: true)
 
-        let hits = try await db.search("regression", scope: .everywhere, activeCourseIds: [], limit: 3)
+        let hits = try await db.search("regression", scope: .everywhere, limit: 3)
         #expect(Set(hits.map { $0.document?.resourceKey ?? $0.id }) == ["plan-a", "plan-b", asset.id])
         #expect(hits.filter { $0.document != nil }.count == SearchDatabase.pagesPerDocument)
     }
@@ -645,7 +834,7 @@ import Testing
         try await db.update(group: "files", hits: [file, SearchHit(id: "material-b", kind: .material, title: "Regression B.pdf")],
                             complete: true)
 
-        let hits = try await db.search("", scope: .everywhere, activeCourseIds: [], fileExtension: "pdf", limit: 2)
+        let hits = try await db.search("", scope: .everywhere, fileExtension: "pdf", limit: 2)
         #expect(hits.contains { $0.id == "material-a" })
         #expect(hits.contains { $0.document?.resourceKey == saved.id })
         #expect(hits.contains { $0.id == "material-b" }, "The file's text took the next file's place")
@@ -669,104 +858,9 @@ import Testing
         try await db.update(group: "materials", hits: hits, complete: true)
 
         for (limit, pages) in [(61, 183), (200, 210)] {
-            let found = try await db.search("lecture", scope: .everywhere, activeCourseIds: [], limit: limit)
+            let found = try await db.search("lecture", scope: .everywhere, limit: limit)
             #expect(found.filter { $0.document != nil }.count == pages, "limit \(limit)")
         }
-    }
-
-    @Test func resultsAndTheirOrderMatchTheBuiltInRank() async throws {
-        let root = temporaryRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let url = root.appendingPathComponent("search.sqlite")
-        let db = try SearchDatabase(url: url)
-        let now = Date(timeIntervalSince1970: 1_790_000_000)
-        let words = ["lecture", "budget", "market", "theory", "reading", "method", "analysis", "model", "policy", "session"]
-        var seed: UInt64 = 42
-        func random(_ count: Int) -> Int {
-            seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
-            return Int((seed >> 33) % UInt64(count))
-        }
-        func text(_ count: Int) -> String {
-            (0..<count).map { _ in random(4) == 0 ? words[random(words.count)] : "filler\(random(300))" }.joined(separator: " ")
-        }
-        for course in 0..<2 {
-            var hits = (0..<150).map { n -> SearchHit in
-                let kind: SearchKind = [.plan, .announcement, .event, .task][n % 4]
-                return SearchHit(id: "\(kind.rawValue)-\(course)-\(n)", kind: kind,
-                                 title: "\(words[random(words.count)]) \(n) \(words[random(words.count)])",
-                                 detail: text(5 + random(40)), courseId: course,
-                                 date: now.addingTimeInterval(Double(random(200) - 100) * 86_400))
-            }
-            for n in 0..<25 {
-                let title = n == 0 ? "Onlytitle \(course).pdf" : "\(words[random(words.count)]) \(n).pdf"
-                let resource = Resource(elementId: course * 100 + n, elementType: "LearningToolElement", title: title, courseId: course)
-                hits.append(SearchHit(id: "material-\(resource.id)", kind: .material, title: title, courseId: course,
-                                      fileExtension: "pdf", resource: resource))
-                let asset = LocalAsset(id: resource.id, relativePath: "\(course)-\(n).pdf", displayName: title, byteCount: 1,
-                                       contentType: "application/pdf", courseId: course, downloadedAt: .distantPast)
-                try await db.replaceDocument(asset: asset, resource: resource, pages: (0..<8).map {
-                    DocumentSearchPage(index: $0, text: text(20 + random(60)) + (n == 1 && $0 == 5 ? " onlypage" : ""))
-                })
-            }
-            try await db.update(group: "course-\(course)", hits: hits, complete: true)
-        }
-
-        let builtIn = try SearchDatabase(url: url, rank: "bm25(8.0, 1.0)")
-        // Common, prefix, rare, title only, page text only, several words, a phrase and no match.
-        for query in ["lecture", "l", "le", "lec", "filler7", "filler123", "onlytitle", "onlypage", "lecture budget",
-                      "market l filler1", "\"market theory\"", "missing"] {
-            for (limit, scope) in [(1, SearchScope.everywhere), (61, .everywhere), (200, .everywhere), (501, .everywhere), (61, .course(1))] {
-                let expected = try await builtIn.search(query, scope: scope, activeCourseIds: [], limit: limit, now: now)
-                let found = try await db.search(query, scope: scope, activeCourseIds: [], limit: limit, now: now)
-                #expect(expected.isEmpty == (query == "missing"))
-                #expect(found == expected, "\(query), limit \(limit), \(scope)")
-            }
-        }
-        try await db.close()
-
-        // The scores themselves, so a rank that only keeps the order fails.
-        var database: OpaquePointer?
-        let opened = sqlite3_open_v2(url.path, &database, SQLITE_OPEN_READONLY, nil)
-        defer { sqlite3_close(database) }
-        try #require(opened == SQLITE_OK)
-        try SearchRank.register(on: #require(database))
-        for match in ["lecture", "l*", "lec*", "onlypage", "lecture budget", "market l* filler1*", "\"market theory\"", "title: budget"] {
-            var statement: OpaquePointer?
-            try #require(sqlite3_prepare_v2(database, """
-                SELECT \(SearchRank.function.dropLast(2))(search_text), bm25(search_text, 8.0, 1.0)
-                FROM search_text WHERE search_text MATCH '\(match)'
-                """, -1, &statement, nil) == SQLITE_OK)
-            defer { sqlite3_finalize(statement) }
-            var rows = 0
-            var different = 0
-            var status = sqlite3_step(statement)
-            while status == SQLITE_ROW {
-                rows += 1
-                if sqlite3_column_double(statement, 0) != sqlite3_column_double(statement, 1) { different += 1 }
-                status = sqlite3_step(statement)
-            }
-            #expect(status == SQLITE_DONE)
-            #expect(rows > 0, "\(match)")
-            #expect(different == 0, "\(different) of \(rows) scores differ for \(match)")
-        }
-    }
-
-    /// Row lengths come from FTS5's own table. A trap on damaged bytes would close Laer, so they have to fail the search.
-    /// macOS lets nobody write to that table, so this checks the bytes without a database.
-    @Test func damagedRowLengthsAreRejected() {
-        func length(_ bytes: [UInt8]) -> Int? { bytes.withUnsafeBytes { SearchRank.length(in: $0) } }
-        #expect(length([2, 1]) == 3)
-        #expect(length([0, 0]) == 0)
-        #expect(length([0x81, 0x00, 10]) == 138)
-        let largest: [UInt8] = [0x87, 0xff, 0xff, 0xff, 0x7f]
-        #expect(length(largest + largest) == 2 * Int(Int32.max))
-
-        let damaged: [[UInt8]] = [
-            Array(repeating: 0xff, count: 8) + [0x7f, 1], Array(repeating: 0xff, count: 9) + [0x7f, 1],
-            Array(repeating: 0x80, count: 9) + [1, 2], [2] + Array(repeating: 0x80, count: 5) + [1],
-            [0x88, 0x80, 0x80, 0x80, 0x00, 1], [], [5], [5, 0x81], [5, 5, 5], [5, 5, 0x80],
-        ]
-        for bytes in damaged { #expect(length(bytes) == nil, "\(bytes)") }
     }
 
     /// Released versions refuse a higher schema version and only a rebuild in Settings recovers from it.
@@ -777,7 +871,7 @@ import Testing
         let url = root.appendingPathComponent("search.sqlite")
         let db = try SearchDatabase(url: url)
         try await db.update(group: "plans", hits: [SearchHit(id: "plan-1", kind: .plan, title: "Lecture 1")], complete: true)
-        #expect(try await db.search("lec", scope: .everywhere, activeCourseIds: []).map(\.id) == ["plan-1"])
+        #expect(try await db.search("lec", scope: .everywhere).map(\.id) == ["plan-1"])
         try await db.close()
 
         #expect(try scalarSQL("PRAGMA user_version", at: url) == 5)
@@ -827,7 +921,7 @@ import Testing
         ])
 
         // Each result once: title hits stay ahead of detail-only hits even if detail-only hits are newer.
-        let course10 = try await db.search("budget", scope: .course(10), activeCourseIds: [], limit: 10, now: now)
+        let course10 = try await db.search("budget", scope: .course(10), limit: 10, now: now)
         let ids = course10.map(\.id)
         #expect(ids.count == Set(ids).count)
         #expect(Set(ids.prefix(4)) == ["plan-a", "plan-b", "plan-c", "material-7"])
@@ -838,25 +932,25 @@ import Testing
         #expect(!ids.contains("task-20"))
 
         // Course scope filter.
-        let course20 = try await db.search("budget", scope: .course(20), activeCourseIds: [], limit: 10, now: now)
+        let course20 = try await db.search("budget", scope: .course(20), limit: 10, now: now)
         #expect(course20.map(\.id) == ["task-20"])
 
         // Kind filter that leaves only detail matches.
-        let postsOnly = try await db.search("budget", scope: .everywhere, activeCourseIds: [], kinds: [.announcement], limit: 10, now: now)
+        let postsOnly = try await db.search("budget", scope: .everywhere, kinds: [.announcement], limit: 10, now: now)
         #expect(Set(postsOnly.map(\.id)) == ["post-1", "post-2"])
 
         // File extension filter keeps the file and its pages.
-        let pdfsOnly = try await db.search("budget", scope: .everywhere, activeCourseIds: [], fileExtension: "pdf", limit: 10, now: now)
+        let pdfsOnly = try await db.search("budget", scope: .everywhere, fileExtension: "pdf", limit: 10, now: now)
         #expect(pdfsOnly.contains { $0.id == "material-7" })
         #expect(pdfsOnly.contains { $0.document?.resourceKey == savedResource.id })
 
         // A word only in the file's text returns page + excerpt.
-        let bodyOnly = try await db.search("uniquebodyonly", scope: .everywhere, activeCourseIds: [], limit: 10, now: now)
+        let bodyOnly = try await db.search("uniquebodyonly", scope: .everywhere, limit: 10, now: now)
         #expect(bodyOnly.count == 1)
         #expect(bodyOnly.first?.document?.page == 1)
         #expect(bodyOnly.first?.excerpt?.contains("Uniquebodyonly") == true)
 
         // No-match returns empty cleanly.
-        #expect(try await db.search("no-such-term-xyz", scope: .everywhere, activeCourseIds: [], limit: 10, now: now).isEmpty)
+        #expect(try await db.search("no-such-term-xyz", scope: .everywhere, limit: 10, now: now).isEmpty)
     }
 }

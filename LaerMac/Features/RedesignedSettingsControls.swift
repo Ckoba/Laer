@@ -127,7 +127,12 @@ struct SettingsTextButton: View {
     }
 }
 
-/// When a control shares focus with its group, the group supplies the highlighted member.
+/// One of several buttons the keyboard reaches as a group, where the arrow keys choose.
+struct SettingsButtonGroup {
+    let selected: Bool
+    let focused: Bool
+}
+
 struct SettingsButton<Label: View>: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.isEnabled) private var isEnabled
@@ -137,11 +142,11 @@ struct SettingsButton<Label: View>: View {
     var fill: Color = .clear
     var edge: Color = .clear
     var radius: CGFloat = Radius.m
-    var groupFocused = false
     var focus: FocusState<Bool>.Binding?
     var focusFill: Color?
-    var selected = false
-    var usesGroupFocus = false
+    var group: SettingsButtonGroup?
+    /// The button has a shape at rest, as a segment of a switch does, so the pointer adds no fill. One with a `fill` says so by it.
+    var shaped = false
     var role: ButtonRole?
     let action: () -> Void
     @ViewBuilder let label: () -> Label
@@ -151,10 +156,10 @@ struct SettingsButton<Label: View>: View {
         Button(role: role, action: action, label: label)
             .buttonStyle(Style(
                 fill: fill, edge: edge, radius: radius, tokens: tokens,
-                focusFill: focusFill ?? (selected ? tokens.selection : tokens.focus),
-                focused: (focus?.wrappedValue ?? focused) || groupFocused, hovered: hovered && isEnabled
+                focusFill: focusFill ?? (group?.selected == true ? tokens.selection : tokens.focus),
+                focused: (focus?.wrappedValue ?? focused) || group.map { $0.selected && $0.focused } == true, hovered: hovered && isEnabled && !shaped && fill == .clear
             ))
-            .focusable(!usesGroupFocus, interactions: .activate)
+            .focusable(group == nil, interactions: .activate)
             .focusEffectDisabled()
             .focused(focus ?? $focused)
             .highlightOnHover { hovered = $0 }
@@ -196,7 +201,6 @@ struct SettingsSwitch: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isEnabled) private var isEnabled
     @FocusState private var focused: Bool
-    @State private var hovered = false
 
     let title: String
     @Binding var isOn: Bool
@@ -205,7 +209,7 @@ struct SettingsSwitch: View {
         let colors = SettingsColors(scheme: scheme)
         Button {
             let animation = NewHomeInput.pointerAnimation(
-                .spring(duration: 0.22, bounce: 0.15), pointer: NewHomeInput.isPointer, reduceMotion: reduceMotion
+                Motion.pop, pointer: NewHomeInput.isPointer, reduceMotion: reduceMotion
             )
             NewHomeInput.animate(animation) { isOn.toggle() }
         } label: {
@@ -213,7 +217,7 @@ struct SettingsSwitch: View {
                 .fill(isOn ? colors.ui.sentBubble : colors.switchOff)
                 .overlay {
                     Capsule()
-                        .fill((hovered || focused) ? (isOn ? colors.ui.sentInk : colors.ui.text).opacity(0.17) : .clear)
+                        .fill(focused ? (isOn ? colors.ui.sentInk : colors.ui.text).opacity(0.17) : .clear)
                 }
                 .overlay {
                     Circle()
@@ -230,7 +234,6 @@ struct SettingsSwitch: View {
         .focusable(interactions: .activate)
         .focusEffectDisabled()
         .focused($focused)
-        .highlightOnHover { hovered = $0 && isEnabled }
         .opacity(isEnabled ? 1 : 0.46)
         .accessibilityRepresentation {
             Toggle(title, isOn: $isOn)

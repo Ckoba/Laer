@@ -14,7 +14,7 @@ enum Space {
     static var s24: CGFloat { 24 }
     static var s32: CGFloat { 32 }
     static var s48: CGFloat { 48 }
-    /// Row text from the edge of its fill (the redesigned interface's lists and sidebar).
+    /// Row text from the edge of its fill.
     static var rowInset: CGFloat { s8 }
     /// The inner padding of a popover, card or panel.
     static var cardPad: CGFloat { s12 }
@@ -22,7 +22,7 @@ enum Space {
     static var section: CGFloat { s16 }
     /// Between larger blocks of one page.
     static var block: CGFloat { s24 }
-    /// A redesigned page's edge, a little tighter than the classic `page` (owner, 10 Dec 2026: "zoomed
+    /// A page's edge, a little tighter than `page` (owner, 10 Dec 2026: "zoomed
     /// out a little"). Home keeps its own inset for the 13-inch fit.
     static var pageEdge: CGFloat { 20 }
     /// The one inset between a screen's edge and its title, cards and row text.
@@ -30,8 +30,9 @@ enum Space {
 }
 
 /// Circles use `Circle()`, never a radius; a bar whose ends are half its height uses `Capsule()`.
-/// The redesigned interface uses five radii (owner, 10 Dec 2026): `chip` 4, `small` 6, `m` 8,
-/// `popover` 12, `card` 20. `s`, `l` and `panel` belong to the classic interface.
+/// The interface uses five radii (owner, 10 Dec 2026): `chip` 4, `small` 6, `m` 8,
+/// `popover` 12, `card` 20. `s` is the sidebar's
+/// disclosure button and `panel` the window's inner container.
 enum Radius {
     /// Chips and tiny fills.
     static var chip: CGFloat { 4 }
@@ -44,23 +45,22 @@ enum Radius {
     /// A screen's one raised card.
     static var card: CGFloat { 20 }
     static var s: CGFloat { 5 }
-    static var l: CGFloat { 14 }
-    /// The inner container and the palette.
+    /// The window's inner container.
     static var panel: CGFloat { 16 }
 }
 
 enum Size {
     static var control: CGFloat { 28 }
     static var controlSmall: CGFloat { 24 }
-    /// A floating glass bar (Home's notification filter, Messages' search): the one taller control.
-    static var controlGlass: CGFloat { 34 }
-    /// A dense list row in the redesigned interface (files, resources, pinned plans).
+    /// A floating bar (Home's notification filter, Messages' search): the one taller control.
+    static var controlFloating: CGFloat { 34 }
+    /// A dense list row (files, resources, pinned plans).
     static var listRowCompact: CGFloat { 28 }
     static var icon: CGFloat { 16 }
     static var iconSmall: CGFloat { 12 }
     static var readingColumn: CGFloat { 720 }
     /// The measure of running prose only (rich-text bodies, plan descriptions, updates, messages,
-    /// text areas), leading-aligned with `.readingWidth()`. Titles, tabs and rows fill the page.
+    /// text areas), leading-aligned. Titles, tabs and rows fill the page.
     static var readingMax: CGFloat { 760 }
     /// The one inset between a screen's edge and its title, cards and row text.
     static var contentInset: CGFloat { Space.page }
@@ -80,8 +80,6 @@ enum Size {
     static var sidebarRow: CGFloat { 28 }
     /// The height of a course's tab row; tab rows touch.
     static var sidebarChildRow: CGFloat { 28 }
-    static var sidebarSymbol: CGFloat { 17 }
-    static var courseMonogram: CGFloat { 22 }
     /// A list row's minimum height (`ListRow`).
     static var listRow: CGFloat { 44 }
     /// The one height of a page title's row, so every page's title sits on the same baseline.
@@ -89,21 +87,33 @@ enum Size {
     /// The frame's inset round the content card: the strip along the window's right and bottom
     /// edges, equal to the sidebar's row inset on the left.
     static var frameEdge: CGFloat { 8 }
-    static var palette: CGFloat { 560 }
 }
 
 enum ReaderChrome {
     static var trailingInset: CGFloat { 14 }
-    static var actionHeight: CGFloat { 36 }
-    static var actionTarget: CGFloat { 26 }
-    static var findTop: CGFloat { 48 }
+    /// The reader's bar has the course head's height and line, so the two rows read as one across the divider.
+    static var actionHeight: CGFloat { Size.control }
+    static var actionTarget: CGFloat { Size.controlSmall }
+    static var findTop: CGFloat { 44 }
     /// The row the floating actions occupy at the top of the reader. The document fills the reader
     /// under it, and keeps this much clear at rest.
-    static var chromeHeight: CGFloat { 44 }
-    static var findHeight: CGFloat { 38 }
+    static var chromeHeight: CGFloat { 40 }
+    static var findHeight: CGFloat { 34 }
     static var findWidth: CGFloat { 316 }
     static var countWidth: CGFloat { 76 }
     static var separatorHeight: CGFloat { 14 }
+    /// One line weight, and a size per shape so all look equally large: wide, corner-to-corner and full-square shapes
+    /// come out bigger than round ones at the same point size.
+    static func glyph(_ symbol: String) -> Font {
+        let size: CGFloat = switch symbol {
+        case Symbol.readerFocus: 12
+        case Symbol.close: 12.5
+        case Symbol.readerExpand, Symbol.readerContract: 13
+        case Symbol.markup: 14.5
+        default: 13.5
+        }
+        return .system(size: size, weight: .regular)
+    }
     static var separatorWidth: CGFloat { 0.5 }
     @MainActor static let queryFont = NSFont.systemFont(ofSize: 13, weight: .medium)
 }
@@ -118,6 +128,8 @@ enum TypeScale {
     static var heading: CGFloat { 20 }
     /// A plan title, conversation header, popover or sheet title.
     static var subheading: CGFloat { 16 }
+    /// A plan's title in the Plans list.
+    static var lecture: CGFloat { 15 }
     /// Content: rows, descriptions, messages.
     static var body: CGFloat { 14 }
     /// Sidebar rows, buttons, tabs, menu items, field text.
@@ -137,7 +149,9 @@ enum GlyphSize {
     /// A glyph in a control or button.
     static var control: CGFloat { 13 }
     /// A source-list row's glyph.
-    static var sidebar: CGFloat { 14 }
+    static var sidebar: CGFloat { 15 }
+    /// The house is drawn larger than the glyphs beside it at the same size.
+    static var sidebarHome: CGFloat { 14 }
     /// A list row's leading icon.
     static var row: CGFloat { 15 }
     /// An empty state's glyph.
@@ -145,29 +159,21 @@ enum GlyphSize {
 }
 
 /// Interface text is 500, titles (15 and 17) 600, course text 400 (`body`).
-/// `t11`, `t12` and `t13` sit on `TypeScale`; `t15`, `title`, `group` and `groupCount` are the
-/// classic interface's only, and the redesigned one uses `subheading` or `display` instead.
+/// `t11`, `t12` and `t13` sit on `TypeScale`; new text uses the names below them.
 enum Type {
-    static let courseMonogram: Font = .system(size: TypeScale.micro, weight: .semibold)
     static let t11: Font = .system(size: TypeScale.micro, weight: .medium)
     static let t12: Font = .system(size: TypeScale.caption, weight: .medium)
     static let t13: Font = control
 
-    // The redesigned interface's scale (`TypeScale`) as fonts.
-    static let display: Font = .system(size: TypeScale.display)
-    static let heading: Font = .system(size: TypeScale.heading, weight: .semibold)
+    // The scale (`TypeScale`) as fonts.
     static let subheading: Font = .system(size: TypeScale.subheading, weight: .semibold)
     static let control: Font = .system(size: TypeScale.control, weight: .medium)
     static let caption: Font = .system(size: TypeScale.caption)
     static let captionEmphasis: Font = .system(size: TypeScale.caption, weight: .medium)
-    static let micro: Font = .system(size: TypeScale.micro, weight: .semibold)
     /// Course text and messages: what people read rather than scan.
     static let body: Font = .system(size: 13)
-    static let t15: Font = .system(size: 15, weight: .semibold)
     /// A screen's own title (Home's date, Upcoming, a course name).
     static let title: Font = .system(size: 22, weight: .bold)
-    /// Small uppercase-free group labels over sections, in the source list and on screens.
-    static let section: Font = .system(size: 11, weight: .semibold)
     /// A list group's or page section's header, and the count after it (same size, regular).
     static let group: Font = .system(size: 15, weight: .semibold)
     static let groupCount: Font = .system(size: 15)
@@ -178,9 +184,11 @@ enum Type {
 
 extension Color {
     static let stage = dynamic(light: 0xFFFFFF, dark: 0x191919)
+    /// Round a page in the reader: a step off the paper in Light, so each page's edge shows with no shadow or line.
+    static let readerStage = dynamic(light: 0xF5F5F4, dark: 0x191919)
     static let chrome = dynamic(light: 0xF3F3F3, dark: 0x222222)
     /// The outer frame: the rail and top bar, and the thin strip along the right and bottom.
-    static let rail = dynamic(light: 0xE2E2E2, dark: 0x2C2C2C)
+    static let rail = dynamic(light: 0xEDEDEC, dark: 0x151516)
     static let raised = dynamic(light: 0xF7F7F7, dark: 0x303030)
     static let border = dynamic(light: 0xE3E3E3, dark: 0x2E2E2E)
     static let borderStrong = dynamic(light: 0xCCCCCC, dark: 0x404040)
@@ -196,8 +204,8 @@ extension Color {
     static let selected = dynamic(light: (0x000000, 0.08), dark: (0xFFFFFF, 0.10))
     /// The source list and rail sit on the frame colour, where `selected` is faint: a clearly
     /// darker (lighter in dark) neutral wash for the chosen row, and a lighter one for hover.
-    static let sidebarSelected = dynamic(light: (0x000000, 0.13), dark: (0xFFFFFF, 0.15))
-    static let sidebarHover = dynamic(light: (0x000000, 0.06), dark: (0xFFFFFF, 0.07))
+    static let sidebarSelected = dynamic(light: (0x000000, 0.075), dark: (0xFFFFFF, 0.10))
+    static let sidebarHover = dynamic(light: (0x000000, 0.04), dark: (0xFFFFFF, 0.05))
     /// The tree guide under an open course in the source list: a quiet structural line, like Finder's or
     /// Xcode's navigator. Decorative (the indent and the selected fill carry the hierarchy), so it sits
     /// below 3:1 on the rail on purpose.
@@ -210,15 +218,11 @@ extension Color {
     static let accent = Color(nsColor: .controlAccentColor)
     /// The primary button.
     static let accentFill = Color(nsColor: .controlAccentColor)
-    /// A light neutral wash: today's column, quiet blocks.
-    static let accentTint = dynamic(light: (0x000000, 0.05), dark: (0xFFFFFF, 0.07))
     /// Text on `accentFill`.
     static let onAccent = Color.white
     /// A disabled primary button's fill and label: the native disabled look.
     static let disabledFill = Color(nsColor: .quaternaryLabelColor)
     static let disabledLabel = Color(nsColor: .tertiaryLabelColor)
-    /// The chosen segment in a segmented control, clearly lifted off its track in both themes.
-    static let segmentSelected = dynamic(light: 0xFFFFFF, dark: 0x4A4A4A)
     /// A third text level, below `textMuted`: ended events, hints. Keeps WCAG AA (4.5:1) on `stage`:
     /// about 4.9:1 on white and 5.1:1 on the dark stage.
     static let textFaint = dynamic(light: 0x707070, dark: 0x8A8A8A)
@@ -242,10 +246,11 @@ extension Color {
         dynamic(light: 0x7163C7, dark: 0xACA4FF), // indigo, 248
     ]
 
-    static let scrim = dynamic(light: (0x000000, 0.35), dark: (0x000000, 0.55))
     static let shadowPopup = dynamic(light: (0x000000, 0.12), dark: (0x000000, 0.40))
 
     static let success = dynamic(light: 0x1E7F3C, dark: 0x4CC26B)
+    /// `success` on the reader's floating controls, deep enough for 3:1 on a pressed button over a black slide.
+    static let readerChromeSuccess = dynamic(light: 0x187032, dark: 0x4CC26B)
     /// A filled success control under white ink: deep enough for 4:1 against white in both appearances.
     static let successFill = dynamic(light: 0x1E7F3C, dark: 0x2A8C48)
     static let danger = dynamic(light: 0xC62828, dark: 0xFF6B60)
@@ -285,11 +290,16 @@ enum Motion {
     static let crossfade: Animation = .easeOut(duration: 0.15)
     /// The notification filter icons and the magnifier sliding as the search opens or closes. Gentle at
     /// both ends so the travel reads as motion, not a cut.
-    static let searchSlide: Animation = .timingCurve(0.4, 0, 0.2, 1, duration: 0.45)
-    /// The search field easing in after that slide; it is started late, in `NewHomeNotifications`.
-    static let searchReveal: Animation = .timingCurve(0.2, 0, 0, 1, duration: 0.3).delay(0.25)
+    static let searchSlide: Animation = .timingCurve(0.4, 0, 0.2, 1, duration: 0.22)
+    /// The search field easing in over that slide's end, so both are done together: it was opened to type in.
+    static let searchReveal: Animation = .timingCurve(0.2, 0, 0, 1, duration: 0.15).delay(0.07)
     /// A small control appearing beside a field, with a hint of settle.
     static let pop: Animation = .spring(duration: 0.2, bounce: 0.1)
+    /// A message just sent rising into its place, with a hint of settle.
+    static let sent: Animation = .spring(duration: 0.25, bounce: 0.1)
+    /// The same strong ease-out for the list gliding to a plan: long enough to show which way it went.
+    static let glideSeconds: TimeInterval = 0.32
+    static let glide: Animation = .timingCurve(0.23, 1, 0.32, 1, duration: glideSeconds)
     /// How long a spinner waits before it shows.
     static let spinnerDelay: Duration = .milliseconds(180)
     /// How long the sign-in check stays before Home takes over: one beat to read it.
@@ -340,13 +350,11 @@ extension View {
         }
     }
 
+    /// The same way in and out for what a hover shows or fills, where its flag is set without an animation of its own.
+    func fadesOut(_ isShown: Bool) -> some View { motion(isShown ? nil : Motion.fast, value: isShown) }
+
     /// `.animation(_:value:)` that turns off under Reduce Motion.
     func motion<Value: Equatable>(_ animation: Animation?, value: Value) -> some View {
         modifier(MotionModifier(animation: animation, value: value))
-    }
-
-    /// The one shadow, for floating surfaces only.
-    func floatShadow() -> some View {
-        shadow(color: .shadowPopup, radius: 12, x: 0, y: 8)
     }
 }

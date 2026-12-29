@@ -212,7 +212,7 @@ struct SignInOverlay: View {
     private func signInPill(_ step: PillStep) -> some View {
         let isAction = if case .action = step { true } else { false }
         let signedIn = step == .signedIn
-        // Dark while it is the action, quiet glass while Laer waits, green once signed in.
+        // Dark while it is the action, a quiet surface while Laer waits, green once signed in.
         let ink: Color = signedIn ? .white : isAction ? tokens.primaryInk : tokens.text
         let focus = NewUITokens.FocusAppearance(onSolid: ink)
         let content = ZStack {
@@ -248,7 +248,7 @@ struct SignInOverlay: View {
             .foregroundStyle(ink)
             .background {
                 ZStack {
-                    OnboardingGlass(shape: Capsule()).opacity(isAction || signedIn ? 0 : 1)
+                    SignInSurface(shape: Capsule()).opacity(isAction || signedIn ? 0 : 1)
                     Capsule().fill(tokens.primaryFill).opacity(isAction ? 1 : 0)
                     Capsule().fill(Color.successFill).opacity(signedIn ? 1 : 0)
                 }
@@ -327,7 +327,7 @@ struct SignInOverlay: View {
             .padding(.leading, 16)
             .padding(.trailing, 10)
             .frame(height: inputHeight)
-            .background { OnboardingGlass() }
+            .background { SignInSurface() }
 
             let feedback = search.feedback(matches: matches, directory: directory)
             if let feedback { feedbackPanel(feedback, fallback: matches.first) }
@@ -370,7 +370,7 @@ struct SignInOverlay: View {
             }
         }
         .padding(6)
-        .background { OnboardingGlass() }
+        .background { SignInSurface() }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Matching institutions")
     }
@@ -400,7 +400,7 @@ struct SignInOverlay: View {
         .padding(.trailing, 10)
         .padding(.vertical, 8)
         .frame(minHeight: inputHeight)
-        .background { OnboardingGlass() }
+        .background { SignInSurface() }
     }
 
     private func schoolIcon(_ site: Site, selected: Bool) -> some View {
@@ -445,7 +445,7 @@ struct SignInOverlay: View {
             }
             if search.canLookUp {
                 quiet("Look up school") { search.startLookup() }
-                    .background { OnboardingGlass() }
+                    .background { SignInSurface() }
             }
         case .noMatch, .lookupUnavailable:
             notice(feedback == .noMatch ? Symbol.search : Symbol.error) {
@@ -469,26 +469,19 @@ struct SignInOverlay: View {
     private func notice<Content: View, Action: View>(
         _ symbol: String, @ViewBuilder content: () -> Content, @ViewBuilder action: () -> Action
     ) -> some View {
-        notice(content: content, action: action) {
-            if symbol == Symbol.error {
-                // A solid badge with a contrasting mark: the hierarchical tint fades to a dim disc on dark glass.
-                Image(systemName: symbol)
-                    .symbolRenderingMode(.palette)
-                    .foregroundStyle(tokens.courseOverdueMark, tokens.courseOverdue)
-            } else {
-                Image(systemName: symbol)
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(tokens.muted)
-            }
-        }
-    }
-
-    private func notice<Content: View, Action: View, Icon: View>(
-        @ViewBuilder content: () -> Content, @ViewBuilder action: () -> Action,
-        @ViewBuilder icon: () -> Icon
-    ) -> some View {
         HStack(spacing: 10) {
-            ZStack(content: icon)
+            ZStack {
+                if symbol == Symbol.error {
+                    // A solid badge with a contrasting mark: the hierarchical tint fades to a dim disc on the dark surface.
+                    Image(systemName: symbol)
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(tokens.courseOverdueMark, tokens.courseOverdue)
+                } else {
+                    Image(systemName: symbol)
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(tokens.muted)
+                }
+            }
             .frame(width: iconColumn, height: 20)
             .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3, content: content)
@@ -500,7 +493,7 @@ struct SignInOverlay: View {
         .padding(.trailing, 10)
         .padding(.vertical, 8)
         .frame(minHeight: 40)
-        .background { OnboardingGlass() }
+        .background { SignInSurface() }
     }
 
     private var signInProgress: some View {
@@ -517,7 +510,7 @@ struct SignInOverlay: View {
     }
 
     private func primary(_ title: LocalizedStringKey, action: @escaping () -> Void) -> some View {
-        return NewHomeButton(shaped: true, radius: 22, focusAppearance: .init(onSolid: tokens.primaryInk), pressScale: 0.97, action: action) {
+        NewHomeButton(shaped: true, radius: 22, focusAppearance: .init(onSolid: tokens.primaryInk), pressScale: 0.97, action: action) {
             Label(title, systemImage: Symbol.website)
                 .labelStyle(SignInActionLabelStyle())
                 .font(NewUITokens.font(.content, .semibold))

@@ -84,5 +84,32 @@ struct OnDeviceBriefSpecTests {
         })
         #expect(try await writer.digest(Self.chunk).count >= 2)
     }
+
+    /// Readings the model was too busy for are tried again when Laer next looks for briefs to write; ones it could not
+    /// make sense of are not.
+    @available(macOS 27, *)
+    @MainActor @Test(arguments: [true, false]) func aBriefIsTriedAgainAfterABusyModel(isBusy: Bool) async throws {
+        try await withTestModel { model in
+            let plan = CoursePlanFixture.plan(7, "Coasts", files: ["Dunes.pdf", "Tides.pdf", "Syllabus.pdf"])
+            let reading = Resource(planElement: try #require(plan.elements?.last), courseId: 11)
+            await model.files.download(reading)
+            try #require(model.files.saved[reading.id] != nil)
+            let briefs = model.briefs
+            briefs.isEnabled = true
+            defer { briefs.isEnabled = false }
+            var tries = 0
+            briefs.write = {
+                tries += 1
+                if tries == 1 { throw isBusy ? LanguageModelError.rateLimited(.init(resetDate: nil, debugDescription: "")) : OnDeviceBriefError.nothingUsable }
+                return BriefDraft(summary: "Coasts move.", keyQuestions: [], concepts: [])
+            }
+            for _ in 0..<3 {
+                model.scheduleBrief(for: plan, courseId: 11)
+                await briefs.worker?.value
+            }
+            #expect(tries == (isBusy ? 2 : 1), "A finished brief is not written again either")
+            #expect((briefs.generated[plan.planId] != nil) == isBusy)
+        }
+    }
     #endif
 }

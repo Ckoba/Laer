@@ -23,7 +23,8 @@ struct NewCalendarMonth: View {
 
     private let axis: CGFloat = 44
     private let gap: CGFloat = 4
-    private let inset: CGFloat = 12
+    /// Week's and Day's inset, so the heading and the controls stay put between them.
+    private let inset: CGFloat = 10
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
     private var format: Date.FormatStyle {
         Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
@@ -32,7 +33,9 @@ struct NewCalendarMonth: View {
     var body: some View {
         let minimumWidth = axis + 7 * 42 + 7 * gap + inset * 2
         let track = max(42, (max(width, minimumWidth) - axis - 7 * gap - inset * 2) / 7)
-        let rowHeight = max(80, (height - 30 - headerRowHeight) / CGFloat(max(1, weeks.count)))
+        // Room for an all-day chip, an exam and "more" where a day has all three. A second all-day event is under "more".
+        let minimumRow: CGFloat = weeks.contains { $0.days.contains(where: isFullWithAnExam) } ? 28 + 3 * 25 : 80
+        let rowHeight = max(minimumRow, (height - 30 - headerRowHeight) / CGFloat(max(1, weeks.count)))
         let form = lectureForm(track: track)
         let grid = VStack(alignment: .leading, spacing: 0) {
             header(track: track)
@@ -58,15 +61,28 @@ struct NewCalendarMonth: View {
         }
         .frame(height: height)
         .onMoveCommand { move($0, track: track, rowHeight: rowHeight) }
+        // A container, so its name does not replace those of the buttons in it.
+        .accessibilityElement(children: .contain)
         .accessibilityLabel("Month schedule")
     }
 
-    /// The chips a day shows, and how many more it has.
-    private func shown(_ day: ScheduleDay, extraSpans: Int, capacity: Int) -> (items: ArraySlice<NewCalendarChip.Item>, hidden: Int) {
+    private func isFullWithAnExam(_ day: ScheduleDay) -> Bool {
+        day.blocks.contains(where: \.isAllDay)
+            && day.blocks.contains { !$0.isAllDay && OwnExamDay.isExam($0.event) }
+            && day.blocks.count + (deadlines[day.date]?.count ?? 0) > 2
+    }
+
+    /// The chips a day shows, and how many more it has. An exam is never among the rest: a lecture gives way to it.
+    private func shown(_ day: ScheduleDay, extraSpans: Int, capacity: Int) -> (items: [NewCalendarChip.Item], hidden: Int) {
         let entries = day.blocks.filter { !$0.isAllDay }.map(NewCalendarChip.Item.event)
             + (deadlines[day.date] ?? []).map(NewCalendarChip.Item.task)
         let hidden = entries.count + extraSpans > capacity ? max(0, entries.count - capacity + 1) + extraSpans : extraSpans
-        return (entries.prefix(hidden == 0 ? capacity : capacity - 1), hidden)
+        let room = hidden == 0 ? capacity : capacity - 1
+        let exams = entries.indices.filter {
+            if case .event(let block) = entries[$0] { OwnExamDay.isExam(block.event) } else { false }
+        }
+        let kept = Set((exams + entries.indices.filter { !exams.contains($0) }).prefix(room))
+        return (entries.indices.filter(kept.contains).map { entries[$0] }, hidden)
     }
 
     /// Only the days an all-day span crosses keep its lane; the rest start their chips under the date.
@@ -120,12 +136,11 @@ struct NewCalendarMonth: View {
 
     /// The month, with its year only outside this one, as every other date in the new interface.
     static func title(_ anchor: Date, now: Date, style: Date.FormatStyle, calendar: Calendar) -> String {
-        let thisYear = calendar.isDate(anchor, equalTo: now, toGranularity: .year)
-        return anchor.formatted(thisYear ? style.month(.abbreviated) : style.month(.abbreviated).year())
+        anchor.formatted(style.month(.abbreviated).namingYear(of: anchor, now: now, calendar: calendar))
     }
 
     /// A schedule's month title: the bare month (`first`), and the title the person reads (`range`), which
-    /// names the year of any month outside this one ("Dec – Jan 2027", "Dec 2025 – Jan"). Day and Calendar
+    /// names the year of any month outside this one, and both where it spans two ("Dec 2026 – Jan 2027"). Day and Calendar
     /// Week name the month most of the shown days are in.
     static func scheduleTitles(
         days: [Date], byMajority: Bool, now: Date, style: Date.FormatStyle, calendar: Calendar
@@ -141,36 +156,36 @@ struct NewCalendarMonth: View {
             return (name, title(first, now: now, style: style, calendar: calendar))
         }
         // Two months in one year name it once, on the last ("Mar – Apr 2027").
-        let lead = calendar.isDate(first, equalTo: last, toGranularity: .year)
-            ? name : title(first, now: now, style: style, calendar: calendar)
-        return (name, "\(lead) – \(title(last, now: now, style: style, calendar: calendar))")
+        guard !calendar.isDate(first, equalTo: last, toGranularity: .year) else {
+            return (name, "\(name) – \(title(last, now: now, style: style, calendar: calendar))")
+        }
+        return (name, "\(first.formatted(month.year())) – \(last.formatted(month.year()))")
     }
 
     /// A day as an event's time names it, "Wed, Dec 9", with its year only outside this one.
     static func day(_ date: Date, now: Date, style: Date.FormatStyle, calendar: Calendar) -> String {
-        let thisYear = calendar.isDate(date, equalTo: now, toGranularity: .year)
-        let day = style.weekday(.abbreviated).day().month(.abbreviated)
-        return date.formatted(thisYear ? day : day.year())
+        date.formatted(style.weekday(.abbreviated).day().month(.abbreviated).namingYear(of: date, now: now, calendar: calendar))
     }
 
     /// The month in full, with its year only outside this one, as the heading over the grid.
     static func heading(_ anchor: Date, now: Date, style: Date.FormatStyle, calendar: Calendar) -> String {
-        let thisYear = calendar.isDate(anchor, equalTo: now, toGranularity: .year)
-        return anchor.formatted(thisYear ? style.month(.wide) : style.month(.wide).year())
+        anchor.formatted(style.month(.wide).namingYear(of: anchor, now: now, calendar: calendar))
     }
 
     /// What Week's heading says, widest first: the month or months it spans, in full where they fit, then
-    /// abbreviated ("December – January 2027", "Dec – Jan 2027"), each naming a year only outside this one.
+    /// abbreviated, naming a year only outside this one, or both ("December 2026 – January 2027", "Dec 2026 – Jan 2027").
     static func weekHeadings(days: [Date], now: Date, style: Date.FormatStyle, calendar: Calendar) -> [String] {
         guard let first = days.first, let last = days.last else { return [""] }
         func range(wide: Bool) -> String {
             let name: (Date) -> String = { wide ? heading($0, now: now, style: style, calendar: calendar)
                 : title($0, now: now, style: style, calendar: calendar) }
             if calendar.isDate(first, equalTo: last, toGranularity: .month) { return name(first) }
+            let month = style.month(wide ? .wide : .abbreviated)
+            guard calendar.isDate(first, equalTo: last, toGranularity: .year) else {
+                return "\(first.formatted(month.year())) – \(last.formatted(month.year()))"
+            }
             // Two months in one year name it once, on the last.
-            let sameYear = calendar.isDate(first, equalTo: last, toGranularity: .year)
-            let lead = sameYear ? first.formatted(style.month(wide ? .wide : .abbreviated)) : name(first)
-            return "\(lead) – \(name(last))"
+            return "\(first.formatted(month)) – \(name(last))"
         }
         return [range(wide: true), range(wide: false)]
     }
@@ -178,12 +193,9 @@ struct NewCalendarMonth: View {
     /// What Day's heading says, widest first: the weekday and date in full, then abbreviated, then the date alone,
     /// each in the user's locale and naming a year only outside this one.
     static func dayHeadings(_ date: Date, now: Date, style: Date.FormatStyle, calendar: Calendar) -> [String] {
-        let thisYear = calendar.isDate(date, equalTo: now, toGranularity: .year)
-        let full = style.weekday(.wide).day().month(.wide)
-        let short = style.day().month(.abbreviated)
-        return [date.formatted(thisYear ? full : full.year()),
-                day(date, now: now, style: style, calendar: calendar),
-                date.formatted(thisYear ? short : short.year())]
+        [date.formatted(style.weekday(.wide).day().month(.wide).namingYear(of: date, now: now, calendar: calendar)),
+         day(date, now: now, style: style, calendar: calendar),
+         date.formatted(style.day().month(.abbreviated).namingYear(of: date, now: now, calendar: calendar))]
     }
 
     private var periodHeader: some View {
@@ -197,11 +209,11 @@ struct NewCalendarMonth: View {
             NewSchedulePeriodButtons(actions: navigation, mode: .month, isToday: isToday)
             if let accessory { accessory.padding(.leading, Space.s8) }
         }
-        .frame(minHeight: headerRowHeight)
+        .frame(minHeight: headerRowHeight, alignment: .top)
         .padding(.horizontal, inset)
     }
 
-    private var headerRowHeight: CGFloat { accessory == nil ? 24 : Size.controlGlass }
+    private var headerRowHeight: CGFloat { NewHomeScheduleLayout.calendarControlsRow }
 
     private func header(track: CGFloat) -> some View {
         HStack(spacing: gap) {
@@ -229,7 +241,7 @@ struct NewCalendarMonth: View {
         var seen = Set<String>()
         let lectures = weeks.flatMap(\.days).flatMap(\.blocks).compactMap { block -> (title: String, time: String)? in
             guard NewCalendarEventPresentation.isLecture(block) else { return nil }
-            let course = ScheduledEventText(event: block.event, courses: model.courses)
+            let course = ScheduledEventText(event: block.event, courses: model.account?.courses.all ?? [])
             guard course.courseId != nil else { return nil }
             let time = block.start.formatted(format.hour().minute())
             return seen.insert(course.heading + "\n" + time).inserted ? (course.heading, time) : nil
@@ -241,13 +253,20 @@ struct NewCalendarMonth: View {
         let spans = ScheduleWeek.allDaySpans(in: week.days)
         let weekNumber = calendar.component(.weekOfYear, from: week.start)
         return ZStack(alignment: .topLeading) {
+            // One line over the whole week.
+            Rectangle().fill(tokens.hairline).frame(height: 0.5).allowsHitTesting(false).accessibilityHidden(true)
             HStack(alignment: .top, spacing: gap) {
                 NewHomeButton(action: { actions.openWeek(week.start) }) {
                     Text(weekNumber, format: .number.grouping(.never))
                         .font(NewUITokens.font(.secondary, .medium))
                         .foregroundStyle(tokens.cardMuted)
-                        .frame(width: axis, height: 24, alignment: .leading)
+                        .padding(.horizontal, weekNumber < 10 ? Space.s8 : Space.s4)
+                        .frame(minWidth: 24, minHeight: 24)
                 }
+                // The numbers keep one edge; the fill goes evenly round each.
+                .padding(.leading, weekNumber < 10 ? -Space.s8 : -Space.s4)
+                .frame(width: axis, alignment: .leading)
+                .padding(.top, 2)
                 .accessibilityLabel("Open week \(weekNumber)")
                 ForEach(Array(week.days.enumerated()), id: \.element.date) { index, day in
                     let room = room(for: index, spans: spans, height: height)
@@ -256,8 +275,8 @@ struct NewCalendarMonth: View {
                 }
             }
             ForEach(spans.filter { $0.row == 0 }) { span in
-                let block = span.block
-                NewCalendarChip(item: .event(block), isSelected: selected == .event(block.event.id),
+                let item = NewCalendarChip.Item.event(span.block)
+                NewCalendarChip(item: item, isSelected: isSelected(item),
                                 actions: actions, showsTime: false, showsFill: true, focus: $focused)
                     .frame(width: CGFloat(span.last - span.first + 1) * (width + gap) - gap)
                     .offset(x: axis + gap + (width + gap) * CGFloat(span.first), y: 27)
@@ -271,20 +290,24 @@ struct NewCalendarMonth: View {
         let today = calendar.isDate(day.date, inSameDayAs: now)
         let inMonth = calendar.isDate(day.date, equalTo: anchor, toGranularity: .month)
         let (items, hidden) = shown(day, extraSpans: extraSpans, capacity: capacity)
+        let number = NewHomeScheduleLayout.dayNumber(day.date, today: today, style: format, calendar: calendar)
+        let isLone = !today && number.count == 1
         return VStack(alignment: .leading, spacing: 1) {
             NewHomeButton(radius: 12, action: { actions.openDay(day.date) }) {
-                Text(NewHomeScheduleLayout.dayNumber(day.date, today: today, style: format, calendar: calendar))
+                Text(number)
                     .font(NewUITokens.font(.secondary, .semibold))
                     .monospacedDigit()
                     .foregroundStyle(today ? .white : inMonth ? tokens.text : tokens.cardMuted)
                     .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, today ? 2 : 4)
+                    .padding(.horizontal, today ? 2 : isLone ? 8 : 4)
                     .frame(minWidth: 24, minHeight: 24, alignment: today ? .center : .leading)
                     .background(today ? tokens.today : .clear, in: .capsule)
             }
+            // A lone digit keeps the numbers' edge, in the middle of its fill.
+            .padding(.leading, isLone ? -4 : 0)
             .accessibilityLabel(day.date.formatted(format.weekday(.wide).month(.wide).day()))
             if hasAllDay { Color.clear.frame(height: 24).accessibilityHidden(true) }
-            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+            ForEach(items, id: \.focusID) { item in
                 NewCalendarChip(item: item, isSelected: isSelected(item), actions: actions, lectureForm: form, now: now,
                                 focus: $focused)
             }
@@ -294,26 +317,10 @@ struct NewCalendarMonth: View {
         }
         .padding(.top, 2)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .modifier(DayHover(fill: tokens.hover.opacity(0.45)))
-        .background(alignment: .top) {
-            Rectangle().fill(tokens.hairline).frame(height: 0.5).allowsHitTesting(false)
-        }
         .background {
             Color.clear.contentShape(Rectangle())
                 .onTapGesture(count: 2) { actions.openDay(day.date) }
                 .accessibilityHidden(true)
-        }
-    }
-
-    /// Each day keeps its own hover, so moving the pointer redraws two cells, not the month.
-    private struct DayHover: ViewModifier {
-        @State private var hovered = false
-        let fill: Color
-
-        func body(content: Content) -> some View {
-            content
-                .background(hovered ? fill : .clear, in: RoundedRectangle(cornerRadius: Radius.m))
-                .highlightOnHover { hovered = $0 }
         }
     }
 

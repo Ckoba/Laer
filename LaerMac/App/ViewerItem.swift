@@ -37,6 +37,7 @@ struct ViewerItem: Identifiable, Hashable {
         guard let fileURL else { return String(localized: "Opening") }
         let kind = fileURL.pathExtension.uppercased()
         let bytes = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-        return "\(kind) · \(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))"
+        let size = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+        return kind.isEmpty ? size : "\(kind) · \(size)"
     }
 }

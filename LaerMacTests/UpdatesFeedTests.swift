@@ -59,9 +59,7 @@ struct UpdatesFeedTests {
         view.insertBacktab(nil)
         #expect(view.focusedLinkRange == first)
 
-        let space = try #require(NSEvent.keyEvent(
-            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
-            characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49))
+        let space = try NSEvent.key(" ", 49)
         view.keyDown(with: space)
         #expect(recorder.opened == ["https://example.itslearning.com/one"])
 
@@ -90,7 +88,7 @@ struct UpdatesFeedTests {
             return .json(FixtureResponses.page("", count: 0))
         }
         try await withTestModel(transport: transport) { model in
-            await model.refreshCourses()
+            await model.courses.refresh()
             let feed = UpdatesFeedLoader()
             await feed.load(using: model)
             let all = feed.content(in: model, courseID: nil)
@@ -130,14 +128,14 @@ struct UpdatesFeedTests {
             }
         }
         try await withTestModel(transport: transport) { model in
-            await model.refreshCourses()
+            await model.courses.refresh()
             let feed = UpdatesFeedLoader()
             await feed.load(using: model)
             let first = feed.content(in: model, courseID: nil).posts.map(\.id)
 
             reversed.withLock { $0 = true }
-            await model.refreshCourses()
-            #expect(model.activeCourses.map(\.id) == [12, 11])
+            await model.courses.refresh()
+            #expect(model.courses.active.map(\.id) == [12, 11])
             let second = feed.content(in: model, courseID: nil).posts.map(\.id)
             #expect(second == first)
             // Newer ids first among equal times, then the lower course id; no time sorts last.
@@ -146,19 +144,23 @@ struct UpdatesFeedTests {
         }
     }
 
-    @Test
-    func namesFailedCoursesAndRetryReadsOnlyThoseWithoutDroppingSavedPosts() async throws {
+    /// Course 11 has one post. Once the switch is on every course fails, but for the one whose path is spared.
+    private static func failingFeed(sparing path: String? = nil) -> (RecordingTransport, OSAllocatedUnfairLock<Bool>) {
         let failing = OSAllocatedUnfairLock(initialState: false)
         let transport = specTransport { request in
             guard request.routeTemplate == "courses/{id}/bulletins/v1" else { return nil }
-            if failing.withLock({ $0 }), !request.path.contains("/13/") { return .json("{}", status: 503) }
-            if request.path.contains("/11/") {
-                return .json(FixtureResponses.page(#"{"LightBulletinId": 7, "Text": "<p>Saved announcement</p>"}"#, count: 1))
-            }
-            return .json(FixtureResponses.page("", count: 0))
+            if failing.withLock({ $0 }), path.map(request.path.contains) != true { return .json("{}", status: 503) }
+            guard request.path.contains("/11/") else { return .json(FixtureResponses.page("", count: 0)) }
+            return .json(FixtureResponses.page(#"{"LightBulletinId": 7, "Text": "<p>Saved announcement</p>"}"#, count: 1))
         }
+        return (transport, failing)
+    }
+
+    @Test
+    func namesFailedCoursesAndRetryReadsOnlyThoseWithoutDroppingSavedPosts() async throws {
+        let (transport, failing) = Self.failingFeed(sparing: "/13/")
         try await withTestModel(transport: transport) { model in
-            await model.refreshCourses()
+            await model.courses.refresh()
             let feed = UpdatesFeedLoader()
             await feed.load(using: model)
             #expect(feed.content(in: model, courseID: nil).failedCourses.isEmpty)
@@ -197,15 +199,15 @@ struct UpdatesFeedTests {
             return .json(FixtureResponses.page(#"{"LightBulletinId": 7, "Text": "<p>Example announcement</p>"}"#, count: 1))
         }
         try await withTestModel(transport: transport) { model in
-            await model.refreshCourses()
-            model.starredIds = [11, 12]
+            await model.courses.refresh()
+            model.courses.starred = [11, 12]
             let feed = UpdatesFeedLoader()
             await feed.load(using: model)
             failing.withLock { $0 = true }
             await feed.load(using: model, refreshing: true)
             try #require(feed.content(in: model, courseID: nil).failedCourses.map(\.id) == [11])
 
-            model.starredIds = [11, 12, 13]
+            model.courses.starred = [11, 12, 13]
             await feed.load(using: model)
             let joined = feed.content(in: model, courseID: nil)
             #expect(joined.status == .failed)
@@ -222,17 +224,9 @@ struct UpdatesFeedTests {
 
     @Test
     func failedRetryKeepsSavedPostsAndStillNamesTheCourse() async throws {
-        let failing = OSAllocatedUnfairLock(initialState: false)
-        let transport = specTransport { request in
-            guard request.routeTemplate == "courses/{id}/bulletins/v1" else { return nil }
-            if failing.withLock({ $0 }) { return .json("{}", status: 503) }
-            if request.path.contains("/11/") {
-                return .json(FixtureResponses.page(#"{"LightBulletinId": 7, "Text": "<p>Saved announcement</p>"}"#, count: 1))
-            }
-            return .json(FixtureResponses.page("", count: 0))
-        }
+        let (transport, failing) = Self.failingFeed()
         try await withTestModel(transport: transport) { model in
-            await model.refreshCourses()
+            await model.courses.refresh()
             let feed = UpdatesFeedLoader()
             await feed.load(using: model)
             failing.withLock { $0 = true }
@@ -289,8 +283,8 @@ struct UpdatesFeedTests {
             return .json(FixtureResponses.page(#"{"LightBulletinId": 7, "Text": "<p>Example announcement</p>"}"#, count: 1))
         }
         try await withTestModel(transport: transport) { model in
-            await model.refreshCourses()
-            model.starredIds = [11]
+            await model.courses.refresh()
+            model.courses.starred = [11]
 
             let feed = UpdatesFeedLoader()
             await feed.load(using: model)
@@ -300,7 +294,7 @@ struct UpdatesFeedTests {
             #expect(reads.count == 1)
             #expect(reads.first?.path.contains("/11/") == true)
 
-            model.starredIds = [12]
+            model.courses.starred = [12]
             #expect(feed.content(in: model, courseID: nil).posts.isEmpty)
             await feed.load(using: model)
             #expect(feed.content(in: model, courseID: nil).posts.map(\.course.id) == [12])
@@ -309,19 +303,9 @@ struct UpdatesFeedTests {
 
     @Test
     func failedRefreshKeepsSavedAnnouncementsAndDiffersFromEmpty() async throws {
-        let failing = OSAllocatedUnfairLock(initialState: false)
-        let transport = specTransport { request in
-            guard request.routeTemplate == "courses/{id}/bulletins/v1" else { return nil }
-            if failing.withLock({ $0 }) {
-                return .json("{}", status: 503)
-            }
-            if request.path.contains("/11/") {
-                return .json(FixtureResponses.page(#"{"LightBulletinId": 7, "Text": "<p>Saved announcement</p>"}"#, count: 1))
-            }
-            return .json(FixtureResponses.page("", count: 0))
-        }
+        let (transport, failing) = Self.failingFeed()
         try await withTestModel(transport: transport) { model in
-            await model.refreshCourses()
+            await model.courses.refresh()
             let feed = UpdatesFeedLoader()
             await feed.load(using: model)
             #expect(feed.content(in: model, courseID: 13).status == .current)
@@ -335,7 +319,7 @@ struct UpdatesFeedTests {
             let failed = reopened.content(in: model, courseID: 13)
             #expect(failed.posts.isEmpty)
             #expect(failed.status == .failed)
-            let saved = await model.snapshots?.saved(.bulletins(courseId: 11))
+            let saved = await model.account?.snapshots.saved(.bulletins(courseId: 11))
             #expect(saved?.records.map(\.id) == [7])
         }
     }
@@ -349,7 +333,7 @@ struct UpdatesFeedTests {
             return .json(FixtureResponses.page(#"{"LightBulletinId": \#(post.withLock { $0 }), "Text": "<p>Example announcement</p>"}"#, count: 1))
         }
         try await withTestModel(transport: transport) { model in
-            await model.refreshCourses()
+            await model.courses.refresh()
             await UpdatesFeedLoader().load(using: model)
 
             let feed = UpdatesFeedLoader()
@@ -432,9 +416,6 @@ struct UpdatesFeedTests {
             #expect(model.selection == .home)
             navigation.goForward()
             #expect(model.selection == .updates)
-            navigation.showClassicUpdatesFromFeed()
-            #expect(model.selection == .home)
-            #expect(navigation.requestsHomeUpdates)
         }
     }
 
@@ -442,11 +423,11 @@ struct UpdatesFeedTests {
     func openingAFileFromUpdatesRequestsReaderFocus() async throws {
         try await withTestModel { model in
             model.navigation.show(.updates)
-            model.setReaderFocusOnOpen(true)
-            let session = try #require(model.readerFocusForOpen)
-            model.showOpenedFile(ViewerItem(id: "file", title: "Fixture", fileURL: nil), focusSession: session)
-            let request = try #require(model.readerFocusRequest)
-            #expect(model.takeReaderFocusRequest(request))
+            model.reader.setKeyFocusOnOpen(true)
+            let session = try #require(model.reader.keyFocusForOpen)
+            model.reader.showOpened(ViewerItem(id: "file", title: "Fixture", fileURL: nil), focusSession: session)
+            let request = try #require(model.reader.keyFocusRequest)
+            #expect(model.reader.takeKeyFocusRequest(request))
         }
     }
 }

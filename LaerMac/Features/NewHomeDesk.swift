@@ -8,8 +8,8 @@ import SwiftUI
 struct NewHomeDesk: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.locale) private var locale
     @Environment(\.calendar) private var calendar
+    @Environment(\.locale) private var locale
 
     let content: Content
     let now: Date
@@ -44,14 +44,15 @@ struct NewHomeDesk: View {
     /// Rows' text starts on the card's text, their fill a row's inset before it.
     private var inset: CGFloat { (compact ? Space.s16 : Space.pageEdge) - Space.rowInset }
     /// Beside an open reader the page would repeat it, and the files need the width.
-    private var showsPage: Bool { model.viewerItem == nil && width >= 520 }
+    private var showsPage: Bool { model.reader.item == nil && width >= 520 }
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
 
     var body: some View {
         let desk = content.desk
         VStack(alignment: .leading, spacing: compact ? Space.s16 : Space.s24) {
-            VStack(alignment: .leading, spacing: Space.s16) {
-                NewHomeDeskCourses(content: content, now: now, width: width)
+            VStack(alignment: .leading, spacing: Space.s24) {
+                // The tabs' fill lies where the rows' fill does, so badges, title and lists share one edge.
+                NewHomeDeskCourses(content: content, now: now, width: width - 2 * inset).padding(.horizontal, inset)
                 NewHomeDeskHeader(content: content, now: now).padding(.horizontal, inset)
                 card
             }
@@ -68,8 +69,10 @@ struct NewHomeDesk: View {
             }
             if !examsComeFirst { examSets }
             if !desk.lectures.isEmpty {
+                let days = heldDays(desk.lectures)
+                let dayWidth = Self.dayWidth(Array(days.values))
                 section(String(localized: "Lectures"), desk.lectures, readsDown: true) {
-                    NewHomeDeskLecture(plan: $0, courseId: content.course.courseId, now: now)
+                    NewHomeDeskLecture(plan: $0, courseId: content.course.courseId, held: days[$0.planId], dayWidth: dayWidth)
                 }
             } else if !desk.shelf.isEmpty {
                 section(String(localized: "Resources"), desk.shelf, readsDown: true) {
@@ -78,6 +81,7 @@ struct NewHomeDesk: View {
             }
         }
         .frame(width: width, alignment: .leading)
+        .environment(\.deskIsNarrow, compact)
         .onChange(of: content.course.courseId) { showsAllSets = false }
     }
 
@@ -116,6 +120,20 @@ struct NewHomeDesk: View {
 
     // MARK: Lists
 
+    private func heldDays(_ plans: [PlanPreview]) -> [Int: String] {
+        Dictionary(plans.compactMap { plan in
+            plan.heldAt.map {
+                (plan.planId, NewCoursePlanTime.day($0, month: .abbreviated, now: now, calendar: calendar, locale: locale))
+            }
+        }) { first, _ in first }
+    }
+
+    /// The widest day of the list as drawn, so every name starts on one line in any language; 0 with no dates.
+    private static func dayWidth(_ days: [String]) -> CGFloat {
+        let font = NSFont.monospacedDigitSystemFont(ofSize: TypeScale.caption, weight: .regular)
+        return (days.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0).rounded(.up)
+    }
+
     private typealias HeaderAction = (title: String, identifier: String, run: () -> Void)
 
     private func section<Item: Identifiable>(
@@ -123,35 +141,33 @@ struct NewHomeDesk: View {
         @ViewBuilder row: @escaping (Item) -> some View
     ) -> some View {
         VStack(alignment: .leading, spacing: Space.s4) {
-            if let action { header(title, action: action) } else { header(title) }
+            header(title, action: action)
             grid(items, readsDown: readsDown, row: row)
         }
         .padding(.horizontal, inset)
         .accessibilityElement(children: .contain)
     }
 
-    private func header(_ title: String) -> some View {
-        Text(title)
-            .font(NewUITokens.font(.body, .semibold))
-            .foregroundStyle(tokens.text)
-            .accessibilityAddTraits(.isHeader)
-            .padding(.horizontal, Space.rowInset)
-            .frame(height: Size.listRowCompact)
-    }
-
-    /// A heading with a quiet action at the end of its line, where it stays put as the list under it changes.
-    private func header(_ title: String, action: HeaderAction) -> some View {
+    /// A heading, with any quiet action at the end of its line, where it stays put as the list under it changes.
+    private func header(_ title: String, action: HeaderAction?) -> some View {
         HStack(spacing: 0) {
-            header(title)
-            Spacer(minLength: Space.s8)
-            NewHomeButton(radius: Radius.m, action: action.run) {
-                Text(action.title)
-                    .font(NewUITokens.font(.control))
-                    .foregroundStyle(tokens.muted)
-                    .padding(.horizontal, Space.rowInset)
-                    .frame(height: Size.controlSmall)
+            Text(title)
+                .font(NewUITokens.font(.body, .semibold))
+                .foregroundStyle(tokens.text)
+                .accessibilityAddTraits(.isHeader)
+                .padding(.horizontal, Space.rowInset)
+                .frame(height: Size.listRowCompact)
+            if let action {
+                Spacer(minLength: Space.s8)
+                NewHomeButton(radius: Radius.m, action: action.run) {
+                    Text(action.title)
+                        .font(NewUITokens.font(.control))
+                        .foregroundStyle(tokens.muted)
+                        .padding(.horizontal, Space.rowInset)
+                        .frame(height: Size.controlSmall)
+                }
+                .accessibilityIdentifier(action.identifier)
             }
-            .accessibilityIdentifier(action.identifier)
         }
     }
 
@@ -196,11 +212,16 @@ struct NewHomeDesk: View {
     /// What teachers wrote in this course over the last week: rare in the exams, and worth reading first.
     private var posts: [CourseUpdate] {
         let since = calendar.date(byAdding: .weekOfYear, value: -1, to: now) ?? now
-        return (model.updates[content.course.courseId] ?? [])
+        return (model.account?.content.updates[content.course.courseId] ?? [])
             .filter { ($0.published ?? .distantPast) > since && $0.lightBulletin?.text?.nonEmpty != nil }
             .sorted { ($0.published ?? .distantPast) > ($1.published ?? .distantPast) }
             .prefix(2).map { $0 }
     }
+}
+
+private extension EnvironmentValues {
+    /// The desk stands in the narrow column beside the reader, where a file's name takes a second line.
+    @Entry var deskIsNarrow = false
 }
 
 /// The courses, the chosen one filled. Exams are soonest first.
@@ -215,21 +236,25 @@ private struct NewHomeDeskCourses: View {
     let now: Date
     let width: CGFloat
 
-    private static let height: CGFloat = Size.listRow
-    private static let widest: CGFloat = 264
-    private static let narrowest: CGFloat = 116
+    private static let height: CGFloat = 36
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
 
-    private static func tabWidth(count: Int, width: CGFloat) -> CGFloat {
-        let count = CGFloat(max(count, 1))
-        return min(widest, (width - Space.s4 * (count - 1)) / count)
+    /// The names show where all of them fit whole. Cut short they would say no more than the initials do, and the
+    /// chosen course's full name stands right under the tabs.
+    private var showsNames: Bool {
+        func measure(_ text: String, _ size: CGFloat, _ weight: NSFont.Weight) -> CGFloat {
+            (text as NSString).size(withAttributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)]).width.rounded(.up)
+        }
+        let tabs = content.courses.map { course in
+            let day = content.exams[course.courseId].map { measure(dayAndCountdown($0), TypeScale.caption, .regular) } ?? 0
+            return max(measure(course.shortTitle, TypeScale.control, .medium), day) + Size.controlSmall + Space.s8 + 2 * Space.rowInset + 1
+        }
+        return tabs.reduce(0, +) + Space.s4 * CGFloat(max(tabs.count - 1, 0)) <= width
     }
 
-    private static func showsNames(count: Int, width: CGFloat) -> Bool { tabWidth(count: count, width: width) >= narrowest }
-
     var body: some View {
-        let named = Self.showsNames(count: content.courses.count, width: width)
-        let badges = SidebarCourseInitials.make(for: model.activeCourses, locale: locale)
+        let named = showsNames
+        let badges = SidebarCourseInitials.make(for: model.account?.courses.active ?? [], locale: locale)
         let chosen = content.course.courseId
         ScrollView(named ? [] : .horizontal) {
             HStack(spacing: Space.s4) {
@@ -255,7 +280,7 @@ private struct NewHomeDeskCourses: View {
     }
 
     private func choose(_ course: Course) {
-        SegmentSlide.change(reduceMotion: reduceMotion) { model.studyCoursePick = (course.courseId, Date()) }
+        SegmentSlide.change(reduceMotion: reduceMotion) { model.account?.study.coursePick = (course.courseId, Date()) }
     }
 
     private func tab(_ course: Course, badge: SidebarCourseInitials?, named: Bool, selected: Bool) -> some View {
@@ -266,36 +291,34 @@ private struct NewHomeDeskCourses: View {
                     Text(course.shortTitle)
                         .font(NewUITokens.font(.control, .medium))
                         .foregroundStyle(selected ? tokens.text : tokens.muted)
-                    if let exam = content.exams[course.courseId] {
-                        ViewThatFits(in: .horizontal) {
-                            if let left = left(until: exam) {
-                                Text("\(date(exam)) · \(left)")
-                                Text(left)
-                            }
-                            Text(date(exam))
-                        }
-                        .font(NewUITokens.font(.caption))
-                        .monospacedDigit()
-                        .foregroundStyle(selected ? tokens.text : tokens.muted)
-                    }
+                    if let exam = content.exams[course.courseId] { examDay(dayAndCountdown(exam), selected: selected) }
                 }
-                .lineLimit(1)
-                .truncationMode(.tail)
-                Spacer(minLength: 0)
             } else if let exam = content.exams[course.courseId] {
-                Text(date(exam))
-                    .font(NewUITokens.font(.caption))
-                    .monospacedDigit()
-                    .foregroundStyle(selected ? tokens.text : tokens.muted)
-                    .fixedSize()
+                // The narrow column beside the reader has room for the countdown only.
+                examDay(width < 520 ? left(until: exam) ?? date(exam) : dayAndCountdown(exam), selected: selected)
             }
         }
-        .padding(.horizontal, Space.s8)
-        .frame(width: named ? Self.tabWidth(count: content.courses.count, width: width) : nil, height: Self.height)
+        .lineLimit(1)
+        .fixedSize()
+        .padding(.horizontal, Space.rowInset)
+        .frame(height: Self.height)
+    }
+
+    private func examDay(_ text: String, selected: Bool) -> some View {
+        Text(text)
+            .font(NewUITokens.font(.caption))
+            .monospacedDigit()
+            .foregroundStyle(selected ? tokens.text : tokens.muted)
+    }
+
+    /// "31 Dec · in 9 days", or the day alone once it is over.
+    private func dayAndCountdown(_ exam: Date) -> String {
+        [date(exam), left(until: exam)].compactMap { $0 }.joined(separator: " · ")
     }
 
     private func date(_ exam: Date) -> String {
-        exam.formatted(Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone).day().month(.abbreviated))
+        exam.formatted(Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
+            .day().month(.abbreviated).namingYear(of: exam, now: now, calendar: calendar))
     }
 
     /// "today", "tomorrow", "in 21 days"; nil once it is over.
@@ -343,13 +366,13 @@ private struct NewHomeDeskHeader: View {
                 }
                 link(String(localized: "Exam date"), Symbol.plan, id: "examDate", selected: setsDate) {
                     // Working on a course's date is choosing it: a new date must not move the page to another course.
-                    model.studyCoursePick = (id, Date())
+                    model.account?.study.coursePick = (id, Date())
                     setsDate.toggle()
                 }
                     .popover(isPresented: $setsDate, arrowEdge: .bottom) { datePopover }
                 if let guide = content.desk.guide {
                     link(String(localized: "Syllabus"), Symbol.file(fileName: guide.resource.title), id: "guide",
-                         selected: model.viewerItem?.id == guide.id) {
+                         selected: model.reader.item?.id == guide.id) {
                         model.navigation.openStudyFile(guide.resource, courseId: id)
                     }
                     .help(guide.resource.title)
@@ -374,18 +397,18 @@ private struct NewHomeDeskHeader: View {
 
     private var datePopover: some View {
         NewHomeDeskDatePopover(
-            course: content.course, exam: content.exams[content.course.courseId], now: now, isUnsaved: model.studyLogSaveFailed,
-            openPlan: model.examPlan.fileURL == nil ? nil : {
+            course: content.course, exam: content.exams[content.course.courseId], now: now, isUnsaved: model.account?.study.saveFailed == true,
+            openPlan: model.account?.school.examPlan.fileURL == nil ? nil : {
                 setsDate = false
-                model.openExamPlan(page: model.examPlan.matches.first { $0.courseId == content.course.courseId }?.pages.first)
+                model.openExamPlan(page: model.account?.school.examPlan.matches.first { $0.courseId == content.course.courseId }?.pages.first)
             }
         ) { date in
-            model.setExamDay(date, courseId: content.course.courseId, calendar: calendar)
+            model.account?.study.setExamDay(date, courseId: content.course.courseId, calendar: calendar)
             // Written at once, so a date that could not be removed keeps the popover open to say so.
-            model.flushStudyLog()
-            if date == nil, !model.studyLogSaveFailed { setsDate = false }
+            model.account?.study.flush()
+            if date == nil, model.account?.study.saveFailed != true { setsDate = false }
         }
-        .task { await model.loadExamPlan() }
+        .task { await model.account?.school.loadExamPlan(using: model) }
     }
 }
 
@@ -470,7 +493,7 @@ private struct NewHomeDeskSuggestion: View {
         switch suggestion.target {
         case .file(let file):
             NewHomeDeskRow(title: NewMaterialFileRow.displayName(file.resource.title), detail: reason, fileName: file.resource.title,
-                           selected: model.viewerItem?.id == file.id, identifier: "home.desk.next.\(file.id)") {
+                           selected: model.reader.item?.id == file.id, identifier: "home.desk.next.\(file.id)") {
                 if let plan = file.plan, let element = file.planElement {
                     model.navigation.openPlanElement(element, courseId: suggestion.courseId, plan: plan)
                 } else {
@@ -500,9 +523,9 @@ private struct NewHomeDeskSuggestion: View {
         switch suggestion.reason {
         case .ahead(let date):
             let style = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
-            let when = date.formatted(style.weekday(.wide).day().month(.wide).hour().minute())
+            let when = date.formatted(style.weekday(.wide).day().month(.wide).hour().minute().namingYear(of: date, now: now, calendar: calendar))
             guard suggestion.courseId != content.course.courseId,
-                  let course = model.courses.first(where: { $0.courseId == suggestion.courseId }) else { return when }
+                  let course = model.account?.courses.all.first(where: { $0.courseId == suggestion.courseId }) else { return when }
             return "\(course.shortTitle) · \(when)"
         case .unfinished(let page, let count):
             return place([String(localized: "Page \(page + 1) of \(count)"), subject])
@@ -528,6 +551,7 @@ private struct NewHomeDeskSuggestion: View {
 /// The row all of the desk's lists share: the card's own icon and name columns, with one quiet line under the name.
 private struct NewHomeDeskRow: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.deskIsNarrow) private var isNarrow
 
     let title: String
     let detail: String
@@ -544,7 +568,6 @@ private struct NewHomeDeskRow: View {
         NewHomeButton(selected: selected, radius: Radius.m, action: open) {
             HStack(alignment: .top, spacing: Space.s12) {
                 Image(systemName: symbol ?? Symbol.file(fileName: fileName ?? ""))
-                    .symbolRenderingMode(.hierarchical)
                     .font(.system(size: GlyphSize.row))
                     .foregroundStyle(fileName.map { tokens.fileKindColor(fileName: $0) } ?? tokens.muted)
                     .frame(width: 20, height: 18)
@@ -554,7 +577,7 @@ private struct NewHomeDeskRow: View {
                         .font(NewUITokens.font(.body))
                         .foregroundStyle(tokens.text)
                         .truncationMode(isProse ? .tail : .middle)
-                        .lineLimit(1)
+                        .lineLimit(isNarrow && fileName != nil ? 2 : 1)
                     Text(detail)
                         .font(NewUITokens.font(.caption))
                         .monospacedDigit()
@@ -562,7 +585,6 @@ private struct NewHomeDeskRow: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.horizontal, Space.rowInset)
             .padding(.vertical, Space.s6)
@@ -571,6 +593,7 @@ private struct NewHomeDeskRow: View {
         .help(title)
         .accessibilityLabel("\(title), \(detail)")
         .accessibilityIdentifier(identifier)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -586,12 +609,12 @@ private struct NewHomeDeskExamSet: View {
         let tokens = NewUITokens(scheme: scheme)
         HStack(spacing: Space.s4) {
             NewHomeDeskLine(title: NewMaterialFileRow.displayName(set.file.resource.title), detail: set.isAnswers ? String(localized: "Answers") : nil,
-                            file: set.file.resource,
-                            selected: model.viewerItem?.id == set.file.id, identifier: "home.desk.exam.\(set.file.id)") {
+                            file: set.file.resource, hasNeighbour: set.answers != nil,
+                            selected: model.reader.item?.id == set.file.id, identifier: "home.desk.exam.\(set.file.id)") {
                 open(set.file)
             }
             if let answers = set.answers {
-                NewHomeButton(selected: model.viewerItem?.id == answers.id, radius: Radius.m, action: { open(answers) }) {
+                NewHomeButton(selected: model.reader.item?.id == answers.id, radius: Radius.m, action: { open(answers) }) {
                     Text("Answers")
                         .font(NewUITokens.font(.control))
                         .foregroundStyle(tokens.muted)
@@ -601,6 +624,8 @@ private struct NewHomeDeskExamSet: View {
                 .help(answers.resource.title)
                 .accessibilityLabel("Answers to \(NewMaterialFileRow.displayName(set.file.resource.title))")
                 .accessibilityIdentifier("home.desk.exam.\(answers.id)")
+                .layoutPriority(1)
+                Spacer(minLength: 0)
             }
         }
     }
@@ -608,24 +633,19 @@ private struct NewHomeDeskExamSet: View {
     private func open(_ file: StudyDesk.File) { model.navigation.openStudyFile(file.resource, courseId: courseId) }
 }
 
-/// A lecture already held: its name, and the day it was given at the trailing edge.
+/// A lecture already held: the day it was given in a column of its own, as in Plans, and its name beside it.
 private struct NewHomeDeskLecture: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.locale) private var locale
-    @Environment(\.calendar) private var calendar
 
     let plan: PlanPreview
     let courseId: Int
-    let now: Date
+    let held: String?
+    let dayWidth: CGFloat
 
     var body: some View {
-        NewHomeDeskLine(title: plan.rowTitle, detail: held, identifier: "home.desk.lecture.\(plan.planId)") {
+        NewHomeDeskLine(title: plan.rowTitle, day: (held, dayWidth), identifier: "home.desk.lecture.\(plan.planId)") {
             model.navigation.open(plan, courseId: courseId)
         }
-    }
-
-    private var held: String? {
-        plan.heldAt.map { NewCoursePlanTime.day($0, month: .abbreviated, now: now, calendar: calendar, locale: locale) }
     }
 }
 
@@ -638,7 +658,7 @@ private struct NewHomeDeskShelfRow: View {
 
     var body: some View {
         NewHomeDeskLine(title: resource.isFolder ? resource.title : NewMaterialFileRow.displayName(resource.title),
-                        file: resource, selected: model.viewerItem?.id == resource.id,
+                        file: resource, selected: model.reader.item?.id == resource.id,
                         identifier: "home.desk.shelf.\(resource.id)") {
             model.navigation.openStudyFile(resource, courseId: courseId)
         }
@@ -648,32 +668,45 @@ private struct NewHomeDeskShelfRow: View {
 /// One line that opens something, with an icon where the kind of file matters.
 private struct NewHomeDeskLine: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.deskIsNarrow) private var isNarrow
 
     let title: String
+    /// The day before the name and the width of the list's day column.
+    var day: (text: String?, width: CGFloat)?
     var detail: String?
     var file: Resource?
+    /// Something of its own stands right beside it.
+    var hasNeighbour = false
     var selected = false
     let identifier: String
     let open: () -> Void
 
     var body: some View {
         let tokens = NewUITokens(scheme: scheme)
+        let wraps = isNarrow && file != nil
         NewHomeButton(selected: selected, radius: Radius.m, action: open) {
             HStack(spacing: Space.s12) {
                 if let file {
                     Image(systemName: Symbol.file(fileName: file.title, isFolder: file.isFolder))
-                        .symbolRenderingMode(.hierarchical)
                         .font(.system(size: GlyphSize.row))
                         .foregroundStyle(tokens.fileKindColor(fileName: file.title, isFolder: file.isFolder))
                         .frame(width: 20)
                         .accessibilityHidden(true)
                 }
+                if let day, day.width > 0 {
+                    Text(day.text ?? "")
+                        .font(NewUITokens.font(.caption))
+                        .monospacedDigit()
+                        .foregroundStyle(tokens.muted)
+                        .fixedSize()
+                        .frame(width: day.width, alignment: .leading)
+                        .padding(.trailing, Space.s8)
+                }
                 Text(title)
                     .font(NewUITokens.font(.body))
                     .foregroundStyle(tokens.text)
-                    .lineLimit(1)
+                    .lineLimit(wraps ? 2 : 1)
                     .truncationMode(.middle)
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 if let detail {
                     Text(detail)
                         .font(NewUITokens.font(.caption))
@@ -683,11 +716,13 @@ private struct NewHomeDeskLine: View {
                 }
             }
             .padding(.horizontal, Space.rowInset)
-            .frame(height: Size.listRowCompact + Space.s4)
+            .padding(.vertical, wraps ? Space.s6 : 0)
+            .frame(minHeight: Size.listRowCompact + Space.s4)
         }
         .help(title)
-        .accessibilityLabel([title, detail].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityLabel([title, day?.text, detail].compactMap { $0 }.joined(separator: ", "))
         .accessibilityIdentifier(identifier)
+        .frame(maxWidth: hasNeighbour ? nil : .infinity, alignment: .leading)
     }
 }
 

@@ -342,9 +342,9 @@ final class ReaderPageAppearanceTests {
         #expect(contrast(text, box) >= 7)
     }
 
-    /// The main thread never waits for a page map: an annotation layer that draws first stays empty
-    /// and is asked to draw again when the map is ready.
-    @Test(.timeLimit(.minutes(1))) func annotationsDrawnBeforeTheirPageMapAreDrawnAgainWhenItIsReady() async throws {
+    /// An annotation drawn on the main thread before its page's map is ready draws nothing, and is heard of again when the
+    /// map is there, also when the first try to make it failed. Nothing else draws a page at rest again.
+    @Test(arguments: [0, 1]) func anAnnotationLeftOutForWantOfAMapIsDrawnOnceThereIsOne(failedBuilds: Int) async throws {
         let original = try #require(PDFDocument(data: readerPageAppearanceFixture(pages: [.reading])))
         let note = PDFAnnotation(bounds: CGRect(x: 250, y: 470, width: 150, height: 24), forType: .freeText, withProperties: nil)
         note.contents = "Field note"
@@ -353,27 +353,36 @@ final class ReaderPageAppearanceTests {
         let saved = try #require(original.dataRepresentation())
         let document = try #require(LaerPDFDocument(data: saved))
         documents.append(document)
-        let page = try #require(document.page(at: 0))
+        let page = try #require(document.page(at: 0) as? LaerPDFPage)
         let annotation = try #require(page.annotations.first { $0 is LaerPDFAnnotation && $0.contents == "Field note" })
         document.pageStyle.isDark = true
+        _ = try #require(ReaderPDFDarkRenderer.shared)
+        page.failBuildsForTesting(failedBuilds)
+        var news = 0
+        let observer = NotificationCenter.default.addObserver(forName: LaerPDFPage.mapReady, object: page, queue: nil) { _ in
+            MainActor.assumeIsolated { news += 1 }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
 
         func drawOnMain() throws -> NSColor {
             let space = try #require(CGColorSpace(name: CGColorSpace.sRGB))
-            let context = try #require(CGContext(data: nil, width: 300, height: 48, bitsPerComponent: 8, bytesPerRow: 0,
-                                                 space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            let context = try #require(CGContext(data: nil, width: 300, height: 48, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
             context.scaleBy(x: 2, y: 2)
             context.translateBy(x: -250, y: -470)
             annotation.draw(with: .cropBox, in: context)
             let image = try #require(context.makeImage())
-            let stored = try #require(NSBitmapImageRep(cgImage: image).colorAt(x: 290, y: 40))
-            return NSColor(srgbRed: stored.redComponent, green: stored.greenComponent, blue: stored.blueComponent,
-                           alpha: stored.alphaComponent)
+            return try #require(NSBitmapImageRep(cgImage: image).colorAt(x: 290, y: 40))
         }
-        let id = ObjectIdentifier(page)
-        var ready = NotificationCenter.default.notifications(named: LaerPDFPage.mapReady)
-            .filter { ($0.object as AnyObject?).map(ObjectIdentifier.init) == id }.makeAsyncIterator()
-        #expect(try drawOnMain().alphaComponent == 0)
-        _ = await ready.next()
+        // No build starts before the annotation has drawn.
+        ReaderPDFDarkRenderer.queue.suspend()
+        let early = Result { try drawOnMain() }
+        ReaderPDFDarkRenderer.queue.resume()
+        #expect(try early.get().alphaComponent == 0)
+        // Each barrier lets the builds queued so far end, and what they queue goes before the next.
+        await Task.detached { for _ in 0..<4 { ReaderPDFDarkRenderer.queue.sync(flags: .barrier) {} } }.value
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        #expect(news == 1)
         let box = try drawOnMain()
         #expect(box.alphaComponent == 1 && luminance(box) < 0.05)
     }
@@ -494,11 +503,36 @@ final class ReaderPageAppearanceTests {
         // Laid out as PDFKit lays out its own.
         #expect(sizes[true] == sizes[false], "\(sizes)")
 
+        // What the drawer's view asks for on macOS 27.3.
+        let withoutBookmark = try pdfKitImage(of: page, size: NSSize(width: 240, height: 320), options: [
+            "PDFPageImageProperty_DrawAnnotations": true, "PDFPageImageProperty_DrawBookmark": false,
+        ])
+        let withoutBookmarkImage = try #require(withoutBookmark.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let corner = try #require(NSBitmapImageRep(cgImage: withoutBookmarkImage).colorAt(x: 4, y: 4)?.usingColorSpace(.sRGB))
+        #expect(luminance(corner) < 0.03)
+
         // Options this was not written for get PDFKit's own image.
         let unknown = try pdfKitImage(of: page, size: NSSize(width: 240, height: 320),
                                       options: ["PDFPageImageProperty_DrawAnnotations": true, "PDFPageImageProperty_Other": 1])
         let cgImage = try #require(unknown.cgImage(forProposedRect: nil, context: nil, hints: nil))
         #expect(try luminance(#require(NSBitmapImageRep(cgImage: cgImage).colorAt(x: 4, y: 4)?.usingColorSpace(.sRGB))) > 0.95)
+    }
+
+    @Test func aHugePageIsSampledSmallToTellAScan() {
+        #expect(ReaderPDFScannedDocument.sampleScale(for: CGSize(width: 595, height: 842)) == 0.5)
+        let poster = CGSize(width: 14_400, height: 200_000)
+        #expect(poster.height * ReaderPDFScannedDocument.sampleScale(for: poster) <= 1024)
+    }
+
+    /// Without the blur, or the retiling, the reader falls back to drawing them itself. This says when a macOS takes them away.
+    @Test func privateMethodsAreCalledOnlyWithTheSignatureExpected() {
+        #expect(PrivateMethod.has(NSView.self, #selector(NSView.viewDidMoveToWindow), as: "v@:"))
+        #expect(!PrivateMethod.has(NSView.self, #selector(NSView.viewDidMoveToWindow), as: "@@:"))
+        #expect(!PrivateMethod.has(NSView.self, NSSelectorFromString("laerNoSuchMethod"), as: "v@:"))
+        #expect(!PrivateMethod.has(nil, #selector(NSView.viewDidMoveToWindow), as: "v@:"))
+        #expect(PDFTitleFadeView.makeBlur() != nil)
+        #expect(PrivateMethod.has(NSClassFromString("PDFPageView"), NSSelectorFromString("forceTileUpdate"), as: "v@:"))
+        #expect(LaerPDFView.setsPaperAtSource)
     }
 
     /// Dark pages answer PDFKit's private page image method only when PDFKit has it with the

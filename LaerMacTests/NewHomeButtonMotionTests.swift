@@ -34,18 +34,12 @@ struct NewHomeButtonMotionTests {
             // Reads the fill at its end value instead of mid-animation.
             .transaction { $0.disablesAnimations = true }
         )
-        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 200, height: 80),
-                              styleMask: .titled, backing: .buffered, defer: false)
-        window.contentView = host
+        let window = unshownWindow(host, 200, 80)
         defer { window.contentView = nil }
         host.layoutSubtreeIfNeeded()
         #expect(try !centreIsPressFill(host))
 
-        let event = try #require(NSEvent.keyEvent(
-            with: .keyDown, location: .zero, modifierFlags: [.command, .option], timestamp: 0,
-            windowNumber: window.windowNumber, context: nil, characters: "p",
-            charactersIgnoringModifiers: "p", isARepeat: false, keyCode: 35
-        ))
+        let event = try NSEvent.key("p", 35, [.command, .option], in: window)
         #expect(host.performKeyEquivalent(with: event))
         #expect(activations == 1)
 

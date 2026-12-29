@@ -127,6 +127,7 @@ struct NewCourseRowReveal: NSViewRepresentable {
 /// between its rows and Return opens the row they are on.
 struct NewCourseFileListKeys: ViewModifier {
     @Environment(\.openURL) private var openURL
+    @Environment(\.courseTabActive) private var isActive
     @FocusState private var focused: Bool
 
     let cursor: NewCourseListCursor
@@ -134,6 +135,8 @@ struct NewCourseFileListKeys: ViewModifier {
     /// Read when a key is pressed, so drawing the list never builds them.
     let items: () -> [NewCourseListItem]
     let start: ([NewCourseListItem]) -> String?
+    /// The list is on its way to where it opens. Getting the keyboard then marks a row, but moves nothing.
+    var isOpening: () -> Bool = { false }
     /// Brings a row that may not be drawn yet close enough to be; the row then shows itself whole.
     let approach: (NewCourseListItem) -> Void
     let open: (NewCourseListItem, OpenURLAction) -> Void
@@ -144,7 +147,7 @@ struct NewCourseFileListKeys: ViewModifier {
             .focused($focused)
             .onMoveCommand(perform: move)
             .onKeyPress(.return, phases: .down) { press in
-                guard focused, press.modifiers.isEmpty, let item = items().first(where: { $0.id == cursor.current }) else { return .ignored }
+                guard isActive, focused, press.modifiers.isEmpty, let item = items().first(where: { $0.id == cursor.current }) else { return .ignored }
                 if !item.isFolder { cursor.returnsFocus = true }
                 open(item, openURL)
                 return .handled
@@ -155,7 +158,7 @@ struct NewCourseFileListKeys: ViewModifier {
                 guard focused, !NewHomeInput.isPointer else { return }
                 let items = items()
                 if !items.contains(where: { $0.id == cursor.current }), let first = start(items) {
-                    select(first, in: items)
+                    if isOpening() { cursor.move(to: first, reveals: false) } else { select(first, in: items) }
                 }
             }
             .background(NewCourseReaderCloseWatch {
@@ -167,6 +170,7 @@ struct NewCourseFileListKeys: ViewModifier {
     }
 
     private func move(_ direction: MoveCommandDirection) {
+        guard isActive else { return }
         let items = items()
         switch NewCourseListStep.step(direction, from: cursor.current, in: items, start: start(items)) {
         case .select(let id): select(id, in: items)
@@ -185,11 +189,13 @@ struct NewCourseFileListKeys: ViewModifier {
 /// Only this reads whether the reader holds a file, so opening and closing one never redraws the list.
 private struct NewCourseReaderCloseWatch: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.courseTabActive) private var isActive
     let closed: () -> Void
 
     var body: some View {
         Color.clear.frame(width: 0, height: 0)
-            .onChange(of: model.viewerItem == nil) { _, isClosed in if isClosed { closed() } }
+            // A course page covers Resources in place. Give the list the keys back only once it is visible.
+            .onChange(of: isActive && model.reader.item == nil) { _, isClosed in if isClosed { closed() } }
             .accessibilityHidden(true)
     }
 }

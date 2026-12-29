@@ -63,6 +63,8 @@ struct HistoryActionAvailability: Equatable {
 typealias RefreshAction = FocusedMenuActions<NoMenuActionAvailability, @MainActor () async -> Void>
 typealias PaletteAction = FocusedMenuActions<NoMenuActionAvailability, @MainActor () -> Void>
 typealias UpdateCheckAction = FocusedMenuActions<NoMenuActionAvailability, @MainActor () -> Void>
+/// Available with whether the sidebar shows its names.
+typealias SidebarAction = FocusedMenuActions<Bool, @MainActor () -> Void>
 typealias CourseTabAction = FocusedMenuActions<NoMenuActionAvailability, @MainActor (CourseTab) -> Void>
 typealias HistoryActions = FocusedMenuActions<HistoryActionAvailability, (
     back: @MainActor () -> Void,
@@ -89,6 +91,7 @@ extension FocusedValues {
     @Entry fileprivate(set) var refreshCurrent: RefreshAction?
     @Entry fileprivate(set) var openPalette: PaletteAction?
     @Entry fileprivate(set) var checkForUpdate: UpdateCheckAction?
+    @Entry fileprivate(set) var sidebar: SidebarAction?
     @Entry fileprivate(set) var courseTab: CourseTabAction?
     @Entry fileprivate(set) var history: HistoryActions?
     @Entry fileprivate(set) var fileTabs: FileTabActions?
@@ -108,6 +111,10 @@ extension View {
 
     func updateCheckAction(_ run: @escaping @MainActor () -> Void) -> some View {
         modifier(FocusedMenuPublisher(\.checkForUpdate, availability: .init(), actions: run))
+    }
+
+    func sidebarAction(isShown: Bool, _ toggle: @escaping @MainActor () -> Void) -> some View {
+        modifier(FocusedMenuPublisher(\.sidebar, availability: isShown, actions: toggle))
     }
 
     func courseTabAction(isActive: Bool, _ select: @escaping @MainActor (CourseTab) -> Void) -> some View {

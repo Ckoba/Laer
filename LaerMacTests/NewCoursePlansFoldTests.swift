@@ -12,55 +12,6 @@ import Testing
 struct NewCoursePlansFoldTests {
     private static let size = CGSize(width: 1180, height: 760)
 
-    /// Repeated activation of the current topic's own chevron settles on the final state.
-    @Test(arguments: [false, true]) func rapidlyTogglingTheCurrentTopicSettles(animated: Bool) async throws {
-        NewCourseMotion.forcePointerForTesting = animated
-        defer { NewCourseMotion.forcePointerForTesting = false }
-        let model = await AppModel.forTesting(transport: ShapedCourse.transport(.full))
-        let key = CoursePreference.foldedTopics.key(courseId: ShapedCourse.courseId, account: model.accountKey)
-        UserDefaults.standard.set("t601\nt602", forKey: key)
-        defer { UserDefaults.standard.removeObject(forKey: key) }
-        do {
-            let (host, window, course) = try await hostLanded(model, courseId: ShapedCourse.courseId)
-            defer { window.contentView = nil }
-            let scroll = try #require(Self.scrollView(in: host))
-            for _ in 0..<20 where !Self.chevrons(in: host).contains("t603") {
-                try await scrollBy(-500, scroll, host)
-            }
-            let layout = NewCoursePlansLayout.make(
-                plans: model.plans[course.courseId] ?? [], topics: model.topics[course.courseId] ?? [], now: Date(),
-                zones: .init(school: model.profileTimeZone)
-            )
-            let section = try #require(layout.sections.first { $0.topicKey == "t603" })
-            let top = try #require(NewCourseRenders.positions?.headerTops["section-\(section.id)"])
-            try await scrollBy(top - 100, scroll, host)
-            // The plan in view follows once the scroll has settled, which takes longer on a busy Mac: wait for it,
-            // with a bound only for a list that never does.
-            func inTopic() -> Bool {
-                NewCourseRenders.positions?.current.flatMap { layout.section(containing: $0)?.topicKey } == "t603"
-            }
-            for _ in 0..<1_500 where !inTopic() {
-                host.layoutSubtreeIfNeeded()
-                try await Task.sleep(for: .milliseconds(20))
-            }
-            try #require(inTopic(), "the plan in view is not in the topic scrolled to")
-
-            let chevron = try chevron("t603", in: host)
-            NewCourseRenders.reset()
-            for folded in [true, false, true, false] {
-                #expect(chevron.accessibilityPerformPress?() == true)
-                #expect(NewCourseCollapsedTopics.decode(UserDefaults.standard.string(forKey: key) ?? "").contains("t603") == folded)
-            }
-            try await waitForFold(of: Set(section.entries.map(\.id)), folded: false, in: host)
-            #expect(Self.chevrons(in: host).contains("t603"))
-            #expect(NewCourseRenders.counts[.planPosition, default: 0] < 2_000, "\(NewCourseRenders.counts)")
-        } catch {
-            await model.cleanupForTesting()
-            throw error
-        }
-        await model.cleanupForTesting()
-    }
-
     /// What is drawn follows what is laid out, for a click, which animates, as for a key: the next topic stands right under
     /// a folded one, nothing lies over anything else once it is open again, and a plan's opened description moves the
     /// plans below it. The places the list worked out were right all along; the views stayed where they had been.
@@ -119,13 +70,13 @@ struct NewCoursePlansFoldTests {
     private func expectDrawnInPlace(_ positions: NewCoursePlanPositions, _ when: String) throws {
         let document = try #require(positions.scrollView?.documentView)
         func top(_ view: NSView) -> CGFloat { document.convert(view.bounds, from: view).minY }
-        // The list's own places start below the head's band.
-        func isOff(_ drawn: CGFloat, _ place: CGFloat, _ bleed: CGFloat) -> Bool { abs(drawn + bleed - place - NewCourseHead.band) > 1 }
+        // The list's own places start below the head.
+        func isOff(_ drawn: CGFloat, _ place: CGFloat, _ bleed: CGFloat) -> Bool { abs(drawn + bleed - place - positions.inset) > 1 }
         let plans = views(document, NewCoursePlanHostView.self).compactMap { view in view.drawnBlock.map { ($0, top(view)) } }
         #expect(!plans.isEmpty, "no plan is drawn \(when)")
         for (block, drawn) in plans {
             let place = try #require(positions.tracker.planMarkerOffsets[block.entry.id], "plan \(block.entry.id) is drawn \(when) and not in the list")
-            #expect(!isOff(drawn, place, block.bleed), "\(when), plan \(block.entry.id) is drawn at \(drawn), its place is \(place)")
+            #expect(!isOff(drawn, place, NewCoursePlanLook.bleed), "\(when), plan \(block.entry.id) is drawn at \(drawn), its place is \(place)")
         }
         let headings = views(document, NewCoursePlansOwnRowView.self).map(top).sorted()
         let places = positions.tracker.headerOffsets.values.sorted()
@@ -164,7 +115,7 @@ struct NewCoursePlansFoldTests {
             defer { window.contentView = nil }
             let scroll = try #require(Self.scrollView(in: host))
             let layout = NewCoursePlansLayout.make(
-                plans: model.plans[course.courseId] ?? [], topics: model.topics[course.courseId] ?? [], now: Date(),
+                plans: model.content.plans[course.courseId] ?? [], topics: model.content.topics[course.courseId] ?? [], now: Date(),
                 zones: .init(school: model.profileTimeZone)
             )
             let marker = "section-\(try #require(layout.sections.first { $0.topicKey == topic }).id)"
@@ -189,8 +140,18 @@ struct NewCoursePlansFoldTests {
             }
             let folded = try #require(NewCourseRenders.positions?.headerTops[marker])
             #expect(abs(folded - (NewCourseRenders.positions?.headerLine ?? .nan)) <= 0.5, "the folded header sits at \(folded)")
-            // Scrolling back up takes any room kept below away with it, and the header moves with the scroll alone.
             let positions = try #require(NewCourseRenders.positions)
+            // Opened again, the lecture that was being read stands where it stood; folded once more for the rest.
+            for isFolded in [false, true] {
+                positions.heading(marker).act(topic)
+                try await waitForFold(of: try planIDs(ofTopic: topic, in: model), folded: isFolded, in: host)
+                try await settle(host)
+                for _ in 0..<50 where positions.pendingJump != nil { try await settle(host, steps: 1) }
+                guard !isFolded else { continue }
+                let back = try #require(positions.headerTops[marker])
+                #expect(abs(back - gone) <= 0.5, "the topic was read with its header at \(gone), and opened again at \(back)")
+            }
+            // Scrolling back up takes any room kept below away with it, and the header moves with the scroll alone.
             try await scrollBy(-300, scroll, host)
             let up = try #require(positions.headerTops[marker])
             #expect(abs(up - folded - 300) <= 0.5, "the header moved \(up - folded) pt on a 300 pt scroll")
@@ -206,10 +167,10 @@ struct NewCoursePlansFoldTests {
     /// Owner's brief, 21 Dec 2026: the list reaches the canvas's top, and the head's row covers only its name and
     /// controls. A click or a scroll in the row's empty space (between the name and a pinned topic, and between that
     /// topic and the tabs) reaches the list; over the tabs it reaches the tabs.
-    @Test(arguments: [false, true]) func theHeadsEmptySpaceBelongsToTheList(overview: Bool) async throws {
+    @Test func theHeadsEmptySpaceBelongsToTheList() async throws {
         let model = await AppModel.forTesting(transport: ShapedCourse.transport(.full))
         do {
-            let (host, window, _) = try await hostLanded(model, courseId: ShapedCourse.courseId, overview: overview)
+            let (host, window, _) = try await hostLanded(model, courseId: ShapedCourse.courseId)
             defer { window.contentView = nil }
             let scroll = try #require(Self.scrollView(in: host))
             // The scroller's top is the canvas's.
@@ -219,8 +180,7 @@ struct NewCoursePlansFoldTests {
             let tabs = try #require(AccessibilityTree.first(in: host) { $0.accessibilityIdentifier?() == CourseTab.plans.identifier })
             let tabsX = window.convertFromScreen(try #require(tabs.accessibilityFrame?())).minX
             let row = Self.size.height - NewCourseHead.band / 2
-            // With the overview open the list begins at its divider.
-            let left = overview ? NewCourseOverview.panelWidth + Space.s12 : Space.pageEdge + NewCourseHead.titleFloor + 40
+            let left = Space.pageEdge + NewCourseHead.titleFloor + 40
             // Today and search stand just left of the tabs, so the second point is left of their room.
             for x in [left, tabsX - 320] {
                 let hit = try #require(host.hitTest(CGPoint(x: x, y: row)), "nothing at \(x)")
@@ -228,46 +188,6 @@ struct NewCoursePlansFoldTests {
             }
             let onTabs = try #require(host.hitTest(CGPoint(x: tabsX + 10, y: row)))
             #expect(!onTabs.isDescendant(of: scroll), "the tabs let the pointer through to the list")
-        } catch {
-            await model.cleanupForTesting()
-            throw error
-        }
-        await model.cleanupForTesting()
-    }
-
-    /// Undated plans above two folded topics, landed in the last topic: folding it settles both with
-    /// pointer-click animation and with an instant keyboard toggle, and keeps the Now line visible.
-    @Test(arguments: [false, true]) func foldingTheLastOpenTopicUnderUndatedPlansSettles(animated: Bool) async throws {
-        NewCourseMotion.forcePointerForTesting = animated
-        defer { NewCourseMotion.forcePointerForTesting = false }
-        let model = await AppModel.forTesting(transport: ShapedCourse.transport(.full))
-        let key = CoursePreference.foldedTopics.key(courseId: ShapedCourse.courseId, account: model.accountKey)
-        UserDefaults.standard.set("t601\nt602", forKey: key)
-        defer { UserDefaults.standard.removeObject(forKey: key) }
-        do {
-            let (host, window, _) = try await hostLanded(model, courseId: ShapedCourse.courseId)
-            defer { window.contentView = nil }
-            let scroll = try #require(Self.scrollView(in: host))
-            for _ in 0..<20 where !Self.chevrons(in: host).contains("t603") {
-                try await scrollBy(-500, scroll, host)
-            }
-            let topic = try planIDs(ofTopic: "t603", in: model)
-            NewCourseRenders.reset()
-            try press("t603", in: host)
-            try await waitForFold(of: topic, folded: true, in: host)
-            #expect(NewCourseCollapsedTopics.decode(UserDefaults.standard.string(forKey: key) ?? "").contains("t603"))
-            // The line sits under the folded topic's header, which may be at the screen's foot: the list holds it
-            // once it is scrolled to.
-            func holdsNowLine() -> Bool { AccessibilityTree.first(in: host) { AccessibilityTree.label(of: $0) == "Now" } != nil }
-            for _ in 0..<10 where !holdsNowLine() {
-                try await scrollBy(300, scroll, host)
-            }
-            #expect(holdsNowLine())
-            #expect(NewCourseRenders.counts[.planPosition, default: 0] < 2_000, "\(NewCourseRenders.counts)")
-            // Unfolding again settles too.
-            try press("t603", in: host)
-            try await waitForFold(of: topic, folded: false, in: host)
-            #expect(!NewCourseCollapsedTopics.decode(UserDefaults.standard.string(forKey: key) ?? "").contains("t603"))
         } catch {
             await model.cleanupForTesting()
             throw error
@@ -340,7 +260,7 @@ struct NewCoursePlansFoldTests {
             #expect(NewCourseRenders.positions?.tops[plan] == nil, "folded, Undated still shows its plans")
             #expect(Self.chevrons(in: host).contains(undated), "folded, Undated lost its header")
             // A plan in it opened from elsewhere opens it and lands on the plan.
-            let preview = try #require(model.plans[ShapedCourse.courseId]?.first { $0.planId == plan })
+            let preview = try #require(model.content.plans[ShapedCourse.courseId]?.first { $0.planId == plan })
             model.navigation.open(preview, courseId: ShapedCourse.courseId)
             for _ in 0..<100 where NewCourseRenders.positions?.current != plan || NewCourseRenders.positions?.pendingJump != nil {
                 try await settle(host, steps: 1)
@@ -357,13 +277,13 @@ struct NewCoursePlansFoldTests {
 
     // MARK: Hosting
 
-    private func hostLanded(_ model: AppModel, courseId: Int = LongCourse.courseId, overview: Bool = true) async throws -> (NSHostingView<some View>, NSWindow, Course) {
-        await model.refreshCourses()
-        let course = try #require(model.courses.first { $0.courseId == courseId })
-        await model.loadPlans(courseId: course.courseId)
-        await model.loadTopics(courseId: course.courseId)
+    private func hostLanded(_ model: AppModel, courseId: Int = LongCourse.courseId) async throws -> (NSHostingView<some View>, NSWindow, Course) {
+        await model.courses.refresh()
+        let course = try #require(model.courses.all.first { $0.courseId == courseId })
+        await model.content.loadPlans(courseId: course.courseId)
+        await model.content.loadTopics(courseId: course.courseId)
         model.navigation.openPlans(courseId: course.courseId)
-        let host = NSHostingView(rootView: NewCourseView(course: course, initialOverviewOpen: overview)
+        let host = NSHostingView(rootView: NewCourseView(course: course)
             .environment(model).environment(model.navigation)
             .frame(width: Self.size.width, height: Self.size.height))
         let window = NSWindow(contentRect: CGRect(origin: .zero, size: Self.size), styleMask: .borderless, backing: .buffered, defer: true)
@@ -409,7 +329,7 @@ struct NewCoursePlansFoldTests {
     /// The ids of a topic's plans.
     private func planIDs(ofTopic key: String, in model: AppModel) throws -> Set<Int> {
         let layout = NewCoursePlansLayout.make(
-            plans: model.plans[ShapedCourse.courseId] ?? [], topics: model.topics[ShapedCourse.courseId] ?? [], now: Date(),
+            plans: model.content.plans[ShapedCourse.courseId] ?? [], topics: model.content.topics[ShapedCourse.courseId] ?? [], now: Date(),
             zones: .init(school: model.profileTimeZone)
         )
         return Set(try #require(layout.sections.first { $0.topicKey == key }, "no topic \(key)").entries.map(\.id))

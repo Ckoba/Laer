@@ -58,8 +58,7 @@ struct ReaderFocusTitleBar: View {
             if let controller {
                 ReaderFocusPageTitle(title: title, fileURL: fileURL, controller: controller)
             } else {
-                ReaderFocusWindowTitle(text: ReaderFocusTitle.text(title: title, page: nil, pageCount: nil),
-                                       title: title, fileURL: fileURL)
+                ReaderFocusWindowTitle(text: title, title: title, fileURL: fileURL)
             }
         }
         .frame(maxWidth: .infinity)
@@ -330,11 +329,13 @@ final class PDFTitleFadeView: NSView {
     }
 
     /// Core Animation's layer that filters what is behind it in the window (private, seen on macOS 27.3).
-    private static func makeBlur() -> CALayer? {
+    static func makeBlur() -> CALayer? {
         let make = NSSelectorFromString("filterWithType:")
         guard let layerType = NSClassFromString("CABackdropLayer") as? CALayer.Type,
-              let filterType = NSClassFromString("CAFilter") as? NSObject.Type, filterType.responds(to: make),
+              let filterType = NSClassFromString("CAFilter") as? NSObject.Type,
+              PrivateMethod.has(object_getClass(filterType), make, as: "@@:@"),
               let filter = filterType.perform(make, with: "gaussianBlur")?.takeUnretainedValue() as? NSObject,
+              PrivateMethod.has(filterType, NSSelectorFromString("inputKeys"), as: "@@:"),
               let keys = filter.value(forKey: "inputKeys") as? [String],
               keys.contains("inputRadius"), keys.contains("inputNormalizeEdges") else { return nil }
         filter.setValue(Look.blur, forKey: "inputRadius")
@@ -470,8 +471,8 @@ final class PDFTitleFadeView: NSView {
         context.clip(to: area)
         for (page, rect) in pages {
             context.saveGState()
-            // PDFKit's soft page shadow, which the blur takes on as it does in the rest of the view.
-            context.setShadow(offset: .zero, blur: Look.shadowBlur * scale, color: NSColor(white: 0, alpha: Look.shadowAlpha).cgColor)
+            // PDFKit's soft page shadow, which the blur takes on as it does in the rest of the view. Light has none.
+            if pdfView.pageShadowsEnabled { context.setShadow(offset: .zero, blur: Look.shadowBlur * scale, color: NSColor(white: 0, alpha: Look.shadowAlpha).cgColor) }
             context.setFillColor((page as? LaerPDFPage)?.drawsDark == true ? LaerPDFPage.darkPaper : .white)
             context.fill(rect)
             context.setShadow(offset: .zero, blur: 0, color: nil)
@@ -523,9 +524,9 @@ final class PDFTitleFadeView: NSView {
                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
     }
 
-    private func nearbyPages(of pdfView: PDFView) -> [PDFPage] {
+    private func nearbyPages(of pdfView: LaerPDFView) -> [PDFPage] {
         guard let document = pdfView.document else { return [] }
-        let visible = pdfView.visiblePages.map { document.index(for: $0) }
+        let visible = pdfView.pagesInView.compactMap(document.number)
         guard let first = visible.min(), let last = visible.max() else { return [] }
         return (max(0, first - 1)...min(document.pageCount - 1, last + 1)).compactMap { document.page(at: $0) }
     }
@@ -635,9 +636,8 @@ final class ReaderFocusEscape {
 /// What focus mode adds to the reader: the title, Esc, and keyboard focus kept out of the hidden course.
 struct ReaderFocusLayer: ViewModifier {
     @Environment(AppModel.self) private var model
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
     /// The annotation tools open when focus mode began, reopened when it ends.
-    @State private var reopensMarkup: ReaderPDFMarkup?
+    @State private var putAway = PutAwayTools()
     let find: ReaderFind
     @Binding var isFullScreen: Bool
     let handoff: ReaderFocusHandoff
@@ -649,33 +649,34 @@ struct ReaderFocusLayer: ViewModifier {
             .overlay(alignment: .top) {
                 // The window's own title shows once the old controls have gone and leaves before they come back, so
                 // the file's name never shows twice during the slide.
-                SlideSample(progress: model.readerIsFocused ? 1 : 0) { arrival in
-                    if model.readerIsFocused, arrival >= 1, let item = model.viewerItem {
+                SlideSample(progress: model.reader.isFocused ? 1 : 0) { arrival in
+                    if model.reader.isFocused, arrival >= 1, let item = model.reader.item {
                         ReaderFocusTitleBar(title: item.title, fileURL: item.fileURL, controller: controller,
                                             showsStrip: !isFullScreen)
                     }
                 }
-                .motion(Motion.sidebarCollapse, value: model.readerFocusSlideCount)
+                .motion(Motion.sidebarCollapse, value: model.reader.focusSlideCount)
             }
             .background {
-                ReaderFocusWindowWatch(isFocused: model.readerIsFocused, findIsOpen: find.isOpen,
-                                       isFullScreen: $isFullScreen) { model.setReaderFocused(false) }
+                ReaderFocusWindowWatch(isFocused: model.reader.isFocused, findIsOpen: find.isOpen,
+                                       isFullScreen: $isFullScreen) { model.reader.setFocused(false) }
             }
-            // Focus mode is part of the new interface; the classic one has no way out of it.
-            .onChange(of: usesNewUI) { if !usesNewUI { model.setReaderFocused(false) } }
-            .onChange(of: model.readerIsFocused) { _, focused in
+            .onChange(of: model.reader.isFocused) { _, focused in
                 if focused {
                     // Its toolbar lives with the reader controls, which focus mode hides; leaving brings it back.
-                    reopensMarkup = markup?.isOpen == true ? markup : nil
+                    putAway.markup = markup?.isOpen == true ? markup : nil
                     markup?.close()
                     handoff.maximise(document: controller?.view)
                 } else {
-                    if let reopensMarkup, reopensMarkup === markup, reopensMarkup.isAvailable, !reopensMarkup.isOpen {
-                        reopensMarkup.toggle()
-                    }
-                    reopensMarkup = nil
-                    if !model.viewerIsFull { handoff.restore() }
+                    if let tools = putAway.markup, tools === markup, tools.isAvailable, !tools.isOpen { tools.toggle() }
+                    putAway.markup = nil
+                    if !model.reader.isFull { handoff.restore() }
                 }
             }
     }
+}
+
+/// The tools focus mode closed. Their file can be closed meanwhile, and is not kept for them.
+@MainActor private final class PutAwayTools {
+    weak var markup: ReaderPDFMarkup?
 }

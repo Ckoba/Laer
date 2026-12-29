@@ -50,12 +50,12 @@ struct WeekScheduleSpecTests {
             await model.scheduleWeeks.load(request, on: .home, using: model)
 
             let home = model.scheduleWeeks.week(request, on: .home)
-            let calendar = model.scheduleWeeks.week(request, on: .calendar)
+            let calendar = model.scheduleWeeks.week(request, on: .redesignedCalendar)
             #expect(eventIDs(in: home.days) == [1, 2])
             #expect(eventIDs(in: calendar.days) == [1, 2])
             #expect(!home.visibleDays(on: .home).contains { $0.date == fixture.weekend })
-            #expect(calendar.visibleDays(on: .calendar).contains { $0.date == fixture.weekend })
-            #expect(calendar.visibleDays(on: .calendar, selectedDay: fixture.weekend).map(\.date) == [fixture.weekend])
+            #expect(calendar.visibleDays(on: .redesignedCalendar).contains { $0.date == fixture.weekend })
+            #expect(calendar.visibleDays(on: .redesignedCalendar, selectedDay: fixture.weekend).map(\.date) == [fixture.weekend])
         }
     }
 
@@ -67,16 +67,17 @@ struct WeekScheduleSpecTests {
         try await withTestModel(transport: fixture.transport(answer: .json(partial))) { model in
             let store = try await fixture.save(in: model)
             let request = ScheduleWeeks.Request(weekContaining: fixture.week, model: model)
-            await model.scheduleWeeks.load(request, on: .calendar, using: model)
+            await model.scheduleWeeks.load(request, on: .redesignedCalendar, using: model)
 
             let home = model.scheduleWeeks.week(request, on: .home)
-            let calendar = model.scheduleWeeks.week(request, on: .calendar)
+            let calendar = model.scheduleWeeks.week(request, on: .redesignedCalendar)
             #expect(eventIDs(in: home.days) == [1, 2])
             #expect(home.state.lastSuccess == .distantPast)
             #expect(!home.state.isIncomplete)
             #expect(eventIDs(in: calendar.days) == [1, 2])
             #expect(calendar.state.lastSuccess == .distantPast)
-            #expect(!calendar.state.isIncomplete)
+            // Calendar says the newest read stopped early; Home shows the saved week as it was.
+            #expect(calendar.state.isIncomplete)
             #expect(await store.saved(fixture.collection)?.records == fixture.events)
         }
     }
@@ -86,9 +87,9 @@ struct WeekScheduleSpecTests {
         let partial = #"{"EntityArray":[\#(fixture.seminarJSON)],"Total":2,"CurrentPageIndex":0,"PageSize":100}"#
         try await withTestModel(transport: fixture.transport(answer: .json(partial))) { model in
             let request = ScheduleWeeks.Request(weekContaining: fixture.week, model: model)
-            await model.scheduleWeeks.load(request, on: .calendar, using: model)
+            await model.scheduleWeeks.load(request, on: .redesignedCalendar, using: model)
 
-            let calendar = model.scheduleWeeks.week(request, on: .calendar)
+            let calendar = model.scheduleWeeks.week(request, on: .redesignedCalendar)
             #expect(eventIDs(in: calendar.days) == [2])
             #expect(calendar.state.isIncomplete)
             #expect(calendar.state.lastSuccess == nil)
@@ -104,14 +105,14 @@ struct WeekScheduleSpecTests {
             let request = ScheduleWeeks.Request(weekContaining: fixture.week, model: model)
             let changed = OSAllocatedUnfairLock(initialState: false)
             withObservationTracking {
-                #expect(!model.scheduleWeeks.week(request, on: .calendar).hasResult)
+                #expect(!model.scheduleWeeks.week(request, on: .redesignedCalendar).hasResult)
             } onChange: {
                 changed.withLock { $0 = true }
             }
-            let refresh = Task { await model.scheduleWeeks.load(request, on: .calendar, using: model) }
+            let refresh = Task { await model.scheduleWeeks.load(request, on: .redesignedCalendar, using: model) }
             await paused.waitUntilStarted()
 
-            let restoring = model.scheduleWeeks.week(request, on: .calendar)
+            let restoring = model.scheduleWeeks.week(request, on: .redesignedCalendar)
             #expect(changed.withLock { $0 })
             #expect(eventIDs(in: restoring.days) == [1, 2])
             #expect(restoring.state.phase == .loading)
@@ -121,8 +122,8 @@ struct WeekScheduleSpecTests {
             await refresh.value
 
             let next = ScheduleWeeks.Request(weekContaining: fixture.week, model: model)
-            #expect(!model.scheduleWeeks.week(next, on: .calendar).hasResult)
-            #expect(eventIDs(in: model.scheduleWeeks.week(request, on: .calendar).days).isEmpty)
+            #expect(!model.scheduleWeeks.week(next, on: .redesignedCalendar).hasResult)
+            #expect(eventIDs(in: model.scheduleWeeks.week(request, on: .redesignedCalendar).days).isEmpty)
         }
     }
 
@@ -138,12 +139,12 @@ struct WeekScheduleSpecTests {
             // Both surfaces share the in-flight read. Wait for Calendar's own loading state.
             let changed = AsyncStream<Void>.makeStream()
             withObservationTracking {
-                _ = model.scheduleWeeks.week(request, on: .calendar)
+                _ = model.scheduleWeeks.week(request, on: .redesignedCalendar)
             } onChange: {
                 changed.continuation.yield()
                 changed.continuation.finish()
             }
-            let calendar = Task { await model.scheduleWeeks.load(request, on: .calendar, using: model) }
+            let calendar = Task { await model.scheduleWeeks.load(request, on: .redesignedCalendar, using: model) }
             for await _ in changed.stream { break }
 
             calendar.cancel()
@@ -166,10 +167,29 @@ struct WeekScheduleSpecTests {
             let request = ScheduleWeeks.Request(weekContaining: fixture.week, model: model)
             await model.scheduleWeeks.load(request, on: .home, using: model)
             answer.withLock { $0 = .json("{}", status: 400) }
-            await model.scheduleWeeks.load(request, on: .calendar, using: model)
+            await model.scheduleWeeks.load(request, on: .redesignedCalendar, using: model)
 
             #expect(eventIDs(in: model.scheduleWeeks.week(request, on: .home).days) == [1, 2])
-            #expect(eventIDs(in: model.scheduleWeeks.week(request, on: .calendar).days) == [1, 2])
+            #expect(eventIDs(in: model.scheduleWeeks.week(request, on: .redesignedCalendar).days) == [1, 2])
+        }
+    }
+
+    /// Once the plans are read, Home opens on the next lecture's week and looks back at this one. The two change places,
+    /// and neither may be dropped between the two reads: Home then went back and forth, and could stay on "Loading".
+    @Test func homesTwoWeeksChangePlacesWithoutLosingOne() async throws {
+        let fixture = try WeekFixture()
+        try await withTestModel(transport: fixture.transport(answer: .json(fixture.completePage))) { model in
+            let weeks = model.scheduleWeeks
+            let this = ScheduleWeeks.Request(weekContaining: fixture.week, model: model)
+            let next = ScheduleWeeks.Request(weekContaining: fixture.week.addingTimeInterval(8 * 86_400), model: model)
+            try #require(this != next)
+            await weeks.load(this, on: .home, beside: [(this, .home), (next, .homeLookAhead)], using: model)
+            await weeks.load(next, on: .homeLookAhead, beside: [(this, .home), (next, .homeLookAhead)], using: model)
+
+            await weeks.load(next, on: .home, beside: [(next, .home), (this, .homeLookAhead)], using: model)
+            #expect(weeks.week(this, on: .homeLookAhead).hasResult && weeks.week(next, on: .home).hasResult)
+            await weeks.load(this, on: .homeLookAhead, beside: [(next, .home), (this, .homeLookAhead)], using: model)
+            #expect(weeks.week(this, on: .homeLookAhead).hasResult && weeks.week(next, on: .home).hasResult)
         }
     }
 
@@ -179,7 +199,7 @@ struct WeekScheduleSpecTests {
         let transport = PausedCalendarTransport(paused: paused, response: .json(fixture.completePage))
         try await withTestModel(transport: transport) { model in
             let request = ScheduleWeeks.Request(weekContaining: fixture.week, model: model)
-            let calendar = Task { await model.scheduleWeeks.load(request, on: .calendar, using: model) }
+            let calendar = Task { await model.scheduleWeeks.load(request, on: .redesignedCalendar, using: model) }
             await paused.waitUntilStarted()
             calendar.cancel()
             paused.resume()
@@ -187,27 +207,6 @@ struct WeekScheduleSpecTests {
 
             #expect(model.scheduleWeeks.week(request, on: .home).state.phase == .loading)
         }
-    }
-
-    @Test func previewUsesItsReferenceDay() throws {
-        let start = try #require(Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: Date(timeIntervalSince1970: 1_600_000_000)))
-        let event = CalendarEvent(eventId: 1, title: "Lecture", fromDate: start, toDate: start.addingTimeInterval(1800))
-        let block = try #require(WeekSchedule.days(events: [event], weekContaining: start, calendar: .current)
-            .flatMap(\.blocks).first)
-        let now = Calendar.current.startOfDay(for: start)
-        #expect(ScheduleWeek.timeLabel(for: block, as: .preview(now: now)) == StudyDates.timeRange(block.start, block.end))
-    }
-
-    @Test func titleUsesTheGivenCalendar() throws {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = try #require(TimeZone(identifier: "Pacific/Kiritimati"))
-        var other = calendar
-        other.timeZone = try #require(TimeZone(identifier: "Pacific/Pago_Pago"))
-        // The same instant is a different calendar day in the two zones (UTC+14 and UTC-11).
-        let instant = Date(timeIntervalSince1970: 1_796_083_200)
-        let day = try #require(WeekSchedule.days(events: [], weekContaining: instant, calendar: calendar).first)
-        let week = ScheduleWeek(start: day.date, days: [day], state: CollectionState(), hasResult: false)
-        #expect(week.title(for: [day], isDay: true, calendar: calendar) != week.title(for: [day], isDay: true, calendar: other))
     }
 
     private func eventIDs(in days: [ScheduleDay]) -> [Int] {
@@ -259,7 +258,7 @@ private struct WeekFixture {
     }
 
     func save(in model: AppModel) async throws -> SnapshotStore {
-        let store = try #require(model.snapshots)
+        let store = try #require(model.account?.snapshots)
         try await store.save(events, collection: collection.key, coverage: .complete, checkpoint: nil, at: .distantPast)
         return store
     }

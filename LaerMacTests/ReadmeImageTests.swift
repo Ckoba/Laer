@@ -27,14 +27,10 @@ final class ReadmeImageTests: XCTestCase {
             NSApp.appearance = previousAppearance
         }
         var arguments = outer
-        arguments[HomeInterface.preferenceKey] = true
         arguments[AppModel.optionalFeaturesAskedKey] = true
         arguments[AppModel.fetchesAheadKey] = false
-        arguments[AppModel.searchOCRPreference] = false
-        arguments["examPlanAddress"] = ""
-        arguments["studyLinks"] = try JSONEncoder().encode([StudyLink]())
+        arguments[AccountSearch.ocrPreference] = false
         standard.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
-        preferences.set(true, forKey: HomeInterface.preferenceKey)
 
         let semester = ReadmeSemester(now: Date())
         try await withTestModel(transport: specTransport(semester.answer), fileFetcher: { resource, _ in
@@ -43,10 +39,10 @@ final class ReadmeImageTests: XCTestCase {
             return .init(file: staged, suggestedName: resource.title, contentType: "application/pdf")
         }) { model in
             await model.refreshAll()
-            for course in model.activeCourses { await model.loadPlans(courseId: course.courseId) }
-            let plan = try XCTUnwrap(model.plans[ReadmeSemester.memory]?.first { $0.id == ReadmeSemester.lecture })
+            for course in model.courses.active { await model.content.loadPlans(courseId: course.courseId) }
+            let plan = try XCTUnwrap(model.content.plans[ReadmeSemester.memory]?.first { $0.id == ReadmeSemester.lecture })
             let files = try XCTUnwrap(plan.elements).map { Resource(planElement: $0, courseId: ReadmeSemester.memory) }
-            for file in files.prefix(2) { await model.download(file) }
+            for file in files.prefix(2) { await model.files.download(file) }
             await model.waitForSearchReadyForTesting()
 
             model.navigation.show(.home)
@@ -54,14 +50,14 @@ final class ReadmeImageTests: XCTestCase {
 
             var search = SearchReturnState(text: "forgetting", scope: .everywhere, kind: nil, fileType: nil, selectedID: nil,
                                            visibleCount: 60, localHits: [], onlineHits: [], onlineSummary: nil, expandedDocuments: [])
-            search.localHits = await model.search(search.text, scope: .everywhere, kinds: [], fileExtension: nil)
+            search.localHits = await model.search.find(search.text, scope: .everywhere, kinds: [], fileExtension: nil)
             XCTAssertFalse(search.localHits.isEmpty)
             try await capture("search", model: model, preferences: preferences, search: search)
 
             model.navigation.show(.course(ReadmeSemester.memory), tab: .plans)
-            model.viewerWidth = 620
+            model.reader.drag(to: 620, inWindow: Self.size.width)
             // The slides open where the student stopped, on the page with the figure.
-            model.studyLog.positions[files[0].id] = .init(page: 1, pageCount: 4, at: Date())
+            model.study.log.positions[files[0].id] = .init(page: 1, pageCount: 4, at: Date())
             for file in files.prefix(2).reversed() { _ = await model.open(file) }
             try await capture("reader", model: model, preferences: preferences, showsPDF: true)
         }
@@ -100,7 +96,7 @@ final class ReadmeImageTests: XCTestCase {
                 window.contentView = nil
                 window.close()
             }
-            let isReady = { !showsPDF || (Self.pdfView(in: host)?.document?.pageCount ?? 0) > 0 }
+            let isReady = { !showsPDF || (host.views(LaerPDFView.self).first { !$0.isHiddenOrHasHiddenAncestor }?.document?.pageCount ?? 0) > 0 }
             for _ in 0..<60 {
                 try await Task.sleep(for: .milliseconds(50))
                 host.layoutSubtreeIfNeeded()
@@ -118,11 +114,6 @@ final class ReadmeImageTests: XCTestCase {
             attachment.lifetime = .keepAlways
             add(attachment)
         }
-    }
-
-    private static func pdfView(in view: NSView) -> LaerPDFView? {
-        if let pdf = view as? LaerPDFView, !pdf.isHiddenOrHasHiddenAncestor { return pdf }
-        return view.subviews.lazy.compactMap(pdfView).first
     }
 
     private static func photograph(_ window: NSWindow) async throws -> CGImage {

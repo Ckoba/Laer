@@ -65,12 +65,6 @@ import Testing
         #expect(NewHomeLectureFileOpen.menuTitle(pathExtension: "zip") { _, _ in "Archive Utility" } == "Open")
     }
 
-    @Test func eachInterfaceHasItsOwnWindowMinimum() {
-        let authState = AppModel.AuthState.ready(Person(personId: 1))
-        #expect(LaerWindowContent.minimumWidth(usesNewUI: true, authState: authState) == 640)
-        #expect(LaerWindowContent.minimumWidth(usesNewUI: false, authState: authState) == 860)
-    }
-
     @Test func ongoingLectureHasNoTimeWithOrWithoutACalendarRoom() throws {
         let start = try date("2026-03-09T10:00:00Z")
         let end = try date("2026-03-09T12:00:00Z")
@@ -110,6 +104,63 @@ import Testing
                 .init(course: "Marine Ecology", time: remaining, room: nil))
     }
 
+    /// The weekday alone means the next one, so a week or more ahead, or before today, the date stands with it.
+    @Test(arguments: [("2026-02-09", "Mon 9 Feb"), ("2026-02-23", "Mon 23 Feb"), ("2026-03-09", "Mon 9 Mar"), ("2026-03-03", "Tue 3 Mar"), ("2026-03-02", "Monday"), ("2026-02-27", "Friday")])
+    func aLectureOutsideTheComingWeekNamesItsDate(day: String, expected: String) throws {
+        let locale = Locale(identifier: "en_GB")
+        let now = try date("2026-02-24T10:00:00Z")
+        let start = try date("\(day)T09:00:00Z")
+        let event = CalendarEvent(eventId: 7, fromDate: start, toDate: start.addingTimeInterval(7200), courseId: 6)
+        let lecture = NewHomeLecture(courseTitle: "Marine Ecology", courseId: 6, plan: nil, event: event, room: nil)
+        #expect(lecture.time(now: now, calendar: calendar(locale), locale: locale)?.replacing(",", with: "") == "\(expected) 09:00–11:00")
+        let whole = CalendarEvent(eventId: 7, title: "Field trip", fromDate: try date("\(day)T00:00:00Z"),
+                                  toDate: try date("\(day)T00:00:00Z").addingTimeInterval(86_400), courseId: 6)
+        let trip = NewHomeLecture(courseTitle: "Marine Ecology", courseId: 6, plan: nil, event: whole, room: nil)
+        #expect(trip.time(now: now, calendar: calendar(locale), locale: locale)?.replacing(",", with: "") == expected)
+    }
+
+    /// Home's week begins on the day the view's calendar says, not the Mac's.
+    @Test func homeReadsTheWeekOfTheViewsCalendar() async throws {
+        let wednesday = try #require(Calendar.current.date(from: DateComponents(year: 2026, month: 10, day: 14, hour: 12)))
+        var calendar = Calendar.current
+        calendar.firstWeekday = 5
+        try await withTestModel { model in
+            await model.refreshAll()
+            let host = NSHostingView(rootView: NewHomeView(activity: NewHomeActivity(), showUpdates: {}, fixedNow: wednesday)
+                .environment(\.calendar, calendar).environment(model).environment(model.navigation))
+            let window = unshownWindow(host, 1180, 760)
+            defer { window.contentView = nil }
+            let request = ScheduleWeeks.Request(weekContaining: wednesday, model: model, calendar: calendar)
+            try await host.layOut(150, until: model.scheduleWeeks.cachedEvents(for: request) != nil)
+            #expect(model.scheduleWeeks.cachedEvents(for: request) != nil)
+        }
+    }
+
+    /// Coming back to Laer after the night, Home reads the week again, as Calendar does.
+    @Test func homeReadsItsWeekAgainOnReturn() async throws {
+        let now = CalendarDetailsFixture.start.addingTimeInterval(-3600)
+        let fails = OSAllocatedUnfairLock(initialState: true)
+        let transport = RecordingTransport(fallback: CalendarDetailsFixture.transport()) { request in
+            request.routeTemplate == "calendar/events/v1" && fails.withLock { $0 } ? .json("{}", status: 500) : nil
+        }
+        try await withTestModel(transport: transport) { model in
+            await model.courses.refresh()
+            let calendar = CalendarDetailsFixture.calendar
+            let host = NSHostingView(rootView: NewHomeView(activity: NewHomeActivity(), showUpdates: {}, fixedNow: now)
+                .environment(\.calendar, calendar).environment(model).environment(model.navigation))
+            let window = unshownWindow(host, 1180, 760)
+            defer { window.contentView = nil }
+            let request = ScheduleWeeks.Request(weekContaining: now, model: model, calendar: calendar)
+            @MainActor func state() -> CollectionState { model.scheduleWeeks.week(request, on: .home).state }
+            try await host.layOut(150, until: { if case .failed = state().phase { true } else { false } }())
+            #expect(state().lastSuccess == nil)
+            fails.withLock { $0 = false }
+            await model.refreshIfStale()
+            try await host.layOut(150, until: state().lastSuccess != nil)
+            #expect(state().lastSuccess != nil)
+        }
+    }
+
     @Test func anAllDayEventNamesTheDayWithoutMidnight() throws {
         let start = try date("2026-03-09T00:00:00Z")
         for (days, expected) in [(1.0, "Monday"), (2.0, "Monday–Tuesday")] {
@@ -123,6 +174,20 @@ import Testing
     func aDateStampNamesTheYearOutsideThisOne(day: String, expected: String) throws {
         let locale = Locale(identifier: "en_GB")
         #expect(NewHomeDateStamp.label(try date(day), now: try date("2026-12-20T09:00:00Z"), calendar: calendar(locale), locale: locale) == expected)
+    }
+
+    /// The same post says how old it is on Home and in Updates, and both turn to the time after ten hours.
+    @Test(arguments: [("en_GB", "8 hr ago", "59 min ago"), ("da_DK", "8 timer siden", "59 min. siden")])
+    func aNewPostSaysHowLongAgoOnHomeToo(language: String, hours: String, minutes: String) throws {
+        let locale = Locale(identifier: language), now = try date("2026-12-20T20:30:00Z")
+        func label(_ day: String) throws -> String {
+            NewHomeDateStamp.label(try date(day), now: now, calendar: calendar(locale), locale: locale)
+        }
+        #expect(try label("2026-12-20T12:27:00Z") == hours)
+        #expect(try label("2026-12-20T19:31:00Z") == minutes)
+        let older = try date("2026-12-20T10:29:00Z")
+        #expect(UpdatesFeedTime.ago(older, now: now, locale: locale) == nil)
+        #expect(try label("2026-12-20T10:29:00Z").contains("29"))
     }
 
     @Test func aPlanThatFillsItsDayNamesTheDayWithoutHours() throws {
@@ -159,14 +224,6 @@ import Testing
         #expect(lecture(posted).brief(enabled: true, workingPlanId: 8, generated: [:]) == nil)
     }
 
-    @Test func librarySearchKeepsTheEntireTitleInOneQueryValue() throws {
-        let title = "C++ & ecology: Søerne #2"
-        let url = try #require(NewHomeLectureFileQuery.scholarURL(title: title))
-        let address = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false))
-        #expect(address.queryItems == [URLQueryItem(name: "q", value: title)])
-        #expect(address.percentEncodedQuery?.contains("+") == false)
-    }
-
     @Test func sameNamedLectureFilesUseTheirReaderIDsForFocusReturn() async throws {
         let transport = specTransport { request in
             guard request.routeTemplate == "courses/{id}/resources/v1" else { return nil }
@@ -178,7 +235,7 @@ import Testing
                 """#)
         }
         try await withTestModel(transport: transport) { model in
-            await model.loadFolder(courseId: 12, folderId: nil)
+            await model.content.loadFolder(courseId: 12, folderId: nil)
             let plan = try JSONDecoder().decode(PlanPreview.self, from: Data(#"""
                 {"id":7,"elements":[{"id":8,"title":"Handout.pdf"},{"id":9,"title":"Handout.pdf"}]}
                 """#.utf8))
@@ -189,9 +246,25 @@ import Testing
             let second = "LearningToolElement-9"
             #expect(rows == [first, second])
             #expect(fileRows.map(\.resource.title) == ["Handout.pdf", "Handout.pdf"])
-            #expect(NewHomeLecture.focusAfterClosingReader(current: second, opener: first, rows: rows) == second)
-            #expect(NewHomeLecture.focusAfterClosingReader(current: "another-file", opener: first, rows: rows) == first)
-            #expect(NewHomeLecture.focusAfterClosingReader(current: second, opener: nil, rows: rows) == second)
+            func focus(_ closed: String, openedFrom row: String? = nil) -> String? {
+                NewHomeLectureMaterials.focus(afterClosing: closed, opened: row.map { .init(row: $0, resource: first) }, rows: rows)
+            }
+            #expect(focus(second, openedFrom: first) == second)
+            #expect(focus("another-file", openedFrom: first) == first)
+            #expect(focus(second) == second)
+            // A reading in several files has a row of its own over theirs.
+            #expect(focus(first, openedFrom: "reading/\(first)") == "reading/\(first)")
+            #expect(focus("another-file", openedFrom: "reading/\(first)") == "reading/\(first)")
+        }
+    }
+
+    /// Home's notifications, loaded once.
+    private func withActivity(_ transport: RecordingTransport, _ body: (AppModel, NewHomeActivity) async throws -> Void) async throws {
+        try await withTestModel(transport: transport) { model in
+            await model.refreshAll()
+            let activity = NewHomeActivity()
+            await activity.load(using: model)
+            try await body(model, activity)
         }
     }
 
@@ -200,8 +273,8 @@ import Testing
             NewHomeNotification(id: id, kind: kind, title: "Test", body: "", courseId: course)
         }
         let ordered = [
-            item("a", .file, 1), item("b", .file, 1), item("c", .announcement, 1),
-            item("d", .file, 1), item("e", .file, 2), item("f", .file, 2),
+            item("a", .task, 1), item("b", .task, 1), item("c", .announcement, 1),
+            item("d", .task, 1), item("e", .task, 2), item("f", .task, 2),
             item("g", .message, nil), item("h", .message, nil),
         ]
         let stacks = NewHomeNotification.stacks(ordered)
@@ -232,11 +305,10 @@ import Testing
         #expect(NewHomeActivity.cursor("middle", afterChangingVisibleIDsFrom: afterClear, to: afterRefresh) == "middle")
     }
 
-    @Test func filtersKeepFilesOffHomeAndSearchShowsEveryMatch() {
+    @Test func filtersShowOneKindAndSearchShowsEveryMatch() {
         let items: [NewHomeNotification] = [
             .init(id: "a", kind: .announcement, title: "Lab notes", body: "", courseId: 1),
             .init(id: "b", kind: .announcement, title: "Workshop", body: "Bring your notes", courseId: 1),
-            .init(id: "c", kind: .file, title: "New file", body: "Lab notes", courseId: 1),
             .init(id: "d", kind: .message, title: "Sender to Group", body: "Lab notes"),
             .init(id: "e", kind: .task, title: "Lab report", body: "", courseId: 1)
         ]
@@ -270,6 +342,34 @@ import Testing
         #expect(!NewHomeActivity.isMaterialNotice(plain))
     }
 
+    /// New material is in neither of the lists it comes from: the course's stream, and the site's own notices, whether
+    /// the notice belongs to a stream entry or stands alone.
+    @Test func newMaterialIsNeverListedOnHome() async throws {
+        let transport = specTransport { request in
+            switch request.routeTemplate {
+            case "courses/{id}/stream/v1":
+                guard request.path.contains("/12/") else { return .json(FixtureResponses.page("", count: 0)) }
+                return .json(FixtureResponses.page(#"""
+                    {"NotificationId":601,"ElementType":"LearningToolElement","Text":"Handout added","Url":"/file/9",
+                     "PublishedDate":"2026-10-30T10:00:00Z"},
+                    {"NotificationId":602,"ElementType":"Unknown","Text":"Room change","PublishedDate":"2026-10-30T11:00:00Z"}
+                    """#, count: 2))
+            case "notifications/v2":
+                return .json(FixtureResponses.page(#"""
+                    {"NotificationId":701,"Type":"Element","Text":"Handout added","Url":"/file/9","IsRead":false,
+                     "PublishedDate":"2026-10-30T10:00:00Z"},
+                    {"NotificationId":702,"Type":"File","Text":"Slides added","IsRead":false,"PublishedDate":"2026-10-30T09:00:00Z"},
+                    {"NotificationId":703,"Type":"Element","Text":"New notice","IsRead":false,"PublishedDate":"2026-10-30T08:00:00Z"}
+                    """#, count: 3))
+            default: return nil
+            }
+        }
+        try await withActivity(transport) { model, activity in
+            let updates = activity.items(in: model).filter { $0.kind == .announcement }
+            #expect(updates.map(\.id) == ["update/12/602", "notification/703"])
+        }
+    }
+
     /// The site titles a post "X posted in <full course title>"; Home names the author and the
     /// course's short name, and keeps the post's own text as the body.
     @Test func postsAreTitledByAuthorAndShortCourseName() async throws {
@@ -282,11 +382,8 @@ import Testing
                  "PublishedDate":"2026-10-30T10:00:00Z"}
                 """#, count: 1))
         }
-        try await withTestModel(transport: transport) { model in
-            await model.refreshAll()
-            let activity = NewHomeActivity()
-            await activity.load(using: model)
-            let course = try #require(model.activeCourses.first { $0.id == 12 })
+        try await withActivity(transport) { model, activity in
+            let course = try #require(model.courses.active.first { $0.id == 12 })
             let post = try #require(activity.items(in: model).first { $0.id == "update/12/601" })
             #expect(post.title == "Sam Teacher in \(course.shortTitle)")
             #expect(post.body.contains("Room change."))
@@ -308,7 +405,7 @@ import Testing
         try await withTestModel(transport: transport) { model in
             let activity = NewHomeActivity()
             await activity.load(using: model)
-            #expect(model.activeCourses.isEmpty)
+            #expect(model.courses.active.isEmpty)
             await model.refreshAll()
             #expect(!activity.items(in: model).contains { $0.id == "update/12/602" })
             await activity.coursesChanged(using: model)
@@ -382,32 +479,24 @@ import Testing
         try await withTestModel(transport: transport) { model in
             await model.refreshAll()
             let probe = RefreshProbe<AnyView>.Box()
-            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1180, height: 760),
-                                  styleMask: .titled, backing: .buffered, defer: false)
             let host = NSHostingView(rootView: RefreshProbe(box: probe) {
                 AnyView(NewHomeView(activity: NewHomeActivity(), showUpdates: {}, fixedNow: now)
                     .environment(model).environment(model.navigation))
             })
-            window.contentView = host
+            let window = unshownWindow(host, 1180, 760)
             defer { window.contentView = nil }
             @MainActor func lookedInto() -> ScheduleWeek {
                 model.scheduleWeeks.week(ScheduleWeeks.Request(weekContaining: nextWeek, model: model), on: .homeLookAhead)
             }
             @MainActor func hasFailed() -> Bool { if case .failed = lookedInto().state.phase { true } else { false } }
-            for _ in 0..<200 where !hasFailed() {
-                host.layoutSubtreeIfNeeded()
-                try await Task.sleep(for: .milliseconds(20))
-            }
+            try await host.layOut(200, until: hasFailed())
             try #require(hasFailed(), "Home did not look into the next week")
             isOnline.withLock { $0 = true }
             host.layoutSubtreeIfNeeded()
             await (try #require(probe.action, "Home gives no Refresh")).actions()
             // Home may ask for the same week again meanwhile, and its answer then replaces the one Refresh waits for.
             // Without Refresh nothing reads a failed week again.
-            for _ in 0..<200 where lookedInto().state.lastSuccess == nil {
-                host.layoutSubtreeIfNeeded()
-                try await Task.sleep(for: .milliseconds(20))
-            }
+            try await host.layOut(200, until: lookedInto().state.lastSuccess != nil)
             #expect(lookedInto().days.flatMap(\.blocks).map(\.event.eventId) == [70])
         }
     }
@@ -439,22 +528,6 @@ import Testing
         #expect(!NewHomeInput.handlesNotificationUndo(listFocused: true, hasUndo: true, modifiers: [.command, .shift]))
     }
 
-    @Test func pressedDarkNotificationHeadersKeepSecondaryTextReadable() {
-        let tokens = NewUITokens(scheme: .dark)
-        for inPopover in [false, true] {
-            let surface = (inPopover ? NewHomeBell.popoverSurface(.dark) : tokens.canvas).resolve(in: EnvironmentValues())
-            let muted = tokens.notificationRowSecondary(inPopover: inPopover)
-            for expanded in [false, true] {
-                let focus = tokens.notificationRowFill(expanded: expanded, focused: true, hovered: false, inPopover: inPopover)
-                let pressed = tokens.notificationRowPress(expanded: expanded, focused: true, hovered: false, inPopover: inPopover)
-                let background = composite(pressed, over: composite(focus, over: surface))
-                let foreground = muted.resolve(in: EnvironmentValues())
-                let ratio = (luminance(foreground) + 0.05) / (luminance(background) + 0.05)
-                #expect(ratio >= 4.5, "Pressed notification text contrast is \(ratio):1")
-            }
-        }
-    }
-
     @Test(arguments: [ColorScheme.light, .dark], [false, true])
     func focusedNotificationInlineActionsMeetTextContrast(_ scheme: ColorScheme, inPopover: Bool) {
         let tokens = NewUITokens(scheme: scheme)
@@ -480,15 +553,17 @@ import Testing
         }
     }
 
-    @Test(arguments: [false, true], [false, true])
-    func pressedExpandedLightNotificationKeepsSecondaryTextReadable(inPopover: Bool, focused: Bool) {
-        let tokens = NewUITokens(scheme: .light)
+    @Test(arguments: [ColorScheme.light, .dark], [false, true])
+    func pressedNotificationsKeepSecondaryTextReadable(_ scheme: ColorScheme, inPopover: Bool) {
+        let tokens = NewUITokens(scheme: scheme)
         let surface = (inPopover ? tokens.notificationPopoverSurface : tokens.canvas).resolve(in: EnvironmentValues())
         let muted = tokens.notificationRowSecondary(inPopover: inPopover)
-        let fill = tokens.notificationRowFill(expanded: true, focused: focused, hovered: false, inPopover: inPopover)
-        let press = tokens.notificationRowPress(expanded: true, focused: focused, hovered: false, inPopover: inPopover)
-        let ratio = contrast(muted, on: composite(press, over: composite(fill, over: surface)))
-        #expect(ratio >= 4.5, "Pressed expanded notification is \(ratio):1")
+        for (expanded, focused) in [(true, false), (true, true), (false, true)] {
+            let fill = tokens.notificationRowFill(expanded: expanded, focused: focused, hovered: false, inPopover: inPopover)
+            let press = tokens.notificationRowPress(expanded: expanded, focused: focused, hovered: false, inPopover: inPopover)
+            let ratio = contrast(muted, on: composite(press, over: composite(fill, over: surface)))
+            #expect(ratio >= 4.5, "Pressed (expanded: \(expanded), focused: \(focused)) is \(ratio):1")
+        }
     }
 
     @Test(arguments: [ColorScheme.light, .dark], [false, true])
@@ -526,12 +601,12 @@ import Testing
         var environment = EnvironmentValues()
         environment.colorScheme = scheme
         environment._colorSchemeContrast = .increased
-        let tokens = NewUITokens(scheme: scheme)
-        let surface = tokens.eventBackground(.past).resolve(in: environment)
+        let tokens = NewUITokens(scheme: scheme, increaseContrast: true)
+        let look = NewScheduleBlockLook(tokens: tokens, state: .past)
+        let surface = look.fill.resolve(in: environment)
         let background = composite(tokens.eventFocus, over: surface, environment: environment)
         for course in tokens.coursePalette {
-            let stripe = composite(tokens.eventStripeOverlay(.past), over: course.hue.resolve(in: environment),
-                                   environment: environment)
+            let stripe = composite(course.hue.opacity(look.barOpacity), over: background, environment: environment)
             let ratio = contrast(Color(stripe), on: background)
             #expect(ratio >= 3, "Focused past course bar is \(ratio):1")
         }
@@ -576,22 +651,9 @@ import Testing
         Double(color.linearRed) * 0.2126 + Double(color.linearGreen) * 0.7152 + Double(color.linearBlue) * 0.0722
     }
 
-    @Test func darkPopoverSearchPlaceholderMeetsTextContrast() {
-        let tokens = NewUITokens(scheme: .dark)
-        let surface = NewHomeBell.popoverSurface(.dark).resolve(in: EnvironmentValues())
-        let track = composite(tokens.tint, over: surface)
-        let placeholder = tokens.notificationSearchPlaceholder(inPopover: true).resolve(in: EnvironmentValues())
-        let contrast = (luminance(placeholder) + 0.05) / (luminance(track) + 0.05)
-        #expect(contrast >= 4.5)
-        #expect(tokens.notificationSearchPlaceholder(inPopover: false) == tokens.muted)
-    }
-
     @Test func openingKeepsANotificationAndSettlingPersistsOnThisMac() async throws {
         let transport = specTransport { _ in nil }
-        try await withTestModel(transport: transport) { model in
-            await model.refreshAll()
-            let activity = NewHomeActivity()
-            await activity.load(using: model)
+        try await withActivity(transport) { model, activity in
             #expect(activity.items(in: model).contains { entry in
                 if case .site = entry.destination { return true }
                 return false
@@ -698,10 +760,7 @@ import Testing
         @MainActor func shown(_ activity: NewHomeActivity, _ model: AppModel) -> [String] {
             activity.items(in: model).filter { $0.title == "Reading posted" }.map(\.id)
         }
-        try await withTestModel(transport: transport) { model in
-            await model.refreshAll()
-            let activity = NewHomeActivity()
-            await activity.load(using: model)
+        try await withActivity(transport) { model, activity in
             let first = shown(activity, model)
             try #require(first.count == 1 && first[0].hasPrefix("notification/") == noticeFirst, "\(first)")
             activity.settle(Set(first), using: model)
@@ -738,11 +797,7 @@ import Testing
                 return nil
             }
         }
-        try await withTestModel(transport: transport) { model in
-            await model.refreshAll()
-            let activity = NewHomeActivity()
-            await activity.load(using: model)
-
+        try await withActivity(transport) { model, activity in
             let items = activity.items(in: model)
             let unread = items.filter(\.isUnread)
             #expect(items.count(where: { $0.title == "Reading posted" }) == 1)
@@ -765,29 +820,22 @@ import Testing
         }
     }
 
-    @Test func bellBouncesOnlyWhenUnreadCountRisesAfterARefresh() async throws {
+    /// One unread notice, and a second one once the switch is on.
+    private static func growingNotifications() -> (RecordingTransport, OSAllocatedUnfairLock<Bool>) {
         let includeSecond = OSAllocatedUnfairLock(initialState: false)
         let transport = specTransport { request in
-            switch request.routeTemplate {
-            case "notifications/v2":
-                let second = includeSecond.withLock { $0 }
-                let items = second
-                    ? """
-                      {"NotificationId":1,"Text":"First notice","ContentUrl":"/course/12","PublishedDate":"2026-10-30T10:00:00Z","IsRead":false},
-                      {"NotificationId":2,"Text":"Second notice","ContentUrl":"/course/12","PublishedDate":"2026-10-30T11:00:00Z","IsRead":false}
-                      """
-                    : """
-                      {"NotificationId":1,"Text":"First notice","ContentUrl":"/course/12","PublishedDate":"2026-10-30T10:00:00Z","IsRead":false}
-                      """
-                return .json(FixtureResponses.page(items, count: second ? 2 : 1))
-            default:
-                return nil
+            guard request.routeTemplate == "notifications/v2" else { return nil }
+            let notices = [("First", 10), ("Second", 11)].prefix(includeSecond.withLock { $0 } ? 2 : 1).map { name, hour in
+                #"{"NotificationId":\#(hour),"Text":"\#(name) notice","ContentUrl":"/course/12","PublishedDate":"2026-10-30T\#(hour):00:00Z","IsRead":false}"#
             }
+            return .json(FixtureResponses.page(notices.joined(separator: ","), count: notices.count))
         }
-        try await withTestModel(transport: transport) { model in
-            await model.refreshAll()
-            let activity = NewHomeActivity()
-            await activity.load(using: model)
+        return (transport, includeSecond)
+    }
+
+    @Test func bellBouncesOnlyWhenUnreadCountRisesAfterARefresh() async throws {
+        let (transport, includeSecond) = Self.growingNotifications()
+        try await withActivity(transport) { model, activity in
             #expect(activity.unreadCount(in: model) > 0)
             #expect(activity.bellBounceCount == 0)
 
@@ -809,24 +857,8 @@ import Testing
     }
 
     @Test func theFirstRefreshOnActivationAfterLaunchDoesNotBounceTheBell() async throws {
-        let includeSecond = OSAllocatedUnfairLock(initialState: false)
-        let transport = specTransport { request in
-            guard request.routeTemplate == "notifications/v2" else { return nil }
-            let second = includeSecond.withLock { $0 }
-            let items = second
-                ? """
-                  {"NotificationId":1,"Text":"First notice","ContentUrl":"/course/12","PublishedDate":"2026-10-30T10:00:00Z","IsRead":false},
-                  {"NotificationId":2,"Text":"Second notice","ContentUrl":"/course/12","PublishedDate":"2026-10-30T11:00:00Z","IsRead":false}
-                  """
-                : """
-                  {"NotificationId":1,"Text":"First notice","ContentUrl":"/course/12","PublishedDate":"2026-10-30T10:00:00Z","IsRead":false}
-                  """
-            return .json(FixtureResponses.page(items, count: second ? 2 : 1))
-        }
-        try await withTestModel(transport: transport) { model in
-            await model.refreshAll()
-            let activity = NewHomeActivity()
-            await activity.load(using: model)
+        let (transport, includeSecond) = Self.growingNotifications()
+        try await withActivity(transport) { model, activity in
             let before = activity.unreadCount(in: model)
 
             // The window activates just after launch and catches the list up with the site.
@@ -869,11 +901,7 @@ import Testing
                 return nil
             }
         }
-        try await withTestModel(transport: transport) { model in
-            await model.refreshAll()
-            let activity = NewHomeActivity()
-            await activity.load(using: model)
-
+        try await withActivity(transport) { model, activity in
             @MainActor func titles(in activity: NewHomeActivity) -> [String] {
                 activity.items(in: model).filter { $0.courseId == 12 }.map(\.title)
             }
@@ -888,14 +916,14 @@ import Testing
             #expect(!activity.items(in: model).contains { $0.id == "notification/701" })
 
             taskResponse.withLock { $0 = .json(FixtureResponses.page("", count: 0)) }
-            await model.refreshTasks()
-            #expect(model.tasks.isEmpty)
+            await model.tasks.refresh()
+            #expect(model.tasks.all.isEmpty)
             #expect(titles(in: activity) == ["Newer update", "Older update"])
             #expect(try Data(contentsOf: stateURL) == firstSeen)
 
             taskResponse.withLock { $0 = .json("{}", status: 500) }
-            await model.refreshTasks()
-            guard case .failed = model.tasksState.phase else {
+            await model.tasks.refresh()
+            guard case .failed = model.tasks.state.phase else {
                 Issue.record("Expected a failed task refresh")
                 return
             }
@@ -906,13 +934,13 @@ import Testing
                 return
             }
             await model.installWebsiteIdentityForTesting(person)
-            #expect(model.homeTaskFirstSeen[801] == firstSeenDate)
-            #expect(model.tasks.isEmpty)
+            #expect(model.tasks.firstSeen[801] == firstSeenDate)
+            #expect(model.tasks.all.isEmpty)
 
             let revisedDeadline = tasks(due: deadline.addingTimeInterval(86_400))
             taskResponse.withLock { $0 = revisedDeadline }
-            await model.refreshTasks()
-            await model.refreshCourses()
+            await model.tasks.refresh()
+            await model.courses.refresh()
             let reopened = NewHomeActivity()
             await reopened.load(using: model)
             #expect(titles(in: reopened) == ["Newer update", "Dated task", "Older update"])
@@ -957,10 +985,7 @@ import Testing
                 return nil
             }
         }
-        try await withTestModel(transport: transport) { model in
-            await model.refreshAll()
-            let activity = NewHomeActivity()
-            await activity.load(using: model)
+        try await withActivity(transport) { model, activity in
             let items = activity.items(in: model)
             let titles = items.map(\.title)
             #expect(titles.contains("Open task"))
@@ -1040,11 +1065,11 @@ import Testing
             let message = try JSONDecoder().decode(InstantMessage.self, from: Data(
                 #"{"MessageId":12,"AttachmentName":"Outline.pdf"}"#.utf8
             ))
-            #expect(await model.openMessageAttachment(message, threadId: 300, fromNotification: true) == nil)
-            let file = try #require(model.viewerItem?.fileURL)
+            #expect(await model.files.openMessageAttachment(message, threadId: 300, fromNotification: true) == nil)
+            let file = try #require(model.reader.item?.fileURL)
             #expect(FileManager.default.fileExists(atPath: file.path))
-            #expect(model.viewerItem?.title == "Outline.pdf")
-            #expect(model.viewerItem?.pagesRequest != nil)
+            #expect(model.reader.item?.title == "Outline.pdf")
+            #expect(model.reader.item?.pagesRequest != nil)
             #expect(transport.requests.filter { $0.routeTemplate == "instantmessages/messagethreads/{id}/messages/v3" }.count == 1)
             #expect(transport.writes.isEmpty)
         }
@@ -1080,26 +1105,26 @@ import Testing
         }
         try await withTestModel(transport: transport) { model in
             await model.refreshAll()
-            let task = try #require(model.tasks.first { $0.id == 801 })
+            let task = try #require(model.tasks.all.first { $0.id == 801 })
             let assignment = try await model.fetch(key: "assignment") { try await $0.assignment(elementId: 70) }
             let attachments = try #require(assignment.files)
 
-            #expect(await model.openHomeAssignmentAttachment(attachments[0], task: task) == nil)
-            let saved = try #require(model.viewerItem?.fileURL)
+            #expect(await model.files.openHomeAssignmentAttachment(attachments[0], task: task) == nil)
+            let saved = try #require(model.reader.item?.fileURL)
             #expect(FileManager.default.fileExists(atPath: saved.path))
-            #expect(model.viewerItem?.title == "Outline.pdf")
-            #expect(model.viewerItem?.pagesRequest != nil)
+            #expect(model.reader.item?.title == "Outline.pdf")
+            #expect(model.reader.item?.pagesRequest != nil)
 
-            model.closeViewer()
-            #expect(await model.openHomeAssignmentAttachment(attachments[0], task: task) == nil)
-            #expect(model.viewerItem?.fileURL == saved)
+            model.reader.close()
+            #expect(await model.files.openHomeAssignmentAttachment(attachments[0], task: task) == nil)
+            #expect(model.reader.item?.fileURL == saved)
             #expect(transport.requests.filter { $0.routeTemplate == "assignments/{id}/files/{id}/v1" }.map(\.accept) == [.fileRedirect])
-            model.closeViewer()
+            model.reader.close()
 
             for unavailable in attachments.dropFirst() {
-                #expect(await model.openHomeAssignmentAttachment(unavailable, task: task) ==
+                #expect(await model.files.openHomeAssignmentAttachment(unavailable, task: task) ==
                     URL(string: "https://example.itslearning.com/assignment/70"))
-                #expect(model.viewerItem == nil)
+                #expect(model.reader.item == nil)
             }
         }
     }
@@ -1121,12 +1146,12 @@ import Testing
         }
         try await withTestModel(transport: transport) { model in
             await model.refreshAll()
-            let task = try #require(model.tasks.first { $0.id == 801 })
+            let task = try #require(model.tasks.all.first { $0.id == 801 })
             let file = try JSONDecoder().decode(AssignmentFile.self, from: Data(#"{"FileId":4,"Name":"Bundle.zip"}"#.utf8))
-            #expect(await model.openHomeAssignmentAttachment(file, task: task) ==
+            #expect(await model.files.openHomeAssignmentAttachment(file, task: task) ==
                 URL(string: "https://example.itslearning.com/assignment/70"))
-            #expect(model.viewerItem == nil)
-            #expect(await model.downloads?.allAssets().isEmpty == true)
+            #expect(model.reader.item == nil)
+            #expect(await model.account?.files.store.allAssets().isEmpty == true)
         }
     }
 
@@ -1138,36 +1163,36 @@ import Testing
             request.routeTemplate == "tasks/v1" ? taskResponse.withLock { $0 } : nil
         }
         try await withTestModel(transport: transport) { model in
-            await model.refreshTasks()
-            #expect(Set(model.homeTaskFirstSeen.keys) == [1, 2])
+            await model.tasks.refresh()
+            #expect(Set(model.tasks.firstSeen.keys) == [1, 2])
 
             taskResponse.withLock { $0 = .json("{}", status: 500) }
-            await model.refreshTasks()
-            #expect(Set(model.homeTaskFirstSeen.keys) == [1, 2])
+            await model.tasks.refresh()
+            #expect(Set(model.tasks.firstSeen.keys) == [1, 2])
 
             taskResponse.withLock { $0 = .json(FixtureResponses.page("""
                 {"TaskId":2,"Title":"Second","LocationId":12}
                 """, count: 1)) }
-            await model.refreshTasks()
-            #expect(Set(model.homeTaskFirstSeen.keys) == [2])
-            let url = try #require(model.homeTaskFirstSeenURL)
-            #expect(try JSONDecoder().decode([Int: Date].self, from: Data(contentsOf: url)).keys.sorted() == [2])
+            await model.tasks.refresh()
+            #expect(Set(model.tasks.firstSeen.keys) == [2])
+            let saved = try JSONDecoder().decode([Int: Date].self, from: Data(contentsOf: model.tasks.firstSeenFile))
+            #expect(saved.keys.sorted() == [2])
         }
     }
 
     @Test func openedMaterialKeepsOnlyTheNewestFiveHundred() async throws {
         try await withTestModel { model in
             for index in 0..<520 {
-                model.recordOpenedHomeMaterial(
+                model.study.recordOpenedMaterial(
                     Resource(elementId: index + 1, elementType: "Resource", title: "File \(index)"))
             }
-            #expect(model.openedHomeMaterial.count == 500)
+            #expect(model.study.openedMaterial.count == 500)
             let newest = Resource(elementId: 520, elementType: "Resource", title: "File 519")
             let oldest = Resource(elementId: 1, elementType: "Resource", title: "File 0")
-            #expect(model.openedHomeMaterial.contains(newest.id))
-            #expect(!model.openedHomeMaterial.contains(oldest.id))
-            let url = try #require(model.homeOpenedMaterialURL)
-            #expect(try JSONDecoder().decode([String].self, from: Data(contentsOf: url)).count == 500)
+            #expect(model.study.openedMaterial.contains(newest.id))
+            #expect(!model.study.openedMaterial.contains(oldest.id))
+            let saved = try JSONDecoder().decode([String].self, from: Data(contentsOf: model.study.openedMaterialFile))
+            #expect(saved.count == 500)
         }
     }
 
@@ -1312,7 +1337,7 @@ import Testing
                 for _ in 0..<60 where AccessibilityTree.first(in: host, where: { $0.accessibilityIdentifier?() == id }) != nil {
                     try await Self.updateReader(in: host)
                 }
-                #expect(AccessibilityTree.first(in: host) { $0.accessibilityIdentifier?() == id } == nil, "\(id) stayed after a read that worked")
+                #expect(AccessibilityTree.identified(id, in: host) == nil, "\(id) stayed after a read that worked")
             }
         }
     }
@@ -1489,23 +1514,6 @@ import Testing
         #expect(layout.usesInitials(isAllDay: false, narrow: true, lines: 1, hasSymbol: true) == false)
     }
 
-    @Test func openingAReaderPDFOnNewHomeFocusesTheDocument() async throws {
-        try await withHomeReader { _, window, host, open in
-            try await open().value
-            let document = try await Self.readerDocument(in: host)
-            try await Self.waitForFocus(on: document, in: window, host)
-            #expect(window.firstResponder === document)
-        }
-    }
-
-    @Test func openingAReaderPDFOnClassicHomeKeepsFocusOutOfTheReader() async throws {
-        try await withHomeReader(usesNewUI: false) { _, window, host, open in
-            try await open().value
-            _ = try await Self.readerDocument(in: host)
-            #expect(!(window.firstResponder is LaerPDFView))
-        }
-    }
-
     @Test(arguments: [false, true])
     func pageDownScrollsAfterTheFirstPDFDownload(previewsPDF: Bool) async throws {
         let release = AsyncStream<Void>.makeStream()
@@ -1513,10 +1521,10 @@ import Testing
         try await withHomeReader(downloadGate: release.stream, previewsPDF: previewsPDF) { model, window, host, open in
             let opening = try open()
             defer { opening.cancel() }
-            for _ in 0..<40 where model.viewerItem == nil {
+            for _ in 0..<40 where model.reader.item == nil {
                 try await Self.updateReader(in: host)
             }
-            try #require(model.viewerItem != nil && model.viewerItem?.fileURL == nil)
+            try #require(model.reader.item != nil && model.reader.item?.fileURL == nil)
             if previewsPDF {
                 _ = try await Self.readerDocument(in: host, pageCount: 1)
             }
@@ -1526,9 +1534,9 @@ import Testing
             let document = try await Self.readerDocument(in: host, pageCount: 2)
             try await Self.waitForFocus(on: document, in: window, host)
             #expect(window.firstResponder === document)
-            let scroll = try #require(Self.descendants(of: document).compactMap { $0 as? NSScrollView }.first)
+            let scroll = try #require(document.views(NSScrollView.self).first)
             let originalOffset = scroll.contentView.bounds.origin.y
-            window.sendEvent(try key("\u{f72d}", code: 121, in: window))
+            window.sendEvent(try NSEvent.key("\u{f72d}", 121, in: window))
             for _ in 0..<10 where scroll.contentView.bounds.origin.y == originalOffset {
                 try await Self.updateReader(in: host)
             }
@@ -1559,10 +1567,10 @@ import Testing
         try await withHomeReader(downloadGate: release.stream) { model, window, host, open in
             let opening = try open()
             defer { opening.cancel() }
-            for _ in 0..<40 where model.viewerItem == nil {
+            for _ in 0..<40 where model.reader.item == nil {
                 try await Self.updateReader(in: host)
             }
-            try #require(model.viewerItem != nil && model.viewerItem?.fileURL == nil)
+            try #require(model.reader.item != nil && model.reader.item?.fileURL == nil)
 
             var query = ""
             let search = NSHostingView(rootView: NewHomeSearchField(
@@ -1570,11 +1578,13 @@ import Testing
             ))
             search.frame = CGRect(x: 0, y: 0, width: 180, height: 24)
             window.contentView?.addSubview(search)
-            try await Self.updateReader(in: host)
-            let field = try #require(Self.descendants(of: search).compactMap { $0 as? NewHomeSearchField.Field }.first)
-            let editor = try #require(field.currentEditor())
+            @MainActor func field() -> NewHomeSearchField.Field? {
+                search.views(NewHomeSearchField.Field.self).first
+            }
+            for _ in 0..<200 where field()?.currentEditor() == nil { try await Self.updateReader(in: host) }
+            let editor = try #require(field()?.currentEditor())
             try #require(window.firstResponder === editor)
-            window.sendEvent(try todayKey(in: window))
+            window.sendEvent(try .key("t", 17, in: window))
             try #require(query == "t")
 
             release.continuation.finish()
@@ -1604,16 +1614,13 @@ import Testing
     private func withHomeReader(
         downloadGate: AsyncStream<Void>? = nil,
         previewsPDF: Bool = false,
-        usesNewUI: Bool = true,
         _ body: (AppModel, NSWindow, NSView, @MainActor () throws -> Task<Void, Never>) async throws -> Void
     ) async throws {
         let element = try JSONDecoder().decode(PlanPreview.Element.self, from: Data(
             #"{"id":900,"title":"Handout.pdf","isResource":true}"#.utf8
         ))
-        let suite = "HomeReaderFocus-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let (defaults, suite) = try makeTestDefaults("HomeReaderFocus")
         defer { discardTestDefaults(defaults, suite: suite) }
-        defaults.set(usesNewUI, forKey: HomeInterface.preferenceKey)
         let page = NSView(frame: CGRect(x: 0, y: 0, width: 240, height: 300))
         let firstPage = page.dataWithPDF(inside: page.bounds)
         let document = try #require(PDFDocument(data: firstPage))
@@ -1663,7 +1670,7 @@ import Testing
 
     private static func readerDocument(in host: NSView, pageCount: Int? = nil) async throws -> LaerPDFView {
         func matchingDocument() -> LaerPDFView? {
-            descendants(of: host).compactMap { $0 as? LaerPDFView }.first {
+            host.views(LaerPDFView.self).first {
                 pageCount == nil || $0.document?.pageCount == pageCount
             }
         }
@@ -1679,8 +1686,6 @@ import Testing
 
     @Test func trackpadSwipesSettleThePointedRowAndThenItsReplacement() async throws {
         let size = CGSize(width: 310, height: 350)
-        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size),
-                              styleMask: .borderless, backing: .buffered, defer: true)
         let rows = SwipeRows()
         let host = NSHostingView(rootView: VStack(spacing: 0) {
             Color.clear.frame(height: 32)
@@ -1707,7 +1712,7 @@ import Testing
                 .onAppear { rows.scroll = reader }
             }
         })
-        window.contentView = host
+        let window = unshownWindow(host, size.width, size.height, .borderless, deferred: true)
         defer { window.contentView = nil }
         host.layoutSubtreeIfNeeded()
         for _ in 0..<20 where rows.scroll == nil || rows.frames[6] == nil {
@@ -1715,10 +1720,7 @@ import Testing
         }
         let initialRow = try #require(rows.frames[6])
         try #require(rows.scroll).scrollTo(5, anchor: .top)
-        for _ in 0..<20 where rows.frames[6] == initialRow {
-            host.layoutSubtreeIfNeeded()
-            try await Task.sleep(for: .milliseconds(20))
-        }
+        try await host.layOut(20, until: rows.frames[6] != initialRow)
 
         @MainActor func swipe(at id: Int) throws {
             let frame = try #require(rows.frames[id])
@@ -1764,8 +1766,6 @@ import Testing
     }
 
     @Test func aRevealedNotificationRowClearsTheBottomOfTheViewport() async throws {
-        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 200, height: 100),
-                              styleMask: .borderless, backing: .buffered, defer: true)
         let id = "fixture-row"
         var scroll: ScrollViewProxy?
         var rowBottom: CGFloat?
@@ -1784,19 +1784,13 @@ import Testing
             .coordinateSpace(name: "fixture-viewport")
             .onAppear { scroll = proxy }
         })
-        window.contentView = host
+        let window = unshownWindow(host, 200, 100, .borderless, deferred: true)
         defer { window.contentView = nil }
-        for _ in 0..<20 where scroll == nil || rowBottom == nil {
-            host.layoutSubtreeIfNeeded()
-            try await Task.sleep(for: .milliseconds(50))
-        }
+        try await host.layOut(20, every: 50, until: scroll != nil && rowBottom != nil)
         let initialBottom = try #require(rowBottom)
         try #require(initialBottom > 100)
         try #require(scroll).scrollTo(id)
-        for _ in 0..<20 where rowBottom == initialBottom {
-            host.layoutSubtreeIfNeeded()
-            try await Task.sleep(for: .milliseconds(50))
-        }
+        try await host.layOut(20, every: 50, until: rowBottom != initialBottom)
         let revealedBottom = try #require(rowBottom)
         #expect((40...92).contains(revealedBottom), "Row bottom was \(revealedBottom) in a 100-point viewport")
         #expect(!window.isVisible)
@@ -1842,7 +1836,7 @@ import Testing
             let activity = NewHomeActivity()
             await activity.load(using: model)
             let rows = activity.visibleItems(in: NewHomeNotification.displayedStacks(
-                activity.items(in: model).filter(\.appearsOnHome), filter: nil, query: ""
+                activity.items(in: model), filter: nil, query: ""
             ))
             try #require(rows.count >= 2)
             try await withKeyboardWindow(
@@ -1860,7 +1854,7 @@ import Testing
                 try #require(first.isAccessibilityFocused?() == true)
                 _ = window.firstResponder?.tryToPerform(#selector(NSResponder.moveDown(_:)), with: nil)
                 try await Self.updateReader(in: host)
-                window.sendEvent(try key("\r", code: 36, in: window))
+                window.sendEvent(try NSEvent.key("\r", 36, in: window))
                 try await Self.updateReader(in: host)
                 #expect(activity.selectedID == rows[1].id)
             }
@@ -1900,10 +1894,10 @@ import Testing
                     ("\u{F700}", 126, "First lecture"),
                     ("\u{F701}", 125, "Second lecture")
                 ]
-                let scroll = try #require(Self.descendants(of: host).compactMap { $0 as? NSScrollView }.first)
+                let scroll = try #require(host.views(NSScrollView.self).first)
                 let viewport = window.convertToScreen(scroll.convert(scroll.bounds, to: nil))
                 for (index, (arrow, code, title)) in sequence.enumerated() {
-                    window.sendEvent(try key(arrow, code: code, in: window))
+                    window.sendEvent(try NSEvent.key(arrow, code, in: window))
                     try await Self.updateReader(in: host)
                     let focused = try await Self.accessibilityElement(in: host) {
                         AccessibilityTree.label(of: $0)?.contains(title) == true
@@ -1955,7 +1949,7 @@ import Testing
                     ("\u{F701}", 125, "Next week’s lecture"), ("\u{F700}", 126, "Next day’s lecture")
                 ]
                 for (arrow, code, title) in sequence {
-                    window.sendEvent(try key(arrow, code: code, in: window))
+                    window.sendEvent(try NSEvent.key(arrow, code, in: window))
                     try await Self.updateReader(in: host)
                     let focused = try await Self.accessibilityElement(in: host) {
                         AccessibilityTree.label(of: $0)?.contains(title) == true
@@ -1986,7 +1980,7 @@ import Testing
             .frame(width: 285, height: 110)
             .environment(\.calendar, calendar).environment(model)
             try await withKeyboardWindow(agenda, width: 285) { window, host in
-                let scroll = try #require(Self.descendants(of: host).compactMap { $0 as? NSScrollView }.first)
+                let scroll = try #require(host.views(NSScrollView.self).first)
                 let viewport = window.convertToScreen(scroll.convert(scroll.bounds, to: nil))
                 let first = try await Self.accessibilityElement(in: host) {
                     AccessibilityTree.label(of: $0)?.contains("Lecture 1") == true
@@ -1995,7 +1989,7 @@ import Testing
                 try await Self.updateReader(in: host)
                 try #require(first.isAccessibilityFocused?() == true)
                 for (index, code) in [(1, 125), (2, 125), (1, 126)] {
-                    window.sendEvent(try key(code == 125 ? "\u{F701}" : "\u{F700}", code: UInt16(code), in: window))
+                    window.sendEvent(try NSEvent.key(code == 125 ? "\u{F701}" : "\u{F700}", UInt16(code), in: window))
                     for _ in 0..<20 where selectedID != blocks[index].id { try await Self.updateReader(in: host) }
                     try #require(selectedID == blocks[index].id, "The arrow key must select the adjacent lecture")
                     let target = try await Self.accessibilityElement(in: host) {
@@ -2013,92 +2007,12 @@ import Testing
         }
     }
 
-    @Test func scheduleRevealsAnArrowSelectedEventBesideTheReader() async throws {
-        let calendar = calendar()
-        let day = try date("2026-03-11T00:00:00Z")
-        let events = [
-            CalendarEvent(eventId: 1, title: "First lecture", fromDate: day.addingTimeInterval(8 * 3600),
-                          toDate: day.addingTimeInterval(9 * 3600)),
-            CalendarEvent(eventId: 2, title: "Second lecture", fromDate: day.addingTimeInterval(16 * 3600),
-                          toDate: day.addingTimeInterval(17 * 3600))
-        ]
-        let days = WeekSchedule.days(events: events, weekContaining: day, calendar: calendar)
-        let week = ScheduleWeek(start: ScheduleWeek.start(of: day, calendar: calendar), days: days,
-                                state: CollectionState(lastSuccess: day), hasResult: true)
-        let target = try #require(days.flatMap(\.blocks).first { $0.event.eventId == 2 })
-        try await withTestModel { model in
-            let homeWidth: CGFloat = 390
-            let readerWidth: CGFloat = 320
-            model.viewerWidth = readerWidth
-            model.viewerItem = ViewerItem(id: "fixture-pdf", title: "Fixture.pdf", fileURL: nil)
-            var selectedID: String?
-            var revealedTarget: NewHomeSchedule.RevealTarget?
-            let layout = ReaderSweepLayout(
-                windowWidth: homeWidth + readerWidth, sidebarWidth: 0,
-                preferredReaderWidth: readerWidth, progress: 0
-            )
-            try await withKeyboardWindow(
-                ViewerSplit(sweep: layout, onToggleFull: {}) {
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            VStack(spacing: 0) {
-                                Color.clear.frame(height: 150)
-                                NewHomeSchedule(week: week, scale: NewHomeScheduleScale(days: days, calendar: calendar),
-                                                now: day, selected: nil, width: homeWidth, availableHeight: 110, todayScroll: 0,
-                                                select: { selectedID = $0.id }, revealInHome: { target in
-                                                    revealedTarget = target
-                                                    NewHomeInput.animate(nil) { proxy.scrollTo(target) }
-                                                })
-                            }
-                        }
-                        .scrollClipDisabled()
-                        .frame(height: 260)
-                    }
-                }
-                .environment(\.calendar, calendar).environment(model),
-                width: homeWidth + readerWidth
-            ) { window, host in
-                let homeScrollViews = Self.descendants(of: host).compactMap { $0 as? NSScrollView }.filter {
-                    abs($0.frame.width - homeWidth) < 0.5
-                }
-                try #require(homeScrollViews.count == 1, "Only the outer Home pane should scroll")
-                let scroll = try #require(homeScrollViews.first)
-                let viewport = window.convertToScreen(scroll.convert(scroll.bounds, to: nil))
-                let first = try await Self.accessibilityElement(in: host) {
-                    AccessibilityTree.label(of: $0)?.contains("First lecture") == true
-                }
-                let second = try await Self.accessibilityElement(in: host) {
-                    AccessibilityTree.label(of: $0)?.contains("Second lecture") == true
-                }
-                let initialFrame = try #require(second.accessibilityFrame?())
-                try #require(initialFrame.minY < viewport.minY)
-                first.setAccessibilityFocused?(true)
-                try await Self.updateReader(in: host)
-                try #require(first.isAccessibilityFocused?() == true)
-                try #require(revealedTarget != nil, "The first event must request a reveal")
-                window.sendEvent(try key("\u{F701}", code: 125, in: window))
-                try await Self.updateReader(in: host)
-                try #require(selectedID == target.id, "Down must select the second event")
-                try #require(revealedTarget?.eventID == target.id, "The second event must request a reveal")
-                let updated = try await Self.accessibilityElement(in: host) {
-                    AccessibilityTree.label(of: $0)?.contains("Second lecture") == true
-                }
-                #expect(updated.isAccessibilityFocused?() == true)
-                let frame = try #require(updated.accessibilityFrame?())
-                #expect(frame.minY >= viewport.minY - 0.5 && frame.maxY <= viewport.maxY + 0.5,
-                        "Event: \(frame); scroll viewport: \(viewport); offset: \(scroll.contentView.bounds.origin)")
-            }
-        }
-    }
-
     private func withKeyboardWindow(
         _ view: some View, width: CGFloat,
         body: (NSWindow, NSView) async throws -> Void
     ) async throws {
-        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: width, height: 560),
-                              styleMask: .titled, backing: .buffered, defer: false)
         let host = NSHostingView(rootView: view)
-        window.contentView = host
+        let window = unshownWindow(host, width, 560)
         defer { window.contentView = nil }
         try await Self.updateReader(in: host)
         try await body(window, host)
@@ -2116,33 +2030,20 @@ import Testing
         return try #require(element, "\(description)")
     }
 
-    private func key(_ characters: String, code: UInt16, in window: NSWindow) throws -> NSEvent {
-        try #require(NSEvent.keyEvent(
-            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
-            windowNumber: window.windowNumber, context: nil, characters: characters,
-            charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code
-        ))
-    }
-
     @Test func typingTInTheNotificationSearchFieldTypesAT() async throws {
         try await withHome { model, activity, window, host in
             await activity.load(using: model)
             activity.searchIsOpen = true
-            var found: NewHomeSearchField.Field?
-            for _ in 0..<100 where found == nil {
-                try await Task.sleep(for: .milliseconds(50))
-                host.layoutSubtreeIfNeeded()
-                found = Self.descendants(of: host).compactMap { $0 as? NewHomeSearchField.Field }.first
-            }
-            let field = try #require(found)
+            try await host.layOut(100, every: 50, until: !host.views(NewHomeSearchField.Field.self).isEmpty)
+            let field = try #require(host.views(NewHomeSearchField.Field.self).first)
             for _ in 0..<20 where field.currentEditor() == nil { try await Task.sleep(for: .milliseconds(50)) }
             try #require(window.firstResponder is NSTextView && field.currentEditor() != nil,
                          "the search field must take focus and edit text")
 
-            let shortcut = try #require(Self.descendants(of: host).compactMap { $0 as? NewHomeTodayShortcut.KeyView }.first)
+            let shortcut = try #require(host.views(NewHomeTodayShortcut.KeyView.self).first)
             var todayCalls = 0
             shortcut.action = { todayCalls += 1 }
-            let key = try todayKey(in: window)
+            let key = try NSEvent.key("t", 17, in: window)
             // A window that is not key never receives keys through NSApp. Run the local monitors
             // that way, then hand the key to the window as AppKit would.
             NSApp.sendEvent(key)
@@ -2157,13 +2058,8 @@ import Testing
         try await withHome { model, activity, window, host in
             await activity.load(using: model)
             activity.searchIsOpen = true
-            var found: NewHomeSearchField.Field?
-            for _ in 0..<100 where found == nil {
-                try await Task.sleep(for: .milliseconds(50))
-                host.layoutSubtreeIfNeeded()
-                found = Self.descendants(of: host).compactMap { $0 as? NewHomeSearchField.Field }.first
-            }
-            let field = try #require(found)
+            try await host.layOut(100, every: 50, until: !host.views(NewHomeSearchField.Field.self).isEmpty)
+            let field = try #require(host.views(NewHomeSearchField.Field.self).first)
             for _ in 0..<20 where field.currentEditor() == nil { try await Task.sleep(for: .milliseconds(50)) }
             let editor = try #require(field.currentEditor() as? NSTextView, "the search field must be editing")
             let size = NewUITokens.nativeFont(.content).pointSize
@@ -2178,36 +2074,53 @@ import Testing
         try await withHome { _, _, window, host in
             for _ in 0..<20 { await Task.yield() }
             host.layoutSubtreeIfNeeded()
-            let shortcut = try #require(Self.descendants(of: host).compactMap { $0 as? NewHomeTodayShortcut.KeyView }.first)
+            let shortcut = try #require(host.views(NewHomeTodayShortcut.KeyView.self).first)
             var todayCalls = 0
             shortcut.action = { todayCalls += 1 }
             try #require(window.makeFirstResponder(nil))
-            NSApp.sendEvent(try todayKey(in: window))
+            NSApp.sendEvent(try .key("t", 17, in: window))
             #expect(todayCalls == 1)
         }
     }
 
+    enum Cover: CaseIterable { case search, fullReader, welcome }
+
+    /// With something over the page, T has nothing to move that can be seen.
+    @Test(arguments: Cover.allCases) func tDoesNotMoveAPageThatIsCovered(cover: Cover) async throws {
+        try await withHome { model, _, window, host in
+            for _ in 0..<20 { await Task.yield() }
+            host.layoutSubtreeIfNeeded()
+            switch cover {
+            case .search: model.navigation.openPalette()
+            case .fullReader: model.reader.isFull = true
+            case .welcome: model.onboarding.show(.welcome(2))
+            }
+            for _ in 0..<20 { await Task.yield() }
+            host.layoutSubtreeIfNeeded()
+            let shortcut = try #require(host.views(NewHomeTodayShortcut.KeyView.self).first)
+            var todayCalls = 0
+            shortcut.action = { todayCalls += 1 }
+            try #require(window.makeFirstResponder(nil))
+            NSApp.sendEvent(try .key("t", 17, in: window))
+            #expect(todayCalls == 0)
+        }
+    }
+
     private func withHome(
-        transport: (any ReadTransport)? = nil,
+        transport: (any ReadTransport)? = nil, now: Date? = nil,
         _ body: (AppModel, NewHomeActivity, NSWindow, NSView) async throws -> Void
     ) async throws {
         try await withTestModel(transport: transport) { model in
             if transport != nil { await model.refreshAll() }
-            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1180, height: 760),
-                                  styleMask: .titled, backing: .buffered, defer: false)
             let activity = NewHomeActivity()
             let host = NSHostingView(rootView:
-                NewHomeView(activity: activity, showUpdates: {})
+                NewHomeView(activity: activity, showUpdates: {}, fixedNow: now)
                     .environment(model).environment(model.navigation)
             )
-            window.contentView = host
+            let window = unshownWindow(host, 1180, 760)
             defer { window.contentView = nil }
             try await body(model, activity, window, host)
         }
-    }
-
-    private static func descendants(of view: NSView) -> [NSView] {
-        view.subviews + view.subviews.flatMap { descendants(of: $0) }
     }
 
     @Test func aSenderNamedLikeItsGroupIsSaidOnce() {
@@ -2216,11 +2129,9 @@ import Testing
     }
 
     @Test func todayShortcutHandlesOnlyBareTOutsideAnEditor() throws {
-        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 240, height: 100),
-                              styleMask: .borderless, backing: .buffered, defer: false)
         var calls = 0
         let host = NSHostingView(rootView: Color.clear.background { NewHomeTodayShortcut { calls += 1 } })
-        window.contentView = host
+        let window = unshownWindow(host, 240, 100, .borderless)
         defer { window.contentView = nil }
         host.layoutSubtreeIfNeeded()
         try #require(!window.isVisible)
@@ -2228,28 +2139,24 @@ import Testing
         let editor = NSTextView(frame: .zero)
         host.addSubview(editor)
         try #require(window.makeFirstResponder(editor))
-        NSApp.sendEvent(try todayKey(in: window))
+        NSApp.sendEvent(try .key("t", 17, in: window))
         #expect(calls == 0)
 
         try #require(window.makeFirstResponder(nil))
-        NSApp.sendEvent(try todayKey(in: window, modifiers: .shift))
+        NSApp.sendEvent(try .key("t", 17, .shift, in: window))
         #expect(calls == 0)
-        NSApp.sendEvent(try todayKey(in: window))
+        NSApp.sendEvent(try .key("t", 17, in: window))
         #expect(calls == 1)
     }
 
-    private func todayKey(in window: NSWindow, modifiers: NSEvent.ModifierFlags = []) throws -> NSEvent {
-        try #require(NSEvent.keyEvent(
-            with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
-            windowNumber: window.windowNumber, context: nil, characters: "t", charactersIgnoringModifiers: "t",
-            isARepeat: false, keyCode: 17
-        ))
-    }
-
-    @Test func browsingWeeksAndReturningToTodayKeepsTheNextLecture() async throws {
+    /// The first minutes of the Monday before New Year, New Year's Eve, and a Wednesday in the middle of a term.
+    @Test(arguments: [[2025, 12, 29, 0, 5], [2026, 12, 31, 10, 0], [2027, 3, 10, 9, 0]])
+    func browsingWeeksAndReturningToTodayKeepsTheNextLecture(on day: [Int]) async throws {
         let calendar = Calendar.current
-        let current = ScheduleWeek.start(of: Date(), calendar: calendar)
-        let thisWeek = try #require(calendar.date(byAdding: .day, value: 3, to: current))
+        let now = try #require(calendar.date(from: DateComponents(year: day[0], month: day[1], day: day[2], hour: day[3], minute: day[4])))
+        let current = ScheduleWeek.start(of: now, calendar: calendar)
+        // Noon two days into next week is within the ten days Home looks ahead on each of them.
+        let thisWeek = try #require(calendar.date(byAdding: .day, value: 2, to: current))
         let first = try #require(calendar.date(byAdding: .weekOfYear, value: 1, to: thisWeek))
         let second = try #require(calendar.date(byAdding: .weekOfYear, value: 1, to: first))
         let currentTitle = "Tidal survey"
@@ -2262,10 +2169,12 @@ import Testing
         let transport = specTransport { request in
             switch request.routeTemplate {
             case "calendar/events/v1":
+                // This week's is the student's own, so no lecture comes before next week's.
                 let events = [(70, currentTitle, thisWeek), (71, soon, first), (72, later, second)].map { id, title, day in
                     let start = day.addingTimeInterval(12 * 3600)
+                    let kind = id == 70 ? #""EventType": "Personal""# : #""CourseId": \#(course), "EventType": "Course""#
                     return """
-                    {"EventId": \(id), "EventTitle": "\(title)", "CourseId": \(course), "EventType": "Course",
+                    {"EventId": \(id), "EventTitle": "\(title)", \(kind),
                      "FromDate": "\(start.ISO8601Format())", "ToDate": "\(start.addingTimeInterval(3600).ISO8601Format())"}
                     """
                 }
@@ -2280,7 +2189,7 @@ import Testing
                 return nil
             }
         }
-        try await withHome(transport: transport) { _, _, window, host in
+        try await withHome(transport: transport, now: now) { _, _, window, host in
             @MainActor func button(_ name: String) async throws -> AnyObject {
                 try await Self.accessibilityElement(in: host, description: name) {
                     AccessibilityTree.label(of: $0) == name || AccessibilityTree.title(of: $0) == name
@@ -2295,7 +2204,8 @@ import Testing
             }
             @MainActor func waitForEvent(_ title: String, after action: String) async throws {
                 _ = try await Self.accessibilityElement(in: host, description: "\(title) after \(action)") {
-                    AccessibilityTree.label(of: $0)?.contains(" · \(title) · ") == true
+                    // A course's entry names the course first.
+                    AccessibilityTree.label(of: $0).map { $0.contains(" · \(title) · ") || $0.hasPrefix("\(title) · ") } == true
                 }
             }
 
@@ -2324,9 +2234,160 @@ import Testing
             try #require(nextFromCurrent.accessibilityPerformPress?() == true)
             try await waitForEvent(soon, after: "pressing Next from the current week")
             try #require(window.makeFirstResponder(nil))
-            NSApp.sendEvent(try todayKey(in: window))
+            NSApp.sendEvent(try .key("t", 17, in: window))
             try await waitForEvent(currentTitle, after: "typing T")
             expectNextLecture()
+        }
+    }
+
+    /// The next plan is Monday's. Thursday's lecture has none, but it comes first: Home stays on this week until it is
+    /// over, then goes on to Monday's.
+    @Test(arguments: [(10, "Tidal survey"), (12, "Shoreline workshop")])
+    func aLectureWithoutAPlanComesBeforeNextWeeksPlan(day: Int, expected: String) async throws {
+        let calendar = Calendar.current
+        let now = try #require(calendar.date(from: DateComponents(year: 2027, month: 3, day: day, hour: 9)))
+        let thursday = try #require(calendar.date(from: DateComponents(year: 2027, month: 3, day: 11, hour: 12)))
+        let monday = try #require(calendar.date(from: DateComponents(year: 2027, month: 3, day: 15, hour: 12)))
+        let transport = specTransport { request in
+            switch request.routeTemplate {
+            case "calendar/events/v1":
+                let events = [(70, "Tidal survey", thursday), (71, "Shoreline workshop", monday)].map { id, title, start in
+                    """
+                    {"EventId": \(id), "EventTitle": "\(title)", "CourseId": 12, "EventType": "Course",
+                     "FromDate": "\(start.ISO8601Format())", "ToDate": "\(start.addingTimeInterval(3600).ISO8601Format())"}
+                    """
+                }
+                return .json(FixtureResponses.page(events.joined(separator: ","), count: events.count))
+            case "course/{id}/plans/all/v1":
+                let plans = request.path.contains("/12/")
+                    ? [FixturePlans.plan(id: 611, title: "Shoreline workshop", start: monday, stop: monday.addingTimeInterval(3600))] : []
+                return .json(FixtureResponses.plansPage(plans))
+            default:
+                return nil
+            }
+        }
+        try await withHome(transport: transport, now: now) { _, _, _, host in
+            @MainActor func spoken() -> [String] {
+                AccessibilityTree.elements(in: host).compactMap { AccessibilityTree.label(of: $0) }
+            }
+            // On the card and in the schedule.
+            @MainActor func isShown() -> Bool {
+                let labels = spoken()
+                return labels.contains { $0.hasSuffix(": \(expected)") } && labels.contains { $0.contains(" · \(expected) · ") }
+            }
+            try await host.layOut(200, until: isShown())
+            #expect(isShown(), "\(spoken())")
+        }
+    }
+
+    /// Today pressed on Friday, and Home left open until Monday: both the week and the narrow column's day move on.
+    @Test(arguments: [1180.0, 380.0]) func todayPressedOnFridayIsMondayOnMonday(width: Double) async throws {
+        let calendar = Calendar.current
+        let friday = try #require(calendar.date(from: DateComponents(year: 2027, month: 3, day: 12, hour: 9)))
+        let monday = try #require(calendar.date(from: DateComponents(year: 2027, month: 3, day: 15, hour: 9)))
+        let transport = specTransport { request in
+            switch request.routeTemplate {
+            case "calendar/events/v1":
+                let events = [(70, "Lab 101", friday), (71, "Lab 202", monday)].map { id, room, day in
+                    let start = day.addingTimeInterval(3 * 3600)
+                    return """
+                    {"EventId": \(id), "EventTitle": "Tidal survey", "CourseId": 12, "EventType": "Course", "LocationTitle": "\(room)",
+                     "FromDate": "\(start.ISO8601Format())", "ToDate": "\(start.addingTimeInterval(3600).ISO8601Format())"}
+                    """
+                }
+                return .json(FixtureResponses.page(events.joined(separator: ","), count: events.count))
+            case "course/{id}/plans/all/v1":
+                return .json(FixtureResponses.plansPage([]))
+            default:
+                return nil
+            }
+        }
+        try await withTestModel(transport: transport) { model in
+            await model.refreshAll()
+            let activity = NewHomeActivity()
+            @MainActor func home(_ now: Date) -> some View {
+                NewHomeView(activity: activity, showUpdates: {}, fixedNow: now)
+                    .environment(model).environment(model.navigation)
+            }
+            let host = NSHostingView(rootView: home(friday))
+            let window = unshownWindow(host, width, 760)
+            defer { window.contentView = nil }
+            @MainActor func shows(_ room: String) -> Bool {
+                AccessibilityTree.elements(in: host).contains { AccessibilityTree.label(of: $0)?.contains(room) == true }
+            }
+            try await host.layOut(100, until: shows("Lab 101"))
+            try #require(shows("Lab 101") && !shows("Lab 202"))
+            try #require(window.makeFirstResponder(nil))
+            NSApp.sendEvent(try .key("t", 17, in: window))
+            try await host.layOut(5)
+            try #require(shows("Lab 101"))
+
+            host.rootView = home(monday)
+            try await host.layOut(100, until: shows("Lab 202") && !shows("Lab 101"))
+            #expect(shows("Lab 202") && !shows("Lab 101"), "Home still shows Friday")
+        }
+    }
+
+    enum ReadAgain: CaseIterable { case refresh, comingBack }
+
+    /// The week Home opens on can move while the plans are read again. The read then went on with the week from before it,
+    /// which dropped the new one: Home said "Loading" until it was left.
+    @Test(arguments: ReadAgain.allCases) func aWeekThatMovesOnDuringARefreshStays(way: ReadAgain) async throws {
+        let calendar = Calendar.current
+        let friday = try #require(calendar.date(from: DateComponents(year: 2027, month: 3, day: 12, hour: 9)))
+        let monday = try #require(calendar.date(from: DateComponents(year: 2027, month: 3, day: 15, hour: 9)))
+        let transport = PausedPlansTransport(paused: SuspendedOperation(), base: specTransport { request in
+            switch request.routeTemplate {
+            case "calendar/events/v1":
+                let events = [(70, "Lab 101", friday), (71, "Lab 202", monday)].map { id, room, day in
+                    let start = day.addingTimeInterval(3 * 3600)
+                    return """
+                    {"EventId": \(id), "EventTitle": "Tidal survey", "CourseId": 12, "EventType": "Course", "LocationTitle": "\(room)",
+                     "FromDate": "\(start.ISO8601Format())", "ToDate": "\(start.addingTimeInterval(3600).ISO8601Format())"}
+                    """
+                }
+                return .json(FixtureResponses.page(events.joined(separator: ","), count: events.count))
+            case "course/{id}/plans/all/v1":
+                return .json(FixtureResponses.plansPage([]))
+            default:
+                return nil
+            }
+        })
+        try await withTestModel(transport: transport) { model in
+            await model.courses.refresh()
+            let activity = NewHomeActivity()
+            let probe = RefreshProbe<AnyView>.Box()
+            @MainActor func home(_ now: Date) -> RefreshProbe<AnyView> {
+                RefreshProbe(box: probe) {
+                    AnyView(NewHomeView(activity: activity, showUpdates: {}, fixedNow: now)
+                        .environment(model).environment(model.navigation))
+                }
+            }
+            let host = NSHostingView(rootView: home(friday))
+            let window = unshownWindow(host, 1180, 760)
+            defer { window.contentView = nil }
+            @MainActor func opens(on day: Date) -> Bool {
+                let week = ScheduleWeeks.Request(weekContaining: day, model: model)
+                return model.scheduleWeeks.week(week, on: .home).hasResult
+            }
+            try await host.layOut(100, until: opens(on: friday))
+            try #require(opens(on: friday))
+
+            let reading = Task {
+                switch way {
+                case .refresh: await probe.action?.actions()
+                case .comingBack: await model.refreshIfStale()
+                }
+            }
+            try await host.layOut(5)
+            await transport.paused.waitUntilStarted()
+            host.rootView = home(monday)
+            try await host.layOut(100, until: opens(on: monday))
+            try #require(opens(on: monday))
+            transport.paused.resume()
+            await reading.value
+            try await host.layOut(40, every: 5)
+            #expect(opens(on: monday), "the week on screen was dropped")
         }
     }
 
@@ -2344,5 +2405,16 @@ import Testing
         let scroll = navigation.todayScroll
         navigation.showToday(now: now, calendar: calendar)
         #expect(navigation.todayScroll == scroll + 1)
+    }
+}
+
+/// Holds every read of a course's plans.
+private struct PausedPlansTransport: ReadTransport {
+    let paused: SuspendedOperation
+    let base: RecordingTransport
+
+    func send(_ request: ReadRequest) async throws -> ReadResponse {
+        if request.routeTemplate == "course/{id}/plans/all/v1" { await paused.pause() }
+        return try await base.send(request)
     }
 }

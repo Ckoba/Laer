@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// Welcome 1, "Corner card": where the old Optional-features card sat, in the sign-in's glass and with no
-/// title. Picking Classic or New switches the window behind it at once.
+/// Welcome 1, "Corner card": where the old Optional-features card sat, on a floating surface and with no
+/// title.
 struct WelcomeCornerCard: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
@@ -11,7 +11,6 @@ struct WelcomeCornerCard: View {
     var body: some View {
         let tokens = NewUITokens(scheme: scheme)
         VStack(alignment: .leading, spacing: 10) {
-            InterfacePicker()
             VStack(spacing: 8) {
                 ForEach(WelcomeFeatures.offered(model: model), id: \.self) { feature in
                     FeatureSwitchRow(feature: feature, isOn: session.binding(feature), isLocked: session.isLocked(feature), showsHelp: false)
@@ -20,14 +19,14 @@ struct WelcomeCornerCard: View {
             .padding(.horizontal, 4)
             HStack {
                 Spacer(minLength: 0)
-                OnboardingQuietButton(title: "Done", font: NewUITokens.font(.menu, .semibold), action: finish)
+                OnboardingQuietButton(title: "Done", action: finish)
                     .accessibilityIdentifier("onboarding.done")
             }
         }
         .padding(12)
         .frame(width: 280)
         .foregroundStyle(tokens.text)
-        .background { OnboardingGlass() }
+        .floatingSurface(in: RoundedRectangle(cornerRadius: 18, style: .continuous), depth: .panel)
         .onAppear { session.begin(model: model) }
         .onboardingDismissal(finish)
         .accessibilityElement(children: .contain)

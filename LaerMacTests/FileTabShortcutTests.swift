@@ -10,7 +10,7 @@ import Testing
 struct FileTabShortcutTests {
     private func openTabs(_ model: AppModel, _ count: Int) {
         for number in 1...count {
-            model.viewerItem = ViewerItem(id: "tab-\(number)", title: "File \(number).pdf", fileURL: nil)
+            model.reader.item = ViewerItem(id: "tab-\(number)", title: "File \(number).pdf", fileURL: nil)
         }
     }
 
@@ -18,92 +18,77 @@ struct FileTabShortcutTests {
         (1, 5, 0), (2, 5, 1), (5, 5, 4), (9, 5, 4), (9, 1, 0), (9, 12, 11), (8, 12, 7),
     ])
     func aNumberPicksThatTabAndNineIsAlwaysTheLast(number: Int, count: Int, index: Int) {
-        #expect(AppModel.tabIndex(forNumber: number, tabCount: count) == index)
+        #expect(ReaderTabs.tabIndex(forNumber: number, tabCount: count) == index)
     }
 
     @Test(arguments: [(6, 5), (8, 3), (2, 1)])
     func aNumberPastTheOpenTabsPicksNone(number: Int, count: Int) {
-        #expect(AppModel.tabIndex(forNumber: number, tabCount: count) == nil)
+        #expect(ReaderTabs.tabIndex(forNumber: number, tabCount: count) == nil)
     }
 
     @Test func withNoFileOpenTheNumbersDoNothing() async throws {
         try await withTestModel { model in
-            for number in 0...10 { #expect(!model.showTab(number: number)) }
-            #expect(model.viewerItem == nil)
+            for number in 0...10 { #expect(!model.reader.showTab(number: number)) }
+            #expect(model.reader.item == nil)
         }
     }
 
-    @Test func commandOneShowsTheFirstTabAndNineTheLast() async throws {
+    @Test(arguments: [false, true]) func commandOneShowsTheFirstTabAndNineTheLast(maximised: Bool) async throws {
         try await withTestModel { model in
             openTabs(model, 4)
-            #expect(model.viewerItem?.id == "tab-4")
-            #expect(model.showTab(number: 1))
-            #expect(model.viewerItem?.id == "tab-1")
-            #expect(model.showTab(number: 3))
-            #expect(model.viewerItem?.id == "tab-3")
-            #expect(model.showTab(number: 9))
-            #expect(model.viewerItem?.id == "tab-4")
-        }
-    }
-
-    @Test func aNumberBeyondTheTabsLeavesTheShowingTabAlone() async throws {
-        try await withTestModel { model in
-            openTabs(model, 3)
-            model.showTab(number: 2)
-            #expect(!model.showTab(number: 7))
-            #expect(model.viewerItem?.id == "tab-2")
-        }
-    }
-
-    @Test func numbersWorkWithTheReaderMaximised() async throws {
-        try await withTestModel { model in
-            openTabs(model, 3)
-            model.viewerIsFull = true
-            model.showTab(number: 1)
-            #expect(model.viewerItem?.id == "tab-1")
-            #expect(model.viewerIsFull)
+            model.reader.isFull = maximised
+            #expect(model.reader.item?.id == "tab-4")
+            #expect(model.reader.showTab(number: 1))
+            #expect(model.reader.item?.id == "tab-1")
+            #expect(model.reader.showTab(number: 3))
+            #expect(model.reader.item?.id == "tab-3")
+            #expect(!model.reader.showTab(number: 7))
+            #expect(model.reader.item?.id == "tab-3", "a number beyond the tabs changes nothing")
+            #expect(model.reader.showTab(number: 9))
+            #expect(model.reader.item?.id == "tab-4")
+            #expect(model.reader.isFull == maximised)
         }
     }
 
     @Test func numbersAndArrowsSwitchTabsInFocusModeAndKeepItOn() async throws {
         try await withTestModel { model in
             openTabs(model, 3)
-            model.setReaderFocused(true)
-            try #require(model.readerIsFocused)
+            model.reader.setFocused(true)
+            try #require(model.reader.isFocused)
 
-            model.showTab(number: 1)
-            #expect(model.viewerItem?.id == "tab-1" && model.readerIsFocused)
-            model.showTab(number: 9)
-            #expect(model.viewerItem?.id == "tab-3" && model.readerIsFocused)
+            model.reader.showTab(number: 1)
+            #expect(model.reader.item?.id == "tab-1" && model.reader.isFocused)
+            model.reader.showTab(number: 9)
+            #expect(model.reader.item?.id == "tab-3" && model.reader.isFocused)
             // ⇧⌘[ and ⇧⌘] are showTab(offset:).
-            model.showTab(offset: -1)
-            #expect(model.viewerItem?.id == "tab-2" && model.readerIsFocused)
-            model.showTab(offset: 1)
-            #expect(model.viewerItem?.id == "tab-3" && model.readerIsFocused)
+            model.reader.showTab(offset: -1)
+            #expect(model.reader.item?.id == "tab-2" && model.reader.isFocused)
+            model.reader.showTab(offset: 1)
+            #expect(model.reader.item?.id == "tab-3" && model.reader.isFocused)
         }
     }
 
     @Test func nextAndPreviousWrapRoundLikeABrowser() async throws {
         try await withTestModel { model in
             openTabs(model, 3)
-            model.showTab(number: 1)
-            model.showTab(offset: -1)
-            #expect(model.viewerItem?.id == "tab-3", "Previous from the first goes to the last")
-            model.showTab(offset: 1)
-            #expect(model.viewerItem?.id == "tab-1", "Next from the last goes to the first")
+            model.reader.showTab(number: 1)
+            model.reader.showTab(offset: -1)
+            #expect(model.reader.item?.id == "tab-3", "Previous from the first goes to the last")
+            model.reader.showTab(offset: 1)
+            #expect(model.reader.item?.id == "tab-1", "Next from the last goes to the first")
         }
     }
 
     @Test func aTabWithNothingToReadEndsFocusModeAsAnyTabSwitchDoes() async throws {
         try await withTestModel { model in
             openTabs(model, 2)
-            model.openNewTab()
-            model.showTab(number: 1)
-            model.setReaderFocused(true)
-            try #require(model.readerIsFocused)
-            model.showTab(number: 9)
-            #expect(model.viewerItem?.isNewTab == true)
-            #expect(!model.readerIsFocused)
+            model.reader.openNewTab()
+            model.reader.showTab(number: 1)
+            model.reader.setFocused(true)
+            try #require(model.reader.isFocused)
+            model.reader.showTab(number: 9)
+            #expect(model.reader.item?.isNewTab == true)
+            #expect(!model.reader.isFocused)
         }
     }
 
@@ -126,10 +111,7 @@ struct FileTabShortcutTests {
     }
 
     private func press(_ character: String, _ flags: NSEvent.ModifierFlags, keyCode: UInt16, base: String? = nil) throws -> NSEvent {
-        try #require(NSEvent.keyEvent(
-            with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil,
-            characters: character, charactersIgnoringModifiers: base ?? character, isARepeat: false, keyCode: keyCode
-        ))
+        try NSEvent.key(character, keyCode, flags, base: base ?? character)
     }
 
     @Test func theWindowMenuListsTheOpenTabsOnCommandNumbersAndTheLastOnNine() async throws {
@@ -147,6 +129,17 @@ struct FileTabShortcutTests {
             #expect(last.keyEquivalent == "9" && last.keyEquivalentModifierMask == [.command])
             // A tab that isn't open has no item, so its number does nothing.
             #expect(!menu.items.contains { $0.keyEquivalent == "4" })
+        }
+    }
+
+    @Test func theViewMenuNamesWhatItDoesToTheSidebar() async throws {
+        guard #available(macOS 14.4, *) else { return }
+        try await withTestModel { model in
+            let commands = LaerCommandContent(model: model, updater: Updater())
+            let menu = NSHostingMenu(rootView: Group { commands.toolbar })
+            menu.update()
+            let item = try #require(menu.item(withTitle: "Show Sidebar"), "\(menu.items.map(\.title))")
+            #expect(item.keyEquivalent == "s" && item.keyEquivalentModifierMask == [.control, .command])
         }
     }
 
@@ -173,8 +166,21 @@ struct FileTabShortcutTests {
             menu.update()
             let item = try #require(menu.item(withTitle: "Change Institution…"))
             menu.performActionForItem(at: menu.index(of: item))
-            #expect(model.confirmsChangingInstitution)
+            #expect(model.accountQuestion == .institution)
             #expect(model.site == site)
+
+            // One question at a time: on screen, one chosen over another took both away.
+            @MainActor func canChoose(_ title: String) throws -> Bool {
+                let menu = NSHostingMenu(rootView: Group { commands.appSettings })
+                menu.update()
+                return try #require(menu.item(withTitle: title)).isEnabled
+            }
+            for title in ["Change Institution…", "Sign Out and Remove Local Data…"] {
+                #expect(try !canChoose(title), "\(title)")
+                model.accountQuestion = nil
+                #expect(try canChoose(title), "\(title)")
+                model.accountQuestion = .institution
+            }
         }
     }
 
@@ -211,7 +217,7 @@ struct FileTabShortcutTests {
 
     @Test func aReboundShortcutRunsItsCommandAndTheOldKeyDoesNot() async throws {
         try await withTestModel { model in
-            await model.refreshCourses()
+            await model.courses.refresh()
             let oldKey = try press("\u{F701}", [.option, .command], keyCode: 125)
             let newKey = try press("J", [.shift, .command], keyCode: 38, base: "j")
             model.navigation.show(.home)

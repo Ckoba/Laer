@@ -15,6 +15,8 @@ struct NewCourseReading: Equatable {
             var title = ""
             var link: URL?
             var tookAddress = false
+            /// The words before the address.
+            var before = ""
             /// The brackets an address stood alone in go with it.
             func append(_ text: String) {
                 defer { tookAddress = false }
@@ -41,9 +43,24 @@ struct NewCourseReading: Equatable {
                     continue
                 }
                 if let link, link != url {
-                    appendRow()
-                    title = ""
+                    let after = title.hasPrefix(before) ? title.dropFirst(before.count).trimmingCharacters(in: Self.linkSeparators) : ""
+                    let heads = before.trimmingCharacters(in: .whitespaces).hasSuffix(":")
+                    if heads, after.isEmpty {
+                        // Words over several addresses are the name of none of them.
+                        rows.append(Self(title: before.trimmingCharacters(in: .whitespacesAndNewlines), link: nil))
+                        title = ""
+                        appendRow()
+                    } else if heads, after.hasSuffix(":") {
+                        // "Article: … Slides: …": each address has its own name.
+                        title = before
+                        appendRow()
+                        title = after + " "
+                    } else {
+                        appendRow()
+                        title = ""
+                    }
                 }
+                if link != url { before = title }
                 link = url
                 // A detector may add the scheme to an address the teacher wrote without one.
                 if webAddress(run.text) == nil && !url.absoluteString.hasSuffix("://" + run.text) && run.text != address {
@@ -68,6 +85,11 @@ struct NewCourseReading: Equatable {
                 continue
             }
             var row = row
+            // An address on a line of its own opens the text named above it.
+            if row.title == String(localized: "Open link"), labels.isEmpty, let above = named.last, above.link == nil, !above.isLabel {
+                named[named.count - 1].link = row.link
+                continue
+            }
             if row.link != nil, !labels.isEmpty, rows.dropFirst(index + 1).first?.link == nil {
                 let label = labels.map(\.title).joined(separator: " ")
                 row.title = row.title == String(localized: "Open link") ? String(label.dropLast()) : label + " " + row.title

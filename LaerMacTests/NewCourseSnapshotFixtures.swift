@@ -71,6 +71,45 @@ enum NewCourseSnapshotFixtures {
         ]
     }
 
+    /// A course with a long name and a topic a week, each name too long for a narrow pane.
+    static func namesTransport() -> RecordingTransport {
+        let weeks = [("Lecture 1: Coastal habitats", "Principles and practice of ecology"), ("Lecture 2: Public employees", "Public employees"),
+                     ("Lecture 3: Tides", "Comparative management of estuaries"), ("Lecture 4: Signals", "Electroencephalographically"),
+                     ("Lecture 5: Reefs", "Recovery of shallow reefs after storms"), ("Lecture 6: Review", "Exam")]
+        let plans = weeks.enumerated().map { plan($0.offset + 1, $0.element.0, $0.offset * 7 - 3, topic: ($0.offset + 1, $0.element.1), files: ["Slides.pdf"]) }
+        return specTransport { request in
+            switch request.routeTemplate {
+            case "courses/v4":
+                return .json(FixtureResponses.page(
+                    #"{"CourseId": 31, "Title": "Principles and Practice of Comparative Coastal Ecology", "Url": "/main.aspx?CourseID=31"}"#, count: 1))
+            case "course/{id}/plans/all/v1": return .json(FixtureResponses.plansPage(plans))
+            default: return nil
+            }
+        }
+    }
+
+    /// A course as it stands in the narrow pane beside a file: names, readings and a description a little longer than a line.
+    static func narrowTransport() -> RecordingTransport {
+        let files = ["Lecture 2.pdf", "Problem Set 2.pdf", "Problem Set 2 Answers.pdf"]
+        let topic = (1, "Coasts and tides")
+        let plans = [
+            plan(1, "Lecture 1 - What an Example Course Is About", -7, topic: topic, note: "Read Example 1.1-1.4", files: ["Lecture 1.pdf"]),
+            plan(2, "Lecture 2 - Sediment-Making and Estuaries 1", 0, hour: 0.5, length: 0.5, topic: topic,
+                 note: "Example ecology is about habitats, and this lecture looks at how a coast makes them.\nRead Example 2.2-2.4, 3.1-3.5", files: files),
+            plan(3, "Lecture 3 - Sediment-Making and Estuaries 2", 7, topic: topic, note: "Read Example 3.1-3.5",
+                 files: ["Lecture 3.pdf", "Comparative institutionalisation.pdf", "Problem Set 3 Answers.pdf"]),
+            plan(4, "Lecture 4 - Reefs", 14, topic: topic, files: ["Lecture 4.pdf"]),
+        ]
+        return specTransport { request in
+            switch request.routeTemplate {
+            case "courses/v4":
+                return .json(FixtureResponses.page(#"{"CourseId": 31, "Title": "Example Ecology", "Url": "/main.aspx?CourseID=31"}"#, count: 1))
+            case "course/{id}/plans/all/v1": return .json(FixtureResponses.plansPage(plans))
+            default: return nil
+            }
+        }
+    }
+
     private static func item(_ id: Int, _ title: String, folder: Bool = false, type: String? = nil) -> String {
         let kind = folder ? "Folder" : (type ?? "LearningToolElement")
         return #"{"ElementId": \#(id), "ElementType": "\#(kind)", "Title": "\#(title)", "LearningObjectId": 0, "LearningObjectInstanceId": 0}"#

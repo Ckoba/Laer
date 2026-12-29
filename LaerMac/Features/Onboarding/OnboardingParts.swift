@@ -1,67 +1,27 @@
 import AppKit
 import SwiftUI
 
-/// Pieces the welcome and what's-new versions share. They follow the sign-in field: native glass
+/// Pieces the welcome versions share. They follow the sign-in field: a floating surface
 /// over content, one control per row, and a dark action pill (docs/ui-redesign.md, "Sign-in").
 
-/// The sign-in field's floating glass: material, a light tint, a hairline and a soft shadow.
-struct OnboardingGlass<S: InsettableShape>: View {
+/// The sign-in rows' own surface: a material under a light tint, a faint hairline and a soft shadow. The owner kept
+/// it as it was when the rest moved to `FloatingSurface` (decision 0042).
+struct SignInSurface<S: InsettableShape>: View {
     @Environment(\.colorScheme) private var scheme
     let shape: S
 
     var body: some View {
         let tokens = NewUITokens(scheme: scheme)
         shape.fill(.regularMaterial)
-            .overlay { shape.fill(tokens.glass) }
+            .overlay { shape.fill(tokens.signInFill) }
             .overlay { shape.strokeBorder(tokens.glassHairline, lineWidth: 0.5) }
             .shadow(color: .black.opacity(scheme == .dark ? 0.45 : 0.17), radius: 14, y: 6)
     }
 }
 
-extension OnboardingGlass where S == RoundedRectangle {
-    init(radius: CGFloat = 18) {
-        self.init(shape: RoundedRectangle(cornerRadius: radius, style: .continuous))
-    }
-}
-
-/// Classic or New. Choosing one switches the real interface at once, so the window itself shows the
-/// difference and no words are needed.
-struct InterfacePicker: View {
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
-    var height: CGFloat = 28
-    var radius: CGFloat = 12
-    /// Off where the picker already sits in a glass capsule of its own, so it is not a capsule in a capsule.
-    var showsTrack = true
-
-    var body: some View {
-        let tokens = NewUITokens(scheme: scheme)
-        HStack(spacing: 2) {
-            segment(String(localized: "Classic"), newUI: false)
-            segment(String(localized: "New"), newUI: true)
-        }
-        .segmentPill(selection: usesNewUI) { FilterSegmentPill(tokens: tokens) }
-        .padding(3)
-        .background { if showsTrack { Capsule().fill(tokens.tint) } }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Interface")
-    }
-
-    private func segment(_ title: String, newUI: Bool) -> some View {
-        let selected = usesNewUI == newUI
-        return NewHomeButton(selected: selected, selectionIsPill: true, radius: radius) {
-            guard usesNewUI != newUI else { return }
-            SegmentSlide.change(reduceMotion: reduceMotion) { usesNewUI = newUI }
-        } label: {
-            Text(title)
-                .font(NewUITokens.font(.menu, selected ? .semibold : .medium))
-                .padding(.horizontal, 12)
-                .frame(maxWidth: .infinity, minHeight: height)
-        }
-        .segmentPillAnchor(selected)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityIdentifier(newUI ? "onboarding.interface.new" : "onboarding.interface.classic")
+extension SignInSurface where S == RoundedRectangle {
+    init() {
+        self.init(shape: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 }
 
@@ -139,7 +99,7 @@ struct WelcomeChoice {
     /// Briefs already on can only be turned off in Settings, which confirms it first.
     func isLocked(_ feature: WelcomeFeatures.Feature) -> Bool { feature == .briefs && initial.briefs }
 
-    /// Marks the welcome seen and applies what changed. The interface was applied when it was picked.
+    /// Marks the welcome seen and applies what changed.
     @MainActor @discardableResult func apply(to model: AppModel) -> Task<Void, Never>? {
         guard !model.onboarding.isPreview else { return nil }
         let changes = features.changes(from: initial)
@@ -260,50 +220,15 @@ struct OnboardingPill: View {
 /// A quiet borderless text button, as the sign-in's Change and Cancel.
 struct OnboardingQuietButton: View {
     let title: LocalizedStringKey
-    var font: Font = NewUITokens.font(.menu, .medium)
     let action: () -> Void
 
     var body: some View {
         NewHomeButton(action: action) {
             Text(title)
-                .font(font)
+                .font(NewUITokens.font(.menu, .semibold))
                 .padding(.horizontal, 9)
                 .frame(minHeight: 28)
         }
-    }
-}
-
-/// The sparkles tile at the head of a what's-new note.
-struct WhatsNewGlyph: View {
-    @Environment(\.colorScheme) private var scheme
-    let ink: KeyPath<NewUITokens, Color>
-
-    var body: some View {
-        let tokens = NewUITokens(scheme: scheme)
-        Image(systemName: Symbol.sparkles)
-            .font(.system(size: GlyphSize.row, weight: .medium))
-            .foregroundStyle(tokens[keyPath: ink])
-            .frame(width: 30, height: 30)
-            .background(tokens.card, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .accessibilityHidden(true)
-    }
-}
-
-/// The close button of a small note.
-struct OnboardingCloseButton: View {
-    @Environment(\.colorScheme) private var scheme
-    let action: () -> Void
-
-    var body: some View {
-        NewHomeButton(radius: 12, action: action) {
-            Image(systemName: Symbol.close)
-                .font(.system(size: GlyphSize.micro, weight: .semibold))
-                .foregroundStyle(NewUITokens(scheme: scheme).muted)
-                .frame(width: 24, height: 24)
-        }
-        .accessibilityLabel("Close")
-        .help("Close")
-        .accessibilityIdentifier("onboarding.close")
     }
 }
 
@@ -313,29 +238,18 @@ extension EnvironmentValues {
 }
 
 extension View {
-    /// Once `done` (a pill's check) has shown for its hold, calls `close`.
-    @MainActor func closesAfterCheck(_ done: Bool, _ close: @escaping @MainActor @Sendable () -> Void) -> some View {
-        task(id: done) {
-            guard done else { return }
-            do { try await Task.sleep(for: Motion.signInCheckHold) } catch { return }
-            guard !Task.isCancelled else { return }
-            close()
-        }
-    }
-
     /// Esc, and a click anywhere outside this view in the same window, close it. Esc stops here. A click
     /// still reaches what it was aimed at, unless `blocksOutsideClicks`: a moment that covers the window
     /// ends on that click and nothing under it, with or without an animation.
     func onboardingDismissal(
-        isActive: Bool = true, blocksOutsideClicks: Bool = false, _ dismiss: @escaping () -> Void
+        blocksOutsideClicks: Bool = false, _ dismiss: @escaping () -> Void
     ) -> some View {
-        modifier(OnboardingDismissal(isActive: isActive, blocksOutsideClicks: blocksOutsideClicks, dismiss: dismiss))
+        modifier(OnboardingDismissal(blocksOutsideClicks: blocksOutsideClicks, dismiss: dismiss))
     }
 }
 
 private struct OnboardingDismissal: ViewModifier {
     @Environment(\.onboardingIsSuspended) private var suspended
-    let isActive: Bool
     let blocksOutsideClicks: Bool
     let dismiss: () -> Void
     @State private var frame: CGRect = .zero
@@ -343,7 +257,7 @@ private struct OnboardingDismissal: ViewModifier {
     @State private var monitor: Any?
 
     func body(content: Content) -> some View {
-        let live = isActive && !suspended
+        let live = !suspended
         content
             .background {
                 GeometryReader { proxy in

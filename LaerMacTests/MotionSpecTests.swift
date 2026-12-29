@@ -111,45 +111,38 @@ struct MotionSpecTests {
             let host = NSHostingView(rootView: CalendarHost(
                 position: .init(date: now, selection: .none), now: now, probe: probe, seen: { shown = $0 }
             ).frame(width: size.width, height: size.height).environment(model).environment(model.navigation))
-            let window = NSWindow(contentRect: CGRect(origin: .zero, size: size),
-                                  styleMask: .titled, backing: .buffered, defer: false)
-            window.contentView = host
+            let window = unshownWindow(host, size.width, size.height)
             defer { window.contentView = nil }
-            try await settle(host)
+            try await host.layOut(3, every: 30)
 
             // Keyboard: ⌘→ moves a week and ⌃⌘3 shows the month, both at once.
             let start = shown.date
             probe.clear()
-            #expect(host.performKeyEquivalent(with: try key("\u{F703}", code: 124, modifiers: [.command, .numericPad, .function], in: window)))
-            try await settle(host)
+            try NSEvent.makeKeyCurrent(in: window)
+            #expect(host.performKeyEquivalent(with: try NSEvent.key("\u{F703}", 124, [.command, .numericPad, .function], in: window)))
+            try await host.layOut(3, every: 30)
             #expect(shown.date != start)
-            #expect(host.performKeyEquivalent(with: try key("3", code: 20, modifiers: [.control, .command], in: window)))
-            try await settle(host)
+            try NSEvent.makeKeyCurrent(in: window)
+            #expect(host.performKeyEquivalent(with: try NSEvent.key("3", 20, [.control, .command], in: window)))
+            try await host.layOut(3, every: 30)
             #expect(shown.mode == .month)
             #expect(probe.segment == 0 && probe.schedule == 0)
 
             // Clicking the segment that is already chosen asks for nothing a later change could use.
             try click(try button("Month", in: host), in: window)
-            try await settle(host)
+            try await host.layOut(3, every: 30)
             #expect(probe.segment == 0)
 
             // Pointer: clicking Week slides the pill; clicking › slides the grid.
             try click(try button("Week", in: host), in: window)
-            try await settle(host)
+            try await host.layOut(3, every: 30)
             #expect(shown.mode == .week)
             #expect(probe.segment > 0)
             let week = shown.date
             try click(try button("Next week", in: host), in: window)
-            try await settle(host)
+            try await host.layOut(3, every: 30)
             #expect(shown.date != week)
             #expect(probe.schedule > 0)
-        }
-    }
-
-    private func settle(_ host: NSView) async throws {
-        for _ in 0..<3 {
-            host.layoutSubtreeIfNeeded()
-            try await Task.sleep(for: .milliseconds(30))
         }
     }
 
@@ -163,23 +156,8 @@ struct MotionSpecTests {
     /// Presses `element` while a mouse-up is the app's current event, as it is when a click runs a
     /// button's action. (A test window is never key, so it ignores a synthetic first click.)
     private func click(_ element: AnyObject, in window: NSWindow) throws {
-        let event = try #require(NSEvent.mouseEvent(
-            with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0
-        ))
-        NSApp.postEvent(event, atStart: true)
-        _ = try #require(NSApp.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: true))
-        try #require(NewHomeInput.isPointer)
+        try NSEvent.makeClickCurrent(in: window)
         #expect(element.accessibilityPerformPress?() == true)
     }
 
-    private func key(
-        _ characters: String, code: UInt16, modifiers: NSEvent.ModifierFlags, in window: NSWindow
-    ) throws -> NSEvent {
-        try #require(NSEvent.keyEvent(
-            with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
-            windowNumber: window.windowNumber, context: nil, characters: characters,
-            charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code
-        ))
-    }
 }

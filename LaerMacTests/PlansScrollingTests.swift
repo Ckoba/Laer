@@ -12,21 +12,18 @@ struct PlansScrollingTests {
         try await withTestModel(transport: LongPlans.transport()) { try await checkTabSwitch(model: $0) }
     }
 
-    @Test func showsTopicsKeyIsDotlessAndMigratesLegacyPreference() throws {
-        #expect(!PlansView.showsTopicsKey.contains("."))
-        let suite = "LaerPlansPreference.\(UUID())"
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { discardTestDefaults(defaults, suite: suite) }
-
-        defaults.set(false, forKey: PlansView.legacyShowsTopicsKey)
-        LaerScenePreferences.migrate(in: defaults)
-        #expect(defaults.object(forKey: PlansView.showsTopicsKey) as? Bool == false)
-        #expect(defaults.object(forKey: PlansView.legacyShowsTopicsKey) == nil)
-
-        // Already-migrated values are never overwritten by a stale legacy entry.
-        defaults.set(true, forKey: PlansView.legacyShowsTopicsKey)
-        LaerScenePreferences.migrate(in: defaults)
-        #expect(defaults.object(forKey: PlansView.showsTopicsKey) as? Bool == false)
+    /// Without somebody asking for them, AppKit keeps all but the first event of a sideways gesture over the list, and the
+    /// swipe for Back is missed. Events made in a test all reach the app, so this checks what AppKit asks, not a swipe.
+    @Test func theListAsksForSidewaysGesturesAndLeavesScrollingToAppKit() {
+        let page = NSView(), list = NewCoursePlansScrollView(positions: NewCoursePlanPositions())
+        page.addSubview(list)
+        let chain = Array(sequence(first: list as NSResponder, next: \.nextResponder).dropFirst().prefix(20))
+        #expect(chain.contains { $0.wantsScrollEventsForSwipeTracking(on: .horizontal) } == NSEvent.isSwipeTrackingFromScrollEventsEnabled)
+        #expect(!chain.contains { $0.wantsScrollEventsForSwipeTracking(on: .vertical) })
+        #expect(chain.contains { $0 === page }, "keys and actions no longer reach the page")
+        #expect(NewCoursePlansScrollView.isCompatibleWithResponsiveScrolling)
+        list.removeFromSuperview()
+        #expect(list.nextResponder == nil)
     }
 
     @Test func focusedActionsKeepIdentityAcrossUpdatesAndRunLatestClosure() async {
@@ -74,18 +71,11 @@ struct PlansScrollingTests {
         #expect(courseTab == courseTabCopy)
         courseTabCopy.actions(.materials)
         #expect(calls.last == "tab2-materials")
-
-        let navigation = Navigation()
-        let bindingA = navigation.tabBinding(for: 42)
-        let bindingB = navigation.tabBinding(for: 42)
-        bindingA.wrappedValue = .materials
-        #expect(bindingB.wrappedValue == .materials)
-        #expect(navigation.tab(for: 42) == .materials)
     }
 
     private func checkTabSwitch(model: AppModel) async throws {
         let course = Course(courseId: 11, title: "Example course")
-        await model.loadPlans(courseId: course.courseId)
+        await model.content.loadPlans(courseId: course.courseId)
         let navigation = model.navigation
         navigation.show(.course(course.courseId))
         let frame = NSRect(x: 0, y: 0, width: 1_000, height: 650)
@@ -95,8 +85,7 @@ struct PlansScrollingTests {
                 .environment(navigation)
                 .transaction { $0.disablesAnimations = true }
         )
-        let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: true)
-        window.contentView = host
+        let window = unshownWindow(host, frame.width, frame.height, .borderless, deferred: true)
         defer { window.contentView = nil }
         host.layoutSubtreeIfNeeded()
         let scroll = try #require(findScrollView(in: host))

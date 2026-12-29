@@ -73,34 +73,16 @@ struct NewMessagesTextTests {
     private let me = MessageFixture.me
     private let locale = MessageFixture.british
 
-    @Test(arguments: [("Week 3.1", "Week 3.1"), ("Report v1.2", "Report v1.2"), ("A/B notes.pdf", "A/B notes"), ("Outline.pdf", "Outline")])
-    func anAttachmentLosesOnlyItsFileExtension(name: String, shown: String) {
-        #expect(NewMessagesText.attachmentTitle(name) == shown)
-    }
-
-    @Test func aNamedGroupIsTitledByItsName() {
-        let thread = Fixture.thread(name: "Seminar group 3", with: ["Maja Holm", "Jonas Lind"])
-        #expect(NewMessagesText.title(thread, me: me, locale: locale) == "Seminar group 3")
-    }
-
-    @Test func anUnnamedGroupIsTitledByItsPeoplesFirstNames() {
-        let thread = Fixture.thread(with: ["Ida Berg", "Jonas Lind", "Tove Bakke"])
-        #expect(NewMessagesText.title(thread, me: me, locale: locale) == "Ida, Jonas and Tove")
-    }
-
-    @Test func firstNamesThatCollideGainTheLastNameInitial() {
-        let thread = Fixture.thread(with: ["Ida Berg", "Ida Koch", "Tove Bakke"])
-        #expect(NewMessagesText.title(thread, me: me, locale: locale) == "Ida B, Ida K and Tove")
-    }
-
-    @Test func aConversationBetweenTwoPeopleIsTitledByTheOtherPersonsFullName() {
-        let thread = Fixture.thread(with: ["Lars Vinter"])
-        #expect(NewMessagesText.title(thread, me: me, locale: locale) == "Lars Vinter")
-    }
-
-    @Test func aThreadWithNoNameOrPeopleIsJustAConversation() {
-        let thread = Fixture.thread(with: [])
-        #expect(NewMessagesText.title(thread, me: me, locale: locale) == "Conversation")
+    @Test(arguments: [
+        ("Seminar group 3", ["Maja Holm", "Jonas Lind"], "Seminar group 3"),
+        (nil, ["Ida Berg", "Jonas Lind", "Tove Bakke"], "Ida, Jonas and Tove"),
+        // First names that collide gain the last name's initial.
+        (nil, ["Ida Berg", "Ida Koch", "Tove Bakke"], "Ida B, Ida K and Tove"),
+        (nil, ["Lars Vinter"], "Lars Vinter"),
+        (nil, [], "Conversation"),
+    ] as [(String?, [String], String)])
+    func aConversationIsTitledByItsNameOrItsPeople(name: String?, people: [String], title: String) {
+        #expect(NewMessagesText.title(Fixture.thread(name: name, with: people), me: me, locale: locale) == title)
     }
 
     @Test func aSenderInAGroupIsAFirstNameAndTheLastInitial() async {
@@ -238,6 +220,14 @@ struct NewMessagesTextTests {
         let threads = [unread, read]
         #expect(NewMessagesText.visible(threads, query: "", unreadOnly: true, keeping: nil, me: me).map(\.threadId) == [1])
         #expect(NewMessagesText.visible(threads, query: "", unreadOnly: true, keeping: 2, me: me).map(\.threadId) == [1, 2])
+    }
+
+    /// As in the bell, a search looks through everything, whichever filter is on.
+    @Test func searchLooksPastTheUnreadFilter() {
+        let unread = Fixture.thread(1, with: ["Lars Vinter"], last: Fixture.message(30, by: 2, text: "New"), lastRead: 5)
+        let read = Fixture.thread(2, with: ["Ida Berg"], last: Fixture.message(31, by: 2, text: "Old"), lastRead: 31)
+        #expect(NewMessagesText.visible([unread, read], query: "ida", unreadOnly: true, keeping: nil, me: me).map(\.threadId) == [2])
+        #expect(NewMessagesText.visible([unread, read], query: " ", unreadOnly: true, keeping: nil, me: me).map(\.threadId) == [1])
     }
 
     @Test func theFieldNamesWhoGetsTheMessage() {

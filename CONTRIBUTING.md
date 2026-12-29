@@ -45,7 +45,7 @@ These are hard requirements. Pull requests that break them will be closed.
 
 - Fixtures are written by hand with synthetic values and the host `example.itslearning.com`. Never commit real API responses, names, emails, IDs, course titles, announcements, files, tokens, cookies or signed URLs.
 - Never commit probe output or logs from a real account. Logs record operation names, route templates, status codes and error categories only.
-- No institution names, hosts, personal paths, machine names or signing team IDs. The institution is chosen at runtime.
+- No institution names, hosts, personal paths, machine names or signing team IDs. The institution is chosen at runtime. The one exception is `SchoolLibraries.json`, the list of library search addresses.
 - No telemetry, analytics or uploads. Course data stays on the device.
 - Do not automate passwords or MFA, read browser cookies, or weaken TLS.
 - Test writes (send, submit, delete, mark) with fixtures. Every write must be a single explicit user action.

@@ -43,7 +43,7 @@ struct SearchSessionSpecTests {
 
     private func withCoursesLoaded(transport: (any ReadTransport)? = nil, _ body: (AppModel) async throws -> Void) async throws {
         try await withTestModel(transport: transport) { model in
-            await model.refreshCourses()
+            await model.courses.refresh()
             try await body(model)
         }
     }
@@ -222,13 +222,13 @@ struct SearchSessionSpecTests {
         #expect(line(hit("e1", .event, title: "Lab", detail: "Room 4", date: date)) == "\(when) · Room 4")
         #expect(line(hit("e2", .event, title: "Lab", detail: "Course one", date: date)) == when)
         #expect(line(hit("e3", .event, title: "Lab", detail: "lab", date: date)) == when)
-        // Assignments: the detail, or the course, then the deadline.
-        #expect(line(hit("t1", .task, detail: "Course two", courseId: 12, date: date)) == "Course two · \(when)")
-        #expect(line(hit("t2", .task, date: date)) == "Course one · \(when)")
-        // Files: page, saved copy and recognized text, then the path with arrows.
+        // Assignments: the detail, or the course. The row's trailing column holds the deadline.
+        #expect(line(hit("t1", .task, detail: "Course two", courseId: 12, date: date)) == "Course two")
+        #expect(line(hit("t2", .task, date: date)) == "Course one")
+        // Files: the path with arrows; the page is in the trailing column.
         #expect(line(hit("m1", .material, detail: "Course one / Week 1, Notes")) == "Course one › Week 1 › Notes")
-        #expect(line(page("doc-a", 2)) == "Page 3 · Saved copy · Course one › Week 1")
-        #expect(line(page("doc-a", 0, recognized: true)) == "Page 1 · Saved copy · OCR · may contain errors · Course one › Week 1")
+        #expect(line(page("doc-a", 2)) == "Course one › Week 1")
+        #expect(line(page("doc-a", 0, recognized: true)) == "Course one › Week 1")
         // Anything else: its detail, or the course.
         #expect(line(hit("p1", .plan, detail: "Course one › Topic")) == "Course one › Topic")
         #expect(line(hit("p2", .plan)) == "Course one")
@@ -258,13 +258,13 @@ struct SearchSessionSpecTests {
                   "PublishedBy": {"PersonId": 5, "FullName": "Robin Teacher"}},
                  {"LightBulletinId": 2, "Text": "Field trip packing list", "PublishedDate": "\(published.ISO8601Format())"}]
                 """.utf8))
-            await model.indexBulletins(bulletins, courseId: 11, complete: true, store: model.snapshots)
-            let course = try #require(model.courses.first { $0.courseId == 11 }).shortTitle
+            await model.search.indexBulletins(bulletins, courseId: 11, complete: true)
+            let course = try #require(model.courses.all.first { $0.courseId == 11 }).shortTitle
 
             let search = SearchSession(pauses: Self.noPauses)
             search.text = "field trip"
             _ = await search.runLocal(model)
-            let rows = search.sections(courses: model.courses).flatMap(\.rows)
+            let rows = search.sections(courses: model.courses.all).flatMap(\.rows)
             let when = StudyDates.relative(published)
             #expect(rows.first { $0.id == "announcement-11-1" }?.subtitle == "Robin Teacher · \(course) · \(when)")
             #expect(rows.first { $0.id == "announcement-11-2" }?.subtitle == "\(course) · \(when)")
@@ -285,13 +285,13 @@ struct SearchSessionSpecTests {
 
     private func list(_ files: [Resource], in course: Int, folder: Int? = nil, _ model: AppModel) async {
         let listing = PagedResult(items: files, isComplete: true)
-        #expect(await model.indexFolder(listing, courseId: course, folderId: folder, context: nil, store: model.snapshots))
+        #expect(await model.search.indexFolder(listing, courseId: course, folderId: folder, context: nil))
     }
 
     @Test func filesNotSearchedInsideAreCountedOncePerScope() async throws {
         try await withCoursesLoaded { model in
             await model.waitForSearchReadyForTesting()
-            try await model.searchIndex?.removeGroups(prefix: "")
+            try await model.search.index?.removeGroups(prefix: "")
             let search = SearchSession(pauses: Self.noPauses)
             search.text = "query"
             #expect(search.unsearchedCount(model) == 0, "Nothing is said before the listings are read")
@@ -321,11 +321,54 @@ struct SearchSessionSpecTests {
         }
     }
 
+    /// Save course skips what the site says is no file, whatever its name, so the count must too or it never reaches zero.
+    @Test func aPlansWebsiteItemNamedLikeAFileIsNotCounted() async throws {
+        let plan = #"{"id":7,"title":"Session","elements":[{"id":9101,"title":"Handout.pdf","isResource":true},{"id":9102,"title":"Quiz.pdf","isResource":false},{"id":9103,"title":"Notes.pdf","isResource":false}]}"#
+        try await withCoursesLoaded { model in
+            await model.waitForSearchReadyForTesting()
+            try await model.search.index?.removeGroups(prefix: "")
+            let plans = [try JSONDecoder().decode(PlanPreview.self, from: Data(plan.utf8))]
+            #expect(await model.search.indexPlans(PagedResult(items: plans, isComplete: true), courseId: 11))
+            let search = SearchSession(pauses: Self.noPauses)
+            search.text = "query"
+            await search.countUnsearched(model, recognizesScans: false)
+            #expect(search.unsearchedCount(model) == 1)
+            // Listed among the course's files, it is one, and Save course takes it.
+            await list([file(9103, "Notes.pdf")], in: 11, model)
+            await search.countUnsearched(model, recognizesScans: false)
+            #expect(search.unsearchedCount(model) == 2)
+        }
+    }
+
+    /// Save course looks through the posts as well, so the count that offers it does too.
+    @Test func filesOfACoursesUpdatesAreCounted() async throws {
+        let transport = specTransport { request in
+            switch request.routeTemplate {
+            case "courses/{id}/bulletins/v1" where request.path.contains("/11/"):
+                .json(FixtureResponses.page(#"{"LightBulletinId":501,"Text":"Answers","ResourcesCount":2},{"LightBulletinId":502,"Text":"No files"}"#, count: 2))
+            case "courses/bulletins/{id}/elements/v1" where request.path.contains("/501/"):
+                .json(FixtureResponses.page(#"{"ElementId":9201,"ElementType":"LearningToolElement","Title":"Answers.pdf"},{"ElementId":9202,"ElementType":"LearningToolElement","Title":"Photos.zip"}"#, count: 2))
+            default: nil
+            }
+        }
+        try await withCoursesLoaded(transport: transport) { model in
+            await model.waitForSearchReadyForTesting()
+            model.courses.starred = [11]
+            await model.search.changeCoverage()
+            try await model.search.index?.removeGroups(prefix: "")
+            let search = SearchSession(pauses: Self.noPauses)
+            search.text = "query"
+            await search.countUnsearched(model, recognizesScans: false)
+            #expect(search.unsearchedCount(model) == 1)
+            #expect(transport.requests.count { $0.routeTemplate == "courses/bulletins/{id}/elements/v1" } == 1, "only posts with files are read")
+        }
+    }
+
     @Test func aSavedFileLeavesTheCountOfFilesNotSearchedInside() async throws {
         try await withTestModel(fileFetcher: FixtureFiles.fetch) { model in
-            await model.refreshCourses()
+            await model.courses.refresh()
             await model.waitForSearchReadyForTesting()
-            try await model.searchIndex?.removeGroups(prefix: "")
+            try await model.search.index?.removeGroups(prefix: "")
             var syllabus = file(702, "Syllabus.pdf")
             syllabus.courseId = 11
             await list([syllabus], in: 11, model)
@@ -336,14 +379,14 @@ struct SearchSessionSpecTests {
             try #require(search.unsearchedCount(model) == 1)
 
             let request = search.unsearchedRequest(model, recognizesScans: false)
-            await model.download(syllabus)
-            try #require(model.savedAssets[syllabus.id] != nil)
-            await model.searchDocumentWorker?.value
+            await model.files.download(syllabus)
+            try #require(model.files.saved[syllabus.id] != nil)
+            await model.search.documentWorker?.value
             #expect(search.unsearchedRequest(model, recognizesScans: false) != request, "The palette counts again by itself")
             await search.countUnsearched(model, recognizesScans: false)
             #expect(search.unsearchedCount(model) == 0)
 
-            await model.forgetSavedCopy(syllabus.id)
+            await model.files.forgetSavedCopy(syllabus.id)
             await search.countUnsearched(model, recognizesScans: false)
             #expect(search.unsearchedCount(model) == 1)
         }
@@ -355,17 +398,17 @@ struct SearchSessionSpecTests {
         try await withCoursesLoaded { model in
             await model.waitForSearchReadyForTesting()
             // Simulate startup with the same courses and tasks already saved in SQLite.
-            model.searchIndex = nil
+            model.search.index = nil
             let search = SearchSession(pauses: Self.noPauses)
             search.text = "Course two"
-            let revision = model.searchRevision
+            let revision = model.search.revision
             let request = search.localRequest(revision: revision)
             _ = await search.runLocal(model)
             try #require(search.localHits.isEmpty)
 
-            await model.loadSearchIndex()
-            #expect(model.searchRevision == revision + 1)
-            if search.localRequest(revision: model.searchRevision) != request {
+            await model.search.load()
+            #expect(model.search.revision == revision + 1)
+            if search.localRequest(revision: model.search.revision) != request {
                 _ = await search.runLocal(model)
             }
             #expect(!search.localHits.isEmpty)
@@ -386,7 +429,7 @@ struct SearchSessionSpecTests {
             search.text = "   "
             #expect(search.localHits.isEmpty)
             #expect(!search.hasSearched)
-            #expect(search.sections(courses: model.courses).flatMap(\.rows).isEmpty)
+            #expect(search.sections(courses: model.courses.all).flatMap(\.rows).isEmpty)
         }
     }
 
@@ -400,7 +443,7 @@ struct SearchSessionSpecTests {
             try #require(search.localHits.contains { $0.courseId == 12 })
 
             @MainActor func shownCourses() -> Set<Int> {
-                Set(search.sections(courses: model.courses, forNewPalette: true)
+                Set(search.sections(courses: model.courses.all)
                     .flatMap(\.rows).compactMap(\.hit.courseId))
             }
 
@@ -495,6 +538,26 @@ struct SearchSessionSpecTests {
         }
     }
 
+    /// The palette starts the lookup again at each index write, and drops the one before.
+    @Test func resultsArriveWhileTheIndexIsStillBeingWritten() async throws {
+        try await withCoursesLoaded { model in
+            await model.waitForSearchReadyForTesting()
+            let pause = Duration.milliseconds(200)
+            let search = SearchSession(pauses: .init(newQuery: .zero, sameQuery: pause, online: .zero))
+            search.text = "Late handout"
+            _ = try #require(await search.runLocal(model))
+            try #require(search.localHits.isEmpty)
+            await list([file(9001, "Late handout.pdf")], in: 11, model)
+            for _ in 1...10 where search.localHits.isEmpty {
+                let lookup = Task { await search.runLocal(model) }
+                try await Task.sleep(for: pause / 2)
+                lookup.cancel()
+                _ = await lookup.value
+            }
+            #expect(!search.localHits.isEmpty)
+        }
+    }
+
     /// Nothing found says so; the new palette names the query, and a file type alone has no text to quote.
     @Test(arguments: [("zzzzqqq", nil as String?, "No results for “zzzzqqq”"), ("", "xlsx", "No results")])
     func nothingFoundSaysSo(text: String, fileType: String?, quoted: String) async throws {
@@ -509,11 +572,9 @@ struct SearchSessionSpecTests {
             }
             _ = await search.runLocal(model)
             #expect(search.hasSearched)
-            #expect(search.sections(courses: model.courses).flatMap(\.rows).isEmpty)
-            let expected = model.searchCoverageIncomplete ? "No matches in the sources searched" : "Nothing matches"
-            #expect(search.emptyText(model) == expected)
-            let partial = model.searchCoverageIncomplete ? " in the sources searched" : ""
-            #expect(search.emptyText(model, quotingQuery: true) == quoted + partial)
+            #expect(search.sections(courses: model.courses.all).flatMap(\.rows).isEmpty)
+            let partial = model.search.coverageIncomplete ? " in the sources searched" : ""
+            #expect(search.emptyText(model) == quoted + partial)
         }
     }
 
@@ -526,20 +587,20 @@ struct SearchSessionSpecTests {
         let line = "Some courses aren't fully indexed yet"
         try await withTestModel { model in
             await model.waitForSearchReadyForTesting()
-            await model.refreshCourses()
-            model.starredIds = [12]
+            await model.courses.refresh()
+            model.courses.starred = [12]
             let search = SearchSession()
             search.text = "example"
-            model.searchCoverageIncomplete = true
+            model.search.coverageIncomplete = true
             #expect(search.statusLines(model, recognizesScans: false).contains(line))
-            await model.changeSearchCoverage()
-            try #require(model.searchIndexedAt != nil && !model.archivedCourses.isEmpty)
+            await model.search.changeCoverage()
+            try #require(model.search.indexedAt != nil && !model.courses.archived.isEmpty)
             #expect(!search.statusLines(model, recognizesScans: false).contains(line))
 
-            struct Coverage: Codable, Sendable { var hasPendingWork: Bool }
-            try await model.snapshots?.save([Coverage(hasPendingWork: false)], collection: "search-coverage",
+            struct Coverage: Codable, Sendable { var hasPendingWork: Bool, courses: Set<Int> }
+            try await model.account?.snapshots.save([Coverage(hasPendingWork: false, courses: [12])], collection: "search-coverage",
                                             coverage: .incomplete, checkpoint: nil, at: Date())
-            await model.loadSearchIndex()
+            await model.search.load()
             #expect(!search.statusLines(model, recognizesScans: false).contains(line))
         }
     }
@@ -547,7 +608,7 @@ struct SearchSessionSpecTests {
     @Test func onlineResultsMergeWithLocalOnesWithoutDuplicates() async throws {
         try await withCoursesLoaded { model in
             await model.waitForSearchReadyForTesting()
-            await model.loadFolder(courseId: 11, folderId: nil)
+            await model.content.loadFolder(courseId: 11, folderId: nil)
             let search = SearchSession(pauses: Self.noPauses)
             search.text = "Syllabus"
             _ = await search.runLocal(model)
@@ -555,7 +616,7 @@ struct SearchSessionSpecTests {
 
             await search.runOnline(model, enabled: true)
             #expect(search.onlineHits.contains { $0.id == "material-11-learningtoolelement-702" })
-            #expect(search.onlineSummary?.searched == model.courses.count)
+            #expect(search.onlineSummary?.searched == model.courses.all.count)
             #expect(!search.searchingOnline)
             let ids = search.allHits.map(\.id)
             #expect(ids.filter { $0 == "material-11-learningtoolelement-702" }.count == 1)
@@ -585,8 +646,7 @@ struct SearchSessionSpecTests {
             #expect(search.onlineHits.isEmpty)
             #expect(search.onlineSummary?.error == "You appear to be offline.")
             #expect(search.statusLines(model, recognizesScans: false).contains("itslearning: You appear to be offline."))
-            #expect(search.emptyText(model) == "No matches in the sources searched")
-            #expect(search.emptyText(model, quotingQuery: true) == "No results for “zzzz offline” in the sources searched")
+            #expect(search.emptyText(model) == "No results for “zzzz offline” in the sources searched")
         }
     }
 
@@ -612,7 +672,7 @@ struct SearchSessionSpecTests {
     @Test func textOfAnOlderCopyDoesNotHideTheNextPage() async throws {
         try await withCoursesLoaded { model in
             await model.waitForSearchReadyForTesting()
-            let index = try #require(model.searchIndex)
+            let index = try #require(model.search.index)
             let old = try JSONDecoder().decode(LocalAsset.self, from: Data(#"""
                 {"id": "LearningToolElement-9001", "relativePath": "old.xlsx", "displayName": "A.xlsx", "byteCount": 1, "downloadedAt": 0}
                 """#.utf8))
@@ -640,7 +700,7 @@ struct SearchSessionSpecTests {
                 onlineHits: [hit("material-11-first", .material)], onlineSummary: nil, expandedDocuments: []), pauses: Self.noPauses)
             #expect(restored.onlineHits.map(\.id) == ["material-11-first"])
             await restored.runOnline(model, enabled: true)
-            #expect(restored.onlineSummary?.searched == model.courses.count)
+            #expect(restored.onlineSummary?.searched == model.courses.all.count)
             #expect(restored.onlineHits.contains { $0.id == "material-11-learningtoolelement-799" })
         }
     }
@@ -648,7 +708,7 @@ struct SearchSessionSpecTests {
     @Test func backFromAResultRestoresTheSameQueryFiltersResultsAndRow() async throws {
         try await withCoursesLoaded { model in
             await model.waitForSearchReadyForTesting()
-            await model.loadFolder(courseId: 11, folderId: nil)
+            await model.content.loadFolder(courseId: 11, folderId: nil)
             let navigation = model.navigation
             let search = SearchSession(pauses: Self.noPauses)
             search.scope = .course(11)
@@ -657,7 +717,7 @@ struct SearchSessionSpecTests {
             search.text = "Syllabus"
             _ = await search.runLocal(model)
             await search.runOnline(model, enabled: true)
-            let shown = search.sections(courses: model.courses).flatMap(\.rows)
+            let shown = search.sections(courses: model.courses.all).flatMap(\.rows)
             let chosen = try #require(shown.first)
 
             navigation.openPalette()
@@ -674,7 +734,7 @@ struct SearchSessionSpecTests {
             #expect(restored.scope == .course(11))
             #expect(restored.kind == .material)
             #expect(restored.fileType == "pdf")
-            let rows = restored.sections(courses: model.courses).flatMap(\.rows)
+            let rows = restored.sections(courses: model.courses.all).flatMap(\.rows)
             #expect(rows.map(\.id) == shown.map(\.id))
             #expect(rows.map(\.subtitle) == shown.map(\.subtitle))
             #expect(restored.onlineSummary?.searched == search.onlineSummary?.searched)

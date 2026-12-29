@@ -17,11 +17,9 @@ struct NewCourseUpdatesView: View {
     @FocusState private var focusedFilter: Filter?
 
     let course: Course
-    let width: CGFloat
 
-    init(course: Course, width: CGFloat, showTasks: Bool = false) {
+    init(course: Course, showTasks: Bool = false) {
         self.course = course
-        self.width = width
         _filter = State(initialValue: showTasks ? .tasks : .all)
         _bulletins = State(initialValue: CollectionLoader(.bulletins(courseId: course.courseId)))
     }
@@ -32,7 +30,7 @@ struct NewCourseUpdatesView: View {
         let session = CollectionSession(model)
         let openTask = navigation.openTask.flatMap { $0.courseId == course.courseId ? $0 : nil }
         return TimelineView(.everyMinute) { context in
-            let tasks = NewCourseTasks(model.tasks, courseID: course.courseId, now: context.date, calendar: calendar)
+            let tasks = NewCourseTasks(model.account?.tasks.all ?? [], courseID: course.courseId, now: context.date, calendar: calendar)
             let targetedUpdate = updateTarget
             let showOnlyTasks = filter == .tasks && tasks.showsFilter && targetedUpdate == nil
 
@@ -44,7 +42,6 @@ struct NewCourseUpdatesView: View {
                     }
                     if !showOnlyTasks { updates(target: targetedUpdate, hasTasks: tasks.showsFilter) }
                     if targetedUpdate == nil {
-                        if !showOnlyTasks, tasks.showsFilter, !hasNoUpdates { postsTasksBoundary }
                         taskFreshness(updatesFailedFirstLoad: !showOnlyTasks && hasNoUpdates)
                         ForEach(tasks.rows) { row in
                             // Bleed like an update row, so the glyph and title share its columns.
@@ -52,7 +49,8 @@ struct NewCourseUpdatesView: View {
                                 .padding(.horizontal, -Space.rowInset)
                             if row.id != tasks.rows.last?.id {
                                 Rectangle().fill(tokens.hairline).frame(height: 0.5)
-                                    .padding(.leading, 28 + Space.s8)
+                                    .frame(maxWidth: NewUITokens.proseMeasure)
+                                    .padding(.leading, NewCourseBulletinRow.textLeading)
                                     .accessibilityHidden(true)
                             }
                         }
@@ -60,10 +58,11 @@ struct NewCourseUpdatesView: View {
                 }
                 .dividedRows(on: tokens.canvas)
                 // Under the course name, like Resources, so every tab of one head shares a leading edge.
-                .newCourseListColumn(width: width)
+                .newCourseListColumn()
                 .padding(.bottom, Space.s16)
             }
             .contentMargins(.top, NewCourseHead.band + NewCourseHead.fade, for: .scrollContent)
+            .newCourseFootFade(tokens)
             .opacity(openTask == nil ? 1 : 0)
             .allowsHitTesting(openTask == nil)
             .accessibilityHidden(openTask != nil)
@@ -84,25 +83,17 @@ struct NewCourseUpdatesView: View {
         .refreshAction(active: courseTabActive && openTask == nil) {
             await load(refreshing: true)
         }
+        // A comment left half-written shows again with its update.
+        .onAppear { openComments.formUnion(model.account?.drafts.bulletinsWithCommentDrafts ?? []) }
         .accessibilityIdentifier("course.updates")
-    }
-
-    /// Where posts end and tasks begin in All: one full-width line a step stronger than the row dividers, with a
-    /// little air above it. Task rows keep their own flat layout and due text.
-    private var postsTasksBoundary: some View {
-        Rectangle().fill(tokens.scheduleLine).frame(height: 0.5)
-            .padding(.top, Space.s8)
-            .padding(.bottom, Space.s4)
-            .padding(.horizontal, -Space.rowInset)
-            .accessibilityHidden(true)
     }
 
     /// Under a failed first load of updates, whose Retry reads tasks too, a second failure line would only repeat it.
     @ViewBuilder private func taskFreshness(updatesFailedFirstLoad: Bool) -> some View {
-        let state = model.tasksState
+        let state = model.account?.tasks.state ?? CollectionState()
         if failedFirstLoad(state) {
             if !(updatesFailedFirstLoad && failedFirstLoad(updatesState)) {
-                inlineFailure("Tasks couldn’t be loaded", identifier: "course.tasks.retry") { await model.refreshTasks() }
+                inlineFailure("Tasks couldn’t be loaded", identifier: "course.tasks.retry") { await model.account?.tasks.refresh() }
             }
         } else {
             FreshnessLine(state: state)
@@ -127,11 +118,11 @@ struct NewCourseUpdatesView: View {
     }
 
     private var updatesState: CollectionState {
-        ParityGate.bulletins ? bulletins.state : model.updatesState[course.courseId] ?? CollectionState()
+        bulletins.state
     }
 
     private var hasNoUpdates: Bool {
-        ParityGate.bulletins ? bulletins.records.isEmpty : (model.updates[course.courseId] ?? []).isEmpty
+        bulletins.records.isEmpty
     }
 
     private func failedFirstLoad(_ state: CollectionState) -> Bool {
@@ -147,28 +138,26 @@ struct NewCourseUpdatesView: View {
 
     private var filters: some View {
         HStack(spacing: Space.s2) {
-            filterButton(.all, title: String(localized: "All"), symbol: filter == .all ? Symbol.trayFilled : Symbol.tray)
-            filterButton(.tasks, title: NewHomeNotification.Kind.task.label,
-                         symbol: NewHomeNotification.Kind.task.filterSymbol(selected: filter == .tasks))
+            filterButton(.all, title: String(localized: "All"))
+            filterButton(.tasks, title: NewHomeNotification.Kind.task.label)
         }
         .segmentPill(selection: filter) {
-            FilterSegmentPill(tokens: tokens, focused: focusedFilter == filter)
+            Capsule().fill(tokens.switchChosen).overlay { if focusedFilter == filter { Capsule().fill(tokens.selectionOnPill) } }
         }
         .padding(Space.s2)
         .frame(height: NewCourseHead.controlHeight)
         .fixedSize(horizontal: true, vertical: false)
-        .background(Capsule().fill(tokens.tint))
+        .background(Capsule().fill(tokens.switchTrack))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Filter course updates")
     }
 
-    private func filterButton(_ option: Filter, title: String, symbol: String) -> some View {
+    private func filterButton(_ option: Filter, title: String) -> some View {
         let selected = option == filter
         return Button {
             SegmentSlide.change(reduceMotion: reduceMotion) { filter = option }
         } label: {
-            Label(title, systemImage: symbol)
-                .font(NewUITokens.font(.control, .medium))
+            SegmentTitle(title, selected: selected)
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, Space.s12)
@@ -183,39 +172,39 @@ struct NewCourseUpdatesView: View {
     }
 
     @ViewBuilder private func updates(target: Int?, hasTasks: Bool) -> some View {
-        if ParityGate.bulletins {
-            FreshnessLine(state: bulletins.state)
-            if let target {
-                InlineLink("All updates") { navigation.clearSearchTarget() }.padding(.bottom, Space.s8)
-                if let bulletin = bulletins.records.first(where: { $0.id == target }) {
-                    bulletinRow(bulletin, isLast: true, isExpanded: true).id(target)
-                } else {
-                    // Still loading shows the spinner and a failed load its Retry; only a read list without it is "unavailable".
-                    NewCourseTabState(
-                        icon: Symbol.announcements,
-                        content: .collection(bulletins.state, empty: "This update is unavailable",
-                                             failed: "Updates couldn’t be loaded")
-                    ) { await loadUpdates(refreshing: true) }
+        FreshnessLine(state: bulletins.state)
+        if let target {
+            NewHomeButton(radius: Radius.m, action: { navigation.clearSearchTarget() }) {
+                HStack(spacing: Space.s4) {
+                    Image(systemName: Symbol.back)
+                        .font(.system(size: GlyphSize.micro, weight: .semibold))
+                        .accessibilityHidden(true)
+                    Text("All updates").font(NewUITokens.font(.control, .medium))
                 }
+                .foregroundStyle(tokens.muted)
+                .padding(.horizontal, Space.rowInset)
+                .frame(height: NewCourseHead.controlHeight)
+            }
+            .padding(.leading, -Space.rowInset)
+            .padding(.bottom, Space.s8)
+            if let bulletin = bulletins.records.first(where: { $0.id == target }) {
+                bulletinRow(bulletin, isLast: true, isExpanded: true).id(target)
             } else {
-                let posts = bulletins.records.sorted { lhs, rhs in
-                    if (lhs.pinned == true) != (rhs.pinned == true) { return lhs.pinned == true }
-                    return (lhs.published ?? .distantPast) > (rhs.published ?? .distantPast)
-                }
-                noUpdatesNotice(bulletins.state, isEmpty: posts.isEmpty, hasTasks: hasTasks)
-                // The last post leaves its divider to the boundary above the tasks.
-                ForEach(posts) { bulletin in
-                    bulletinRow(bulletin, isLast: bulletin.id == posts.last?.id)
-                }
+                // Still loading shows the spinner and a failed load its Retry; only a read list without it is "unavailable".
+                NewCourseTabState(
+                    icon: Symbol.announcements,
+                    content: .collection(bulletins.state, empty: "This update is unavailable",
+                                         failed: "Updates couldn’t be loaded")
+                ) { await loadUpdates(refreshing: true) }
             }
         } else {
-            let items = model.updates[course.courseId] ?? []
-            let state = model.updatesState[course.courseId] ?? CollectionState()
-            FreshnessLine(state: state)
-            noUpdatesNotice(state, isEmpty: items.isEmpty, hasTasks: hasTasks)
-            ForEach(items) { update in
-                UpdateRow(update: update, courseNames: [course.title, course.displayTitle])
-                    .padding(.horizontal, -Space.s8)
+            let posts = bulletins.records.sorted { lhs, rhs in
+                if (lhs.pinned == true) != (rhs.pinned == true) { return lhs.pinned == true }
+                return (lhs.published ?? .distantPast) > (rhs.published ?? .distantPast)
+            }
+            noUpdatesNotice(bulletins.state, isEmpty: posts.isEmpty, hasTasks: hasTasks)
+            ForEach(posts) { bulletin in
+                bulletinRow(bulletin, isLast: !hasTasks && bulletin.id == posts.last?.id)
             }
         }
     }
@@ -252,30 +241,24 @@ struct NewCourseUpdatesView: View {
 
     /// The tab's updates and tasks together.
     private func load(refreshing: Bool = false) async {
-        async let tasks: Void = refreshing ? model.refreshTasks() : model.loadTasks()
+        async let tasks: Void? = refreshing ? model.account?.tasks.refresh() : model.account?.tasks.load()
         await loadUpdates(refreshing: refreshing)
         await tasks
     }
 
     private func loadUpdates(refreshing: Bool = false) async {
-        if ParityGate.bulletins {
-            let store = model.snapshots
-            if refreshing { await bulletins.refresh(using: model) } else { await bulletins.load(using: model) }
-            await model.indexBulletins(bulletins.records, courseId: course.courseId, complete: bulletins.hasReadAll, store: store)
-        } else if refreshing {
-            await model.refreshUpdates(courseId: course.courseId)
-        } else {
-            await model.loadUpdates(courseId: course.courseId)
-        }
+        let search = model.account?.search
+        if refreshing { await bulletins.refresh(using: model) } else { await bulletins.load(using: model) }
+        await search?.indexBulletins(bulletins.records, courseId: course.courseId, complete: bulletins.hasReadAll)
     }
 
     @ViewBuilder private func taskRow(_ row: NewCourseTasks.Row, now: Date) -> some View {
         if case .unavailable = navigation.taskDestination(for: row.task) {
-            NewTaskRowLabel(row: row, now: now)
+            NewTaskRowLabel(row: row, now: now, onDisc: true)
                 .accessibilityElement(children: .combine)
         } else {
             NewHomeButton(radius: Radius.m, action: { navigation.openTask(row.task) }) {
-                NewTaskRowLabel(row: row, now: now)
+                NewTaskRowLabel(row: row, now: now, onDisc: true)
             }
         }
     }
@@ -284,7 +267,7 @@ struct NewCourseUpdatesView: View {
         if task.opensAssignment {
             // The shared draft knows of an answer handed in elsewhere before the saved assignment does.
             AssignmentView(
-                elementId: elementId, title: task.title, draft: navigation.assignmentDraft(for: elementId), allowsSubmission: false
+                elementId: elementId, title: task.title, draft: model.account?.drafts.assignmentDraft(for: elementId) ?? AssignmentDraft(), allowsSubmission: false
             ) {
                 navigation.closeTask()
             }
@@ -297,6 +280,7 @@ struct NewCourseUpdatesView: View {
 /// Redesigned announcement row for Course → Updates: matches the task rows' 28 pt leading column,
 /// 14/12 type ladder, and flat divider-separated list aesthetic.
 struct NewCourseBulletinRow: View {
+    @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.locale) private var locale
@@ -320,8 +304,14 @@ struct NewCourseBulletinRow: View {
     }
     private var preview: String { RichTextCache.preview(bulletin.text ?? "") }
     private static let avatarSize: CGFloat = 28
+    /// Above and below a row. Twice this parts two posts, well over the gap inside one.
+    static let vertical: CGFloat = 14
+    /// Where a row's text starts, from the page's text edge.
+    static let textLeading = avatarSize + Space.s12
+    /// The gaps between the closed row's lines, the same as the open text's.
+    private static var previewLineSpacing: CGFloat { Type.bodyLineSpacing }
     private static let lineHeight = ceil(NSLayoutManager().defaultLineHeight(for: NewUITokens.nativeFont(.body)))
-    private static let previewHeight = 2 * lineHeight
+    private static let previewHeight = 2 * lineHeight + previewLineSpacing
 
     private func toggle() { NewHomeInput.animate(NewCourseMotion.disclosureAnimation(reduceMotion: reduceMotion)) { isExpanded.toggle() } }
 
@@ -335,12 +325,12 @@ struct NewCourseBulletinRow: View {
         VStack(alignment: .leading, spacing: 0) {
             // Open, the row is the top of a text, so it takes no hover fill.
             NewHomeButton(shaped: isExpanded, radius: Radius.m, clearsHoverOnAction: true, action: { toggle() }) {
-                HStack(alignment: .top, spacing: Space.s8) {
+                HStack(alignment: .top, spacing: Space.s12) {
                     Avatar(
                         name: bulletin.publishedBy?.fullName, imageURL: bulletin.publishedBy?.imageURLString, size: Self.avatarSize,
-                        colors: tokens.messageAvatar(for: Avatar.tintSeed(bulletin.publishedBy?.fullName))
+                        colors: tokens.messageAvatar(for: model.personColor(bulletin.publishedBy?.fullName))
                     )
-                    VStack(alignment: .leading, spacing: Space.s2) {
+                    VStack(alignment: .leading, spacing: Space.s4) {
                         HStack(alignment: .firstTextBaseline, spacing: Space.s8) {
                             HStack(spacing: Space.s6) {
                                 Text(bulletin.publishedBy?.fullName ?? String(localized: "Unknown author"))
@@ -354,17 +344,18 @@ struct NewCourseBulletinRow: View {
                                         .accessibilityLabel("Pinned")
                                 }
                             }
-                            Spacer(minLength: Space.s8)
                             if let date = bulletin.published {
                                 UpdatesPostTimestamp(date: date, calendar: displayCalendar)
                                     .foregroundStyle(tokens.muted)
                             }
+                            Spacer(minLength: 0)
                         }
                         if !isExpanded {
-                            Text(preview)
+                            WholeWordText(text: preview, native: NewUITokens.nativeFont(.body), lines: 2)
                                 .font(NewUITokens.font(.body))
-                                .foregroundStyle(tokens.text)
-                                .lineLimit(2)
+                                // Quieter than the open text, which is being read.
+                                .foregroundStyle(tokens.muted)
+                                .lineSpacing(Self.previewLineSpacing)
                                 .fixedSize(horizontal: false, vertical: true)
                                 // A post's text keeps a readable line inside the full-width row.
                                 .frame(maxWidth: NewUITokens.proseMeasure, alignment: .leading)
@@ -378,7 +369,7 @@ struct NewCourseBulletinRow: View {
                     }
                 }
                 .padding(.horizontal, Space.rowInset)
-                .padding(.vertical, Space.s8)
+                .padding(.vertical, Self.vertical)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .accessibilityAddTraits(isExpanded ? .isSelected : [])
@@ -386,7 +377,7 @@ struct NewCourseBulletinRow: View {
                 VStack(alignment: .leading, spacing: Space.s6) {
                     RichTextView(html: bulletin.text ?? "", tone: .updates)
                         // The closed row's two lines of preview: a click there closes the post again.
-                        .environment(\.foldClick, FoldClick(height: Self.previewHeight + Space.s8, action: { toggle() }))
+                        .environment(\.foldClick, FoldClick(height: Self.previewHeight + Self.vertical, action: { toggle() }))
                         .frame(maxWidth: NewUITokens.proseMeasure, alignment: .leading)
                     if !media.isEmpty {
                         RichTextView(blocks: media, tone: .updates, courseID: courseID)
@@ -395,7 +386,7 @@ struct NewCourseBulletinRow: View {
                     if fileCount > 0 {
                         UpdatesPostAttachments(bulletinID: bulletin.id, courseID: courseID, count: fileCount, feed: files)
                     }
-                    if count > 0 || (ParityGate.writes && bulletin.allowComments == true) {
+                    if count > 0 || bulletin.allowComments == true {
                         HStack(spacing: Space.s12) {
                             if count > 0 {
                                 NewHomeButton(selected: showsComments, radius: Radius.small, action: {
@@ -409,7 +400,7 @@ struct NewCourseBulletinRow: View {
                                 }
                                 .accessibilityAddTraits(showsComments ? .isSelected : [])
                             }
-                            if ParityGate.writes, bulletin.allowComments == true {
+                            if bulletin.allowComments == true {
                                 NewHomeButton(radius: Radius.small, action: {
                                     NewHomeInput.animate(NewCourseMotion.disclosureAnimation(reduceMotion: reduceMotion)) { showsComments = true }
                                 }) {
@@ -432,17 +423,19 @@ struct NewCourseBulletinRow: View {
                     let blocks = await RichTextCache.loadBlocks(html, key: RichTextCache.key(for: html))
                     if !Task.isCancelled { media = bulletin.media(after: blocks) }
                 }
-                .padding(.leading, Space.rowInset + Self.avatarSize + Space.s8)
+                .padding(.leading, Space.rowInset + Self.textLeading)
                 .padding(.trailing, Space.rowInset)
-                .padding(.bottom, Space.s8)
+                .padding(.bottom, Self.vertical)
                 // The text starts where its preview did, beside the avatar and not under it.
-                .padding(.top, Space.s2 + Self.lineHeight - Self.avatarSize - Space.s8)
+                .padding(.top, Space.s4 + Self.lineHeight - Self.avatarSize - Self.vertical)
                 .transition(.opacity)
             }
             if !isLast {
+                // As wide as the text it parts: across the whole window it ran on over nothing.
                 Rectangle().fill(tokens.hairline)
                     .frame(height: 0.5)
-                    .padding(.leading, Space.rowInset + Self.avatarSize + Space.s8)
+                    .frame(maxWidth: NewUITokens.proseMeasure)
+                    .padding(.leading, Space.rowInset + Self.textLeading)
                     .padding(.trailing, Space.rowInset)
                     .accessibilityHidden(true)
             }

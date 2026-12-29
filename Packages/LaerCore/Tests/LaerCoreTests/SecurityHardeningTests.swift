@@ -45,7 +45,6 @@ import Testing
     @Test func acceptsExactCallback() {
         #expect(parse("itsl-itslearning://login?code=c1&state=abc") == .success("c1"))
         #expect(parse("itsl-itslearning://login/?state=abc&code=c1") == .success("c1"))
-        #expect(OAuthClient.code(fromRedirect: URL(string: "itsl-itslearning://login?code=c1&state=abc")!, expectedState: "abc") == "c1")
     }
 
     @Test func rejectsOtherSchemesHostsAndPaths() {
@@ -66,7 +65,6 @@ import Testing
         #expect(parse("itsl-itslearning://login?code=c1&state=abd") == .failure(.stateMismatch))
         #expect(parse("itsl-itslearning://login?code=c1") == .failure(.stateMismatch))
         #expect(parse("itsl-itslearning://login?code=c1&state=abc", state: "") == .failure(.stateMismatch))
-        #expect(OAuthClient.code(fromRedirect: URL(string: "itsl-itslearning://login?code=c1&state=x")!, expectedState: "abc") == nil)
     }
 
     @Test func rejectsMissingCodeAndErrors() {

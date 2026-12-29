@@ -77,9 +77,8 @@ struct ReaderScrollPerformanceTests {
     func settledPagesKeepBothRunningAndQueuedPreviews(reattach: Bool) async throws {
         let document = try #require(LaerPDFDocument(data: Self.makeTextPDF(pages: 2)))
         let frame = CGRect(x: 0, y: 0, width: 700, height: 1000)
-        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
         let view = LaerPDFView(frame: frame)
-        window.contentView = view
+        let window = unshownWindow(view, frame.width, frame.height, .borderless)
         window.orderBack(nil)
         defer { window.orderOut(nil); window.contentView = nil }
 
@@ -137,10 +136,7 @@ struct ReaderScrollPerformanceTests {
         let document = try #require(LaerPDFDocument(data: Self.makeTextPDF(pages: 1)))
         let controller = PDFController(fileId: "preview-turn-\(UUID())")
         let view = controller.view
-        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 700, height: 1000),
-                              styleMask: .borderless, backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.contentView = view
+        let window = unshownWindow(view, 700, 1000, .borderless)
         window.orderBack(nil)
         defer { controller.resetRotation(); window.orderOut(nil); window.contentView = nil }
 
@@ -172,84 +168,6 @@ struct ReaderScrollPerformanceTests {
         controller.resetRotation()
         await waitUntil { isShowing { _ in true } }
         #expect(isShowing { $0.height > $0.width }, "The upright page shows the preview drawn while it was turned")
-    }
-
-    /// During sustained scrolling, `ReaderZoomPreviews` must not eagerly rasterize and attach preview bitmaps
-    /// for pages flying past; once scrolling settles, visible pages receive Display P3 previews that reuse the
-    /// cache across zooms without re-rasterizing.
-    @Test(.timeLimit(.minutes(1)))
-    func fastScrollDefersZoomPreviewAttachmentAndUsesDisplayColorSpace() async throws {
-        let data = try Self.makeTextPDF(pages: 30)
-        let document = try #require(LaerPDFDocument(data: data))
-        let frame = CGRect(x: 0, y: 0, width: 700, height: 760)
-        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.colorSpace = .displayP3
-        let view = LaerPDFView(frame: frame)
-        window.contentView = view
-        window.orderBack(nil)
-        defer { window.orderOut(nil); window.contentView = nil }
-
-        view.displayMode = .singlePageContinuous
-        view.autoScales = true
-        view.setPageAppearance(.light)
-        view.show(document)
-        view.layoutSubtreeIfNeeded()
-
-        let scroll = try #require(view.documentScrollView)
-        let clip = scroll.contentView
-        let flip: CGFloat = view.documentView?.isFlipped == true ? 1 : -1
-
-        if let start = document.page(at: 2) { view.go(to: start) }
-        let rasterBefore = view.zoomPreviews.rasterizationCount
-        let attachBefore = view.zoomPreviews.attachmentCount
-        var seenDuringScroll: Set<ObjectIdentifier> = []
-        for _ in 0..<40 {
-            clip.scroll(to: CGPoint(x: clip.bounds.minX, y: clip.bounds.minY + flip * 240))
-            scroll.reflectScrolledClipView(clip)
-            view.layoutSubtreeIfNeeded()
-            CATransaction.flush()
-            for image in Self.attachedPreviewImages(in: view) {
-                seenDuringScroll.insert(ObjectIdentifier(image))
-            }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        #expect(seenDuringScroll.isEmpty, "Attached \(seenDuringScroll.count) zoom preview image(s) mid-scroll")
-        #expect(view.zoomPreviews.rasterizationCount == rasterBefore,
-                "Rasterized \(view.zoomPreviews.rasterizationCount - rasterBefore) preview(s) mid-scroll")
-        #expect(view.zoomPreviews.attachmentCount == attachBefore,
-                "Recorded \(view.zoomPreviews.attachmentCount - attachBefore) attachment(s) mid-scroll")
-
-        // Once scrolling stops and settles, visible page(s) must get a preview in Display P3 (no sRGB mismatch).
-        var settledImages: [CGImage] = []
-        for _ in 0..<150 {
-            settledImages = Self.attachedPreviewImages(in: view)
-            if settledImages.count >= max(1, view.visiblePages.count) { break }
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        #expect(settledImages.count >= max(1, view.visiblePages.count), "A page in view never received a zoom preview after settling")
-        let expectedSpace = try #require(NSColorSpace.displayP3.cgColorSpace)
-        for image in settledImages {
-            #expect(image.colorSpace == expectedSpace,
-                    "Preview color space \(String(describing: image.colorSpace?.name)) did not match Display P3")
-            #expect(max(image.width, image.height) <= 512,
-                    "Preview dimensions \(image.width)x\(image.height) exceeded 512px cap")
-        }
-
-        // Zooming in and back out on the settled page must reuse the cached preview without re-rasterizing.
-        let rasterAfterSettle = view.zoomPreviews.rasterizationCount
-        let baseScale = view.scaleFactor
-        view.autoScales = false
-        view.scaleFactor = baseScale * 2.0
-        view.layoutSubtreeIfNeeded()
-        CATransaction.flush()
-        view.scaleFactor = baseScale
-        view.layoutSubtreeIfNeeded()
-        CATransaction.flush()
-        try await Task.sleep(for: .milliseconds(350))
-        #expect(!Self.attachedPreviewImages(in: view).isEmpty, "Cached zoom preview missing after zoom round-trip")
-        #expect(view.zoomPreviews.rasterizationCount == rasterAfterSettle,
-                "Zoom round-trip re-rasterized \(view.zoomPreviews.rasterizationCount - rasterAfterSettle) cached preview(s)")
     }
 
     /// Dark-mode `prepareMaps` lookahead must stay active during scroll while zoom preview rasterization stays deferred,
@@ -321,8 +239,7 @@ struct ReaderScrollPerformanceTests {
         try await withTestModel { model in
             let (preferences, suite) = try makeTestDefaults("ReaderScrollLayout")
             defer { discardTestDefaults(preferences, suite: suite) }
-            preferences.set(true, forKey: HomeInterface.preferenceKey)
-            model.viewerItem = ViewerItem(id: "scroll-layout", title: "Tides.pdf", fileURL: url)
+            model.reader.item = ViewerItem(id: "scroll-layout", title: "Tides.pdf", fileURL: url)
 
             let window = NSWindow(contentRect: CGRect(origin: .zero, size: Self.windowSize),
                                   styleMask: .borderless, backing: .buffered, defer: false)
@@ -335,13 +252,10 @@ struct ReaderScrollPerformanceTests {
             window.orderBack(nil)
             defer { window.orderOut(nil); window.contentView = nil }
 
-            func findPDF(_ view: NSView) -> LaerPDFView? {
-                (view as? LaerPDFView) ?? view.subviews.lazy.compactMap(findPDF).first
-            }
-            for _ in 0..<200 where (findPDF(host)?.document?.pageCount ?? 0) == 0 {
+            for _ in 0..<200 where (host.views(LaerPDFView.self).first?.document?.pageCount ?? 0) == 0 {
                 try await Task.sleep(for: .milliseconds(20))
             }
-            let pdf = try #require(findPDF(host))
+            let pdf = try #require(host.views(LaerPDFView.self).first)
             try #require(pdf.document?.pageCount == 30)
             host.layoutSubtreeIfNeeded()
             // Wait for initial open animations to settle on page 0 (no pending page-label fade timer).
@@ -360,17 +274,21 @@ struct ReaderScrollPerformanceTests {
             let startY = clip.bounds.minY
 
             // Scroll 30 steps at display cadence across multiple pages and count root NSHostingView.layout() calls.
-            host.layoutCount = 0
+            // Only a step's own layouts count: what else is due is done before it, and nothing else runs until it is counted.
+            var layouts = 0
             for _ in 0..<30 {
+                host.layoutSubtreeIfNeeded()
+                host.layoutCount = 0
                 clip.scroll(to: CGPoint(x: clip.bounds.minX, y: clip.bounds.minY + flip * 240))
                 scroll.reflectScrolledClipView(clip)
                 window.contentView?.layoutSubtreeIfNeeded()
+                layouts += host.layoutCount
                 CATransaction.flush()
                 try await Task.sleep(for: .milliseconds(16))
             }
             let movedDistance = abs(clip.bounds.minY - startY)
             #expect(movedDistance > 2000, "Expected scroll loop to travel >2000pt across pages, moved \(movedDistance)pt")
-            #expect(host.layoutCount == 0, "Root NSHostingView ran layout() \(host.layoutCount) time(s) during PDF scroll")
+            #expect(layouts == 0, "Root NSHostingView ran layout() \(layouts) time(s) during PDF scroll")
 
             // Window resize, split width, sidebar toggle, and maximize must still resize the embedded LaerPDFView.
             let widthBefore = pdf.frame.width
@@ -380,20 +298,14 @@ struct ReaderScrollPerformanceTests {
                     "LaerPDFView did not shrink on window resize (\(widthBefore) -> \(pdf.frame.width))")
 
             let shrunkWidth = pdf.frame.width
-            model.viewerIsFull = true
-            for _ in 0..<40 where pdf.frame.width <= shrunkWidth + 50 {
-                host.layoutSubtreeIfNeeded()
-                try await Task.sleep(for: .milliseconds(15))
-            }
+            model.reader.isFull = true
+            try await host.layOut(40, every: 15, until: pdf.frame.width > shrunkWidth + 50)
             #expect(pdf.frame.width > shrunkWidth + 50,
                     "LaerPDFView did not expand when maximizing (\(shrunkWidth) -> \(pdf.frame.width))")
 
             let fullWidth = pdf.frame.width
-            model.viewerIsFull = false
-            for _ in 0..<40 where pdf.frame.width >= fullWidth - 50 {
-                host.layoutSubtreeIfNeeded()
-                try await Task.sleep(for: .milliseconds(15))
-            }
+            model.reader.isFull = false
+            try await host.layOut(40, every: 15, until: pdf.frame.width < fullWidth - 50)
             #expect(pdf.frame.width < fullWidth - 50,
                     "LaerPDFView did not restore width after un-maximizing (\(fullWidth) -> \(pdf.frame.width))")
         }

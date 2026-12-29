@@ -93,13 +93,14 @@ import Testing
     }
 
     @Test func aFolderFoundByItsNameOpensToAllItHolds() {
+        let root = [folder(3, "Seminars"), file(2, "Course notes.pdf")]
         let readings = folder(3, "").id, markets = folder(30, "").id
         func titles(_ overrides: [String: Bool]) -> [String?] {
-            NewCourseOutline.rows(root: root, children: children, open: [], query: "readings", searchOverrides: overrides).map { $0.resource?.title }
+            NewCourseOutline.rows(root: root, children: children, open: [], query: "seminars", searchOverrides: overrides).map { $0.resource?.title }
         }
-        #expect(titles([:]) == ["Readings"])
-        #expect(titles([readings: true]) == ["Readings", "Markets", "Reading list.pdf"])
-        #expect(titles([readings: true, markets: true]) == ["Readings", "Markets", "Krugman ch 8.pdf", "Reading list.pdf"])
+        #expect(titles([:]) == ["Seminars"])
+        #expect(titles([readings: true]) == ["Seminars", "Markets", "Reading list.pdf"])
+        #expect(titles([readings: true, markets: true]) == ["Seminars", "Markets", "Krugman ch 8.pdf", "Reading list.pdf"])
     }
 
     @Test func aClickOnASearchFolderOverridesItsAutomaticState() {

@@ -1,5 +1,6 @@
-import Foundation
+import AppKit
 @testable import Laer
+import SwiftUI
 import Testing
 
 @MainActor
@@ -18,15 +19,15 @@ struct OnboardingSpecTests {
 
     /// A fresh install gets the welcome only; an earlier install, recorded or not, counts as an update once.
     @Test(arguments: [
-        (Earlier.nothing, LaunchKind.firstLaunch, false),
-        (.savedSchool, .update(from: nil), true),
-        (.cachedDataOnly, .update(from: nil), true),
-        (.recorded("2.0"), .same, false),
-        (.recorded("1.9.2"), .update(from: "1.9.2"), true),
+        (Earlier.nothing, LaunchKind.firstLaunch, true),
+        (.savedSchool, .update(from: nil), false),
+        (.cachedDataOnly, .update(from: nil), false),
+        (.recorded("2.0"), .same, true),
+        (.recorded("1.9.2"), .update(from: "1.9.2"), false),
         (.recorded("2.0.1"), .downgrade(from: "2.0.1"), false),
         (.recorded("10.0"), .downgrade(from: "10.0"), false),
     ])
-    func launchIsToldApart(earlier: Earlier, expected: LaunchKind, whatsNewDue: Bool) throws {
+    func launchIsToldApart(earlier: Earlier, expected: LaunchKind, welcomeDue: Bool) throws {
         let (store, suite) = try makeTestDefaults("LaerOnboardingSpec")
         defer { discardTestDefaults(store, suite: suite) }
         var cached = false
@@ -40,41 +41,55 @@ struct OnboardingSpecTests {
         #expect(LaunchHistory.record(version: "2.0", in: store, hasCachedData: cached) == expected)
         #expect(store.string(forKey: LaunchHistory.lastVersionKey) == "2.0")
         let onboarding = Onboarding(defaults: store)
-        #expect(onboarding.whatsNewIsDue(version: "2.0", usesNewUI: false) == whatsNewDue)
+        #expect(onboarding.welcomeIsDue == welcomeDue)
 
         // The next launch of the same version is never an update.
         #expect(LaunchHistory.record(version: "2.0", in: store) == .same)
     }
 
-    /// Someone who never chose gets the new interface, and a stored Classic stays. Asking stores nothing, so a fresh
-    /// install is still told from an earlier one.
-    @Test func theNewInterfaceIsTheDefaultAndClassicIsKept() throws {
+    /// Classic is gone (decision 0043): whoever had chosen it is told from a new user, meets the one interface, and only
+    /// the choice itself is removed. Their settings and saved school stay.
+    @Test(arguments: [nil, "0.1.13"] as [String?])
+    func someoneOnClassicKeepsEverythingButTheChoice(lastVersion: String?) async throws {
         let (store, suite) = try makeTestDefaults("LaerOnboardingSpec")
         defer { discardTestDefaults(store, suite: suite) }
-        #expect(HomeInterface.usesNewUI(in: store))
-        #expect(LaunchHistory.record(version: "2.0", in: store) == .firstLaunch)
-
         store.set(false, forKey: HomeInterface.preferenceKey)
-        #expect(!HomeInterface.usesNewUI(in: store))
-        store.set(true, forKey: HomeInterface.preferenceKey)
-        #expect(HomeInterface.usesNewUI(in: store))
-    }
+        store.set("0.1.13", forKey: LaunchHistory.whatsNewDueKey)
+        if let lastVersion { store.set(lastVersion, forKey: LaunchHistory.lastVersionKey) }
+        let kept: [String: NSObject] = [
+            "examPlanAddress": "https://example.itslearning.com/exams.pdf" as NSString,
+            "studyLinks": try JSONEncoder().encode([StudyLink]()) as NSData,
+            AppModel.fetchesAheadKey: true as NSNumber,
+            LaerScenePreferences.showsMenuBarKey: false as NSNumber,
+            "sidebarWidth": 210 as NSNumber,
+        ]
+        for (key, value) in kept { store.set(value, forKey: key) }
+        store.set(true, forKey: LaunchHistory.classicPagesPinnedKey)
 
-    @Test func whatsNewShowsOnceAndNeverToSomeoneAlreadyOnTheNewInterface() throws {
-        let (store, suite) = try makeTestDefaults("LaerOnboardingSpec")
-        defer { discardTestDefaults(store, suite: suite) }
-        store.set("1.0", forKey: LaunchHistory.lastVersionKey)
-        LaunchHistory.record(version: "2.0", in: store)
-        let onboarding = Onboarding(defaults: store)
+        #expect(LaunchHistory.record(version: "2.0", in: store) == .update(from: lastVersion))
+        #expect(store.object(forKey: HomeInterface.preferenceKey) == nil)
+        #expect(store.object(forKey: LaunchHistory.whatsNewDueKey) == nil)
+        for (key, value) in kept { #expect(store.object(forKey: key) as? NSObject == value, "\(key)") }
+        #expect(store.object(forKey: ReaderChrome.pagesPinnedKey) as? Bool == true, "pinned pages move to the new reader")
+        #expect(store.object(forKey: LaunchHistory.classicPagesPinnedKey) == nil)
+        #expect(Onboarding(defaults: store).dueMoment == nil)
 
-        #expect(onboarding.whatsNewIsDue(version: "2.0", usesNewUI: false))
-        onboarding.show(.whatsNew(1))
-        onboarding.finish()
-        #expect(!onboarding.whatsNewIsDue(version: "2.0", usesNewUI: false))
+        // With the choice gone the next launch still knows them.
+        #expect(LaunchHistory.record(version: "2.0", in: store) == .same)
+        #expect(Onboarding(defaults: store).dueMoment == nil)
 
-        LaunchHistory.record(version: "2.1", in: store)
-        #expect(!onboarding.whatsNewIsDue(version: "2.1", usesNewUI: true))
-        #expect(!onboarding.whatsNewIsDue(version: "2.1", usesNewUI: false))
+        // And the window opens on the new interface.
+        try await withTestModel { model in
+            let host = NSHostingView(rootView: MainView()
+                .environment(model).environment(Updater()).defaultAppStorage(store).frame(width: 1200, height: 800))
+            let window = unshownWindow(host, 1200, 800)
+            defer { window.contentView = nil }
+            @MainActor func shows(_ id: String) -> Bool {
+                AccessibilityTree.identified(id, in: host) != nil
+            }
+            await waitUntil(timeout: .seconds(2)) { host.layoutSubtreeIfNeeded(); return shows("home.redesigned") }
+            #expect(shows("home.redesigned"))
+        }
     }
 
     @Test func versionsComeFromTheSettingWithinRange() throws {
@@ -83,33 +98,30 @@ struct OnboardingSpecTests {
         let onboarding = Onboarding(defaults: store)
         #expect(onboarding.welcomeVersion == Onboarding.defaultWelcome)
         store.set(Onboarding.welcomeNames.count, forKey: Onboarding.welcomeVersionKey)
-        store.set(99, forKey: Onboarding.whatsNewVersionKey)
         #expect(onboarding.welcomeVersion == Onboarding.welcomeNames.count)
-        #expect(onboarding.whatsNewVersion == Onboarding.defaultWhatsNew)
-        #expect(Onboarding.moment(fromPreview: "whatsnew:2") == .whatsNew(2))
         #expect(Onboarding.moment(fromPreview: "welcome:9") == nil)
     }
 
     /// Runs the model's real decision on an isolated model, with this launch recorded in `store`.
     private func launch(
-        _ model: AppModel, store: UserDefaults, version: String, savedSchool: Bool = false, usesNewUI: Bool = false
+        _ model: AppModel, store: UserDefaults, version: String, savedSchool: Bool = false
     ) -> Onboarding.Moment? {
         if savedSchool { store.set(Data([1]), forKey: AppModel.siteKey) }
         LaunchHistory.record(version: version, in: store)
         model.onboarding = Onboarding(defaults: store)
         model.showsOnboardingWithIsolatedStorage = true
-        model.showOnboardingIfDue(usesNewUI: usesNewUI, version: version)
+        model.showOnboardingIfDue()
         let shown = model.onboarding.shown
         model.onboarding.finish()
         return shown
     }
 
-    /// Someone who installed before versions were recorded is an update: what's new, never the welcome, ever.
-    @Test func anUpdateWithoutRecordedStateGetsWhatsNewOnlyAndNeverTheWelcome() async throws {
+    /// Someone who installed before versions were recorded is an update and never gets the welcome.
+    @Test func anUpdateWithoutRecordedStateNeverGetsTheWelcome() async throws {
         let (store, suite) = try makeTestDefaults("LaerOnboardingSpec")
         defer { discardTestDefaults(store, suite: suite) }
         try await withTestModel { model in
-            #expect(launch(model, store: store, version: "2.0", savedSchool: true) == .whatsNew(Onboarding.defaultWhatsNew))
+            #expect(launch(model, store: store, version: "2.0", savedSchool: true) == nil)
             #expect(launch(model, store: store, version: "2.0") == nil)
         }
     }
@@ -123,7 +135,7 @@ struct OnboardingSpecTests {
             #expect(launch(model, store: store, version: "2.0") == .welcome(Onboarding.defaultWelcome))
             store.set(true, forKey: AppModel.optionalFeaturesAskedKey)
             #expect(launch(model, store: store, version: "2.0") == nil)
-            #expect(launch(model, store: store, version: "2.1") == .whatsNew(Onboarding.defaultWhatsNew))
+            #expect(launch(model, store: store, version: "2.1") == nil)
         }
     }
 
@@ -135,36 +147,9 @@ struct OnboardingSpecTests {
         }
     }
 
-    /// Settings changing the interface ends a what's-new note for good; the note's own switch does not cut itself short.
-    @Test func changingTheInterfaceEndsWhatsNewButNotTheWelcomeOrItsOwnSwitch() throws {
-        let (store, suite) = try makeTestDefaults("LaerOnboardingSpec")
-        defer { discardTestDefaults(store, suite: suite) }
-        let onboarding = Onboarding(defaults: store)
-
-        onboarding.show(.whatsNew(3))
-        onboarding.interfaceDidChange()
-        #expect(onboarding.shown == nil)
-
-        onboarding.show(.whatsNew(1))
-        onboarding.beginSwitchingInterface()
-        onboarding.interfaceDidChange()
-        #expect(onboarding.shown == .whatsNew(1))
-        onboarding.finish()
-
-        // The next what's-new is a fresh moment: the flag does not carry over.
-        onboarding.show(.whatsNew(2))
-        onboarding.interfaceDidChange()
-        #expect(onboarding.shown == nil)
-
-        onboarding.show(.welcome(2))
-        onboarding.interfaceDidChange()
-        #expect(onboarding.shown == .welcome(2))
-    }
-
     /// Only a moment that covers the window takes Return and locks Home.
     @Test(arguments: [
         (Onboarding.Moment.welcome(1), false), (.welcome(2), true), (.welcome(3), false),
-        (.whatsNew(1), false), (.whatsNew(2), false), (.whatsNew(3), true),
     ])
     func onlyCoveringMomentsAreModal(moment: Onboarding.Moment, modal: Bool) {
         #expect(moment.isModal == modal)
@@ -182,13 +167,12 @@ struct OnboardingSpecTests {
 
     @Test func aPreviewChangesNothingAndMarksNothingSeen() async throws {
         let defaults = UserDefaults.standard
-        let keys = [AppModel.optionalFeaturesAskedKey, AppModel.fetchesAheadKey, LaunchHistory.whatsNewDueKey]
+        let keys = [AppModel.optionalFeaturesAskedKey, AppModel.fetchesAheadKey]
         let previous = keys.map { defaults.object(forKey: $0) }
         for key in keys { defaults.removeObject(forKey: key) }
         defer { for (key, value) in zip(keys, previous) { defaults.set(value, forKey: key) } }
 
         try await withTestModel { model in
-            defaults.set(LaunchHistory.appVersion, forKey: LaunchHistory.whatsNewDueKey)
             model.onboarding.show(.welcome(2), isPreview: true)
             var choice = WelcomeChoice(model: model)
             choice.features.fetchAhead = true
@@ -197,10 +181,6 @@ struct OnboardingSpecTests {
             #expect(!model.fetchesAhead)
             #expect(!model.hasSeenOptionalFeaturesPrompt)
             #expect(defaults.object(forKey: AppModel.optionalFeaturesAskedKey) == nil)
-
-            // A preview of what's new leaves it due for the real update.
-            model.onboarding.show(.whatsNew(1), isPreview: true)
-            #expect(defaults.string(forKey: LaunchHistory.whatsNewDueKey) == LaunchHistory.appVersion)
 
             // The real welcome applies the change.
             model.onboarding.show(.welcome(2))
@@ -213,12 +193,12 @@ struct OnboardingSpecTests {
     /// `-LaerOnboardingPreview` stays in the argument domain, so one use is remembered in memory.
     @Test func theLaunchPreviewShowsOnceEvenIfTheArgumentStays() async throws {
         try await withTestModel { model in
-            model.showOnboardingIfDue(usesNewUI: false, launchPreview: "welcome:3")
+            model.showOnboardingIfDue(launchPreview: "welcome:3")
             #expect(model.onboarding.shown == .welcome(3))
             #expect(model.onboarding.isPreview)
             model.onboarding.finish()
             // Home is left and re-entered: the same argument is still there.
-            model.showOnboardingIfDue(usesNewUI: false, launchPreview: "welcome:3")
+            model.showOnboardingIfDue(launchPreview: "welcome:3")
             #expect(model.onboarding.shown == nil)
         }
     }

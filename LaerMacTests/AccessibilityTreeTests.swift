@@ -11,8 +11,7 @@ struct AccessibilityTreeTests {
         let size = CGSize(width: 300, height: 60)
         let host = NSHostingView(rootView: Menu("Example actions") { Button("Example") {} }
             .frame(width: size.width, height: size.height))
-        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: true)
-        window.contentView = host
+        let window = unshownWindow(host, size.width, size.height, .borderless, deferred: true)
         defer { window.contentView = nil }
         host.layoutSubtreeIfNeeded()
 

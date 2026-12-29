@@ -33,7 +33,7 @@ import Testing
         let fileSize = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         let fresh = try SearchDatabase(url: url)
         let freshStart = clock.now
-        _ = try await fresh.search("lineær regression", scope: .everywhere, activeCourseIds: [], limit: 60)
+        _ = try await fresh.search("lineær regression", scope: .everywhere, limit: 60)
         let freshQuery = freshStart.duration(to: clock.now)
 
         var metadata: [Double] = []
@@ -50,7 +50,7 @@ import Testing
             ]
             for (category, sample) in samples.enumerated() {
                 let began = clock.now
-                let results = try await fresh.search(sample.0, scope: .everywhere, activeCourseIds: [], limit: 60)
+                let results = try await fresh.search(sample.0, scope: .everywhere, limit: 60)
                 let elapsed = Self.milliseconds(began.duration(to: clock.now))
                 #expect(!results.isEmpty)
                 if results.prefix(3).contains(where: { $0.id == sample.1 }) { topThree += 1 }

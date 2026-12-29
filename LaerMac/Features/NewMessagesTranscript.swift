@@ -6,6 +6,8 @@ import LaerCore
 enum NewMessagesTranscript {
     static let headerFadeHeight: CGFloat = 16
     static let rowFadeDistance: CGFloat = 8
+    /// The most of a row that may go while it is still in view: a time stamp or a message of two lines.
+    static let wholeRowFadeHeight: CGFloat = 64
 
     /// Whether the messages are taller than the room under the header, so some can pass beneath it. When they all
     /// fit, nothing can pass under the header and the rows stay opaque: a short transcript is pushed down to the
@@ -16,6 +18,8 @@ enum NewMessagesTranscript {
 
     /// Fade whole rows only if they fit between the header fade and the floating composer.
     /// Taller rows stay opaque while the reader scrolls through them.
+    /// A row of many lines goes only when its last `wholeRowFadeHeight` is left. By its top alone, a long message was
+    /// gone with most of it still in view, and the conversation seemed to start after an empty space.
     ///
     /// `frame` and `visibleHeight` are in the scroll view's own space, which starts below the content margin
     /// (`headerFadeHeight + rowFadeDistance`), not at the view's top edge. A row at `minY == 0` is therefore already
@@ -23,7 +27,8 @@ enum NewMessagesTranscript {
     /// that line, which is where the header fade ends. The margin is already out of `visibleHeight` too.
     static func rowOpacity(frame: CGRect, visibleHeight: CGFloat, bottomClearance: CGFloat = 0) -> Double {
         guard frame.height <= visibleHeight - bottomClearance else { return 1 }
-        return Double(min(1, max(0, (frame.minY + rowFadeDistance) / rowFadeDistance)))
+        let top = max(frame.minY, frame.maxY - wholeRowFadeHeight)
+        return Double(min(1, max(0, (top + rowFadeDistance) / rowFadeDistance)))
     }
 
     /// Where a bubble sits in its run; its corners tighten where it meets a neighbour.
@@ -43,7 +48,8 @@ enum NewMessagesTranscript {
 
     enum Item: Identifiable {
         case stamp(Date)
-        case newDivider
+        /// Before the first unread message, with the time stamp that would stand under it.
+        case newDivider(Date?)
         case notice(InstantMessage)
         case message(Entry)
 
@@ -115,12 +121,12 @@ enum NewMessagesTranscript {
             let message = placement.message
             let next = placements.indices.contains(index + 1) ? placements[index + 1] : nil
             var breaks = false
+            let stamp = message.created.flatMap { startsStamp($0, after: previous?.message.created, calendar: calendar) ? $0 : nil }
             if placement.id == firstUnread {
-                result.append(.newDivider)
+                result.append(.newDivider(stamp))
                 breaks = true
-            }
-            if let date = message.created, startsStamp(date, after: previous?.message.created, calendar: calendar) {
-                result.append(.stamp(date))
+            } else if let stamp {
+                result.append(.stamp(stamp))
                 breaks = true
             }
             if message.isSystemMessage == true {

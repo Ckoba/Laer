@@ -238,6 +238,12 @@ struct OnDeviceBriefWriter {
         ChunkDigest(summary: output.summary, keyPoints: output.keyPoints, concepts: output.concepts.map(concept))
     }
 
+    /// The model was busy or not there, which says nothing about the readings.
+    static func passes(_ error: Error) -> Bool {
+        if case OnDeviceBriefError.unavailable = error { return true }
+        return ["rate limited", "timeout", "concurrent requests", "assets unavailable", "cancelled"].contains(category(error))
+    }
+
     static func category(_ error: Error) -> String {
         #if compiler(>=6.4)
         // macOS 27 throws these in place of `GenerationError`.

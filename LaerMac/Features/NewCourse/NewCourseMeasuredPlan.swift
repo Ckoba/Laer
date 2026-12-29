@@ -46,6 +46,9 @@ import SwiftUI
         return true
     }
 
+    /// Where the rows of the plan's files stand in it, once drawn.
+    @ObservationIgnored var rows: [String: ClosedRange<CGFloat>] = [:]
+
     /// The height of the plan's row, which goes with the row.
     @ObservationIgnored fileprivate weak var height: NewCoursePlanRowHeight?
 
@@ -77,7 +80,6 @@ import SwiftUI
         /// The screen's: a window moved to another one has other pixels to fill.
         var scale: CGFloat
         var expanded: Bool
-        var files: [NewCourseFileRow.Room]
     }
 
     /// What the height follows from. It holds no view: a view holds this object, which would then never go.
@@ -89,17 +91,24 @@ import SwiftUI
         let typeSize: DynamicTypeSize
         let locale: Locale
         let scale: CGFloat
-        let model: AppModel
 
-        @MainActor var width: CGFloat { max((block.textWidth ?? NewCourseMetrics.planColumn) - inset, 0) }
+        /// Asked of the slot, for a plan drawn at a width its row has yet to take.
+        @MainActor init(slot: NewCoursePlanSlot, block: NewCoursePlanBlock, inset: CGFloat, typeSize: DynamicTypeSize, locale: Locale, scale: CGFloat) {
+            (self.slot, self.block, self.inset, self.typeSize, self.locale, self.scale) = (slot, block, inset, typeSize, locale, scale)
+            take(slot.width)
+        }
+
+        mutating func take(_ width: CGFloat) { block.textWidth = max(width - inset, 0) }
+
+        @MainActor var width: CGFloat { block.textWidth }
 
         @MainActor var layout: Layout {
-            Layout(
-                shape: block.shape, width: width, typeSize: typeSize, locale: locale, scale: scale,
-                expanded: slot.showsDescription && !block.entry.descriptionText.isEmpty,
-                files: block.entry.elements.map {
-                    NewCourseFileRow.Room(Resource(planElement: $0, courseId: nil).id, model: model)
-                }
+            // The card's edge changes no height, so a resize past the point where it moves asks for none again.
+            var shape = block.shape
+            shape.isSlim = false
+            return Layout(
+                shape: shape, width: width, typeSize: typeSize, locale: locale, scale: scale,
+                expanded: slot.showsDescription && !block.entry.descriptionText.isEmpty
             )
         }
 
@@ -107,7 +116,7 @@ import SwiftUI
             NewCourseRenders.note(.planHeight, item: String(block.entry.id))
             return NewCoursePlanHeight(
                 block: block, width: layout.width, isExpanded: layout.expanded,
-                lines: .shared(typeSize: typeSize, locale: locale, scale: scale), model: model
+                lines: .shared(typeSize: typeSize, locale: locale, scale: scale)
             ).value
         }
     }
@@ -126,10 +135,26 @@ import SwiftUI
         height = if let ready, ready.layout == layout { ready.height } else { question.height(in: layout) }
         self.layout = layout
         ready = nil
+        same = nil
         return height
     }
 
+    /// Widths between which the row is known to stay as it is. A wider plan never takes more lines, nor fewer files beside one
+    /// another, so what is the same at two widths is the same between them.
+    private var same: ClosedRange<CGFloat>?
+    /// How far ahead of a resize the next width is looked at: a few steps, which then ask for no height.
+    private static let ahead: CGFloat = 48
+
     func stays(at width: CGFloat) -> Bool {
+        if same?.contains(width) == true { return true }
+        guard isSame(at: width) else { return false }
+        let from = same.map { width > $0.upperBound ? $0.upperBound : $0.lowerBound } ?? layout?.width ?? width
+        let next = width + (width < from ? -Self.ahead : Self.ahead)
+        same = next > 0 && isSame(at: next) ? min(width, next)...max(width, next) : nil
+        return true
+    }
+
+    private func isSame(at width: CGFloat) -> Bool {
         guard height != nil, let layout, prepare(for: width) else { return false }
         guard let ready else { return true }
         return ready.height == height && ready.layout.shape == layout.shape
@@ -137,7 +162,7 @@ import SwiftUI
 
     func prepare(for width: CGFloat) -> Bool {
         guard var question = last else { return true }
-        if !question.block.showsSpine { question.block.textWidth = width }
+        question.take(width)
         let next = question.layout
         if next == layout {
             ready = nil
@@ -155,14 +180,15 @@ import SwiftUI
 /// "it stutters and doesnt scroll freely").
 struct NewCourseMeasuredPlan: View {
     let slot: NewCoursePlanSlot
-    /// Without a width, which is the slot's.
+    /// The column has its full width and stands in the pane's middle, clear of a scroll bar.
+    let isCentred: Bool
+    /// Its width is the slot's.
     let block: NewCoursePlanBlock
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.locale) private var locale
     @Environment(\.displayScale) private var displayScale
     @Environment(\.plansScrollerInset) private var scrollerInset
-    @Environment(AppModel.self) private var model
     @State private var measurement: Measurement?
     @State private var worked = NewCoursePlanRowHeight()
 
@@ -176,10 +202,7 @@ struct NewCourseMeasuredPlan: View {
     }
 
     private var question: NewCoursePlanRowHeight.Question {
-        var block = block
-        block.textWidth = block.showsSpine ? nil : slot.width
-        return .init(slot: slot, block: block, inset: block.showsSpine ? 0 : scrollerInset, typeSize: typeSize, locale: locale,
-                     scale: displayScale, model: model)
+        .init(slot: slot, block: block, inset: isCentred ? 0 : scrollerInset, typeSize: typeSize, locale: locale, scale: displayScale)
     }
 
     var body: some View {
@@ -207,9 +230,10 @@ struct NewCourseMeasuredPlan: View {
         .frame(width: question.width)
         .accessibilityHidden(true)
         .overlay {
-            NewCoursePlanHost(slot: slot, block: question.block, staysDrawn: voiceOver)
-                .padding(.horizontal, -block.sideReach)
-                .padding(.vertical, -block.bleed)
+            NewCoursePlanHost(slot: slot, block: question.block, inset: question.inset, staysDrawn: voiceOver)
+                .padding(.leading, -block.leadingReach)
+                .padding(.trailing, -block.trailingReach)
+                .padding(.vertical, -NewCoursePlanLook.bleed)
         }
     }
 }
@@ -233,15 +257,12 @@ extension EnvironmentValues {
     @Entry var plansScrollerInset: CGFloat = 0
 }
 
-extension NewCoursePlanBlock {
-    /// How far a plan draws past its column on either side: its date in the margin, or the raised card's edge.
-    var sideReach: CGFloat { showsSpine ? NewCourseMetrics.spineWidth + NewCourseMetrics.spineGap : bleed }
-}
-
 /// A plan with its controls, in a hosting view of its own while it is near the window.
 private struct NewCoursePlanHost: NSViewRepresentable {
     let slot: NewCoursePlanSlot
     let block: NewCoursePlanBlock
+    /// What a scroll bar beside the list takes of the plan's width.
+    let inset: CGFloat
     /// VoiceOver reads the whole course, not only what is near the window.
     let staysDrawn: Bool
 
@@ -249,7 +270,7 @@ private struct NewCoursePlanHost: NSViewRepresentable {
 
     func updateNSView(_ view: NewCoursePlanHostView, context: Context) {
         slot.views.add(view)
-        view.show(block, in: context.environment, slot: slot, staysDrawn: staysDrawn)
+        view.show(block, in: context.environment, slot: slot, inset: inset, staysDrawn: staysDrawn)
     }
 
     /// The room it is given. AppKit's own answer comes from a round of constraints for each plan.
@@ -263,16 +284,14 @@ final class NewCoursePlanHostView: NSView {
         let block: NewCoursePlanBlock
         let environment: EnvironmentValues
         let motion: NewCoursePlansMotion
-        /// SwiftUI builds what VoiceOver reads once something asks for it, which each hosting view hears for itself.
-        @Environment(\.accessibilityEnabled) private var isAccessible
 
         var body: some View {
             block
-                .padding(.horizontal, block.sideReach)
-                .padding(.vertical, block.bleed)
+                .padding(.leading, block.leadingReach)
+                .padding(.trailing, block.trailingReach)
+                .padding(.vertical, NewCoursePlanLook.bleed)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                .environment(\.accessibilityEnabled, isAccessible)
-                .environment(\.self, environment)
+                .modifier(NewCoursePlansSurroundings(environment: environment))
                 .reportsMotion(to: motion)
         }
     }
@@ -287,35 +306,17 @@ final class NewCoursePlanHostView: NSView {
     private var root: Root?
     private var key: Key?
     private var staysDrawn = false
-    private var host: Host?
+    private var host: NewCoursePlansHostingView<Root>?
     private let motion = NewCoursePlansMotion()
-    /// What a scroll bar beside the list takes of the plan's width.
     private var inset: CGFloat = 0
 
-    /// SwiftUI looks again for what is under the pointer whenever a hosting view moves on screen, in every drawn plan at
-    /// every step of a scroll. A plan that has been drawn stands as it is while the list scrolls, and catches up after.
-    fileprivate final class Host: NewCoursePlansHostingView<Root> {
-        private(set) var drawnSize: CGSize?
-        private(set) var isBehind = false
-
-        override func layout() {
-            if drawnSize == bounds.size, rootView.block.positions?.holdsStill == true, motion?.isPlaying != true {
-                isBehind = true
-                return
-            }
-            isBehind = false
-            drawnSize = bounds.size
-            super.layout()
-        }
-    }
-
     fileprivate var hasHost: Bool { host != nil }
-    fileprivate var isDrawn: Bool { host?.drawnSize != nil }
+    fileprivate var isDrawn: Bool { host?.laidSize != nil }
 
     /// The plan it draws, or nil while it draws none.
     var drawnBlock: NewCoursePlanBlock? { isDrawn ? root?.block : nil }
 
-    fileprivate func catchUp() { if let host, host.isBehind { host.needsLayout = true } }
+    fileprivate func catchUp() { host?.catchUp() }
 
     override var isFlipped: Bool { true }
 
@@ -328,17 +329,17 @@ final class NewCoursePlanHostView: NSView {
     /// been given a width and not have it: a plan placed by the two ran under the file beside it.
     fileprivate func placeHost() {
         guard let host else { return }
-        let width = if let slot, let block = root?.block, !block.showsSpine {
-            max(slot.shownWidth - inset, 0) + 2 * block.sideReach
+        let width = if let slot, let block = root?.block {
+            max(slot.shownWidth - inset, 0) + block.leadingReach + block.trailingReach
         } else { bounds.width }
         let frame = CGRect(x: 0, y: 0, width: width, height: bounds.height)
         if host.frame != frame { host.frame = frame }
     }
 
-    fileprivate func show(_ block: NewCoursePlanBlock, in environment: EnvironmentValues, slot: NewCoursePlanSlot, staysDrawn: Bool) {
+    fileprivate func show(_ block: NewCoursePlanBlock, in environment: EnvironmentValues, slot: NewCoursePlanSlot, inset: CGFloat, staysDrawn: Bool) {
         self.slot = slot
         self.staysDrawn = staysDrawn
-        inset = environment.plansScrollerInset
+        self.inset = inset
         let key = Key(shape: block.shape, surroundings: .init(environment))
         if key != self.key {
             self.key = key
@@ -353,10 +354,9 @@ final class NewCoursePlanHostView: NSView {
     fileprivate func update() {
         if staysDrawn || slot?.nearby == true {
             guard host == nil, let root else { return }
-            let host = Host(rootView: root)
+            let host = NewCoursePlansHostingView(rootView: root)
+            host.positions = root.block.positions
             host.motion = motion
-            host.sizingOptions = []
-            host.safeAreaRegions = []
             self.host = host
             placeHost()
             addSubview(host)

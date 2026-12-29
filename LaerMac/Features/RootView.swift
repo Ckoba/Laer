@@ -2,7 +2,6 @@ import SwiftUI
 
 struct RootView: View {
     @Environment(AppModel.self) private var model
-    @AppStorage(HomeInterface.preferenceKey) private var usesNewUI = HomeInterface.newIsDefault
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var signInStartedByPointer = false
     /// Home's skeleton, kept over Home after a sign-in until Home has its first read.
@@ -13,31 +12,26 @@ struct RootView: View {
         return false
     }
 
-    /// The sign-in field stays up through the check after a finished sign-in, in either interface.
+    /// The sign-in field stays up through the check after a finished sign-in.
     private var showsSignIn: Bool {
         model.authState == .choosingSite || model.authState == .signingIn || model.showsSignInCompletion
     }
 
     var body: some View {
-        @Bindable var model = model
         ZStack {
             switch model.authState {
             case .choosingSite, .signingIn:
                 // The sign-in field below carries its own backdrop.
                 EmptyView()
             case .launching:
-                if usesNewUI {
-                    SignInHomeSkeleton().ignoresSafeArea()
-                } else {
-                    Color.rail.ignoresSafeArea()
-                }
+                SignInHomeSkeleton().ignoresSafeArea()
             case .ready:
                 MainView()
                     .modifier(OnboardingBackdrop())
                     .transition(.opacity)
                     .onAppear { Perf.mark("main view mounted") }
             }
-            if entrySkeleton, usesNewUI {
+            if entrySkeleton {
                 // The sign-in backdrop without its blur and dim, until Home has something to show.
                 SignInHomeSkeleton()
                     .environment(\.signInBackdropStrength, 0)
@@ -75,7 +69,7 @@ struct RootView: View {
             guard isReady, !model.showsSignInCompletion else { return }
             try? await Task.sleep(for: Motion.onboardingDelay)
             guard !Task.isCancelled, model.onboarding.shown == nil else { return }
-            withMotion(Motion.reveal, reduceMotion: reduceMotion) { model.showOnboardingIfDue(usesNewUI: usesNewUI) }
+            withMotion(Motion.reveal, reduceMotion: reduceMotion) { model.showOnboardingIfDue() }
         }
         .task(id: model.showsSignInCompletion) {
             guard model.showsSignInCompletion else { return }
@@ -83,14 +77,10 @@ struct RootView: View {
         }
         // Anything the person does, and any banner, ends the hand-off at once rather than behind it.
         .onChange(of: model.navigation.selection) { endHandOff() }
-        .onChange(of: model.viewerItem?.id) { endHandOff() }
-        .onChange(of: usesNewUI) {
-            endHandOff()
-            model.onboarding.interfaceDidChange()
-        }
+        .onChange(of: model.reader.item?.id) { endHandOff() }
         .onChange(of: model.sessionNotice) { _, notice in if notice != nil { endHandOff() } }
         .onDisappear { endHandOff() }
-        .onChange(of: model.homeHasFirstRead) { _, hasRead in
+        .onChange(of: model.account?.content.homeHasFirstRead == true) { _, hasRead in
             if hasRead, entrySkeleton, !model.showsSignInCompletion { reveal { entrySkeleton = false } }
         }
         .task(id: entrySkeleton && !model.showsSignInCompletion) {
@@ -100,8 +90,6 @@ struct RootView: View {
             guard !Task.isCancelled else { return }
             reveal { entrySkeleton = false }
         }
-        .confirmsLocalDataRemoval(isPresented: $model.confirmsRemovingLocalData, model: model)
-        .confirmsInstitutionChange(isPresented: $model.confirmsChangingInstitution, model: model)
         .tint(Color.accent)
         .appliesAppearance()
         #if DEBUG
@@ -110,17 +98,15 @@ struct RootView: View {
         #endif
     }
 
-    /// How the field leaves. The redesigned Home takes over from the sharp skeleton as the backdrop's blur and dim
-    /// clear. The classic Home has no skeleton, so the whole field, backdrop included, crossfades into it.
+    /// How the field leaves: Home takes over from the sharp skeleton as the backdrop's blur and dim clear.
     private var signInRemoval: AnyTransition {
-        usesNewUI && !reduceMotion ? .blurClearing : .opacity
+        reduceMotion ? .opacity : .blurClearing
     }
 
     /// Check, then Home's skeleton, then Home: the field leaves after one beat, and the skeleton
     /// stays only while Home has nothing to show yet, so a ready Home is never held back.
-    /// The classic Home has no skeleton: check, then a crossfade.
     private func handOffToHome() async {
-        entrySkeleton = usesNewUI && !model.homeHasFirstRead
+        entrySkeleton = model.account?.content.homeHasFirstRead != true
         try? await Task.sleep(for: Motion.signInCheckHold)
         guard !Task.isCancelled else {
             // The window closed during the check: a reopened window starts on Home, not a stale check.
@@ -128,7 +114,7 @@ struct RootView: View {
             return
         }
         reveal {
-            if model.homeHasFirstRead { entrySkeleton = false }
+            if model.account?.content.homeHasFirstRead == true { entrySkeleton = false }
             model.finishSignInCompletion()
         }
     }

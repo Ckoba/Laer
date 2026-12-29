@@ -7,6 +7,9 @@ final class ReaderFind {
 
     private enum SearchPhase { case idle, searching, finished }
 
+    /// Whether the document has any text to search. A scan has none until PDFKit has recognised some.
+    private enum DocumentText { case unread, reading, some, none }
+
     private(set) var isOpen = false
     private var phase: SearchPhase = .idle
     private(set) var query = ""
@@ -41,6 +44,12 @@ final class ReaderFind {
     @ObservationIgnored private var highlightWait = 1
     @ObservationIgnored private var batchesUntilHighlights = 0
 
+    private var documentText = DocumentText.unread
+    /// The document last searched, which `documentText` is about: it is read once, not for every letter typed.
+    @ObservationIgnored private weak var readDocument: PDFDocument?
+    @ObservationIgnored private var textTask: Task<Void, Never>?
+    @ObservationIgnored private var textObserver: NSObjectProtocol?
+
     @ObservationIgnored private var pendingSearch: Task<Void, Never>?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
     @ObservationIgnored private weak var searchingDocument: PDFDocument?
@@ -61,8 +70,17 @@ final class ReaderFind {
     var countText: String? {
         guard isOpen else { return nil }
         if let currentIndex { return String(localized: "\(currentIndex + 1) of \(matches.count)") }
-        return phase == .finished ? String(localized: "No results") : nil
+        guard phase == .finished else { return nil }
+        switch documentText {
+        // "No results" would say that the word is not on the pages.
+        case .none: return String(localized: "No searchable text")
+        case .reading: return nil
+        case .unread, .some: return String(localized: "No results")
+        }
     }
+
+    /// The document has no text, so no word can be found in it.
+    var hasNoText: Bool { foundNothing && documentText == .none }
 
     func open(in document: PDFDocument?, from page: Int = 0) {
         guard !isOpen else { return }
@@ -121,6 +139,12 @@ final class ReaderFind {
 
     private func beginPDFSearch(_ query: String, in document: PDFDocument) {
         searchingDocument = document
+        if readDocument !== document {
+            textTask?.cancel()
+            readDocument = document
+            documentText = .unread
+        }
+        listenForText()
         let generation = generation
         let center = NotificationCenter.default
         observers = [
@@ -204,6 +228,7 @@ final class ReaderFind {
 
     func receiveEnd(generation: Int) {
         guard generation == self.generation, phase == .searching else { return }
+        let document = searchingDocument
         searchingDocument = nil
         removeObservers()
         takeArrived()
@@ -212,6 +237,52 @@ final class ReaderFind {
         // Nothing from the starting page on, so the search goes round to the top.
         if currentIndex == nil, !matches.isEmpty { currentIndex = 0 }
         publishHighlights()
+        if matches.isEmpty, let document { lookForText(in: document) }
+    }
+
+    private func lookForText(in document: PDFDocument) {
+        if ReaderPDFScanText.documentsWithAddedText.contains(document) { documentText = .some }
+        guard documentText == .unread else { return }
+        // A stand-in for a file still on its way has no address, and says nothing of the pages to come.
+        guard document.page(at: 0)?.hasReadableText == false, let url = document.documentURL else {
+            documentText = .some
+            return
+        }
+        documentText = .reading
+        textTask = Task { [weak self] in
+            let hasText = await ReaderPDFScanText.fileHasText(url)
+            guard !Task.isCancelled, let self, documentText == .reading else { return }
+            documentText = hasText == false ? .none : .some
+        }
+    }
+
+    /// PDFKit recognises the text of a scan while its pages are on screen.
+    private func listenForText() {
+        guard textObserver == nil else { return }
+        textObserver = NotificationCenter.default.addObserver(forName: ReaderPDFScanText.textAdded, object: nil, queue: .main) { [weak self] note in
+            nonisolated(unsafe) let page = note.object as? PDFPage
+            MainActor.assumeIsolated {
+                if let page { self?.textArrived(on: page) }
+            }
+        }
+    }
+
+    /// Pages get their text one by one, so a word found nowhere may be on the next. Only a page that seems to have it
+    /// starts the search again, also one the running search has already passed.
+    private func textArrived(on page: PDFPage) {
+        guard let document = page.document, document === readDocument,
+              ReaderPDFScanText.documentsWithAddedText.contains(document) else { return }
+        documentText = .some
+        guard phase != .idle, matches.isEmpty, arrived.isEmpty, Self.mayHave(query, on: page) else { return }
+        search(query, in: document, from: lastShownPage ?? origin, debounce: false)
+    }
+
+    /// PDFKit decides what matches. This only leaves out pages that can't: spaces don't count, as a match may run over a
+    /// line's end.
+    private static func mayHave(_ query: String, on page: PDFPage) -> Bool {
+        let word = query.filter { !$0.isWhitespace }
+        guard !word.isEmpty, let text = page.string?.filter({ !$0.isWhitespace }) else { return false }
+        return text.range(of: word, options: [.caseInsensitive, .diacriticInsensitive]) != nil
     }
 
     private func stopBatches() {
@@ -239,5 +310,9 @@ final class ReaderFind {
         observers = []
     }
 
-    isolated deinit { cancelSearch() }
+    isolated deinit {
+        cancelSearch()
+        textTask?.cancel()
+        if let textObserver { NotificationCenter.default.removeObserver(textObserver) }
+    }
 }

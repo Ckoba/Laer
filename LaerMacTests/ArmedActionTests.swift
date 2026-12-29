@@ -23,20 +23,14 @@ struct ArmedActionTests {
             }
             .frame(width: 200, height: 60)
         )
-        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 200, height: 60),
-                              styleMask: .titled, backing: .buffered, defer: false)
-        window.contentView = host
+        let window = unshownWindow(host, 200, 60)
         defer { window.contentView = nil }
         host.layoutSubtreeIfNeeded()
 
         var requests = pauses.stream.makeAsyncIterator()
         #expect(await requests.next() == ArmedAction<EmptyView>.delay)
         #expect(ArmedAction<EmptyView>.delay >= .milliseconds(300))
-        let press = try #require(NSEvent.keyEvent(
-            with: .keyDown, location: .zero, modifierFlags: [.command, .option], timestamp: 0,
-            windowNumber: window.windowNumber, context: nil, characters: "r",
-            charactersIgnoringModifiers: "r", isARepeat: false, keyCode: 15
-        ))
+        let press = try NSEvent.key("r", 15, [.command, .option], in: window)
         // The second click of a double-click arrives while the pause is still running.
         #expect(host.performKeyEquivalent(with: press))
         #expect(activations == 0)

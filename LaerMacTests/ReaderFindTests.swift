@@ -236,6 +236,95 @@ struct ReaderFindTests {
         #expect(find.matchingPages.isEmpty)
     }
 
+    /// "No results" in a scan told the student that the word is not in it.
+    @Test func aDocumentWithoutTextSaysThatInsteadOfNoResults() async throws {
+        let scan = FileManager.default.temporaryDirectory.appending(component: "\(UUID()).pdf")
+        defer { try? FileManager.default.removeItem(at: scan) }
+        try ReaderScanFixture.spreads(pages: 3).write(to: scan)
+        let document = try #require(PDFDocument(url: scan))
+        let find = ReaderFind()
+        find.open(in: document)
+        find.search("tide", in: document)
+        try await finish(find)
+        // Until the pages have been read, neither is known.
+        #expect(find.countText != "No results")
+        await waitUntil { find.countText != nil }
+        #expect(find.countText == "No searchable text")
+        find.search("tides", in: document)
+        try await finish(find)
+        #expect(find.countText == "No searchable text")
+    }
+
+    /// Text on a later page is enough, as in a scan with a printed cover or notes.
+    @Test func aDocumentWithTextOnOnePageStillSaysNoResults() async throws {
+        let url = FileManager.default.temporaryDirectory.appending(component: "\(UUID()).pdf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try pdf(size: CGSize(width: 400, height: 300), pages: 4, words: [(page: 3, text: "Harbour", down: 60)]).write(to: url)
+        let document = try #require(PDFDocument(url: url))
+        let find = ReaderFind()
+        find.open(in: document)
+        find.search("tide", in: document)
+        try await finish(find)
+        await waitUntil { find.countText != nil }
+        #expect(find.countText == "No results")
+    }
+
+    /// macOS can recognise a scan's text while Find is open: the word is then looked for in it.
+    @Test func textAddedToAScanIsSearched() async throws {
+        let url = FileManager.default.temporaryDirectory.appending(component: "\(UUID()).pdf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try ReaderScanFixture.spreads(pages: 2).write(to: url)
+        let document = try #require(PDFDocument(url: url))
+        let find = ReaderFind()
+        find.open(in: document)
+        find.search("tide", in: document)
+        await waitUntil { find.countText != nil }
+        try #require(find.countText == "No searchable text")
+        let words = try #require(PDFDocument(data: pdf(size: CGSize(width: 400, height: 300), pages: 1, words: [(page: 0, text: "The tide", down: 60)])))
+        let page = try #require(words.page(at: 0))
+        document.insert(page, at: 0)
+        ReaderPDFScanText.adding(to: page) {}
+        await waitUntil { find.countText == "1 of 1" }
+        #expect(find.countText == "1 of 1")
+    }
+
+    /// A scan's pages get their text one by one. "No results" about the first ones must not stand once a later page has
+    /// the word, whether Find was opened before or after the first page was read.
+    @Test(arguments: [false, true]) func eachPageOfAScanIsSearchedOnceItHasText(openedAfterFirstPage: Bool) async throws {
+        let url = FileManager.default.temporaryDirectory.appending(component: "\(UUID()).pdf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try ReaderScanFixture.spreads(pages: 2).write(to: url)
+        let document = try #require(PDFDocument(url: url))
+        var sources: [PDFDocument] = []
+        @MainActor func addPage(_ text: String, at index: Int) throws {
+            let words = try #require(PDFDocument(data: pdf(size: CGSize(width: 400, height: 300), pages: 1, words: [(page: 0, text: text, down: 60)])))
+            sources.append(words)
+            let page = try #require(words.page(at: 0))
+            document.insert(page, at: index)
+            ReaderPDFScanText.adding(to: page) {}
+        }
+        let find = ReaderFind()
+        if !openedAfterFirstPage {
+            find.open(in: document)
+            find.search("tide", in: document)
+            await waitUntil { find.countText != nil }
+            try #require(find.countText == "No searchable text")
+        }
+        try addPage("The harbour", at: 0)
+        await waitUntil { ReaderPDFScanText.documentsWithAddedText.contains(document) }
+        if openedAfterFirstPage {
+            find.open(in: document)
+            find.search("tide", in: document)
+        }
+        await waitUntil { find.countText == "No results" }
+        try #require(find.countText == "No results")
+
+        try addPage("The tide", at: 1)
+        await waitUntil { find.countText == "1 of 1" }
+        #expect(find.countText == "1 of 1")
+        #expect(find.currentPage == 1)
+    }
+
     @Test func replacingQueryAndClosingClearMatches() async throws {
         let document = try #require(PDFDocument(data: readerFindFixture()))
         let find = ReaderFind()
@@ -272,24 +361,18 @@ struct ReaderFindTests {
             defer { try? FileManager.default.removeItem(at: url) }
 
             let item = ViewerItem(id: "reader-reload", title: "Estuary field notes.pdf", fileURL: url)
-            model.viewerItem = item
+            model.reader.item = item
             let find = ReaderFind()
             find.open(in: nil)
             find.search("tide", in: nil)
 
             let bounds = CGRect(x: 0, y: 0, width: 680, height: 760)
-            let host = NSHostingView(rootView: FileViewerHost(onToggleFull: {}, find: find).environment(model))
-            let window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: true)
-            window.contentView = host
+            let host = NSHostingView(rootView: FileViewerHost(find: find).environment(model))
+            let window = unshownWindow(host, bounds.width, bounds.height, .borderless, deferred: true)
             defer { window.contentView = nil }
 
             @MainActor func waitUntil(_ condition: () -> Bool) async throws {
-                for _ in 0..<200 {
-                    host.layoutSubtreeIfNeeded()
-                    if condition() { return }
-                    try await Task.sleep(for: .milliseconds(10))
-                }
-                try #require(condition(), "Reader state did not settle")
+                try #require(try await host.layOut(200, every: 10, until: condition()), "Reader state did not settle")
             }
 
             @MainActor func findField(in view: NSView) -> NSTextField? {
@@ -302,44 +385,39 @@ struct ReaderFindTests {
 
             var reloading = item
             reloading.fileURL = nil
-            model.viewerItem = reloading
+            model.reader.item = reloading
             try await waitUntil { find.matches.isEmpty }
             #expect(find.isOpen)
             #expect(findField(in: host) === field)
             #expect(find.query == "tide")
 
-            model.viewerItem = item
+            model.reader.item = item
             try await waitUntil { find.countText == "1 of 3" }
             #expect(findField(in: host) === field)
 
-            model.viewerItem = ViewerItem(id: "reader-other", title: "Other.pdf", fileURL: url)
+            model.reader.item = ViewerItem(id: "reader-other", title: "Other.pdf", fileURL: url)
             try await waitUntil { !find.isOpen }
             #expect(findField(in: host) == nil)
         }
     }
 
     /// Rotating redraws the pages but changes no text, so it must not start the search again.
-    @Test(arguments: [false, true])
-    func rotatingKeepsTheMatchFindWasOn(usesNewUI: Bool) async throws {
+    @Test func rotatingKeepsTheMatchFindWasOn() async throws {
         try await withTestModel { model in
             let url = try writeFindFixturePDF(pages: 12)
             defer { try? FileManager.default.removeItem(at: url) }
-            let suite = "LaerFindRotation-\(UUID())"
-            let preferences = try #require(UserDefaults(suiteName: suite))
+            let (preferences, suite) = try makeTestDefaults("LaerFindRotation")
             defer { discardTestDefaults(preferences, suite: suite) }
-            preferences.set(usesNewUI, forKey: HomeInterface.preferenceKey)
 
-            model.viewerItem = ViewerItem(id: "find-rotation-\(UUID())", title: "Estuary.pdf", fileURL: url)
+            model.reader.item = ViewerItem(id: "find-rotation-\(UUID())", title: "Estuary.pdf", fileURL: url)
             let find = ReaderFind()
             find.open(in: nil)
             find.search("tide", in: nil)
             let updates = RotationUpdates()
-            let host = NSHostingView(rootView: FileViewerHost(onToggleFull: {}, find: find)
+            let host = NSHostingView(rootView: FileViewerHost(find: find)
                 .background { RotationWatch(updates: updates) }
                 .environment(model).defaultAppStorage(preferences))
-            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 680, height: 760), styleMask: .borderless,
-                                  backing: .buffered, defer: true)
-            window.contentView = host
+            let window = unshownWindow(host, 680, 760, .borderless, deferred: true)
             defer { window.contentView = nil }
             await waitUntil {
                 host.layoutSubtreeIfNeeded()
@@ -365,7 +443,7 @@ struct ReaderFindTests {
             let search = find.generation
 
             let turns: [(String, () -> Void)] = [
-                ("the button", { controller.rotateFromButton() }),
+                ("the page", { controller.rotate(pages: controller.view.currentPage.map { [$0] }, by: 90) }),
                 ("every page", { controller.rotate(pages: nil, by: 90) }),
                 ("reset", { controller.resetRotation() })
             ]
@@ -444,26 +522,19 @@ struct ReaderFindTests {
 
         /// One update of the reader's views, and the page view's own work after it.
         func pass() async throws {
-            for _ in 0..<5 {
-                host.layoutSubtreeIfNeeded()
-                try await Task.sleep(for: .milliseconds(5))
-            }
+            try await host.layOut(5, every: 5)
         }
 
         /// Types in the Find bar's field.
         func type(_ text: String) async throws {
             var field: NSTextField?
-            await waitUntil { host.layoutSubtreeIfNeeded(); field = Self.field(in: host); return field != nil }
+            await waitUntil { host.layoutSubtreeIfNeeded(); field = host.views(NSTextField.self).first { $0.isEditable }; return field != nil }
             let query = try #require(field)
             query.stringValue = text
             NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: query)
             query.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: query))
         }
 
-        private static func field(in view: NSView) -> NSTextField? {
-            if let field = view as? NSTextField, field.isEditable { return field }
-            return view.subviews.lazy.compactMap { field(in: $0) }.first
-        }
     }
 
     /// PDFKit lists the pages in view only in a window that is on screen, so this one is, all but see-through.
@@ -476,12 +547,11 @@ struct ReaderFindTests {
         try await withTestModel { model in
             let (preferences, suite) = try makeTestDefaults("LaerReaderFind")
             defer { discardTestDefaults(preferences, suite: suite) }
-            preferences.set(true, forKey: HomeInterface.preferenceKey)
             var item = ViewerItem(id: "find-\(UUID())", title: "Example.pdf", fileURL: preview == nil ? url : nil)
             item.firstPDFPage = preview
-            model.viewerItem = item
+            model.reader.item = item
             let find = ReaderFind()
-            let host = NSHostingView(rootView: FileViewerHost(onToggleFull: {}, find: find).environment(model).defaultAppStorage(preferences))
+            let host = NSHostingView(rootView: FileViewerHost(find: find).environment(model).defaultAppStorage(preferences))
             let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.alphaValue = 0.02
@@ -491,7 +561,7 @@ struct ReaderFindTests {
             defer { window.contentView = nil; window.close() }
             try await opened(host)
             item.fileURL = url
-            if model.viewerItem != item { model.viewerItem = item }
+            if model.reader.item != item { model.reader.item = item }
             await waitUntil {
                 host.layoutSubtreeIfNeeded()
                 return (PDFControllers.controller(for: url)?.pageCount ?? 0) > 1
@@ -524,6 +594,63 @@ struct ReaderFindTests {
         NSGraphicsContext.restoreGraphicsState()
         context.closePDF()
         return output as Data
+    }
+
+    /// A search result marks every word typed. The text the search read may break its lines elsewhere, as an Office file's does.
+    @Test(arguments: ["marginal rate of transformation", "marginal rate of\ntransformation"])
+    func aSearchResultMarksItsWholePhraseAcrossLines(phrase: String) {
+        let data = pdf(size: CGSize(width: 540, height: 760), pages: 2, words: [
+            (page: 1, text: "The marginal cost of a firm.", down: 60),
+            (page: 1, text: "The marginal rate", down: 90), (page: 1, text: "of transformation.", down: 110),
+        ])
+        let controller = PDFController(fileId: "phrase")
+        controller.view.document = PDFDocument(data: data)
+        controller.showSearchMatch(phrase, onPage: 1)
+        let marked = controller.view.highlightedSelections?.first?.string?.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        #expect(marked == "marginal rate of transformation")
+    }
+
+    /// The finished PDF of slides or a text converted just now replaces the pages shown meanwhile. Find kept the old
+    /// document and sent the view to a page that is not in it: no word was marked, and until the file was opened again new
+    /// highlights, the page it was left on and the fit to the width were lost (QA, 29 Dec 2026).
+    @Test func findInAFileConvertedJustNowSearchesThePagesOnScreen() async throws {
+        let source = FileManager.default.temporaryDirectory.appending(component: "\(UUID()).docx")
+        let filler = String(repeating: "Some words about the tides at the coast. ", count: 90)
+        let text = NSAttributedString(string: (1...40).map { "Part \($0). " + filler }.joined(separator: "The lighthouse stands here.\n"),
+                                      attributes: [.font: NSFont.systemFont(ofSize: 14)])
+        try text.data(from: NSRange(location: 0, length: text.length), documentAttributes: [.documentType: NSAttributedString.DocumentType.officeOpenXML])
+            .write(to: source)
+        defer { try? FileManager.default.removeItem(at: source) }
+        try await withTestModel { model in
+            let item = ViewerItem(id: "converted-\(UUID())", title: "Example.docx", fileURL: source)
+            defer { model.office.invalidate(item.id) }
+            model.reader.item = item
+            let find = ReaderFind()
+            let host = NSHostingView(rootView: FileViewerHost(find: find).environment(model))
+            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 700, height: 780), styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.alphaValue = 0.02
+            window.ignoresMouseEvents = true
+            window.contentView = host
+            window.orderBack(nil)
+            defer { window.contentView = nil; window.close() }
+            @MainActor func shown() -> PDFDocument? { host.views(LaerPDFView.self).first?.document }
+            await waitUntil { host.layoutSubtreeIfNeeded(); return shown() is OfficePreviewDocument }
+            try #require(shown() is OfficePreviewDocument, "the pages did not show while they arrived")
+            await waitUntil { host.layoutSubtreeIfNeeded(); return shown()?.documentURL != nil }
+            let pdf = try #require(shown()?.documentURL, "the finished file never came")
+            let controller = try #require(PDFControllers.controller(for: pdf))
+            try await host.layOut(5, every: 5)
+
+            let reader = Reader(host: host, controller: controller, view: controller.view, find: find)
+            find.open(in: shown())
+            try await host.layOut(5, every: 5)
+            try await reader.type("lighthouse")
+            try await reader.shown("1 of 39")
+            #expect(find.currentMatch?.pages.first?.document === shown())
+            #expect(!reader.marksOnScreen.isEmpty, "the word is not marked")
+            #expect(controller.view.currentPage != nil && controller.pageIndex > 0, "the view has no page of its own")
+        }
     }
 
     /// The bar covered a match that landed under it, and most jumps left the match without its mark.
@@ -562,7 +689,7 @@ struct ReaderFindTests {
             reader.view.displayMode = mode
             reader.controller.go(toPage: 8)
             try await reader.pass()
-            let barButton = try #require(AccessibilityTree.first(in: reader.host) { $0.accessibilityIdentifier?() == "viewer.find" })
+            let barButton = try #require(AccessibilityTree.identified("viewer.find", in: reader.host))
             _ = barButton.accessibilityPerformPress?()
             if stepped {
                 // The match stepped to is where the search goes on from.
@@ -596,7 +723,7 @@ struct ReaderFindTests {
     @Test func steppingToTheOnlyMatchBringsItBack() async throws {
         let words = (0..<12).map { (page: $0, text: $0 == 1 ? "The quay at dawn." : "Slide \($0): tide and shore.", down: CGFloat(200)) }
         try await withReader(pdf(size: CGSize(width: 720, height: 405), pages: 12, words: words), size: CGSize(width: 600, height: 500)) { reader in
-            let barButton = try #require(AccessibilityTree.first(in: reader.host) { $0.accessibilityIdentifier?() == "viewer.find" })
+            let barButton = try #require(AccessibilityTree.identified("viewer.find", in: reader.host))
             _ = barButton.accessibilityPerformPress?()
             try await reader.type("quay")
             try await reader.shown("1 of 1")
@@ -621,9 +748,9 @@ struct ReaderFindTests {
             opened: { host in
                 await waitUntil {
                     host.layoutSubtreeIfNeeded()
-                    return AccessibilityTree.first(in: host) { $0.accessibilityIdentifier?() == "viewer.find" } != nil
+                    return AccessibilityTree.identified("viewer.find", in: host) != nil
                 }
-                let button = try #require(AccessibilityTree.first(in: host) { $0.accessibilityIdentifier?() == "viewer.find" })
+                let button = try #require(AccessibilityTree.identified("viewer.find", in: host))
                 _ = button.accessibilityPerformPress?()
             }
         ) { reader in

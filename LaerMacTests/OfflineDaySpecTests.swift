@@ -24,27 +24,27 @@ struct OfflineDaySpecTests {
 
         // Online: only Save course, without visiting Plans or any folder first.
         let online = await launch(FixtureTransport(searchDelay: .milliseconds(1)), fetch: FixtureFiles.fetch)
-        await online.refreshCourses()
+        await online.courses.refresh()
         let scope = OfflineFileScope(courseId: 12)
-        let plan = try await online.prepareOfflineFiles(scope)
+        let plan = try await online.files.offline.prepare(scope, using: online)
         #expect(!plan.files.isEmpty)
-        await online.offlineFileSaves.start(plan, using: online)?.value
-        #expect(!online.offlineFileSaves.incomplete.contains(scope))
+        await online.files.offline.start(plan, using: online)?.value
+        #expect(!online.files.offline.incomplete.contains(scope))
 
         let offline = await launch(NoNetwork(), fetch: { _, _ in throw URLError(.notConnectedToInternet) })
         await offline.refreshAll()
-        #expect(offline.activeCourses.contains { $0.courseId == 12 })
+        #expect(offline.courses.active.contains { $0.courseId == 12 })
 
-        await offline.loadPlans(courseId: 12)
-        #expect(offline.plans[12]?.isEmpty == false)
-        await offline.loadFolder(courseId: 12, folderId: nil)
-        #expect(offline.resources[AppModel.folderKey(courseId: 12, folderId: nil)]?.isEmpty == false)
+        await offline.content.loadPlans(courseId: 12)
+        #expect(offline.content.plans[12]?.isEmpty == false)
+        await offline.content.loadFolder(courseId: 12, folderId: nil)
+        #expect(offline.content.resources[AppModel.folderKey(courseId: 12, folderId: nil)]?.isEmpty == false)
 
-        await offline.offlineFileSaves.restore(courseId: 12, using: offline)
-        let record = try #require(offline.offlineFileSaves.record(for: scope))
-        #expect(record.isReady(with: offline.offlineFileSaves.savedCopies(for: scope, using: offline)))
+        await offline.files.offline.restore(courseId: 12, using: offline)
+        let record = try #require(offline.files.offline.record(for: scope))
+        #expect(record.isReady(with: offline.files.offline.savedCopies(for: scope)))
         for file in plan.files {
-            #expect(await offline.savedFileURL(for: file) != nil, "\(file.title)")
+            #expect(await offline.files.savedFileURL(for: file) != nil, "\(file.title)")
         }
         await online.cleanupForTesting()
         await offline.cleanupForTesting()

@@ -45,11 +45,14 @@ struct NewCalendarBlockText: View {
         }
     }
 
+    /// A narrow day sets everything under the name a step smaller, so the name leads and the time clears the edge.
+    private var detail: NewUITokens.TextSize { size.width >= Self.roomy.width ? .caption : .micro }
+
     private var isRoomy: Bool { size.width >= Self.roomy.width && size.height >= Self.roomy.height }
 
     var body: some View {
         let name = fit(title, sizes: isRoomy ? [.body, .control] : [.caption, .micro], weight: .medium)
-        let plan = planTitle.map { fit($0, sizes: isRoomy ? [.control, .caption] : [.caption, .micro], weight: .regular) }
+        let plan = planTitle.map { fit($0, sizes: isRoomy ? [.control, .caption] : [detail], weight: .regular) }
         let most = isRoomy ? 3 : 4
         ViewThatFits(in: .vertical) {
             if let plan { lines(name, limit: most, plan: plan) }
@@ -61,7 +64,7 @@ struct NewCalendarBlockText: View {
     }
 
     private func lines(_ name: (text: String, size: NewUITokens.TextSize), limit: Int, plan: (text: String, size: NewUITokens.TextSize)?) -> some View {
-        VStack(alignment: .leading, spacing: isRoomy ? Space.s2 : 0) {
+        VStack(alignment: .leading, spacing: isRoomy ? Space.s2 : 1) {
             HStack(alignment: .firstTextBaseline, spacing: 3) {
                 if let symbol {
                     Image(systemName: symbol).font(.system(size: GlyphSize.micro, weight: .medium))
@@ -77,20 +80,35 @@ struct NewCalendarBlockText: View {
             }
             .layoutPriority(1)
             timeAndRoom
-                .font(NewUITokens.font(.caption))
+                .font(NewUITokens.font(detail))
                 .monospacedDigit()
                 .foregroundStyle(secondary)
                 .layoutPriority(1)
             if let plan {
-                Text(plan.text)
-                    .font(NewUITokens.font(plan.size))
-                    .foregroundStyle(secondary)
-                    // One line is enough to be shown; it takes as many as the block has left.
-                    .frame(minHeight: 0, idealHeight: NewHomeScheduleLayout.lineHeight, alignment: .topLeading)
-                    .scheduleTextBounds()
-                    .padding(.top, isRoomy ? Space.s2 : 0)
+                let font = NSFont.systemFont(ofSize: plan.size.rawValue)
+                GeometryReader { left in
+                    let count = max(Int((left.size.height + 1) / Self.lineHeight(font)), 1)
+                    Text(verbatim: WholeWordText.cut(plan.text, font: font, width: size.width, lines: count))
+                        .font(NewUITokens.font(plan.size))
+                        .foregroundStyle(planInk)
+                        .lineLimit(count)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .scheduleTextBounds()
+                }
+                // One line is enough to be shown; it takes as many as the block has left.
+                .frame(minHeight: 0, idealHeight: Self.lineHeight(font))
+                .padding(.top, Space.s2)
             }
         }
+    }
+
+    private static func lineHeight(_ font: NSFont) -> CGFloat { ceil(font.ascender - font.descender + font.leading) }
+
+    /// What the lecture is about, between the course's name and the time and room, whose ink it shared.
+    private var planInk: Color {
+        let base = NSColor(ink)
+        return Color(nsColor: base.blended(withFraction: 0.5, of: NSColor(secondary)) ?? base)
     }
 
     private var timeAndRoom: some View {
@@ -98,18 +116,16 @@ struct NewCalendarBlockText: View {
             if let room, isRoomy {
                 HStack(spacing: 9) {
                     clockText(time)
-                    NewScheduleRoom(room: room, narrow: false)
+                    NewScheduleRoom(room: room)
                 }
                 .fixedSize()
             }
             VStack(alignment: .leading, spacing: 0) {
-                // The whole range, a size smaller where it must be, before only its hours.
                 ViewThatFits(in: .horizontal) {
                     clockText(time).fixedSize()
-                    clockText(time).font(NewUITokens.font(.micro)).fixedSize()
                     clockText(compactTime)
                 }
-                if let room { NewScheduleRoom(room: room, narrow: !isRoomy) }
+                if let room { NewScheduleRoom(room: room) }
             }
         }
     }

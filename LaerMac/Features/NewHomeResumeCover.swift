@@ -71,10 +71,11 @@ struct NewHomeResumeCover: View {
     }
 }
 
-/// When something happened, as Home's lists print it: the time today, "Yesterday", the weekday this week, else
-/// the date.
+/// When something happened, as Home's lists print it: "3 hr ago" as in Updates while it is that new, else the time
+/// today, "Yesterday", the weekday this week, or the date.
 enum NewHomeDateStamp {
     static func label(_ date: Date, now: Date, calendar: Calendar, locale: Locale) -> String {
+        if let ago = UpdatesFeedTime.ago(date, now: now, locale: locale, units: .short) { return ago }
         let style = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
         if calendar.isDate(date, inSameDayAs: now) { return date.formatted(style.hour().minute()) }
         if let yesterday = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(date, inSameDayAs: yesterday) {

@@ -6,7 +6,6 @@ struct SettingsView: View {
     var initialPane: RedesignedSettingsView.Pane = .general
 
     var body: some View {
-        // The redesigned Settings replaces the old ones in both interfaces (owner, 9 Dec 2026).
         RedesignedSettingsView(initialPane: initialPane)
             .appliesAppearance()
     }
@@ -52,43 +51,61 @@ private struct AppearanceApplier: ViewModifier {
     }
 }
 
-enum HomeInterface: Equatable {
+/// The setting that chose between Classic and the new interface, until Classic went (decision 0043).
+/// `LaunchHistory` reads it once as a sign of an earlier install and then removes it.
+enum HomeInterface {
     static let preferenceKey = "LaerUseNewUI"
-    /// What someone who never chose gets (owner, 23 Dec 2026). A choice of Classic is stored and stays.
-    /// It is never written for them, because a stored choice is one way Laer knows an earlier install.
-    static let newIsDefault = true
-
-    static func usesNewUI(in defaults: UserDefaults = .standard) -> Bool {
-        defaults.object(forKey: preferenceKey) == nil ? newIsDefault : defaults.bool(forKey: preferenceKey)
-    }
-
-    case classic, redesigned
-
-    init(usesNewUI: Bool) {
-        self = usesNewUI ? .redesigned : .classic
-    }
 }
 
 extension View {
-    func confirmsLocalDataRemoval(isPresented: Binding<Bool>, model: AppModel) -> some View {
-        alert("Sign out and remove local data?", isPresented: isPresented) {
-            Button("Cancel", role: .cancel) {}
-            Button("Sign Out and Remove Local Data", role: .destructive) {
-                Task { await model.signOut(removeLocalData: true) }
+    /// Asks the app menu's account questions, in Settings' own words. It goes outside `MadeForEachOpening`: an alert
+    /// inside is thrown away with the old views while its window opens, often before anyone has seen it.
+    func asksAccountQuestions(of model: AppModel) -> some View { modifier(AccountQuestions(model: model)) }
+}
+
+private struct AccountQuestions: ViewModifier {
+    let model: AppModel
+    /// The question on screen. It follows the model's one update later: SwiftUI drops an alert that is asked for in the
+    /// same update as its window opens or as another alert leaves, and it does not come up until something else changes.
+    @State private var showing: SettingsConfirmation?
+
+    func body(content: Content) -> some View {
+        content
+            .alert(Text(SettingsConfirmation.localData.title), isPresented: asks(.localData)) {
+                Button("Cancel", role: .cancel) {}
+                Button("Sign Out and Remove Local Data", role: .destructive) {
+                    Task { await model.signOut(removeLocalData: true) }
+                }
+            } message: {
+                Text(SettingsConfirmation.localData.message)
             }
-        } message: {
-            Text("This deletes saved files, course data, search indexes, lecture briefs, and the exam plan from this Mac.")
-        }
+            .alert(Text(SettingsConfirmation.institution.title), isPresented: asks(.institution)) {
+                Button("Cancel", role: .cancel) {}
+                Button(SettingsConfirmation.institution.action) { Task { await model.changeInstitution() } }
+            } message: {
+                Text(SettingsConfirmation.institution.message)
+            }
+            .onAppear { if showing == nil { ask() } }
+            .onChange(of: model.accountQuestion) { ask() }
+            // A question nobody answered goes with its window, so it never comes up by itself at the next opening.
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
+                guard (note.object as? NSWindow)?.identifier?.rawValue.hasPrefix("main") == true else { return }
+                model.accountQuestion = nil
+                showing = nil
+            }
     }
 
-    /// The menu's Change Institution… asks with Settings' own words before signing out.
-    func confirmsInstitutionChange(isPresented: Binding<Bool>, model: AppModel) -> some View {
-        let request = SettingsConfirmation.institution
-        return alert(Text(request.title), isPresented: isPresented) {
-            Button("Cancel", role: .cancel) {}
-            Button(request.action) { Task { await model.changeInstitution() } }
-        } message: {
-            Text(request.message)
-        }
+    private func ask() {
+        showing = nil
+        Task { showing = model.accountQuestion }
+    }
+
+    private func asks(_ question: SettingsConfirmation) -> Binding<Bool> {
+        Binding(get: { showing == question }, set: { isPresented in
+            // An alert that has made way leaves the newer question be.
+            guard !isPresented, showing == question else { return }
+            showing = nil
+            if model.accountQuestion == question { model.accountQuestion = nil }
+        })
     }
 }

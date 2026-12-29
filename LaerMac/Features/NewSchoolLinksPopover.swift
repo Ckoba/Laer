@@ -7,7 +7,7 @@ struct NewSchoolLinksButton: View {
     @State private var edits = SchoolLinkEdits()
 
     var body: some View {
-        let hasLinks = !model.studyLinks.isEmpty
+        let hasLinks = model.account?.school.links.isEmpty == false
         NewHomeButton(selected: isOpen, action: { isOpen.toggle() }) {
             Label(hasLinks ? "School links" : "Add links", systemImage: hasLinks ? Symbol.schoolLinks : Symbol.link)
                 .font(Type.t13)
@@ -16,8 +16,8 @@ struct NewSchoolLinksButton: View {
         }
         .accessibilityIdentifier("home.schoolLinks")
         .popover(isPresented: $isOpen, arrowEdge: .bottom) {
-            NewSchoolLinksPopover(savedExamAddress: model.examPlanAddress ?? "", edits: $edits) { isOpen = false }
-                .task { await model.loadExamPlan() }
+            NewSchoolLinksPopover(savedExamAddress: model.account?.school.examPlanAddress ?? "", edits: $edits) { isOpen = false }
+                .task { await model.account?.school.loadExamPlan(using: model) }
         }
         .onChange(of: model.authGeneration) {
             isOpen = false
@@ -51,6 +51,7 @@ struct NewSchoolLinksPopover: View {
         self.close = close
     }
 
+    private var links: [StudyLink] { model.account?.school.links ?? [] }
     private var tokens: NewUITokens { NewUITokens(scheme: scheme) }
     private var validatedExamAddress: String? { SchoolLinkEdits.validatedAddress(examAddress) }
 
@@ -72,26 +73,26 @@ struct NewSchoolLinksPopover: View {
 
     private var linkList: some View {
         VStack(alignment: .leading, spacing: Space.s4) {
-            if model.studyLinks.isEmpty {
+            if links.isEmpty {
                 NewUIEmptyState(icon: Symbol.link, title: "No school links") {}
                     .padding(.vertical, Space.s8)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(model.studyLinks) { link in
+                        ForEach(links) { link in
                             linkRow(link)
                                 .transition(.opacity)
                         }
                     }
                 }
-                .frame(height: min(CGFloat(model.studyLinks.count) * Self.linkRowHeight, 170))
+                .frame(height: min(CGFloat(links.count) * Self.linkRowHeight, 170))
                 .scrollBounceBehavior(.basedOnSize)
             }
-            if let link = model.studyLinks.first(where: { $0.id == choosingIcon }) {
+            if let link = links.first(where: { $0.id == choosingIcon }) {
                 iconPicker(for: link)
                     .transition(panelTransition)
             }
-            if let index = model.studyLinks.firstIndex(where: { $0.id == ordering }) {
+            if let index = links.firstIndex(where: { $0.id == ordering }) {
                 orderControls(for: index)
                     .transition(panelTransition)
             }
@@ -166,7 +167,7 @@ struct NewSchoolLinksPopover: View {
             .accessibilityLabel("Remove \(link.title)")
             .opacity(hoveredLink == link.id || focusedControl == removeID ? 1 : 0)
         }
-        .onHover { inside in
+        .highlightOnHover { inside in
             if inside { hoveredLink = link.id } else if hoveredLink == link.id { hoveredLink = nil }
         }
         .frame(height: Self.linkRowHeight)
@@ -183,7 +184,7 @@ struct NewSchoolLinksPopover: View {
         }
         .dropDestination(for: String.self) { items, _ in
             guard items.count == 1, let id = items.first.flatMap(UUID.init(uuidString:)),
-                  id != link.id, model.studyLinks.contains(where: { $0.id == id }) else { return false }
+                  id != link.id, links.contains(where: { $0.id == id }) else { return false }
             moveLink(id, to: link.id, pointer: true)
             return true
         } isTargeted: { targeted in
@@ -216,7 +217,7 @@ struct NewSchoolLinksPopover: View {
     }
 
     private func orderControls(for index: Int) -> some View {
-        let links = model.studyLinks
+        let links = links
         return HStack(spacing: Space.s4) {
             textButton("Move up", enabled: index > 0) {
                 if index > 0 { moveLink(links[index].id, to: links[index - 1].id) }
@@ -250,18 +251,18 @@ struct NewSchoolLinksPopover: View {
                 .accessibilityAddTraits(.isHeader)
             HStack(spacing: Space.s6) {
                 field("PDF address", text: $examAddress, symbol: Symbol.link, submit: saveExam)
-                let canSave = validatedExamAddress != nil && validatedExamAddress != (model.examPlanAddress ?? "")
+                let canSave = validatedExamAddress != nil && validatedExamAddress != (model.account?.school.examPlanAddress ?? "")
                 textButton("Save", enabled: canSave, action: saveExam)
                     .accessibilityLabel("Save exam plan PDF address")
             }
-            if model.examPlanAddress != nil {
+            if model.account?.school.examPlanAddress != nil {
                 examFile
             }
         }
     }
 
     private var examFile: some View {
-        let plan = model.examPlan
+        let plan = model.account?.school.examPlan ?? ExamPlanState()
         return VStack(alignment: .leading, spacing: Space.s4) {
             HStack(spacing: Space.s4) {
                 NewHomeButton(action: {
@@ -291,7 +292,7 @@ struct NewSchoolLinksPopover: View {
                 .padding(.leading, -Space.s6)
                 NewHomeIcon(symbol: Symbol.refresh, title: "Refresh exam plan", rotateValue: refreshSpins) {
                     if NewHomeInput.isPointer { refreshSpins += 1 }
-                    Task { await model.loadExamPlan(force: true) }
+                    Task { await model.account?.school.loadExamPlan(using: model, force: true) }
                 }
                 .disabled(plan.phase == .loading)
             }
@@ -312,7 +313,7 @@ struct NewSchoolLinksPopover: View {
                     .foregroundStyle(tokens.schoolLinkInk)
                     .accessibilityHidden(true)
             }
-            TextField(title, text: text)
+            TextField(title, text: text, prompt: Text(title).foregroundStyle(tokens.muted))
                 .textFieldStyle(.plain)
                 .focusEffectDisabled()
                 .onSubmit(submit)
@@ -350,15 +351,15 @@ struct NewSchoolLinksPopover: View {
     }
 
     private func animateChange(pointer: Bool = NewHomeInput.isPointer, _ change: () -> Void) {
-        let animation = NewHomeInput.pointerAnimation(.smooth(duration: 0.22), pointer: pointer, reduceMotion: reduceMotion)
+        let animation = NewHomeInput.pointerAnimation(Motion.base, pointer: pointer, reduceMotion: reduceMotion)
         NewHomeInput.animate(animation, change)
     }
 
     private func changeLinks(pointer: Bool = NewHomeInput.isPointer, _ change: (inout [StudyLink]) -> Void) {
         animateChange(pointer: pointer) {
-            var links = model.studyLinks
-            change(&links)
-            if links != model.studyLinks { model.setStudyLinks(links) }
+            var changed = links
+            change(&changed)
+            model.account?.school.links = changed
         }
     }
 
@@ -394,8 +395,8 @@ struct NewSchoolLinksPopover: View {
     }
 
     private func saveExam() {
-        guard let validatedExamAddress, validatedExamAddress != (model.examPlanAddress ?? "") else { return }
-        model.examPlanAddress = validatedExamAddress
+        guard let validatedExamAddress, validatedExamAddress != (model.account?.school.examPlanAddress ?? "") else { return }
+        model.account?.school.setExamPlan(address: validatedExamAddress, using: model)
         examAddress = validatedExamAddress
     }
 }

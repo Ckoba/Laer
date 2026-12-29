@@ -42,97 +42,127 @@ struct OpenTabs: Codable, Equatable {
     }
 }
 
-extension AppModel {
-    static let openTabsFile = "open-tabs.json"
+/// Keeps one account's open tabs in its folder while it is signed in, and brings them back.
+@MainActor
+final class SavedTabs {
+    static let fileName = "open-tabs.json"
+
+    private let url: URL
+    private let reader: ReaderTabs
+    /// Between `restore` and `putAway`. Before and after, what the reader shows is not this account's to save.
+    private var isInUse = false
+    private var onDisk: OpenTabs?
+    private var save: Task<Void, Never>?
+    private var settling: Task<Void, Never>?
+    /// The front file was just brought back, and Laer may not survive showing it.
+    private var isOpening = false
+    /// The file holds tabs that could not be brought back: the saved files could not be listed, or Laer can't read what
+    /// the file says, as when a newer version wrote it.
+    private var holdsOthers = false
+
+    init(folder: URL, reader: ReaderTabs) {
+        url = folder.appending(path: Self.fileName)
+        self.reader = reader
+    }
 
     /// Brings back the tabs open when Laer was last left. Only a file still on this Mac comes back, so nothing is
     /// downloaded, and only the one in front is read before it is chosen. When Laer did not survive bringing one back
-    /// last time, none is in front. `assets` is nil when the saved files could not be listed.
-    func restoreOpenTabs(assets: [LocalAsset]?, store: DownloadStore) {
-        openTabsURL = accountFile(Self.openTabsFile)
-        openTabsOnDisk = nil
-        openTabsAreUnlisted = assets == nil
-        guard let assets, let url = openTabsURL, let data = try? Data(contentsOf: url),
-              let saved = OpenTabs(data: data) else { return }
-        openTabsOnDisk = saved
-        let wanted = Set(saved.tabs.map(\.id))
-        var files = assets.reduce(into: [String: URL]()) { files, asset in
-            if wanted.contains(asset.id) { files[asset.id] = store.fileURLIfPresent(for: asset) }
-        }
-        if wanted.contains(Self.examPlanTabID), FileManager.default.fileExists(atPath: examPlanFile.path) {
-            files[Self.examPlanTabID] = examPlanFile
-        }
+    /// last time, none is in front. `file` finds a tab's file, and is nil when the saved files could not be listed.
+    /// Laer must run on for `settleDelay` with the file in front before that file counts as safe to show.
+    func restore(
+        file: ((OpenTabs.Tab) -> URL?)?, pageStopped: (String) -> Int?, settleDelay: Duration, shown: () -> Void
+    ) {
+        isInUse = true
+        onDisk = nil
+        let saved = (try? Data(contentsOf: url)).flatMap(OpenTabs.init(data:))
+        holdsOthers = file == nil || (saved == nil && FileManager.default.fileExists(atPath: url.path))
+        guard let file, let saved else { return }
+        onDisk = saved
+        let files = saved.tabs.reduce(into: [String: URL]()) { $0[$1.id] = file($1) }
         let kept = OpenTabs.keep(saved.tabs, front: saved.isOpening == true ? nil : saved.front) { files[$0.id] != nil }
-        openTabsAreOpening = kept.front != nil
-        showRestoredTabs(kept.items.map {
-            ViewerItem(id: $0.id, title: $0.title, fileURL: files[$0.id], startPage: pageStopped(in: $0.id), courseId: $0.courseId)
+        isOpening = kept.front != nil
+        reader.showRestored(kept.items.map {
+            ViewerItem(id: $0.id, title: $0.title, fileURL: files[$0.id], startPage: pageStopped($0.id), courseId: $0.courseId)
         }, front: kept.front)
-        navigation.tabsRestored()
+        shown()
         // On disk before the file is drawn, which happens after this returns.
-        flushOpenTabs()
-        guard openTabsAreOpening else { return }
-        openTabsSettle = Task { [weak self, openTabsSettleDelay] in
-            try? await Task.sleep(for: openTabsSettleDelay)
-            if !Task.isCancelled { self?.settleOpenTabs() }
+        flush()
+        guard isOpening else { return }
+        settling = Task { [weak self] in
+            try? await Task.sleep(for: settleDelay)
+            if !Task.isCancelled { self?.settle() }
         }
     }
 
     /// One action can change the tabs several times, so the save waits for its end.
-    func openTabsChanged() {
-        guard openTabsURL != nil, openTabsSave == nil else { return }
-        openTabsSave = Task { flushOpenTabs() }
+    func changed() {
+        guard isInUse, save == nil else { return }
+        save = Task { flush() }
     }
 
     /// Writes the tabs as they are now, unless the file already says so.
-    func flushOpenTabs() {
-        openTabsSave?.cancel()
-        openTabsSave = nil
-        guard let url = openTabsURL else { return }
-        var tabs = OpenTabs(viewerTabs, frontID: viewerItem?.id)
-        if openTabsAreOpening { tabs.isOpening = true }
-        // Nothing came back because nothing could be looked up. The file waits for the next launch or the next tab.
-        if openTabsAreUnlisted, tabs.tabs.isEmpty { return }
-        openTabsAreUnlisted = false
-        guard tabs != openTabsOnDisk else { return }
+    func flush() {
+        save?.cancel()
+        save = nil
+        guard isInUse else { return }
+        var tabs = OpenTabs(reader.tabs, frontID: reader.item?.id)
+        if isOpening { tabs.isOpening = true }
+        // The file waits for the next launch or the next tab.
+        if holdsOthers, tabs.tabs.isEmpty { return }
+        holdsOthers = false
+        guard tabs != onDisk else { return }
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try JSONEncoder().encode(tabs).write(to: url, options: .atomic)
-            openTabsOnDisk = tabs
+            onDisk = tabs
         } catch {
             Logger(subsystem: "app.laer.Laer", category: "tabs").error("could not save the open tabs")
         }
     }
 
     /// Laer has run on with the file it brought back, or is quitting as it should: the file is safe to show again.
-    func settleOpenTabs() {
-        openTabsSettle?.cancel()
-        openTabsSettle = nil
-        openTabsAreOpening = false
-        flushOpenTabs()
+    func settle() {
+        settling?.cancel()
+        settling = nil
+        isOpening = false
+        flush()
     }
 
     /// The account leaves the screen. Its tabs stay in its folder, for when the same person signs in again.
-    func putOpenTabsAway() {
-        settleOpenTabs()
-        openTabsURL = nil
-        openTabsOnDisk = nil
-        openTabsAreUnlisted = false
+    func putAway() {
+        settle()
+        isInUse = false
     }
 
-    /// Removes the tabs kept for every account but `key`: someone signed out, or another person signed in. False when a
-    /// file could not be removed.
+    /// Removes the tabs kept for every account but the one in `folder`: someone signed out, or another person signed
+    /// in. False when a file could not be removed.
     @discardableResult
-    func forgetOpenTabs(besides key: String? = nil) -> Bool {
-        if key == nil { putOpenTabsAway() }
-        let accounts = localDataRoot.appending(path: "Accounts", directoryHint: .isDirectory)
-        let kept = key.map { AccountDirectory.url(root: localDataRoot, accountKey: $0).lastPathComponent }
+    static func forget(besides folder: URL? = nil, root: URL) -> Bool {
+        let accounts = root.appending(path: "Accounts", directoryHint: .isDirectory)
         var removed = true
-        for folder in (try? FileManager.default.contentsOfDirectory(atPath: accounts.path)) ?? [] where folder != kept {
-            let file = accounts.appending(path: folder).appending(path: Self.openTabsFile)
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: accounts.path)) ?? []
+        where name != folder?.lastPathComponent {
+            let file = accounts.appending(path: name).appending(path: fileName)
             do { try FileManager.default.removeItem(at: file) } catch CocoaError.fileNoSuchFile {} catch {
                 if FileManager.default.fileExists(atPath: file.path) { removed = false }
             }
         }
         return removed
+    }
+}
+
+extension AppModel {
+    /// Brings back the tabs `account` left open. `assets` is nil when the saved files could not be listed.
+    func restoreTabs(of account: Account, assets: [LocalAsset]?) {
+        SavedTabs.forget(besides: account.folder, root: localDataRoot)
+        let saved = assets.map { Dictionary($0.map { ($0.id, $0) }, uniquingKeysWith: { $1 }) }
+        let file = saved.map { saved in
+            { (tab: OpenTabs.Tab) -> URL? in
+                let plan = account.school.examPlanFile
+                if tab.id == Self.examPlanTabID, FileManager.default.fileExists(atPath: plan.path) { return plan }
+                return saved[tab.id].flatMap(account.files.store.fileURLIfPresent)
+            }
+        }
+        account.tabs.restore(file: file, pageStopped: pageStopped, settleDelay: openTabsSettleDelay) { navigation.tabsRestored() }
     }
 }

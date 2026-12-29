@@ -32,33 +32,29 @@ import Testing
 
     @Test func aTopicThatComesBackAfterAnotherGetsAnotherSectionNamedTheSame() {
         let layout = F.layout(Self.overlapping)
-        #expect(layout.sections.map(\.name) == [
+        #expect(layout.sections.map(\.entries[0].caption) == [
             "Course-wide", "Introduction", "Exercise classes", "Introduction", "Methods", "Exercise classes", "Methods",
             "Exercise classes", "Methods",
         ])
         // Every section of one topic shares its topic key, and folds under its own id.
         #expect(Set(layout.sections.map(\.id)).count == layout.sections.count)
-        #expect(layout.sections.filter { $0.name == "Methods" }.map(\.topicKey) == ["t3", "t3", "t3"])
+        #expect(layout.sections.filter { $0.entries[0].caption == "Methods" }.map(\.topicKey) == ["t3", "t3", "t3"])
     }
 
-    @Test func aTermLongPlanHoldsNeitherTheNextPlanNorTheNowLine() {
+    @Test func aTermLongPlanIsNotTheNextOne() {
         let layout = F.layout(Self.overlapping)
         #expect(layout.nextPlanID == 31)
         #expect(layout.entriesInOrder.first { $0.id == 90 }?.phase == .future)
-        // The line sits above the first plan that is still to come, below the last one that is over.
-        let methods = layout.sections.filter { $0.name == "Methods" }
-        #expect(layout.now == .beforeSection(methods[1].id))
         #expect(layout.landingPlanID == 21)
     }
 
-    @Test func theNowLineStillShowsWhenOnlyATermLongPlanComesFirst() {
+    @Test func aTermLongPlanThatComesFirstLeavesTheNextOneNext() {
         let plans = [
             F.plan(1, "Term plan", start: "2026-08-24T22:01:00Z", stop: "2026-12-31T22:59:00Z"),
             F.plan(2, "Done", start: "2026-09-01T08:00:00Z", stop: "2026-09-01T10:00:00Z"),
             F.plan(3, "Coming", start: "2026-10-27T08:00:00Z", stop: "2026-10-27T10:00:00Z"),
         ]
         let layout = F.layout(plans)
-        #expect(layout.now == .beforeEntry(sectionID: layout.sections[0].id, index: 2))
         #expect(layout.nextPlanID == 3)
     }
 
@@ -69,7 +65,6 @@ import Testing
         ]
         let layout = F.layout(plans)
         #expect(layout.entriesInOrder.first { $0.id == 1 }?.phase == .past)
-        #expect(layout.now == .beforeEntry(sectionID: layout.sections[0].id, index: 1))
     }
 
     @Test func plansOnTheSameStartInstantKeepTheOrderTheSiteGave() {

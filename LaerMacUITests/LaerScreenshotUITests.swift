@@ -10,15 +10,16 @@ final class LaerScreenshotUITests: XCTestCase {
 
     func testScreensLight() { walk(appearance: "Light") }
     func testScreensDark() { walk(appearance: "Dark") }
+    func testSmallestWindowLight() { smallestWindow(appearance: "Light") }
+    func testSmallestWindowDark() { smallestWindow(appearance: "Dark") }
 
     func testReadmeShowcase() {
         for (appearance, name) in [("Light", "screenshot-light"), ("Dark", "screenshot-dark")] {
             let app = XCUIApplication()
             app.launchArguments += [
-                "-ApplePersistenceIgnoreState", "YES", "-LaerUITestReset", "YES", "-LaerUseNewUI", "NO",
+                "-ApplePersistenceIgnoreState", "YES", "-LaerUITestReset", "YES",
                 "-LaerFixtureMode", "YES", "-LaerFixtureShowcase", "YES",
                 "-LaerUITestAppearance", appearance,
-                "-viewerPagesLocked", "NO",
                 "-LaerUITestWindowSize", "1200x780",
             ]
             app.launch()
@@ -33,9 +34,8 @@ final class LaerScreenshotUITests: XCTestCase {
     private func walk(appearance: String) {
         let app = XCUIApplication()
         app.launchArguments += [
-            "-ApplePersistenceIgnoreState", "YES", "-LaerUITestReset", "YES", "-LaerUseNewUI", "NO",
+            "-ApplePersistenceIgnoreState", "YES", "-LaerUITestReset", "YES",
             "-LaerFixtureMode", "YES", "-LaerFixtureStress", "YES", "-LaerUITestAppearance", appearance,
-            "-viewerPagesLocked", "NO",
             // The window comes back at the size the last run left it, and the dark walk ends at the
             // smallest; a set size keeps each walk independent of the one before.
             "-LaerUITestWindowSize", "1180x760",
@@ -46,8 +46,9 @@ final class LaerScreenshotUITests: XCTestCase {
         settle()
         shot(app, "\(appearance) 01 Home")
 
-        click(any["rail.upcoming"])
-        click(app.buttons["All courses"])
+        app.menuBars.menuBarItems["Go"].click()
+        click(app.menuBars.menuItems["Assignments"].firstMatch)
+        click(any["tab.All courses"].firstMatch)
         shot(app, "\(appearance) 02 Upcoming")
 
         click(any["rail.calendar"])
@@ -59,7 +60,15 @@ final class LaerScreenshotUITests: XCTestCase {
 
         click(any["sidebar.course.14"])
         shot(app, "\(appearance) 05 Course plans")
-        app.scrollViews.firstMatch.scroll(byDeltaX: 0, deltaY: -1200)
+        // Over the plans: the window's first scroll view is the sidebar.
+        let file = any["course.file.LearningToolElement-7001"].firstMatch
+        XCTAssertTrue(file.waitForExistence(timeout: 10), "The plan's first file did not show")
+        let before = file.frame
+        app.windows.firstMatch.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: before.midX - app.windows.firstMatch.frame.minX, dy: app.windows.firstMatch.frame.height * 0.6))
+            .scroll(byDeltaX: 0, deltaY: -1200)
+        settle()
+        XCTAssertFalse(file.exists && file.frame == before, "The plans did not scroll")
         shot(app, "\(appearance) 06 Course plans scrolled")
 
         click(any["tab.Updates"])
@@ -86,16 +95,25 @@ final class LaerScreenshotUITests: XCTestCase {
         shot(app, "\(appearance) 11 Palette no results")
         field.typeKey(.escape, modifierFlags: [])
 
-        click(any["sidebar.course.11"].exists ? any["sidebar.course.11"] : any["sidebar.course.12"])
-        click(any["tab.Files"])
-        click(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'Syllabus.pdf'")).firstMatch)
+        click(any["sidebar.course.12"])
+        click(any["course.file.LearningToolElement-702"].firstMatch)
         settle(2)
         shot(app, "\(appearance) 12 File open")
-        // Smallest window: drag the bottom-right corner up and left as far as it goes.
-        let window = app.windows.firstMatch
-        window.coordinate(withNormalizedOffset: CGVector(dx: 0.999, dy: 0.999))
-            .press(forDuration: 0.2, thenDragTo: window.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.1)))
+    }
+
+    /// The smallest window, with a file open. Launched at that size: macOS ignores a simulated drag of a window's corner.
+    private func smallestWindow(appearance: String) {
+        let app = XCUIApplication()
+        app.launchArguments += [
+            "-ApplePersistenceIgnoreState", "YES", "-LaerUITestReset", "YES",
+            "-LaerFixtureMode", "YES", "-LaerFixtureStress", "YES", "-LaerFixtureOpenReader", "YES",
+            "-LaerUITestAppearance", appearance, "-LaerUITestWindowSize", "400x300",
+        ]
+        app.launch()
+        let any = app.descendants(matching: .any)
+        XCTAssertTrue(any["viewer.pdf"].firstMatch.waitForExistence(timeout: 15), "The file did not open")
         settle(1.5)
+        XCTAssertLessThan(app.windows.firstMatch.frame.width, 700, "The window is not at its smallest")
         shot(app, "\(appearance) 13 Minimum window with file")
 
         // Keyboard focus ring.

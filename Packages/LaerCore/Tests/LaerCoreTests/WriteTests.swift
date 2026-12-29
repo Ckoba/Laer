@@ -244,6 +244,7 @@ private let emptyOK = ReadResponse(status: 200, contentType: "application/json",
         }
         #expect(transport.writes.map(\.routeTemplate) == ["fileupload/temp/v1"])
         #expect(ItslearningWriter.failureMessage(for: WriteError.refused) == "itslearning refused this. Nothing changed.")
+        #expect(ItslearningWriter.failureMessage(for: WriteError.ownerUnconfirmed).hasSuffix("Nothing was sent."))
     }
 
     @Test func assignmentSubmissionRespectsDeadlineAndPermissions() throws {
@@ -352,29 +353,6 @@ private let emptyOK = ReadResponse(status: 200, contentType: "application/json",
         try await ItslearningWriter(transport: transport).toggleFavorite(courseId: 11)
         #expect(transport.writes.first?.body == WriteBody.none)
         #expect(transport.writes.first?.encodedBody() == nil)
-    }
-
-    @Test func personalUploadSavesIntoFolder() async throws {
-        let transport = recorder([
-            "yourfiles/files/temp/v1": .json(#"{"Id": "u1", "Name": "cv.pdf", "MimeType": "application/pdf", "SignedFileRepoId": "s1", "Signature": "sig"}"#),
-            "yourfiles/private/folders/{id}/files/v1": .json(#"[{"FileId": 6, "Name": "cv.pdf", "FileSize": 12, "FolderId": 3}]"#),
-        ])
-        let saved = try await ItslearningWriter(transport: transport)
-            .uploadPersonalFile(UploadPart(fileName: "cv.pdf", contentType: "application/pdf", data: Data("%PDF".utf8)), folderId: 3)
-        #expect(saved.first?.fileId == 6)
-        let body = try #require(try jsonObject(transport.writes.last) as? [[String: Any]])
-        #expect(body.first?["Id"] as? String == "u1")
-    }
-
-    @Test func rejectedPersonalUploadStopsBeforeSaving() async throws {
-        let transport = recorder([
-            "yourfiles/files/temp/v1": .json(#"[{"Id": "u1", "Error": "Too large"}]"#),
-        ])
-        await #expect(throws: WriteError.uploadRejected) {
-            try await ItslearningWriter(transport: transport)
-                .uploadPersonalFile(UploadPart(fileName: "big.bin", contentType: "application/octet-stream", data: Data([1])), folderId: 3)
-        }
-        #expect(transport.writes.count == 1)
     }
 }
 

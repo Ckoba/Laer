@@ -1,4 +1,5 @@
 import AppKit
+import Testing
 import XCTest
 import ApplicationServices
 @testable import Laer
@@ -67,6 +68,11 @@ enum AccessibilityTree {
         return visit(view)
     }
 
+    /// The first element under `view` with this accessibility identifier.
+    static func identified(_ identifier: String, in view: NSView) -> AnyObject? {
+        first(in: view) { $0.accessibilityIdentifier?() == identifier }
+    }
+
     /// The text the elements under `view` present: labels, titles and string values (a text view's text).
     /// Reads what is laid out in the view tree, the way VoiceOver would, without recognising pixels.
     static func texts(in view: NSView) -> [String] {
@@ -107,6 +113,18 @@ enum AccessibilityTree {
     }
 }
 
+/// The scroll bars this Mac would have with a trackpad (overlay) or a mouse (legacy), until the closure returned is
+/// called. SwiftUI gives a legacy bar its room after the first layout, so the style must be there before the page is.
+@MainActor func preferScrollBars(_ style: NSScroller.Style) throws -> () -> Void {
+    let method = try #require(class_getClassMethod(NSScroller.self, #selector(getter: NSScroller.preferredScrollerStyle)))
+    let answer: @convention(block) (AnyObject) -> Int = { _ in style.rawValue }
+    let block = imp_implementationWithBlock(answer), original = method_setImplementation(method, block)
+    return {
+        method_setImplementation(method, original)
+        imp_removeBlock(block)
+    }
+}
+
 /// The test bundle's principal class. XCTest creates it on the main thread when it loads the bundle,
 /// before any XCTest or Swift Testing test runs, so every hosted view sees the accessibility tree.
 @objc(LaerMacTestsSetup)
@@ -118,21 +136,13 @@ final class LaerMacTestsSetup: NSObject {
             AccessibilityTree.activate()
             DisplaySettings.pinReduceMotion(false)
         }
-        StoredPreferences.startClassic()
     }
 }
 
-/// What a live run of the `.tests` app chose stays in the test container it shares with the specs. Specs build on the
-/// classic interface and give a view its own defaults suite when they want the new one, so the run stores Classic. (Pinning it in the argument domain would override those suites too.)
 enum StoredPreferences {
-    /// The test app, never the real one: its id ends in `.tests`, or in `.tests-2` and so on for the extra hosts
-    /// `tools/test-shards.py` starts.
-    static var isTestApp: Bool { Bundle.main.bundleIdentifier?.contains(/\.tests(-\d)?$/) == true }
-
-    static func startClassic() {
-        guard isTestApp else { return }
-        UserDefaults.standard.set(false, forKey: HomeInterface.preferenceKey)
-    }
+    /// The test app, never the real one: its id ends in `.tests` on GitHub and in `.tests-<checkout key>` here, with `-2` and so on
+    /// for the extra hosts of a full run.
+    static var isTestApp: Bool { Bundle.main.bundleIdentifier?.contains(/\.tests(-[0-9a-f]{10})?(-\d)?$/) == true }
 }
 
 /// The Mac's display accessibility settings, pinned for the test process so a spec reads the same on every

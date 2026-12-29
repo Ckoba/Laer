@@ -126,14 +126,10 @@ import LaerFixtures
             let answer = try await $0.assignmentAnswer(elementId: 1, personId: 2)
             return [answer.submitted] + (answer.files ?? []).map(\.lastModified)
         },
-        Route(template: "courses/{id}/participants/v3", rule: .zonelessInMacZone,
-              body: #"{"EntityArray":[{"PersonId":1,"LastVisited":@D}],"Total":1}"#) {
-            try await $0.participants(courseId: 11).items.map(\.lastVisited)
-        },
         Route(template: "instantmessages/messagethreads/v4", rule: .zonelessInMacZone,
-              body: #"{"Threads":{"EntityArray":[{"InstantMessageThreadId":1,"Created":@D,"LastMessage":{"MessageId":2,"Created":@D},"Messages":{"EntityArray":[{"MessageId":3,"Created":@D}]}}],"Total":1},"HasMore":false}"#) {
+              body: #"{"Threads":{"EntityArray":[{"InstantMessageThreadId":1,"LastMessage":{"MessageId":2,"Created":@D},"Messages":{"EntityArray":[{"MessageId":3,"Created":@D}]}}],"Total":1},"HasMore":false}"#) {
             try await $0.messageThreads().threads.flatMap {
-                [$0.created, $0.lastMessage?.created] + ($0.recentMessages?.items ?? []).map(\.created)
+                [$0.lastMessage?.created] + ($0.recentMessages?.items ?? []).map(\.created)
             }
         },
         Route(template: "instantmessages/messagethreads/{id}/messages/v3", rule: .zonelessInMacZone,

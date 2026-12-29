@@ -111,18 +111,16 @@ struct ReaderZoomProbeTests {
         try await withTestModel { model in
             let (preferences, suite) = try makeTestDefaults("LaerZoomProbe")
             defer { discardTestDefaults(preferences, suite: suite) }
-            preferences.set(true, forKey: HomeInterface.preferenceKey)
-            model.viewerItem = ViewerItem(id: "tides", title: "Tides.pdf", fileURL: url)
+            model.reader.item = ViewerItem(id: "tides", title: "Tides.pdf", fileURL: url)
             let host = NSHostingView(rootView: MainView().environment(model).environment(Updater()).defaultAppStorage(preferences))
             window.contentView = host
             window.orderBack(nil)
-            func find(_ view: NSView) -> LaerPDFView? { (view as? LaerPDFView) ?? view.subviews.lazy.compactMap(find).first }
-            try await wait { (find(host)?.document?.pageCount ?? 0) > 0 }
+            try await wait { (host.views(LaerPDFView.self).first?.document?.pageCount ?? 0) > 0 }
             if name.hasPrefix("focus") {
-                model.setReaderFocused(true)
-                try await wait { (find(host)?.frame.width ?? 0) > 1100 && find(host)?.titleFade != nil }
+                model.reader.setFocused(true)
+                try await wait { (host.views(LaerPDFView.self).first?.frame.width ?? 0) > 1100 && host.views(LaerPDFView.self).first?.titleFade != nil }
             }
-            try await body(try #require(find(host)), window, url)
+            try await body(try #require(host.views(LaerPDFView.self).first), window, url)
         }
     }
 

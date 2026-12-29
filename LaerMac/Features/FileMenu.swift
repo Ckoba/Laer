@@ -7,8 +7,6 @@ struct FileMenu: View {
     @Environment(AppModel.self) private var model
     @AppStorage(LaerScenePreferences.showsReaderControlsKey) private var showsReaderControls = true
     let item: ViewerItem
-    let onToggleFull: (() -> Void)?
-    let usesNewUI: Bool
     let controller: PDFController?
     @Environment(\.openURL) private var openURL
     @AppStorage(ReaderPageAppearance.key) private var pageAppearance = ReaderPageAppearance.matchAppearance
@@ -19,24 +17,17 @@ struct FileMenu: View {
     private var converted: URL? { model.office.pdf(for: item.id, source: item.fileURL) }
     private var showsOriginal: Bool { model.office.showsOriginal(item.id) }
 
-    private var targetSize: CGFloat { usesNewUI ? ReaderChrome.actionTarget : Size.controlSmall }
-    private var idleColor: Color { usesNewUI ? .readerChromeSecondary : .textMuted }
-
     var body: some View {
         Menu {
-            if usesNewUI { redesignedItems } else { classicItems }
+            items
         } label: {
             Image(systemName: Symbol.actions)
                 .symbolRenderingMode(.hierarchical)
-                .font(usesNewUI ? Type.t13 : .system(size: 13))
-                .foregroundStyle(isHovering || (usesNewUI && isFocused) ? Color.text : idleColor)
-                .frame(width: targetSize, height: targetSize)
+                .font(ReaderChrome.glyph(Symbol.actions))
+                .foregroundStyle(isHovering || isFocused ? Color.text : .readerChromeSecondary)
+                .frame(width: ReaderChrome.actionTarget, height: ReaderChrome.actionTarget)
                 .background {
-                    if usesNewUI {
-                        Capsule().fill(isHovering || isFocused ? Color.hover : Color.clear)
-                    } else {
-                        RoundedRectangle(cornerRadius: Radius.m, style: .continuous).fill(isHovering ? Color.hover : Color.clear)
-                    }
+                    Capsule().fill(isHovering || isFocused ? Color.hover : Color.clear)
                 }
                 .contentShape(Rectangle())
         }
@@ -48,39 +39,9 @@ struct FileMenu: View {
         .fixedSize()
         .focusEffectDisabled()
         .focused($isFocused)
-        .overlay {
-            if isFocused && !usesNewUI {
-                RoundedRectangle(cornerRadius: Radius.m + 2, style: .continuous)
-                    .strokeBorder(Color.accent, lineWidth: 2)
-                    .padding(-4)
-                    .allowsHitTesting(false)
-            }
-        }
         .highlightOnHover { isHovering = $0 }
         .accessibilityLabel("File actions")
         .help("File actions")
-    }
-
-    @ViewBuilder private var classicItems: some View {
-        Button(model.viewerIsFull ? "Exit full size" : "Full size") {
-            if let onToggleFull { onToggleFull() } else { model.setReaderFull(!model.viewerIsFull) }
-        }
-        if item.supportsPDFConversion, converted != nil {
-            Button(showsOriginal ? "View as PDF" : (item.isWord ? "View as Word" : "View as PowerPoint")) {
-                model.office.setShowsOriginal(!showsOriginal, for: item.id)
-            }
-        }
-        Divider()
-        Button("Copy file", action: copyFile)
-        Button("Show in Finder") {
-            guard let named = ViewerFiles.namedCopy(of: source, title: item.title) else { return }
-            NSWorkspace.shared.activateFileViewerSelecting([named])
-        }
-        // Only known document and media formats open directly; anything else is shown in Finder.
-        if let original = item.fileURL, DownloadStore.canOpenDirectlyInDefaultApp(pathExtension: original.pathExtension) {
-            Button("Open in default app") { openInDefaultApp(original) }
-        }
-        Button("Export…") { export() }
     }
 
     private var originalModeTitle: String {
@@ -90,12 +51,12 @@ struct FileMenu: View {
         return String(localized: "View as PowerPoint")
     }
 
-    private var resource: Resource? { model.recentFiles.first { $0.id == item.id }?.resource }
+    private var resource: Resource? { model.account?.files.recent.first { $0.id == item.id }?.resource }
     private var websiteURL: URL? { model.absoluteURL(resource?.url) ?? model.absoluteURL(resource?.contentUrl) }
 
     private var cleanTitle: String { ViewerFiles.baseName(item.title, of: item.fileURL) }
 
-    @ViewBuilder private var redesignedItems: some View {
+    @ViewBuilder private var items: some View {
         Text(item.typeAndSize)
         Divider()
         if item.supportsPDFConversion, converted != nil {
@@ -106,15 +67,7 @@ struct FileMenu: View {
             }
             Divider()
         }
-        if let controller, controller.allowsRotation {
-            Button {
-                if let page = controller.view.currentPage { controller.rotate(pages: [page], by: 90) }
-            } label: { Label("Rotate", systemImage: Symbol.rotate) }
-            Button { controller.rotate(pages: nil, by: 90) } label: { Label("Rotate All", systemImage: Symbol.rotate) }
-            Button(action: controller.resetRotation) { Label("Reset Rotation", systemImage: Symbol.resetRotation) }
-                .disabled(!controller.hasRotation)
-            Divider()
-        }
+        if let controller { RotationItems(controller: controller) }
         if let original = item.fileURL, DownloadStore.canOpenDirectlyInDefaultApp(pathExtension: original.pathExtension) {
             Button { openInDefaultApp(original) } label: {
                 Label(NewHomeLectureFileOpen.menuTitle(pathExtension: original.pathExtension, localFile: original),
@@ -173,7 +126,7 @@ struct FileMenu: View {
             choices = showsOriginal ? [original, converted] : [converted, original]
         }
         let picker = ExportFormatPicker(panel: panel, choices: choices)
-        panel.nameFieldStringValue = "\(name).\(choices[0].pathExtension)"
+        panel.nameFieldStringValue = ViewerFiles.name(name, like: choices[0])
         if choices.count > 1 { panel.accessoryView = picker.view }
         guard panel.runModal() == .OK, let destination = panel.url else { return }
         // Turned pages leave the app as they look on screen.
@@ -232,5 +185,23 @@ final class ExportFormatPicker: NSObject {
             name = name.deletingPathExtension as NSString
         }
         panel.nameFieldStringValue = "\(name).\(selected.pathExtension)"
+    }
+}
+
+/// Watches the file itself. The menu is not made again when a page turns, and Reset Rotation stayed off until the tab was
+/// left and shown again.
+private struct RotationItems: View {
+    @ObservedObject var controller: PDFController
+
+    var body: some View {
+        if controller.allowsRotation {
+            Button {
+                if let page = controller.view.currentPage { controller.rotate(pages: [page], by: 90) }
+            } label: { Label("Rotate", systemImage: Symbol.rotate) }
+            Button { controller.rotate(pages: nil, by: 90) } label: { Label("Rotate All", systemImage: Symbol.rotate) }
+            Button(action: controller.resetRotation) { Label("Reset Rotation", systemImage: Symbol.resetRotation) }
+                .disabled(!controller.hasRotation)
+            Divider()
+        }
     }
 }

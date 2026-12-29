@@ -3,7 +3,7 @@ import Combine
 import LaerCore
 import SwiftUI
 
-/// The redesigned status item builds a native menu at the start of each tracking session.
+/// The status item builds a native menu at the start of each tracking session.
 @MainActor
 final class NewMenuBar: NSObject, NSMenuDelegate {
     private let model: AppModel
@@ -30,8 +30,7 @@ final class NewMenuBar: NSObject, NSMenuDelegate {
 
     private func updateStatusItem() {
         let defaults = UserDefaults.standard
-        let visible = HomeInterface.usesNewUI(in: defaults)
-            && (defaults.object(forKey: LaerScenePreferences.showsMenuBarKey) as? Bool ?? true)
+        let visible = defaults.object(forKey: LaerScenePreferences.showsMenuBarKey) as? Bool ?? true
         if visible, statusItem == nil {
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
             item.button?.image = image(Symbol.course, description: "Laer")
@@ -67,11 +66,11 @@ final class NewMenuBar: NSObject, NSMenuDelegate {
         switch model.authState {
         case .ready:
             addLectures(to: menu, now: now)
-            if !model.studyLinks.isEmpty {
+            if model.account?.school.links.isEmpty == false {
                 menu.addItem(.separator())
                 let links = NSMenu(title: String(localized: "Links"))
                 links.autoenablesItems = false
-                for link in model.studyLinks {
+                for link in model.account?.school.links ?? [] {
                     let entry = item(link.title) { [model] in model.open(link) }
                     entry.image = image(link.icon)
                     entry.isEnabled = link.url != nil
@@ -95,10 +94,10 @@ final class NewMenuBar: NSObject, NSMenuDelegate {
     }
 
     private func addLectures(to menu: NSMenu, now: Date) {
-        let lectures = model.upcomingLectures(limit: Self.lectureLimit, now: now)
+        let lectures = model.account?.content.upcomingLectures(limit: Self.lectureLimit, now: now) ?? []
         guard let next = lectures.first else {
-            let hasCourses = !model.activeCourses.isEmpty
-            let state = hasCourses ? model.upcomingPlansState : model.coursesState
+            let hasCourses = !(model.account?.courses.active ?? []).isEmpty
+            let state = (hasCourses ? model.account?.content.upcomingPlansState : model.account?.courses.state) ?? CollectionState()
             let title: String
             switch state.phase {
             case .loading: title = String(localized: "Loading lectures…")
@@ -197,13 +196,13 @@ final class NewMenuBar: NSObject, NSMenuDelegate {
         let shown = reading.isResource == false ? title : NewMaterialFileRow.displayName(title)
         let entry = openLectureItem(shown, lecture: lecture, reading: reading)
         let key = Resource(planElement: reading, courseId: lecture.course.courseId).id
-        if model.downloadStates[key] == .downloading {
+        if model.account?.files.states[key] == .downloading {
             entry.image = image(Symbol.appUpdate, description: String(localized: "Downloading"))
             entry.toolTip = String(localized: "Downloading")
         } else {
             let symbol = reading.isResource == false ? Symbol.link : Symbol.file(extension: (title as NSString).pathExtension)
             entry.image = image(symbol)
-            if model.savedAssets[key] != nil {
+            if model.account?.files.saved[key] != nil {
                 entry.state = .on
                 entry.toolTip = String(localized: "Saved")
             }
@@ -213,11 +212,11 @@ final class NewMenuBar: NSObject, NSMenuDelegate {
 
     /// The plan feed carries no rooms. Only use calendar locations for events matched to these plans.
     func refreshRooms(now: Date) async {
-        guard ParityGate.personalCalendar, case .ready = model.authState else { return }
+        guard case .ready = model.authState else { return }
         let session = CollectionSession(model)
-        await model.loadActivePlans()
+        await model.account?.content.loadActivePlans()
         guard !Task.isCancelled, session.isCurrent(model) else { return }
-        let starts = model.upcomingLectures(limit: Self.lectureLimit, now: now).compactMap(\.start)
+        let starts = (model.account?.content.upcomingLectures(limit: Self.lectureLimit, now: now) ?? []).compactMap(\.start)
         let weeks = Set(starts.map { ScheduleWeek.start(of: $0) })
         if roomSession != session {
             roomSession = session
@@ -244,7 +243,7 @@ final class NewMenuBar: NSObject, NSMenuDelegate {
         let events = refreshed ?? model.scheduleWeeks.cachedEvents(for: week) ?? []
         return events.lazy.filter { event in
             ScheduledEventText(event: event, courses: [lecture.course]).courseId == lecture.course.courseId
-                && self.model.plan(for: event, courseId: lecture.course.courseId)?.id == lecture.plan.id
+                && self.model.account?.content.plan(for: event, courseId: lecture.course.courseId)?.id == lecture.plan.id
         }.min {
             abs(($0.fromDate ?? .distantFuture).timeIntervalSince(start))
                 < abs(($1.fromDate ?? .distantFuture).timeIntervalSince(start))
@@ -281,14 +280,17 @@ final class NewMenuBar: NSObject, NSMenuDelegate {
 
 struct ConnectNewMenuBar: ViewModifier {
     let menuBar: NewMenuBar
+    let delegate: LaerAppDelegate
     @Environment(\.openWindow) private var openWindow
 
     func body(content: Content) -> some View {
         content.onAppear {
-            menuBar.connect {
+            let showWindow: () -> Void = {
                 openWindow(id: "main")
                 NSApp.activate()
             }
+            menuBar.connect(showWindow: showWindow)
+            delegate.showWindow = showWindow
         }
     }
 }

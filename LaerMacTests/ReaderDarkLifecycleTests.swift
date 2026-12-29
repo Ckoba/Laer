@@ -21,9 +21,7 @@ final class ReaderDarkLifecycleTests {
         let view = LaerPDFView(frame: frame)
         view.displayMode = .singlePageContinuous
         view.autoScales = true
-        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.contentView = view
+        let window = unshownWindow(view, frame.width, frame.height, .borderless)
         window.orderBack(nil)
         defer { window.orderOut(nil); window.contentView = nil }
 
@@ -73,9 +71,7 @@ final class ReaderDarkLifecycleTests {
         let view = LaerPDFView(frame: frame)
         view.displayMode = .singlePageContinuous
         view.autoScales = true
-        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.contentView = view
+        let window = unshownWindow(view, frame.width, frame.height, .borderless)
         window.orderBack(nil)
         defer { window.orderOut(nil); window.contentView = nil }
 
@@ -203,12 +199,10 @@ final class ReaderDarkLifecycleTests {
         let frame = CGRect(x: 0, y: 0, width: 700, height: 480)
         let viewA = LaerPDFView(frame: frame)
         let viewB = LaerPDFView(frame: frame)
-        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
         let container = NSView(frame: frame)
         container.addSubview(viewA)
         container.addSubview(viewB)
-        window.contentView = container
+        let window = unshownWindow(container, frame.width, frame.height, .borderless)
         window.orderBack(nil)
         defer { window.orderOut(nil); window.contentView = nil }
 
@@ -261,7 +255,12 @@ final class ReaderDarkLifecycleTests {
         // The closed PDF is opened again: a tile begun before must not stand in for the one asked for since.
         let (again, _) = store.claim(dropped.map { ($0, true) }, except: nil)
         #expect(again == Set(dropped))
-        for key in [kept[0], kept[1], dropped[0]] { store.finish(key, generation: generation, nil) }
+        let tile = grid.tile(column: 0, row: 0)
+        let image = try #require(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                           space: CGColorSpaceCreateDeviceRGB(),
+                                           bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue)?.makeImage())
+        let drawn = ReaderPDFDarkRenderer.Tile(image: image, pixels: tile.clip.applying(tile.ctm), ctm: tile.ctm)
+        for key in [kept[0], kept[1], dropped[0]] { store.finish(key, generation: generation, drawn) }
         #expect(store.prepared == Set(kept))
     }
 
@@ -303,9 +302,7 @@ final class ReaderDarkLifecycleTests {
         let view = LaerPDFView(frame: frame)
         view.displayMode = .singlePageContinuous
         view.autoScales = true
-        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.contentView = view
+        let window = unshownWindow(view, frame.width, frame.height, .borderless)
         window.orderBack(nil)
         defer { window.orderOut(nil); window.contentView = nil }
 
@@ -382,13 +379,13 @@ final class ReaderDarkLifecycleTests {
             defer { files.forEach { try? FileManager.default.removeItem(at: $0) } }
             let item = ViewerItem(id: "same", title: "Same.pdf", fileURL: files[0])
             if !closingTheWholeReader {
-                model.viewerItem = ViewerItem(id: "other", title: "Other.pdf", fileURL: files[1])
+                model.reader.item = ViewerItem(id: "other", title: "Other.pdf", fileURL: files[1])
             }
-            model.viewerItem = item
+            model.reader.item = item
             try await waitUntil("first open loads") { self.shownView(files[0], in: host)?.document != nil }
 
-            if closingTheWholeReader { model.closeViewer() } else { model.closeTab(item) }
-            model.viewerItem = item
+            if closingTheWholeReader { model.reader.close() } else { model.reader.closeTab(item) }
+            model.reader.item = item
 
             try await waitUntil("reopened file shows its pages") {
                 guard let view = self.shownView(files[0], in: host) else { return false }
@@ -409,27 +406,27 @@ final class ReaderDarkLifecycleTests {
             let files = try [makeFile(), makeFile()]
             defer { files.forEach { try? FileManager.default.removeItem(at: $0) } }
             let items = files.enumerated().map { ViewerItem(id: "tab-\($0)", title: "Tab \($0).pdf", fileURL: $1) }
-            model.viewerItem = items[0]
+            model.reader.item = items[0]
             try await waitUntil("first tab loads") { self.shownView(files[0], in: host)?.document != nil }
             let view = try #require(shownView(files[0], in: host))
             let document = try #require(view.document as? LaerPDFDocument)
             let page = try #require(document.page(at: 0) as? LaerPDFPage)
             try await waitUntil("first tab builds its map") { page.holdsMap }
 
-            model.viewerItem = items[1]
+            model.reader.item = items[1]
             try await waitUntil("first tab hides") { view.isShelved }
             #expect(document.pageStyle.tiles.visibleRects.withLock { $0.isEmpty }, "A hidden tab has no pages to prepare")
             #expect(view.document === document)
             page.releaseMap()
 
-            model.viewerItem = items[0]
+            model.reader.item = items[0]
             try await waitUntil("first tab comes back") { view.isInTab }
             #expect(shownView(files[0], in: host) === view)
             #expect(view.document === document)
             #expect(!document.pageStyle.isWorkCancelled)
             try await waitUntil("first tab builds its map again") { page.holdsMap }
 
-            model.closeTab(items[0])
+            model.reader.closeTab(items[0])
             try await waitUntil("the closed tab lets its document go") { view.document == nil }
             #expect(document.pageStyle.isWorkCancelled)
         }
@@ -450,9 +447,7 @@ final class ReaderDarkLifecycleTests {
         view.displayMode = .singlePageContinuous
         view.autoScales = true
         view.shelf = shelf
-        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.contentView = content
+        let window = unshownWindow(content, frame.width, frame.height, .borderless)
         content.addSubview(shelf)
         content.addSubview(view)
         window.orderBack(nil)
@@ -601,12 +596,12 @@ final class ReaderDarkLifecycleTests {
         try await withDarkReader(inSplit: true) { model, host in
             let file = try makeFile()
             defer { try? FileManager.default.removeItem(at: file) }
-            model.viewerItem = ViewerItem(id: "slide", title: "Slide.pdf", fileURL: file)
+            model.reader.item = ViewerItem(id: "slide", title: "Slide.pdf", fileURL: file)
             try await waitUntil("the file loads") { self.shownView(file, in: host)?.document != nil }
             let view = try #require(shownView(file, in: host))
             let document = try #require(view.document as? LaerPDFDocument)
 
-            withAnimation(.linear(duration: 0.5)) { model.closeViewer() }
+            withAnimation(.linear(duration: 0.5)) { model.reader.close() }
             host.layoutSubtreeIfNeeded()
             #expect(view.window != nil, "The reader should still be sliding out")
             var blank = false
@@ -686,17 +681,17 @@ final class ReaderDarkLifecycleTests {
                                   backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.appearance = NSAppearance(named: .darkAqua)
-            let sweep = ReaderSweepLayout(windowWidth: 760, sidebarWidth: 0, preferredReaderWidth: nil, progress: 0)
+            let sweep = ReaderSweepLayout(windowWidth: 760, sidebarWidth: 0, preferredReaderShare: nil, progress: 0)
             let reader = inSplit
                 ? AnyView(ViewerSplit(sweep: sweep) { Color.clear })
-                : AnyView(FileViewerHost(onToggleFull: {}))
+                : AnyView(FileViewerHost())
             let host = NSHostingView(rootView: reader
                 .environment(model)
                 .defaultAppStorage(preferences))
             window.contentView = host
             window.orderBack(nil)
             defer {
-                model.closeViewer()
+                model.reader.close()
                 window.orderOut(nil)
                 window.contentView = nil
             }

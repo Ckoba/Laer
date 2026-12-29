@@ -58,14 +58,14 @@ struct NewSearchPaletteTests {
 
     @Test func fileMarkersUseTheCurrentBytesAndTheMatchingPage() async throws {
         try await withTestModel { model in
-            await model.loadFolder(courseId: 11, folderId: nil)
+            await model.content.loadFolder(courseId: 11, folderId: nil)
             let folder = AppModel.folderKey(courseId: 11, folderId: nil)
-            let resource = try #require(model.resources[folder]?.first { $0.elementId == 702 })
+            let resource = try #require(model.content.resources[folder]?.first { $0.elementId == 702 })
             let file = SearchHit(resource: resource, courseId: 11, context: nil)
             #expect(!NewSearchPalette.fileMarkers(for: file, in: model).saved)
 
-            await model.download(resource)
-            let asset = try #require(model.savedAssets[resource.id])
+            await model.files.download(resource)
+            let asset = try #require(model.files.saved[resource.id])
             #expect(NewSearchPalette.fileMarkers(for: file, in: model).saved)
             var hit = file
             hit.document = SearchDocumentPosition(resourceKey: resource.id, version: asset.relativePath,
@@ -82,7 +82,7 @@ struct NewSearchPaletteTests {
             #expect(!slide.recognizedText)
             #expect(slide.location == "Slide 9")
 
-            let url = try #require(model.downloads?.fileURLIfPresent(for: asset))
+            let url = try #require(model.account?.files.store.fileURLIfPresent(for: asset))
             try FileManager.default.removeItem(at: url)
             #expect(!NewSearchPalette.fileMarkers(for: file, in: model).saved)
         }
@@ -110,19 +110,22 @@ struct NewSearchPaletteTests {
         #expect(NewSearchPalette.dateText(older, now: now, locale: english, calendar: calendar).contains("2025"))
     }
 
-    @Test func aCourseTokenShowsTheCoursesInitials() {
-        #expect(NewHomeNames.initials("Marine Ecology", locale: Locale(identifier: "en_US")) == "ME")
-        #expect(NewHomeNames.initials("Statistics", locale: Locale(identifier: "en_US")) == "ST")
+    @Test(arguments: [("Pacific/Auckland", "Nov 4"), ("America/Los_Angeles", "Nov 3")])
+    func aDateIsTheDayInTheCalendarsTimeZone(zone: String, expected: String) throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: zone))
+        let evening = try Date("2026-11-03T18:00:00Z", strategy: .iso8601)
+        #expect(NewSearchPalette.dateText(evening, now: evening, locale: Locale(identifier: "en_US"), calendar: calendar) == expected)
     }
 
     @Test(arguments: [ColorScheme.light, .dark])
-    func paletteTextAndGlyphsStayReadableOnTheGlass(scheme: ColorScheme) throws {
+    func paletteTextAndGlyphsStayReadableOnThePanel(scheme: ColorScheme) throws {
         let tokens = NewUITokens(scheme: scheme)
         let appearance = try #require(NSAppearance(named: scheme == .dark ? .darkAqua : .aqua))
-        // Worst cases behind the glass, under the dim: a white page, black and the window's own grounds.
+        // Worst cases behind the panel, under the dim: a white page, black and the window's own grounds.
         for backdrop in [Color.white, Color.black, tokens.canvas, tokens.card] {
             let dimmed = try SRGB(tokens.paletteScrim).over(SRGB(backdrop))
-            let surface = try SRGB(tokens.paletteGlass).over(dimmed)
+            let surface = try SRGB(tokens.floatingFill).over(dimmed)
             for (state, fill) in [("rest", Color.clear), ("selected", tokens.paletteSelection)] {
                 let ground = try SRGB(fill).over(surface)
                 let text = try SRGB(tokens.text).over(ground)
@@ -142,19 +145,40 @@ struct NewSearchPaletteTests {
         }
     }
 
+    /// Search closes on a click beside it. A click on its own empty space, between the controls, must not get through.
+    @Test func aClickOnThePanelsEmptySpaceStaysOnThePanel() async throws {
+        final class Clicks { var beneath = 0 }
+        let clicks = Clicks()
+        let page = ZStack {
+            Button { clicks.beneath += 1 } label: { Color.black.contentShape(Rectangle()) }.buttonStyle(.plain)
+            Color.clear.frame(width: 200, height: 100).modifier(NewPaletteSurface())
+        }
+        let hosted = NewMessagesLayoutTests.Hosted(page, width: 400, height: 300)
+        // A window that is not on screen passes no clicks on.
+        hosted.window.orderBack(nil)
+        defer { hosted.window.orderOut(nil); hosted.close() }
+        hosted.host.layoutSubtreeIfNeeded()
+        func click(_ x: CGFloat, _ y: CGFloat) async throws {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                hosted.window.sendEvent(try NSEvent.mouse(type, at: CGPoint(x: x, y: y), in: hosted.window))
+            }
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        try await click(20, 20)
+        #expect(clicks.beneath == 1, "a click beside the panel reaches what is beneath")
+        try await click(200, 150)
+        #expect(clicks.beneath == 1, "a click on the panel went through it")
+    }
+
     /// The keyboard's Delete key first empties the field; pressed again, it takes the course away.
-    @Test(arguments: [false, true]) func deleteInAnEmptySearchRemovesTheCourse(usesNewUI: Bool) async throws {
+    @Test func deleteInAnEmptySearchRemovesTheCourse() async throws {
         try await withTestModel { model in
-            let before = UserDefaults.standard.object(forKey: HomeInterface.preferenceKey)
-            UserDefaults.standard.set(usesNewUI, forKey: HomeInterface.preferenceKey)
-            defer { UserDefaults.standard.set(before, forKey: HomeInterface.preferenceKey) }
             let state = SearchReturnState(
                 text: "a", scope: .course(11), kind: nil, fileType: nil, selectedID: nil, visibleCount: 60,
                 localHits: [], onlineHits: [], onlineSummary: nil, expandedDocuments: []
             )
             let host = NSHostingView(rootView: CommandPalette(restoring: state).environment(model).environment(model.navigation))
-            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 900, height: 700), styleMask: .titled, backing: .buffered, defer: false)
-            window.contentView = host
+            let window = unshownWindow(host, 900, 700)
             defer { window.contentView = nil }
             @MainActor func namesTheCourse() -> Bool {
                 host.layoutSubtreeIfNeeded()
@@ -178,6 +202,67 @@ struct NewSearchPaletteTests {
             try pressDelete()
             await waitUntil { !namesTheCourse() }
             #expect(!namesTheCourse())
+        }
+    }
+
+    /// Exactly one row is lit, the one Return opens, also after another kind is chosen and the arrows are used.
+    @Test(arguments: [(2, SearchKind.material), (3, .plan)], [0, 2])
+    func oneRowIsLitAfterChoosingAKind(tab: (number: Int, kind: SearchKind), downBefore: Int) async throws {
+        try await withTestModel { model in
+            await model.waitForSearchReadyForTesting()
+            let index = try #require(model.account?.search.index)
+            for kind in [SearchKind.plan, .material, .task] {
+                try await index.update(group: "lit-\(kind.rawValue)", hits: (1...6).map { hit(kind, title: "Zebra \(kind.rawValue) \($0)") }, complete: true)
+            }
+            let host = NSHostingView(rootView: CommandPalette().environment(model).environment(model.navigation))
+            let window = unshownWindow(host, 900, 900)
+            defer { window.contentView = nil }
+            await waitUntil { host.layoutSubtreeIfNeeded(); return window.firstResponder is NSTextView }
+            let editor = try #require(window.firstResponder as? NSTextView)
+
+            /// Each result in view: whether VoiceOver hears it as selected, and whether its fill is drawn.
+            @MainActor func rows() -> [(id: String, spoken: Bool, lit: Bool)] {
+                host.layoutSubtreeIfNeeded()
+                guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return [] }
+                host.cacheDisplay(in: host.bounds, to: bitmap)
+                let scale = CGFloat(bitmap.pixelsWide) / host.bounds.width
+                let found = AccessibilityTree.elements(in: host).compactMap { element -> (String, Bool, CGRect)? in
+                    guard let id = element.accessibilityIdentifier?(), id.hasPrefix("search.result."), element.accessibilityRole?() == .button,
+                          let frame = element.accessibilityFrame?() else { return nil }
+                    return (id, element.isAccessibilitySelected?() == true, host.convert(window.convertFromScreen(frame), from: nil))
+                }
+                func brightness(_ x: CGFloat, _ y: CGFloat) -> CGFloat {
+                    bitmap.colorAt(x: Int(x * scale), y: Int(y * scale))?.usingColorSpace(.sRGB)?.brightnessComponent ?? 0
+                }
+                return found.filter { host.bounds.contains($0.2) }.map { id, spoken, frame in
+                    // The row's fill against the panel just outside it.
+                    (id, spoken, abs(brightness(frame.minX + 4, frame.midY) - brightness(frame.minX - 5, frame.midY)) > 0.01)
+                }
+            }
+            @MainActor func check(_ row: Int, _ what: String) async throws {
+                var last: [(id: String, spoken: Bool, lit: Bool)] = []
+                for _ in 0..<40 {
+                    last = rows()
+                    if last.count > row, last.enumerated().allSatisfy({ $0.element.lit == ($0.offset == row) && $0.element.spoken == ($0.offset == row) }) { return }
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                Issue.record("\(what), row \(row) alone should be lit: \(last.map { "\($0.id) \($0.spoken) \($0.lit)" })")
+            }
+            @MainActor func down() throws {
+                window.sendEvent(try NSEvent.key(String(UnicodeScalar(NSDownArrowFunctionKey)!), 125, [.numericPad, .function], in: window))
+            }
+
+            editor.insertText("zebra", replacementRange: NSRange(location: NSNotFound, length: 0))
+            try await check(0, "under All")
+            for _ in 0..<downBefore { try down() }
+            try await check(downBefore, "under All after Down")
+            #expect(window.performKeyEquivalent(with: try NSEvent.key("\(tab.number)", tab.number == 2 ? 19 : 20, .command, in: window)))
+            await waitUntil { !rows().isEmpty && rows().allSatisfy { $0.id.contains(tab.kind.rawValue) } }
+            try await check(0, "under \(tab.kind)")
+            try down()
+            try await check(1, "under \(tab.kind) after Down")
+            try down()
+            try await check(2, "under \(tab.kind) after Down twice")
         }
     }
 }

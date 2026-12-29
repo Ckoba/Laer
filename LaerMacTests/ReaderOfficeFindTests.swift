@@ -38,4 +38,27 @@ struct ReaderOfficeFindTests {
         controller.showPages(from: office)
         #expect(controller.findRevision == controller.revision)
     }
+
+    /// A finished file shorter than its preview has no page where the reader was.
+    @Test func aFinishedFileWithoutThePageInViewStillEndsThePreview() async throws {
+        let office = FakeOfficePreview()
+        office.capturedPages = [page, page, page]
+        let controller = PDFController(fileId: "office-short-\(UUID())")
+        controller.view.frame = CGRect(x: 0, y: 0, width: 500, height: 600)
+        controller.showPages(from: office)
+        controller.go(toPage: 2)
+        try #require(controller.view.currentPage === controller.view.document?.page(at: 2))
+        #expect(!controller.allowsRotation)
+        let url = FileManager.default.temporaryDirectory.appending(component: "\(UUID()).pdf")
+        try page.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let watched = controller.findRevision
+        await controller.load(url)
+        #expect(controller.pageCount == 1)
+        #expect(controller.allowsRotation)
+        #expect(controller.findRevision > watched, "Find still holds the preview")
+        let shown = controller.view.document
+        await controller.load(url)
+        #expect(controller.view.document === shown, "the finished file was still taken for a preview")
+    }
 }

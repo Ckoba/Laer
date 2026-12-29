@@ -36,16 +36,12 @@ struct NewCourseTokenContrastTests {
     func textStepsStayReadable(scheme: ColorScheme) throws {
         let tokens = NewUITokens(scheme: scheme)
         let onCanvas: [(String, Color)] = [
-            ("past topic", tokens.coursePastTopic), ("past title", tokens.coursePastTitle),
+            
             ("past file", tokens.coursePastFile), ("past muted", tokens.coursePastMuted),
         ]
         for (name, color) in onCanvas {
             let ratio = try contrast(color, tokens.canvas)
             #expect(ratio >= 4.5, "\(name) on canvas, \(scheme): \(ratio):1")
-        }
-        for (name, color) in [("card muted", tokens.courseCardMuted), ("card time", tokens.courseCardTime)] {
-            let ratio = try contrast(color, tokens.card)
-            #expect(ratio >= 4.5, "\(name) on card, \(scheme): \(ratio):1")
         }
     }
 
@@ -79,7 +75,7 @@ struct NewCourseTokenContrastTests {
             let ink = tokens.notificationFilterInk(selected: selected, focused: focused, hovered: false)
             // A see-through fill is read where it sits, on the canvas.
             let canvas = try #require(NSColor(tokens.canvas).usingColorSpace(.sRGB))
-            let fill = try #require(NSColor(tokens.notificationFilterFill(selected: selected, focused: focused, pressed: false, hovered: false))
+            let fill = try #require(NSColor(tokens.notificationFilterFill(selected: selected, focused: focused, pressed: false))
                 .usingColorSpace(.sRGB))
             let seen = try #require(canvas.blended(withFraction: fill.alphaComponent, of: fill.withAlphaComponent(1)))
             let ratio = try contrast(ink, Color(nsColor: seen))

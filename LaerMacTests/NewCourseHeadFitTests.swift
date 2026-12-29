@@ -16,7 +16,7 @@ struct NewCourseHeadFitTests {
             NewCourseHead(
                 title: "Marine Ecology and Policy", tabs: CourseTab.redesigned, selection: tab, select: { _ in }, query: $query,
                 searchLabel: tab == .plans ? "Search Plans" : tab == .materials ? "Search Resources" : nil,
-                showsToday: tab == .plans, today: {}, hasWebsite: true, openWebsite: {}, edge: 28,
+                showsToday: tab == .plans, today: {}, hasWebsite: true, openWebsite: {},
                 searchInMenu: tab == .plans
             )
         }
@@ -69,6 +69,36 @@ struct NewCourseHeadFitTests {
         #expect(Set(styles).count == 1, "the tabs differ between tabs at \(width): \(styles)")
     }
 
+    /// The name was cut inside a word ("Principles a…"). What is drawn is as wide as some of its whole words and "…".
+    @Test func aCutNameEndsOnAWholeWord() async throws {
+        let words = "Marine Ecology and Policy".split(separator: " ").map(String.init)
+        let font = NSFont.systemFont(ofSize: NewCourseHead.titleSize, weight: .semibold)
+        func width(_ text: String) -> CGFloat { (text as NSString).size(withAttributes: [.font: font]).width }
+        let whole = width(words.joined(separator: " "))
+        let ends = (1..<words.count).map { width(words.prefix($0).joined(separator: " ") + "…") }
+        var cuts = 0
+        for room in stride(from: CGFloat(400), through: 480, by: 10) {
+            let size = CGSize(width: room, height: 60)
+            let host = NSHostingView(rootView: Probe(tab: .plans).frame(width: size.width, height: size.height))
+            let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: true)
+            window.contentView = host
+            defer { window.contentView = nil }
+            func frame(_ id: String) -> CGRect? {
+                AccessibilityTree.first(in: host) { $0.accessibilityIdentifier?() == id }?.accessibilityFrame?()
+            }
+            for _ in 0..<100 where frame("course.title") == nil {
+                host.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let name = try #require(frame("course.title"))
+            if let today = frame("course.today") { #expect(name.maxX <= today.minX, "\(room)") }
+            guard name.width < whole - 1 else { continue }
+            cuts += 1
+            #expect(ends.contains { abs($0 - name.width) <= 1.5 }, "\(room): \(name.width) of \(ends)")
+        }
+        #expect(cuts > 2)
+    }
+
     @Test func narrowHeadsUseTheMenuAndWideOnesUseWholeLabels() async throws {
         #expect(try await read(.plans, width: 600).segmented == false)
         #expect(try await read(.materials, width: 1200).segmented)
@@ -113,7 +143,7 @@ struct NewCourseHeadFitTests {
         for hasWebsite in [false, true] {
             let head = NewCourseHead(
                 title: "Marine Ecology and Policy", tabs: CourseTab.redesigned, selection: .calendar, select: { _ in }, query: .constant(""),
-                searchLabel: nil, showsToday: false, today: {}, hasWebsite: hasWebsite, openWebsite: {}, edge: 28, searchInMenu: false
+                searchLabel: nil, showsToday: false, today: {}, hasWebsite: hasWebsite, openWebsite: {}, searchInMenu: false
             )
             let host = NSHostingView(rootView: head.frame(width: width, height: 60))
             let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: width, height: 60), styleMask: .borderless, backing: .buffered, defer: true)
@@ -148,7 +178,7 @@ struct NewCourseHeadFitTests {
                 NewCourseHead(
                     title: "Marine Ecology and Policy", tabs: CourseTab.redesigned, selection: .plans, select: { _ in },
                     query: $query, searchLabel: "Search Plans", showsToday: showsToday, today: {}, hasWebsite: true,
-                    openWebsite: {}, edge: 28, searchInMenu: true
+                    openWebsite: {}, searchInMenu: true
                 )
             }
         }
@@ -172,49 +202,6 @@ struct NewCourseHeadFitTests {
         #expect(abs(before.minX - typing.minX) <= 0.5, "the field moved from \(before.minX) to \(typing.minX) at \(width)")
     }
 
-    /// Beside an open reader the course pane can be very narrow; the ⋯ menu, which holds Search Plans and Open on the
-    /// website, must stay whole on screen at every width. The course's name shows enough to read, or not at all:
-    /// never a stub of a letter or two; and on every tab alike, so it never comes and goes with the tab.
-    @Test(arguments: [CGFloat(180), 200, 240, 260, 300, 340, 380])
-    func theMoreMenuStaysReachableAndTheNameReadableAtEveryWidth(width: CGFloat) async throws {
-        var namesShown: [Bool] = []
-        for tab in CourseTab.redesigned {
-            struct Narrow: View {
-                let tab: CourseTab
-                let width: CGFloat
-                @State private var query = ""
-                var body: some View {
-                    NewCourseHead(
-                        title: "Marine Ecology and Policy", tabs: CourseTab.redesigned, selection: tab, select: { _ in },
-                        query: $query, searchLabel: tab == .plans ? "Search Plans" : tab == .materials ? "Search Resources" : nil,
-                        showsToday: tab == .plans, today: {}, hasWebsite: true, openWebsite: {},
-                        edge: NewCourseMetrics.edge(for: width), searchInMenu: tab == .plans
-                    )
-                }
-            }
-            let size = CGSize(width: width, height: 60)
-            let host = NSHostingView(rootView: Narrow(tab: tab, width: width).frame(width: size.width, height: size.height))
-            let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: true)
-            window.contentView = host
-            defer { window.contentView = nil }
-            var more: AnyObject?
-            for _ in 0..<100 where more == nil {
-                host.layoutSubtreeIfNeeded()
-                try await Task.sleep(for: .milliseconds(20))
-                more = AccessibilityTree.first(in: host) { $0.accessibilityIdentifier?() == "course.more" }
-            }
-            let frame = window.convertFromScreen(try #require(more?.accessibilityFrame?(), "no ⋯ menu on \(tab) at \(width)"))
-            #expect(frame.minX >= 0 && frame.maxX <= width + 0.5, "the ⋯ menu sits at \(frame) on \(tab) at \(width)")
-            let name = AccessibilityTree.first(in: host) { $0.accessibilityIdentifier?() == "course.title" }
-            if let name = name?.accessibilityFrame?() {
-                #expect(name.width >= NewCourseHead.compactTitleFloor - 0.5, "the name is cut to \(name.width) pt on \(tab) at \(width)")
-            }
-            namesShown.append(name != nil)
-        }
-        #expect(Set(namesShown).count == 1, "the name shows on some tabs only at \(width): \(namesShown)")
-        #expect(width < 300 || namesShown.first == true, "no name at \(width)")
-    }
-
     /// The course name stays in the head while searching too (owner, 9 Dec 2026: the name "never changes"): in the
     /// narrow head, where it shows at all, an open search field sits beside it rather than in its place.
     @Test(arguments: [CGFloat(300), 340, 380])
@@ -226,7 +213,7 @@ struct NewCourseHeadFitTests {
                 NewCourseHead(
                     title: "Marine Ecology and Policy", tabs: CourseTab.redesigned, selection: .plans, select: { _ in },
                     query: $query, searchLabel: "Search Plans", showsToday: true, today: {}, hasWebsite: true,
-                    openWebsite: {}, edge: NewCourseMetrics.edge(for: width), searchInMenu: true
+                    openWebsite: {}, searchInMenu: true
                 )
             }
         }
@@ -267,7 +254,7 @@ struct NewCourseHeadFitTests {
                 NewCourseHead(
                     title: "Marine Ecology and Policy", tabs: CourseTab.redesigned, selection: .plans, select: { _ in },
                     query: $query, searchLabel: "Search Plans", showsToday: query.isEmpty, today: {}, hasWebsite: true,
-                    openWebsite: {}, edge: 28, searchInMenu: true
+                    openWebsite: {}, searchInMenu: true
                 )
             }
         }

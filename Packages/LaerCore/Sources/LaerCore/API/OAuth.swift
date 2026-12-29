@@ -35,12 +35,6 @@ public enum OAuthClient {
         return components?.url
     }
 
-    /// Returns the code from a redirect, only when it is exactly this app's callback and its state
-    /// matches this sign-in attempt.
-    public static func code(fromRedirect url: URL, expectedState: String) -> String? {
-        try? parseCallback(url, expectedState: expectedState)
-    }
-
     /// Accepts only `itsl-itslearning://login` (optionally with a `/` path) carrying exactly one
     /// `state` equal to `expectedState` and exactly one non-empty `code`.
     public static func parseCallback(_ url: URL, expectedState: String) throws(OAuthCallbackError) -> String {

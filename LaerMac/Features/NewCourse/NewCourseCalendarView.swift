@@ -15,12 +15,10 @@ struct NewCourseCalendarView: View {
     @State private var loader: CollectionLoader<CalendarEvent>
 
     let course: Course
-    let width: CGFloat
     private let courseNames: [String]
 
-    init(course: Course, width: CGFloat) {
+    init(course: Course) {
         self.course = course
-        self.width = width
         courseNames = [course.shortTitle, course.displayTitle, course.title].compactMap { $0 }
         _loader = State(initialValue: CollectionLoader(.courseCalendar(courseId: course.courseId)))
     }
@@ -55,14 +53,14 @@ struct NewCourseCalendarView: View {
                 }
             }
             // Under the course name, like Resources and Updates, so every tab of one head shares a leading edge.
-            .newCourseListColumn(width: width)
+            .newCourseListColumn()
             .padding(.bottom, Space.s16)
         }
         .contentMargins(.top, NewCourseHead.band + NewCourseHead.fade, for: .scrollContent)
         .foregroundStyle(tokens.text)
         .task {
             async let events: Void = loader.load(using: model)
-            async let plans: Void = model.loadPlans(courseId: course.courseId)
+            async let plans: Void? = model.account?.content.loadPlans(courseId: course.courseId)
             _ = await (events, plans)
         }
         .refreshAction(active: courseTabActive) { await loader.refresh(using: model) }
@@ -80,7 +78,7 @@ struct NewCourseCalendarView: View {
         }
         let isToday = calendar.isDateInToday(day)
         let style = Date.FormatStyle(date: .omitted, time: .omitted, locale: locale, calendar: calendar, timeZone: timeZone)
-            .weekday(.wide).day().month(.wide)
+            .weekday(.wide).day().month(.wide).namingYear(of: day, now: .now, calendar: calendar)
         return Text(day.formatted(style))
             .font(NewUITokens.font(.body, .semibold))
             .foregroundStyle(isToday ? tokens.courseOverdue : tokens.text)
@@ -97,7 +95,7 @@ struct NewCourseCalendarView: View {
     }
 
     private func label(_ event: CalendarEvent) -> some View {
-        let plan: PlanPreview? = if case .plan(let match) = model.planMatch(for: event, courseId: course.courseId) { match } else { nil }
+        let plan: PlanPreview? = if case .plan(let match)? = model.account?.content.planMatch(for: event, courseId: course.courseId) { match } else { nil }
         let (title, location) = Self.naming(event, plan: plan, courseNames: courseNames)
         return HStack(alignment: .top, spacing: Space.s12) {
             Capsule()
@@ -173,17 +171,9 @@ struct NewCourseCalendarView: View {
     /// "3 materials" when the event opens one plan (the match a click makes, from plans already in memory) that
     /// lists files or readings; nothing when there is no match, an ambiguous one, or nothing posted.
     private func materialsCue(_ plan: PlanPreview) -> String? {
-        let count = Self.materialCount(plan, site: model.site?.baseURL)
+        let count = NewCoursePlanContents(plan).materialCount(site: model.site?.baseURL)
         guard count > 0 else { return nil }
         return count == 1 ? String(localized: "1 material") : String(localized: "\(count) materials")
-    }
-
-    /// What the plan's own list shows: its files plus each reading (not the teacher's headings over them) and a note that is
-    /// only a web address.
-    static func materialCount(_ plan: PlanPreview, site: URL?) -> Int {
-        let readings = (plan.columns ?? []).reduce(0) { $0 + NewCourseReading.rows(in: $1, site: site).count { !$0.isLabel } }
-        let link = plan.planDescription.map(PlainText.tidied).flatMap(NewCourseReading.webAddress) == nil ? 0 : 1
-        return (plan.elements ?? []).count + readings + link
     }
 
     /// The course's events by day. A group's `day` is nil for events the response gave no start date.

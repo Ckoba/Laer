@@ -25,8 +25,8 @@ struct OwnExamDay: Identifiable, Equatable {
 extension AppModel {
     /// Soonest first.
     func ownExamDays(calendar: Calendar) -> [OwnExamDay] {
-        let days = examDays
-        return courses.compactMap { course in
+        let days = account?.study.examDays ?? [:]
+        return (account?.courses.all ?? []).compactMap { course in
             days[course.courseId]?.date(in: calendar).map {
                 OwnExamDay(courseId: course.courseId, title: String(localized: "\(course.shortTitle) exam"), date: calendar.startOfDay(for: $0))
             }

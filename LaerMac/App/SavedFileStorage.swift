@@ -36,13 +36,13 @@ struct SavedFileStorage {
     }
 }
 
-extension AppModel {
-    func savedFileStorage() async -> SavedFileStorage {
-        guard let store = downloads else { return SavedFileStorage() }
+extension AccountFiles {
+    /// What the saved files take on disk, by course.
+    func storage() async -> SavedFileStorage {
         let assets = await store.allAssets()
         let oldKeys = assets.filter { $0.courseId == nil }.map(\.id)
-        let legacy = (try? await searchIndex?.courseIDs(forResourceKeys: oldKeys)) ?? [:]
-        guard store === downloads else { return SavedFileStorage() }
-        return SavedFileStorage(assets: assets, courses: courses, legacyCourses: legacy)
+        let legacy = (try? await search?.index?.courseIDs(forResourceKeys: oldKeys)) ?? [:]
+        guard !isClosed else { return SavedFileStorage() }
+        return SavedFileStorage(assets: assets, courses: content.courses.all, legacyCourses: legacy)
     }
 }

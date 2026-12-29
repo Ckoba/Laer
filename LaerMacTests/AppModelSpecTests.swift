@@ -36,7 +36,7 @@ struct AppModelSpecTests {
             #expect(model.authState == .signingIn)
             #expect(!model.isWaitingForBrowser)
             #expect(!model.isSigningIn)
-            #expect(model.snapshots == nil)
+            #expect(model.account?.snapshots == nil)
             #expect(model.signInStatus == nil)
             #expect(!model.showsSignInCompletion)
         }
@@ -72,7 +72,7 @@ struct AppModelSpecTests {
     /// here with the previous account's store still open, as after an expired session.
     @Test func browserSignInThroughTheTokenExchangeEndsOnTheCheck() async throws {
         try await withTestModel { model in
-            let oldStore = try #require(model.snapshots)
+            let oldStore = try #require(model.account?.snapshots)
             var saved = 0
             let callback = model.beginBrowserSignInForTesting { _ in
                 await model.finishOAuthForTesting { _, _ in Self.freshTokens } save: { _ in
@@ -84,7 +84,7 @@ struct AppModelSpecTests {
 
             guard case .ready = model.authState else { throw TestFailure.notReady }
             #expect(saved == 1)
-            #expect(model.snapshots !== oldStore)
+            #expect(model.account?.snapshots !== oldStore)
             #expect(model.showsSignInCompletion)
             #expect(model.signInStatus == nil)
         }
@@ -112,11 +112,11 @@ struct AppModelSpecTests {
             throw URLError(.notConnectedToInternet)
         }
         try await withTestModel(transport: transport) { model in
-            await model.refreshCourses()
-            guard case .failed(let coursesError) = model.coursesState.phase else { throw TestFailure.wrongStage }
-            #expect(model.courses.isEmpty)
-            #expect(model.homeHasFirstRead)
-            #expect(model.upcomingPlansState.phase == .failed(coursesError))
+            await model.courses.refresh()
+            guard case .failed(let coursesError) = model.courses.state.phase else { throw TestFailure.wrongStage }
+            #expect(model.courses.all.isEmpty)
+            #expect(model.content.homeHasFirstRead)
+            #expect(model.content.upcomingPlansState.phase == .failed(coursesError))
         }
     }
 
@@ -149,7 +149,7 @@ struct AppModelSpecTests {
 
             #expect(saveCount == 0)
             #expect(model.authState == .signingIn)
-            #expect(model.snapshots == nil)
+            #expect(model.account?.snapshots == nil)
             #expect(await model.avatarAuthorization(for: FixtureTransport.site.baseURL) == nil)
         }
     }
@@ -183,7 +183,7 @@ struct AppModelSpecTests {
     @Test func verifiedStartupIdentityInvalidatesReadsBeforeSwitchingStores() async throws {
         try await withTestModel { model in
             await model.waitForSearchReadyForTesting()
-            let oldStore = try #require(model.snapshots)
+            let oldStore = try #require(model.account?.snapshots)
             let delayed = SuspendedOperation()
             let oldRead = Task {
                 try await model.fetch(key: "identity-test") { _ in
@@ -196,9 +196,9 @@ struct AppModelSpecTests {
             await #expect(throws: RefreshError.staleGeneration) { try await oldRead.value }
             delayed.resume()
 
-            #expect(model.snapshots !== oldStore)
+            #expect(model.account?.snapshots !== oldStore)
             #expect(model.authState == .ready(Person(personId: 2002)))
-            #expect(model.courses.isEmpty)
+            #expect(model.courses.all.isEmpty)
             #expect(try await model.fetch(key: "identity-test") { _ in 2 } == 2)
         }
     }
@@ -213,8 +213,8 @@ struct AppModelSpecTests {
             let courseId = try #require(event.courseId)
             try #require(try #require(model.profileTimeZone).secondsFromGMT(for: start) != TimeZone.current.secondsFromGMT(for: start))
 
-            await model.loadPlans(courseId: courseId)
-            let plan = try #require(model.plans[courseId]?.first { $0.planId == 602 })
+            await model.content.loadPlans(courseId: courseId)
+            let plan = try #require(model.content.plans[courseId]?.first { $0.planId == 602 })
             #expect(plan.courseId == courseId)
             #expect(plan.start == start)
             #expect(plan.stop == stop)
@@ -232,9 +232,9 @@ struct AppModelSpecTests {
             try await other.save(shifted, collection: "plans-11", coverage: .complete, checkpoint: nil, at: Date())
             await model.installVerifiedIdentityForTesting(Person(personId: 2002))
 
-            await model.loadPlans(courseId: 11)
+            await model.content.loadPlans(courseId: 11)
 
-            #expect(model.plans[11] == fresh)
+            #expect(model.content.plans[11] == fresh)
             #expect(await other.load(PlanPreview.self, collection: "plans-11")?.records == fresh)
         }
     }
@@ -275,17 +275,17 @@ struct AppModelSpecTests {
             await model.installVerifiedIdentityForTesting(Person(personId: verified.personId, fullName: verified.fullName, timeZoneId: nil))
             #expect(model.profileTimeZone == nil)
 
-            let read = Task { await model.loadPlans(courseId: courseId) }
+            let read = Task { await model.content.loadPlans(courseId: courseId) }
             await transport.delayed.waitUntilStarted()
             await model.installVerifiedIdentityForTesting(verified)
             transport.delayed.resume()
             await read.value
 
-            let plan = try #require(model.plans[courseId]?.first { $0.planId == 602 })
+            let plan = try #require(model.content.plans[courseId]?.first { $0.planId == 602 })
             #expect(plan.start == start)
             #expect(plan.stop == stop)
 
-            let store = try #require(model.snapshots)
+            let store = try #require(model.account?.snapshots)
             let saved = try #require(await store.saved(.plans(courseId: courseId)))
             let savedPlan = try #require(saved.records.first { $0.planId == 602 })
             #expect(savedPlan.start == start)
@@ -299,9 +299,10 @@ struct AppModelSpecTests {
                 Issue.record("The fixture account must be signed in")
                 return
             }
-            let folder = model.localDataRoot
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let examPlan = folder.appending(path: "ExamPlan.pdf")
+            let school = try #require(model.account?.school)
+            let link = StudyLink(title: "Portal", address: "https://example.itslearning.com/portal")
+            school.links = [link]
+            let examPlan = school.examPlanFile
             let fixture = Data("%PDF-fixture".utf8)
             try fixture.write(to: examPlan)
 
@@ -309,19 +310,22 @@ struct AppModelSpecTests {
             #expect(try Data(contentsOf: examPlan) == fixture)
 
             await model.startIsolatedSession(person: person)
+            #expect(model.account?.school.links == [link])
             await model.signOut(removeLocalData: true)
             #expect(model.signInStatus == nil)
             #expect(!FileManager.default.fileExists(atPath: examPlan.path))
+            await model.startIsolatedSession(person: person)
+            #expect(model.account?.school.links == [])
         }
     }
 
     @Test func signOutClearsPerCourseAccountPreferences() throws {
-        let suite = "signout-prefs-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let (defaults, suite) = try makeTestDefaults("signout-prefs")
         defer { discardTestDefaults(defaults, suite: suite) }
         let keys = [
-            "recentFiles-1", "studyLinks", CoursePreference.foldedTopics.key(courseId: 7, account: nil), CoursePreference.pinnedPlans.key(courseId: 7, account: nil),
+            "recentFiles-1", "studyLinks", "examPlanAddress", "studyLinksOwner", CoursePreference.foldedTopics.key(courseId: 7, account: nil), CoursePreference.pinnedPlans.key(courseId: 7, account: nil),
             CoursePreference.donePlans.key(courseId: 7, account: "1-2"), CoursePreference.hiddenResources.key(courseId: 7, account: nil),
+            LibrarySearchAddress.preferenceKey(account: "7-1"),
         ]
         for key in keys { defaults.set("Example topic", forKey: key) }
         defaults.set("kept", forKey: "coursePlansOverviewOrder")
@@ -333,16 +337,16 @@ struct AppModelSpecTests {
     @Test func destructiveSignOutWipesAllOfflineData() async throws {
         try await withTestModel { model in
             await model.waitForSearchReadyForTesting()
-            await model.refreshCourses()
-            let store = try #require(model.snapshots)
+            await model.courses.refresh()
+            let store = try #require(model.account?.snapshots)
             try #require(await store.load(Course.self, collection: "courses") != nil)
-            let downloads = try #require(model.downloads)
+            let downloads = try #require(model.account?.files.store)
             let briefs = try #require(model.briefs.store)
             let index = try await store.searchDatabase()
-            await model.loadFolder(courseId: 11, folderId: nil)
-            let syllabus = try #require(model.resources[AppModel.folderKey(courseId: 11, folderId: nil)]?.first { $0.elementId == 702 })
-            await model.download(syllabus)
-            let file = try #require(await model.savedFileURL(for: syllabus))
+            await model.content.loadFolder(courseId: 11, folderId: nil)
+            let syllabus = try #require(model.content.resources[AppModel.folderKey(courseId: 11, folderId: nil)]?.first { $0.elementId == 702 })
+            await model.files.download(syllabus)
+            let file = try #require(await model.files.savedFileURL(for: syllabus))
             try await briefs.save(GeneratedBrief(planId: 601, courseId: 11, lectureTitle: nil, sourceKey: "example",
                                                   readingTitles: [], language: nil, generatedAt: Date(),
                                                   summary: "Example brief", keyQuestions: [], concepts: []))
@@ -355,7 +359,7 @@ struct AppModelSpecTests {
 
             #expect(model.authState == .signingIn)
             #expect(model.signInStatus == nil)
-            #expect(model.searchIndex == nil)
+            #expect(model.account == nil)
             #expect(await store.load(Course.self, collection: "courses") == nil)
             #expect(await other.load(StoredId.self, collection: "starred") == nil)
             #expect(await downloads.allAssets().isEmpty)
@@ -368,35 +372,6 @@ struct AppModelSpecTests {
             await #expect(throws: CancellationError.self) {
                 try await store.save([StoredId(1)], collection: "starred", coverage: .complete, checkpoint: nil, at: Date())
             }
-        }
-    }
-
-    @Test func conversationLoaderUsesCursorToReachPastFirstTenThreads() async throws {
-        let transport = specTransport { request in
-            guard request.routeTemplate == "instantmessages/messagethreads/v4" else { return nil }
-            let cursor = request.query.first(where: { $0.name == "fromSortIndex" })?.value
-            let range: ClosedRange<Int>
-            switch cursor {
-            case nil: range = 1...10
-            case "90": range = 10...16
-            default: return .json("{}", status: 403)
-            }
-            let items = range.map {
-                #"{"InstantMessageThreadId":\#($0),"SortIndex":\#(100 - $0)}"#
-            }.joined(separator: ",")
-            return .json(#"{"Threads":{"EntityArray":[\#(items)]},"HasMore":\#(cursor == nil)}"#)
-        }
-        try await withTestModel(transport: transport) { model in
-            let loader = ConversationLoader()
-            await loader.load(using: model)
-            #expect(loader.records.map(\.threadId) == Array(1...10))
-            #expect(loader.cursor == 90)
-            await loader.loadMore(using: model)
-            #expect(loader.records.map(\.threadId) == Array(1...16))
-            #expect(loader.cursor == nil)
-            #expect(loader.pageError == nil)
-            let snapshot = await model.snapshots?.load(MessageThread.self, collection: "message-conversations")
-            #expect(snapshot?.records.count == 16)
         }
     }
 
@@ -416,7 +391,7 @@ struct AppModelSpecTests {
         }
         try await withTestModel(transport: transport) { model in
             await model.waitForSearchReadyForTesting()
-            let store = try #require(model.snapshots)
+            let store = try #require(model.account?.snapshots)
             let loader = ConversationLoader()
             await loader.refresh(using: model)
             let saved = try #require(await store.load(MessageThread.self, collection: "message-conversations"))
@@ -461,7 +436,7 @@ struct AppModelSpecTests {
         }
         try await withTestModel(transport: transport) { model in
             await model.waitForSearchReadyForTesting()
-            let store = try #require(model.snapshots)
+            let store = try #require(model.account?.snapshots)
             let loader = ConversationLoader()
             await loader.refresh(using: model)
             await loader.loadMore(using: model)
@@ -507,20 +482,20 @@ struct AppModelSpecTests {
     @Test func prefetchedFilesAreEvictedAndExplicitlyOpenedFilesAreKept() async throws {
         try await withTestModel { model in
             await model.waitForSearchReadyForTesting()
-            await model.loadFolder(courseId: 11, folderId: nil)
-            await model.loadFolder(courseId: 11, folderId: 701)
-            let store = try #require(model.downloads)
-            let syllabus = try #require(model.resources[AppModel.folderKey(courseId: 11, folderId: nil)]?.first { $0.elementId == 702 })
-            let notes = try #require(model.resources[AppModel.folderKey(courseId: 11, folderId: 701)]?.first { $0.elementId == 704 })
-            await model.download(syllabus, isAutoPrefetched: true)
-            await model.download(notes, isAutoPrefetched: true)
-            #expect(model.savedAssets[syllabus.id]?.isAutoPrefetched == true)
-            #expect(model.savedAssets[notes.id]?.isAutoPrefetched == true)
+            await model.content.loadFolder(courseId: 11, folderId: nil)
+            await model.content.loadFolder(courseId: 11, folderId: 701)
+            let store = try #require(model.account?.files.store)
+            let syllabus = try #require(model.content.resources[AppModel.folderKey(courseId: 11, folderId: nil)]?.first { $0.elementId == 702 })
+            let notes = try #require(model.content.resources[AppModel.folderKey(courseId: 11, folderId: 701)]?.first { $0.elementId == 704 })
+            await model.files.download(syllabus, isAutoPrefetched: true)
+            await model.files.download(notes, isAutoPrefetched: true)
+            #expect(model.files.saved[syllabus.id]?.isAutoPrefetched == true)
+            #expect(model.files.saved[notes.id]?.isAutoPrefetched == true)
             await model.open(syllabus)
-            let keptFile = try #require(model.viewerItem?.fileURL)
-            await model.enforcePrefetchQuota(store: store, maxBytes: 0)
-            #expect(model.savedAssets[syllabus.id]?.isAutoPrefetched == false)
-            #expect(model.savedAssets[notes.id] == nil)
+            let keptFile = try #require(model.reader.item?.fileURL)
+            await model.files.enforcePrefetchQuota(maxBytes: 0)
+            #expect(model.files.saved[syllabus.id]?.isAutoPrefetched == false)
+            #expect(model.files.saved[notes.id] == nil)
             #expect(await store.asset(for: notes.id) == nil)
             #expect(FileManager.default.fileExists(atPath: keptFile.path))
         }
@@ -537,18 +512,18 @@ struct AppModelSpecTests {
     @Test func coursesLoadAndToggleActiveMovesBetweenActiveAndArchived() async throws {
         let transport = FixtureTransport()
         try await withTestModel(transport: transport) { model in
-            await model.refreshCourses()
-            await model.refreshStarred()
-            #expect(model.courses.map(\.courseId) == [11, 12, 13])
-            #expect(model.activeCourses.map(\.courseId) == [12])
-            #expect(model.archivedCourses.map(\.courseId) == [11, 13])
+            await model.courses.refresh()
+            await model.courses.refreshStarred()
+            #expect(model.courses.all.map(\.courseId) == [11, 12, 13])
+            #expect(model.courses.active.map(\.courseId) == [12])
+            #expect(model.courses.archived.map(\.courseId) == [11, 13])
 
-            let active = try #require(model.courses.first { $0.courseId == 12 })
-            try await model.toggleActive(active)
+            let active = try #require(model.courses.all.first { $0.courseId == 12 })
+            try await model.courses.toggleActive(active)
 
-            #expect(model.starredIds.isEmpty)
-            #expect(model.archivedCourses.isEmpty)
-            #expect(model.activeCourses.map(\.courseId) == [11, 12, 13])
+            #expect(model.courses.starred.isEmpty)
+            #expect(model.courses.archived.isEmpty)
+            #expect(model.courses.active.map(\.courseId) == [11, 12, 13])
             #expect(transport.writes.all.contains { $0.routeTemplate == "courses/{id}/toggleFavorite/v1" })
         }
     }
@@ -562,84 +537,33 @@ struct AppModelSpecTests {
             return .json(FixtureResponses.page(ids.map { #"{"CourseId":\#($0),"Title":"Course \#($0)"}"# }.joined(separator: ","), count: ids.count))
         })
         try await withTestModel(transport: transport) { model in
-            await model.refreshCourses()
-            await model.refreshStarred()
-            let first = model.courseColorSlots
+            await model.courses.refresh()
+            await model.courses.refreshStarred()
+            let first = model.courses.colorSlots
             #expect(first == [12: 0, 11: 1, 13: 2], "a first run numbers the active courses first")
             for id in [11, 13, 12, 11] {
-                try await model.toggleActive(try #require(model.courses.first { $0.courseId == id }))
-                #expect(model.courseColorSlots == first)
+                try await model.courses.toggleActive(try #require(model.courses.all.first { $0.courseId == id }))
+                #expect(model.courses.colorSlots == first)
             }
             list.withLock { $0 = [9, 11, 12, 13] }
-            model.starredIds = [9, 12]
-            await model.refreshCourses()
-            #expect(model.courseColorSlots == first.merging([9: 1]) { old, _ in old })
+            model.courses.starred = [9, 12]
+            await model.courses.refresh()
+            #expect(model.courses.colorSlots == first.merging([9: 1]) { old, _ in old })
             let url = try #require(model.accountFile("course-colors.json"))
-            #expect(try JSONDecoder().decode([Int: Int].self, from: Data(contentsOf: url)) == model.courseColorSlots)
-        }
-    }
-
-    @Test func courseContentLoadsAndEmptyCourseHasEmptyCollections() async throws {
-        try await withTestModel { model in
-            await model.loadUpdates(courseId: 11)
-            await model.loadPlans(courseId: 11)
-            await model.loadFolder(courseId: 11, folderId: nil)
-
-            #expect(model.updates[11]?.isEmpty == false)
-            #expect(model.plans[11]?.first?.planId == 601)
-            let rootResources = model.resources[AppModel.folderKey(courseId: 11, folderId: nil)] ?? []
-            #expect(rootResources.contains { $0.title == "Syllabus.pdf" })
-            #expect(rootResources.contains { $0.title == "Course page" })
-
-            await model.refreshUpdates(courseId: 11)
-            #expect(model.updatesState[11]?.phase == .idle)
-            #expect(model.updates[11]?.isEmpty == false)
-
-            await model.loadUpdates(courseId: 13)
-            await model.loadFolder(courseId: 13, folderId: nil)
-            #expect(model.updates[13]?.isEmpty == true)
-            #expect(model.resources[AppModel.folderKey(courseId: 13, folderId: nil)]?.isEmpty == true)
+            #expect(try JSONDecoder().decode([Int: Int].self, from: Data(contentsOf: url)) == model.courses.colorSlots)
         }
     }
 
     @Test func signedOutSessionRecoversOnBeginSignIn() async throws {
         try await withTestModel(signedOut: true) { model in
-            await model.refreshCourses()
-            #expect(model.courses.isEmpty)
+            await model.courses.refresh()
+            #expect(model.courses.all.isEmpty)
             #expect(model.sessionNotice != nil)
 
             model.beginSignIn()
             await model.refreshAll()
 
-            #expect(model.courses.map(\.courseId) == [11, 12, 13])
-        }
-    }
-
-    @Test func openingMaterialSavesOpensTabAndReusesLocalFile() async throws {
-        try await withTestModel { model in
-            await model.loadFolder(courseId: 11, folderId: nil)
-            let rootResources = model.resources[AppModel.folderKey(courseId: 11, folderId: nil)] ?? []
-            let syllabus = try #require(rootResources.first { $0.title == "Syllabus.pdf" })
-            let coursePage = try #require(rootResources.first { $0.title == "Course page" })
-
-            await model.open(syllabus)
-
-            let savedURL = try #require(model.viewerItem?.fileURL)
-            #expect(FileManager.default.fileExists(atPath: savedURL.path))
-            #expect(model.savedAssets[syllabus.id] != nil)
-            #expect(model.viewerTabs.contains { $0.id == syllabus.id })
-
-            let tab = try #require(model.viewerTabs.first { $0.id == syllabus.id })
-            model.closeTab(tab)
-            #expect(model.viewerItem == nil)
-            #expect(model.viewerTabs.isEmpty)
-
-            await model.open(syllabus)
-            #expect(model.viewerItem?.fileURL == savedURL)
-
-            await model.open(coursePage)
-            #expect(model.downloadStates[coursePage.id] == .websiteOnly)
-            #expect(!model.viewerTabs.contains { $0.id == coursePage.id })
+            #expect(model.courses.all.map(\.courseId) == [11, 12, 13])
         }
     }
 
@@ -708,7 +632,7 @@ struct AppModelSpecTests {
         ], reads: reads)
         try await withTestModel(transport: transport) { model in
             let collection = SnapshotCollection.assignment(elementId: 70)
-            let store = try #require(model.snapshots)
+            let store = try #require(model.account?.snapshots)
             let legacy = try JSONDecoder().decode(Assignment.self, from: Data(#"{"ElementId":70,"ActiveFrom":0}"#.utf8))
             try await store.save([legacy], collection: collection.key, coverage: .complete, checkpoint: nil, at: Date())
             let loader = CollectionLoader(collection)
@@ -755,10 +679,10 @@ struct AppModelSpecTests {
             let second = try decoder.decode(ContentFile.self, from: Data(
                 #"{"name":"Second.pdf","url":"https://example.itslearning.com/file/11?document=second-fixture"}"#.utf8))
 
-            await model.openContentFile(first, blockId: 1)
-            let firstTab = try #require(model.viewerItem)
-            await model.openContentFile(second, blockId: 1)
-            let secondTab = try #require(model.viewerItem)
+            await model.files.openContentFile(first, blockId: 1)
+            let firstTab = try #require(model.reader.item)
+            await model.files.openContentFile(second, blockId: 1)
+            let secondTab = try #require(model.reader.item)
 
             #expect(firstTab.id != secondTab.id)
             #expect(firstTab.fileURL != secondTab.fileURL)
@@ -768,14 +692,14 @@ struct AppModelSpecTests {
 
             var signedAgain = first
             signedAgain.url = "https://example.itslearning.com/file/11?signature=fixture-second&document=first-fixture"
-            await model.openContentFile(signedAgain, blockId: 1)
-            #expect(model.viewerItem?.fileURL == firstTab.fileURL)
+            await model.files.openContentFile(signedAgain, blockId: 1)
+            #expect(model.reader.item?.fileURL == firstTab.fileURL)
             let cached = try decoder.decode(ContentFile.self, from: JSONEncoder().encode(signedAgain))
             #expect(cached.url == nil)
-            model.closeViewer()
-            await model.openContentFile(cached, blockId: 1)
-            #expect(model.viewerItem?.fileURL == firstTab.fileURL)
-            #expect(await model.downloads?.allAssets().count == 2)
+            model.reader.close()
+            await model.files.openContentFile(cached, blockId: 1)
+            #expect(model.reader.item?.fileURL == firstTab.fileURL)
+            #expect(await model.account?.files.store.allAssets().count == 2)
         }
     }
 
@@ -787,7 +711,7 @@ struct AppModelSpecTests {
         try await withTestModel { model in
             let link = #"{"name":"Fixture.pdf","url":"\#(url)"}"#
             let file = try JSONDecoder().decode(ContentFile.self, from: Data(link.utf8))
-            let store = try #require(model.downloads)
+            let store = try #require(model.account?.files.store)
             let stage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: stage) }
             try FixtureFiles.pdf(title: "Old fixture").write(to: stage)
@@ -797,9 +721,9 @@ struct AppModelSpecTests {
             )
             let oldURL = try #require(store.fileURLIfPresent(for: old))
 
-            await model.openContentFile(file, blockId: 1)
+            await model.files.openContentFile(file, blockId: 1)
 
-            let opened = try #require(model.viewerItem?.fileURL)
+            let opened = try #require(model.reader.item?.fileURL)
             #expect(opened != oldURL)
             #expect(await store.asset(for: old.id) == old)
             #expect(FileManager.default.fileExists(atPath: oldURL.path))
@@ -814,7 +738,7 @@ struct AppModelSpecTests {
                 """#
             let file = try JSONDecoder().decode(ContentFile.self, from: Data(link.utf8))
             let previous = try #require(file.previousDownloadIdentifier)
-            let store = try #require(model.downloads)
+            let store = try #require(model.account?.files.store)
             let stage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: stage) }
             try FixtureFiles.pdf(title: "Fixture").write(to: stage)
@@ -824,9 +748,9 @@ struct AppModelSpecTests {
             )
             let savedURL = try #require(store.fileURLIfPresent(for: old))
 
-            await model.openContentFile(file, blockId: 1)
-            #expect(model.viewerItem?.fileURL == savedURL)
-            #expect(await store.allAssets().map(\.id) == [AppModel.contentFileKey(file, blockId: 1)])
+            await model.files.openContentFile(file, blockId: 1)
+            #expect(model.reader.item?.fileURL == savedURL)
+            #expect(await store.allAssets().map(\.id) == [AccountFiles.contentFileKey(file, blockId: 1)])
         }
     }
 
@@ -848,9 +772,9 @@ struct AppModelSpecTests {
                 """#
             let oldPage = try JSONDecoder().decode(PageContent.self, from: Data(previous.utf8))
             let oldHash = try #require(oldPage.contentBlocks?.first?.files?.first?.previousDownloadIdentifier)
-            let snapshots = try #require(model.snapshots)
+            let snapshots = try #require(model.account?.snapshots)
             try await snapshots.save([oldPage], collection: collection.key, coverage: .complete, checkpoint: nil, at: Date())
-            let store = try #require(model.downloads)
+            let store = try #require(model.account?.files.store)
             let stage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: stage) }
             try FixtureFiles.pdf(title: "Previously downloaded fixture").write(to: stage)
@@ -863,17 +787,17 @@ struct AppModelSpecTests {
             let loader = CollectionLoader(collection)
             await loader.refresh(using: model)
             let files = try #require(loader.records.first?.orderedBlocks.first?.files)
-            await model.openContentFile(files[0], blockId: 1)
-            #expect(model.viewerItem?.fileURL != oldURL)
+            await model.files.openContentFile(files[0], blockId: 1)
+            #expect(model.reader.item?.fileURL != oldURL)
             #expect(await store.asset(for: old.id) == old)
-            model.closeViewer()
+            model.reader.close()
 
             // A second refresh can overwrite the page snapshot before the user opens a file.
             await loader.refresh(using: model)
             let cached = try #require(await snapshots.saved(collection)?.records.first?.orderedBlocks.first?.files?[1])
             #expect(cached.url == nil)
-            await model.openContentFile(cached, blockId: 1)
-            #expect(model.viewerItem?.fileURL == oldURL)
+            await model.files.openContentFile(cached, blockId: 1)
+            #expect(model.reader.item?.fileURL == oldURL)
             #expect(await store.asset(for: old.id) == nil)
             #expect(await store.allAssets().count == 2)
         }
@@ -884,45 +808,61 @@ struct AppModelSpecTests {
             let list = try await model.fetch(key: "threads") { try await $0.messageThreads() }
             let thread = try #require(list.threads.first { $0.threadId == 300 })
             var message = try #require(thread.recentMessages?.items?.first { $0.attachmentUrl != nil })
-            let key = AppModel.messageAttachmentKey(message.messageId)
+            let key = AccountFiles.messageAttachmentKey(message.messageId)
 
-            await model.openMessageAttachment(message, threadId: thread.threadId)
+            await model.files.openMessageAttachment(message, threadId: thread.threadId)
 
-            let savedURL = try #require(model.viewerItem?.fileURL)
-            #expect(model.viewerItem?.title == "outline.pdf")
+            let savedURL = try #require(model.reader.item?.fileURL)
+            #expect(model.reader.item?.title == "outline.pdf")
             #expect(FileManager.default.fileExists(atPath: savedURL.path))
-            let store = try #require(model.downloads)
+            let store = try #require(model.account?.files.store)
             #expect(await store.asset(for: key) != nil)
 
-            model.closeViewer()
+            model.reader.close()
             message.attachmentUrl = "/file/missing"
-            await model.openMessageAttachment(message, threadId: thread.threadId)
-            #expect(model.viewerItem?.fileURL == savedURL)
+            await model.files.openMessageAttachment(message, threadId: thread.threadId)
+            #expect(model.reader.item?.fileURL == savedURL)
 
-            model.closeViewer()
+            model.reader.close()
             message.messageId += 1
-            await model.openMessageAttachment(message, threadId: thread.threadId)
-            #expect(model.downloadStates[AppModel.messageAttachmentKey(message.messageId)] == .websiteOnly)
-            #expect(model.viewerItem == nil)
+            await model.files.openMessageAttachment(message, threadId: thread.threadId)
+            #expect(model.files.states[AccountFiles.messageAttachmentKey(message.messageId)] == .websiteOnly)
+            #expect(model.reader.item == nil)
         }
     }
 
-    @Test func unsupportedNotificationAttachmentIsNotSaved() async throws {
-        let transport = specTransport { request in
-            guard request.routeTemplate == "instantmessages/messagethreads/{id}/messages/v3" else { return nil }
-            return .json(#"""
-            {"Messages": {"EntityArray": [
-              {"MessageId": 12, "AttachmentName": "bundle.zip", "AttachmentUrl": "/file/archive"}
-            ]}, "HasMore": false}
-            """#)
+    @Test(arguments: [false, true]) func aMessageAttachmentStaysPutOnceThePersonHasMovedOn(fromNotification: Bool) async throws {
+        try await withTestModel { model in
+            let list = try await model.fetch(key: "threads") { try await $0.messageThreads() }
+            let thread = try #require(list.threads.first { $0.threadId == 300 })
+            let message = try #require(thread.recentMessages?.items?.first { $0.attachmentUrl != nil })
+            let key = AccountFiles.messageAttachmentKey(message.messageId)
+            model.navigation.show(.messages)
+            let opening = Task {
+                await model.files.openMessageAttachment(message, threadId: thread.threadId, fromNotification: fromNotification)
+            }
+            while model.files.states[key] != .downloading { await Task.yield() }
+            model.navigation.show(.home)
+            try #require(model.reader.item == nil)
+            _ = await opening.value
+            #expect(model.reader.item == nil)
+            #expect(await model.files.store.asset(for: key) != nil, "it is kept for the next time")
+            #expect(model.files.states[key] == .idle)
         }
-        try await withTestModel(transport: transport) { model in
-            let message = try JSONDecoder().decode(InstantMessage.self, from: Data(
-                #"{"MessageId": 12, "AttachmentName": "bundle.zip"}"#.utf8))
-            let website = FixtureTransport.site.baseURL.appending(path: "file/archive")
-            #expect(await model.openMessageAttachment(message, threadId: 300, fromNotification: true) == website)
-            #expect(model.downloadStates[AppModel.messageAttachmentKey(12)] == .websiteOnly)
-            #expect(await model.downloads?.allAssets().isEmpty == true)
+    }
+
+    @Test func aMessageAttachmentLeavesTheTabChosenWhileItLoads() async throws {
+        try await withTestModel { model in
+            let list = try await model.fetch(key: "threads") { try await $0.messageThreads() }
+            let thread = try #require(list.threads.first { $0.threadId == 300 })
+            let message = try #require(thread.recentMessages?.items?.first { $0.attachmentUrl != nil })
+            let key = AccountFiles.messageAttachmentKey(message.messageId)
+            let opening = Task { await model.files.openMessageAttachment(message, threadId: thread.threadId) }
+            while model.files.states[key] != .downloading { await Task.yield() }
+            model.reader.item = ViewerItem(id: "other", title: "Other", fileURL: nil)
+            _ = await opening.value
+            #expect(model.reader.item?.id == "other")
+            #expect(await model.files.store.asset(for: key) != nil, "it is kept for the next time")
         }
     }
 
@@ -940,29 +880,32 @@ struct AppModelSpecTests {
             let message = try JSONDecoder().decode(InstantMessage.self, from: Data(
                 #"{"MessageId": 11, "AttachmentName": "outline.bin"}"#.utf8
             ))
-            let key = AppModel.messageAttachmentKey(message.messageId)
+            let key = AccountFiles.messageAttachmentKey(message.messageId)
             let website = FixtureTransport.site.baseURL.appending(path: "file/11")
-            let store = try #require(model.downloads)
+            let store = try #require(model.account?.files.store)
             if hasSavedCopy {
                 var previousMessage = message
                 previousMessage.attachmentUrl = "/file/11"
-                await model.openMessageAttachment(previousMessage, threadId: 300)
+                await model.files.openMessageAttachment(previousMessage, threadId: 300)
                 try #require(await store.asset(for: key) != nil)
-                model.closeViewer()
+                model.reader.close()
             }
-            #expect(model.messageAttachmentWebsiteURL(message) == nil)
+            #expect(model.files.messageAttachmentWebsiteURL(message) == nil)
 
-            let first = await model.openMessageAttachment(message, threadId: 300, fromNotification: true)
+            let first = await model.files.openMessageAttachment(message, threadId: 300, fromNotification: true)
             #expect(first == website)
-            #expect(model.downloadStates[key] == .websiteOnly)
+            #expect(model.files.states[key] == .websiteOnly)
             #expect((await store.asset(for: key) != nil) == hasSavedCopy)
-            #expect(model.messageAttachmentWebsiteURL(message) == website)
+            #expect(model.files.messageAttachmentWebsiteURL(message) == website)
 
-            let second = await model.openMessageAttachment(message, threadId: 300, fromNotification: true)
+            let second = await model.files.openMessageAttachment(message, threadId: 300, fromNotification: true)
             #expect(second == website)
 
+            let person = try #require(model.account?.person)
             await model.signOut()
-            #expect(model.messageAttachmentWebsiteURL(message) == nil)
+            #expect(model.account == nil)
+            await model.startIsolatedSession(person: person)
+            #expect(model.files.messageAttachmentWebsiteURL(message) == nil)
         }
     }
 
@@ -1010,7 +953,7 @@ struct AppModelSpecTests {
             func reads() -> Int { transport.requests.count { $0.routeTemplate == "courses/{id}/resources/search/v1" } }
             func search() async -> (reads: Int, answered: Int) {
                 let before = reads()
-                let summary = await model.onlineSearch("Syllabus", courses: [course], fileExtension: nil) { _ in }
+                let summary = await model.search.findOnline("Syllabus", courses: [course], fileExtension: nil) { _ in }
                 return (reads() - before, summary.searched)
             }
             for person in 100..<110 {
@@ -1035,60 +978,60 @@ struct AppModelSpecTests {
             return .init(file: staged, suggestedName: "Example.\(format)", contentType: UTType(filenameExtension: format)?.preferredMIMEType)
         }) { model in
             @MainActor func hits() async -> [SearchHit] {
-                await model.search("zanzibar", scope: .course(11), kinds: [], fileExtension: nil)
+                await model.search.find("zanzibar", scope: .course(11), kinds: [], fileExtension: nil)
             }
             await model.waitForSearchReadyForTesting()
             let resource = Resource(elementId: 702, elementType: "LearningToolElement", title: "Example.\(format)", courseId: 11)
-            await model.download(resource)
+            await model.files.download(resource)
             await model.waitForDocumentSearchForTesting()
             #expect(await hits().map { $0.document?.page } == [page])
 
             // As an earlier version left it: the file saved, and nothing about it in the index.
-            let index = try #require(model.searchIndex)
+            let index = try #require(model.search.index)
             try await index.removeDocument(resourceKey: resource.id)
             try #require(await hits().isEmpty)
-            await model.loadSearchIndex()
+            await model.search.load()
             await model.waitForDocumentSearchForTesting()
             let hit = try #require(await hits().first)
-            #expect(try await index.documentKeysNeedingIndex(Array(model.savedAssets.values), includeOCR: false).isEmpty, "it is read again at every launch")
+            #expect(try await index.documentKeysNeedingIndex(Array(model.files.saved.values), includeOCR: false).isEmpty, "it is read again at every launch")
 
             model.openSearchDocument(hit)
-            await waitUntil { model.viewerItem != nil }
-            #expect(model.viewerItem?.id == resource.id && model.viewerItem?.startPage == page)
+            await waitUntil { model.reader.item != nil }
+            #expect(model.reader.item?.id == resource.id && model.reader.item?.startPage == page)
         }
     }
 
     @Test func searchIndexesCoursesPlansSavedPDFPagesAndMergesOnlineHits() async throws {
         try await withTestModel { model in
             await model.waitForSearchReadyForTesting()
-            await model.refreshCourses()
-            await model.loadFolder(courseId: 11, folderId: nil)
-            await model.loadPlans(courseId: 11)
+            await model.courses.refresh()
+            await model.content.loadFolder(courseId: 11, folderId: nil)
+            await model.content.loadPlans(courseId: 11)
 
-            let courseHits = await model.search("Course two", scope: .everywhere, kinds: Set(SearchKind.allCases), fileExtension: nil)
+            let courseHits = await model.search.find("Course two", scope: .everywhere, kinds: Set(SearchKind.allCases), fileExtension: nil)
             #expect(courseHits.contains { $0.id == "course-12" })
 
-            let planHits = await model.search("introduction and reading", scope: .everywhere, kinds: Set(SearchKind.allCases), fileExtension: nil)
+            let planHits = await model.search.find("introduction and reading", scope: .everywhere, kinds: Set(SearchKind.allCases), fileExtension: nil)
             #expect(planHits.contains { $0.id == "plan-11-601" })
 
-            let rootResources = model.resources[AppModel.folderKey(courseId: 11, folderId: nil)] ?? []
+            let rootResources = model.content.resources[AppModel.folderKey(courseId: 11, folderId: nil)] ?? []
             let syllabus = try #require(rootResources.first { $0.title == "Syllabus.pdf" })
             await model.open(syllabus)
             await model.waitForDocumentSearchForTesting()
 
-            let pdfHits = await model.search("silted up", scope: .everywhere, kinds: Set(SearchKind.allCases), fileExtension: nil)
+            let pdfHits = await model.search.find("silted up", scope: .everywhere, kinds: Set(SearchKind.allCases), fileExtension: nil)
             let pageHit = try #require(pdfHits.first { $0.id == "document-LearningToolElement-702-1" })
             #expect(pageHit.document?.page == 1)
 
             var streamedOnlineHits: [SearchHit] = []
-            let summary = await model.onlineSearch("Syllabus", courses: model.courses, fileExtension: nil) { batch in
+            let summary = await model.search.findOnline("Syllabus", courses: model.courses.all, fileExtension: nil) { batch in
                 streamedOnlineHits.append(contentsOf: batch)
             }
-            #expect(summary.searched == model.courses.count)
+            #expect(summary.searched == model.courses.all.count)
             #expect(streamedOnlineHits.contains { $0.id == "material-11-learningtoolelement-702" })
             #expect(streamedOnlineHits.contains { $0.id == "material-11-learningtoolelement-799" })
 
-            let localMaterialHits = await model.search("Syllabus", scope: .everywhere, kinds: [.material], fileExtension: nil)
+            let localMaterialHits = await model.search.find("Syllabus", scope: .everywhere, kinds: [.material], fileExtension: nil)
             let merged = SearchHit.unique(localMaterialHits + streamedOnlineHits)
             #expect(merged.filter { $0.id == "material-11-learningtoolelement-702" }.count == 1)
         }
@@ -1157,26 +1100,52 @@ struct AppModelSpecTests {
     @Test func choosingTheSameSearchResultAgainAsksForItsPageAgain() async throws {
         try await withTestModel { model in
             await model.waitForSearchReadyForTesting()
-            await model.loadFolder(courseId: 11, folderId: nil)
-            let folder = model.resources[AppModel.folderKey(courseId: 11, folderId: nil)] ?? []
-            await model.download(try #require(folder.first { $0.title == "Syllabus.pdf" }))
+            await model.content.loadFolder(courseId: 11, folderId: nil)
+            let folder = model.content.resources[AppModel.folderKey(courseId: 11, folderId: nil)] ?? []
+            await model.files.download(try #require(folder.first { $0.title == "Syllabus.pdf" }))
             await model.waitForDocumentSearchForTesting()
-            let hits = await model.search("silted up", scope: .everywhere, kinds: [.material], fileExtension: nil)
+            let hits = await model.search.find("silted up", scope: .everywhere, kinds: [.material], fileExtension: nil)
             let hit = try #require(hits.first { $0.document?.page != nil })
 
             model.openSearchDocument(hit)
-            await waitUntil { model.viewerItem != nil }
-            let first = try #require(model.viewerItem)
+            await waitUntil { model.reader.item != nil }
+            let first = try #require(model.reader.item)
             #expect(first.startPage == hit.document?.page)
             model.openSearchDocument(hit)
-            await waitUntil(timeout: .seconds(2)) { model.viewerItem?.pageRequest != first.pageRequest }
-            #expect(model.viewerItem?.pageRequest != first.pageRequest)
-            #expect(model.viewerItem?.startPage == first.startPage)
+            await waitUntil(timeout: .seconds(2)) { model.reader.item?.pageRequest != first.pageRequest }
+            #expect(model.reader.item?.pageRequest != first.pageRequest)
+            #expect(model.reader.item?.startPage == first.startPage)
         }
     }
 
-    /// Only a file that failed before, or one the person deleted, is left alone.
-    @Test func aReadingWhoseFetchAheadWasStoppedIsFetchedNextTime() async throws {
+    @Test func aSearchResultFoundLateLeavesTheTabChosenMeanwhile() async throws {
+        try await withTestModel { model in
+            await model.waitForSearchReadyForTesting()
+            await model.content.loadFolder(courseId: 11, folderId: nil)
+            let folder = model.content.resources[AppModel.folderKey(courseId: 11, folderId: nil)] ?? []
+            await model.files.download(try #require(folder.first { $0.title == "Syllabus.pdf" }))
+            await model.waitForDocumentSearchForTesting()
+            let hits = await model.search.find("silted up", scope: .everywhere, kinds: [.material], fileExtension: nil)
+            let hit = try #require(hits.first { $0.document?.page != nil })
+            let other = ViewerItem(id: "other", title: "Other", fileURL: nil)
+
+            // Its file is looked up after this test lets go of the main actor.
+            let late = try #require(model.openSearchDocument(hit))
+            model.reader.item = other
+            await late.value
+            #expect(model.reader.item?.id == other.id)
+            #expect(model.reader.tabs.map(\.id) == [other.id])
+
+            // Closing a tab chooses nothing, so the result still opens.
+            let wanted = try #require(model.openSearchDocument(hit))
+            model.reader.closeTab(other)
+            await wanted.value
+            #expect(model.reader.item?.id == hit.document?.resourceKey)
+        }
+    }
+
+    /// Files are fetched ahead, and a lecture in an hour has one.
+    private func withReadingAhead(_ fetcher: @escaping FileOpen.Fetch, _ body: (AppModel, Resource) async throws -> Void) async throws {
         let defaults = UserDefaults.standard
         let original = defaults.object(forKey: AppModel.fetchesAheadKey)
         defer {
@@ -1191,67 +1160,55 @@ struct AppModelSpecTests {
             request.routeTemplate == "course/{id}/plans/all/v1" && request.path.contains("/11/")
                 ? .json(FixtureResponses.plansPage([plan])) : nil
         }
+        try await withTestModel(transport: transport, fileFetcher: fetcher) { model in
+            await model.courses.refresh()
+            model.courses.starred = [11]
+            await model.content.loadPlans(courseId: 11)
+            try await body(model, Resource(elementId: 702, elementType: "LearningToolElement", title: "Reading.pdf", courseId: 11))
+        }
+    }
+
+    /// Only a file that failed before, or one the person deleted, is left alone.
+    @Test func aReadingWhoseFetchAheadWasStoppedIsFetchedNextTime() async throws {
         var attempts = 0
         let fetcher: FileOpen.Fetch = { resource, _ in
             attempts += 1
             if attempts == 1 { throw CancellationError() }
             return try FixtureFiles.stage(resource, chosenPDF: nil)
         }
-        try await withTestModel(transport: transport, fileFetcher: fetcher) { model in
-            await model.refreshCourses()
-            model.starredIds = [11]
-            await model.loadPlans(courseId: 11)
-            await model.saveUpcomingReadings()
+        try await withReadingAhead(fetcher) { model, file in
+            await model.files.saveUpcomingReadings()
             #expect(attempts == 1)
-            let file = Resource(elementId: 702, elementType: "LearningToolElement", title: "Reading.pdf", courseId: 11)
-            #expect(model.savedAssets[file.id] == nil)
+            #expect(model.files.saved[file.id] == nil)
 
-            await model.saveUpcomingReadings()
+            await model.files.saveUpcomingReadings()
             #expect(attempts == 2)
-            #expect(model.savedAssets[file.id]?.isAutoPrefetched == true)
+            #expect(model.files.saved[file.id]?.isAutoPrefetched == true)
 
-            await model.removeSavedFile(file)
-            await model.saveUpcomingReadings()
+            await model.files.removeSavedFile(file)
+            await model.files.saveUpcomingReadings()
             #expect(attempts == 2, "a file the person deleted is not fetched again")
-            #expect(model.savedAssets[file.id] == nil)
+            #expect(model.files.saved[file.id] == nil)
         }
     }
 
     /// Until the person asks for the file again.
     @Test func aSaveThePersonStoppedIsNotFetchedAhead() async throws {
-        let defaults = UserDefaults.standard
-        let original = defaults.object(forKey: AppModel.fetchesAheadKey)
-        defer {
-            if let original { defaults.set(original, forKey: AppModel.fetchesAheadKey) }
-            else { defaults.removeObject(forKey: AppModel.fetchesAheadKey) }
-        }
-        defaults.set(true, forKey: AppModel.fetchesAheadKey)
-        let start = Date().addingTimeInterval(3600)
-        let plan = FixturePlans.plan(id: 1, title: "Next lecture", start: start, stop: start.addingTimeInterval(3600),
-                                     courseId: 11, resources: [(702, "Reading.pdf")])
-        let transport = specTransport { request in
-            request.routeTemplate == "course/{id}/plans/all/v1" && request.path.contains("/11/")
-                ? .json(FixtureResponses.plansPage([plan])) : nil
-        }
         var attempts = 0
         let fetcher: FileOpen.Fetch = { resource, _ in
             attempts += 1
             if attempts <= 2 { try await Task.sleep(for: .seconds(30)) }
             return try FixtureFiles.stage(resource, chosenPDF: nil)
         }
-        try await withTestModel(transport: transport, fileFetcher: fetcher) { model in
-            await model.refreshCourses()
-            model.starredIds = [11]
-            await model.loadPlans(courseId: 11)
-            let file = Resource(elementId: 702, elementType: "LearningToolElement", title: "Reading.pdf", courseId: 11)
-            model.startFileSave(file)
+        try await withReadingAhead(fetcher) { model, file in
+            model.files.startFileSave(file)
             await waitUntil { attempts == 1 }
-            model.stopFileSave(file)
-            await waitUntil { model.downloadStates[file.id] == .idle && model.fileSaves[file.id] == nil }
-            try #require(model.downloadStates[file.id] == .idle)
+            model.files.stopFileSave(file)
+            await waitUntil { model.files.states[file.id] == .idle && model.files.saving[file.id] == nil }
+            try #require(model.files.states[file.id] == .idle)
 
             // The third attempt is the first that would succeed, so a wrong fetch ahead is stopped here.
-            let ahead = Task { await model.saveUpcomingReadings() }
+            let ahead = Task { await model.files.saveUpcomingReadings() }
             await waitUntil(timeout: .milliseconds(300)) { attempts > 1 }
             #expect(attempts == 1, "the save the person stopped came back")
             ahead.cancel()
@@ -1259,21 +1216,20 @@ struct AppModelSpecTests {
             try #require(attempts == 1)
 
             // Opening it asks for it again. Leaving before it arrives is no reason to stop fetching it ahead.
-            let opened = Task { await model.download(file) }
+            let opened = Task { await model.files.download(file) }
             await waitUntil { attempts == 2 }
             opened.cancel()
             await opened.value
-            await waitUntil { model.downloadStates[file.id] == .idle }
-            await model.saveUpcomingReadings()
+            await waitUntil { model.files.states[file.id] == .idle }
+            await model.files.saveUpcomingReadings()
             #expect(attempts == 3)
-            #expect(model.savedAssets[file.id]?.isAutoPrefetched == true)
+            #expect(model.files.saved[file.id]?.isAutoPrefetched == true)
         }
     }
 
     @Test func aProfileChangedOnTheSiteIsKeptForTheNextLaunch() async throws {
-        let suite = "LaerTests-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let (defaults, suite) = try makeTestDefaults("LaerTests")
+        defer { discardTestDefaults(defaults, suite: suite) }
         try await withTestModel { model in
             guard case .ready(var person) = model.authState else { throw TestFailure.notReady }
             model.personDefaults = defaults
@@ -1306,23 +1262,209 @@ struct AppModelSpecTests {
         }
     }
 
-    /// The welcome never writes an interface nobody picked, so a later default can still reach them.
-    @Test func onboardingStoresAnInterfaceOnlyWhenChosen() async throws {
-        let defaults = UserDefaults.standard
-        let keys = [HomeInterface.preferenceKey, AppModel.optionalFeaturesAskedKey, AppModel.fetchesAheadKey]
-        let previous = keys.map { defaults.object(forKey: $0) }
-        for key in keys { defaults.removeObject(forKey: key) }
-        defer {
-            for (key, value) in zip(keys, previous) { defaults.set(value, forKey: key) }
-        }
-
-        try await withTestModel { model in
-            await model.dismissOptionalFeaturesPrompt(fetchAhead: false, lectureBriefs: false, tryNewUI: false)
-            #expect(defaults.object(forKey: HomeInterface.preferenceKey) == nil)
-            await model.dismissOptionalFeaturesPrompt(fetchAhead: false, lectureBriefs: false, tryNewUI: true)
-            #expect(defaults.object(forKey: HomeInterface.preferenceKey) as? Bool == true)
+    /// The cached person shows before the Keychain's token is known to be theirs.
+    @Test(arguments: [true, false]) func aWriteAtLaunchWaitsForTheTokensOwner(samePerson: Bool) async throws {
+        let transport = AnsweredThenHeldTransport(route: "person/v1")
+        try await withTestModel(transport: transport) { model in
+            if !samePerson { await model.installVerifiedIdentityForTesting(Person(personId: 2002)) }
+            transport.arm()
+            model.verifyStartupForTesting(Self.freshTokens)
+            await transport.gate.waitUntilStarted()
+            let write = Task { try await model.write { try await $0.sendMessage(text: "Hello", threadId: 300, attachments: []) } }
+            // The write gets as far as it can while the check is held.
+            for _ in 0..<100 { await Task.yield() }
+            #expect(transport.base.writes.all.isEmpty)
+            transport.gate.resume()
+            if samePerson {
+                let thread = try await write.value
+                #expect(thread.threadId == 300)
+            } else {
+                await #expect(throws: CancellationError.self) { try await write.value }
+            }
+            #expect(transport.base.writes.all.count == (samePerson ? 1 : 0))
         }
     }
+
+    /// Offline at launch, so nobody has said whose the saved token is. The saved content shows all the same.
+    private func withUnconfirmedOwner(_ body: (AppModel, OwnerTransport) async throws -> Void) async throws {
+        let transport = OwnerTransport()
+        try await withTestModel(transport: transport) { model in
+            await model.courses.refresh()
+            let person = model.authState, courses = model.courses.all
+            transport.owner = .offline
+            await model.verifyStartupForTesting(Self.freshTokens)?.value
+            #expect(model.authState == person)
+            #expect(model.courses.all == courses && !courses.isEmpty)
+            try await body(model, transport)
+        }
+    }
+
+    @Test(arguments: OwnerTransport.Owner.allCases)
+    func aWriteWithAnUnconfirmedOwnerChecksItFirst(owner: OwnerTransport.Owner) async throws {
+        try await withUnconfirmedOwner { model, transport in
+            transport.owner = owner
+            let checks = transport.checks
+            let writes = (0..<2).map { _ in
+                Task { try await model.write { try await $0.sendMessage(text: "Hello", threadId: 300, attachments: []) } }
+            }
+            for write in writes {
+                switch owner {
+                case .same:
+                    let thread = try await write.value
+                    #expect(thread.threadId == 300)
+                case .other: await #expect(throws: CancellationError.self) { try await write.value }
+                case .offline, .routeFails: await #expect(throws: WriteError.ownerUnconfirmed) { try await write.value }
+                }
+            }
+            #expect(transport.checks == checks + 1, "both writes share one check")
+            #expect(transport.base.writes.all.count == (owner == .same ? 2 : 0))
+        }
+    }
+
+    /// A read asks too, but a person route that fails by itself never stops reading.
+    @Test(arguments: [OwnerTransport.Owner.other, .routeFails])
+    func aReadWithAnUnconfirmedOwnerChecksItFirst(owner: OwnerTransport.Owner) async throws {
+        try await withUnconfirmedOwner { model, transport in
+            transport.owner = owner
+            let store = model.account?.snapshots
+            let read = Task { try await model.fetch(.tasks) }
+            if owner == .other {
+                await #expect(throws: CancellationError.self) { try await read.value }
+                #expect(model.account?.snapshots !== store)
+            } else {
+                let tasks = try await read.value
+                #expect(!tasks.items.isEmpty)
+                #expect(model.account?.snapshots === store)
+            }
+        }
+    }
+
+    /// A picture is asked for as a read is, too: also while the sign-in is still being checked at launch, when it waits.
+    @Test(arguments: [OwnerTransport.Owner.same, .other, .routeFails], [true, false])
+    func aPictureWithAnUnconfirmedOwnerChecksItFirst(owner: OwnerTransport.Owner, atLaunch: Bool) async throws {
+        try await withUnconfirmedOwner { model, transport in
+            transport.owner = owner
+            if atLaunch { model.verifyStartupForTesting(Self.freshTokens) }
+            let header = await model.avatarAuthorization(for: FixtureTransport.site.baseURL.appending(path: "picture.png"))
+            #expect(header == (owner == .other ? nil : "Bearer example-access"))
+        }
+    }
+
+    enum CourseFileRead: CaseIterable { case save, size }
+
+    /// A course file goes into the folder of the person shown, so its sign-in link is asked for as a read is: never with
+    /// another person's sign-in, and all the same when the person route fails by itself.
+    @Test(arguments: [OwnerTransport.Owner.other, .routeFails], CourseFileRead.allCases)
+    func aCourseFileWithAnUnconfirmedOwnerChecksItFirst(owner: OwnerTransport.Owner, read: CourseFileRead) async throws {
+        try await withUnconfirmedOwner { model, transport in
+            model.fetchCourseFilesFromWebsiteForTesting()
+            transport.owner = owner
+            let files = try #require(model.account?.files), checks = transport.checks
+            let resource = Resource(elementId: 900, elementType: "LearningToolElement", title: "Tide table.pdf",
+                                    courseId: 12, learningObjectId: 19)
+            switch read {
+            case .save: await files.download(resource)
+            case .size: #expect(await files.estimateDownloadSize(resource) == nil)
+            }
+            let asked = transport.signedLinks.contains { $0.contains("LearningToolElementId=900") }
+            #expect(asked == (owner == .routeFails))
+            #expect(transport.checks > checks)
+            #expect((model.account?.files === files) == (owner == .routeFails))
+            if owner == .routeFails, read == .save { #expect(files.states[resource.id] == .failed("The download failed.")) }
+        }
+    }
+
+    @Test func aWriteDuringSignOutIsRefused() async throws {
+        let transport = FixtureTransport()
+        try await withTestModel(transport: transport) { model in
+            let leaving = Task { await model.signOut() }
+            for _ in 0..<1_000 where !model.isEndingSession { await Task.yield() }
+            try #require(model.isEndingSession)
+            await #expect(throws: CancellationError.self) {
+                try await model.write { try await $0.sendMessage(text: "Hello", threadId: 300, attachments: []) }
+            }
+            await leaving.value
+            #expect(transport.writes.all.isEmpty)
+        }
+    }
+
+    enum Leaving: CaseIterable { case signOut, anotherAccount }
+
+    /// The files go up one by one before the message or the answer, which must not follow the student out.
+    @Test(arguments: Leaving.allCases, ["instantmessages/attachment/v1", "fileupload/temp/v1"])
+    func nothingMoreIsSentOnceTheAccountIsLeft(how: Leaving, upload: String) async throws {
+        let transport = AnsweredThenHeldTransport(route: upload)
+        try await withTestModel(transport: transport) { model in
+            transport.arm()
+            let part = UploadPart(fileName: "answer.pdf", contentType: "application/pdf", data: Data("%PDF".utf8))
+            let send = Task {
+                if upload == "fileupload/temp/v1" {
+                    _ = try await model.submitAssignment(elementId: 70, text: "Answer", attachments: [part, part])
+                } else {
+                    _ = try await model.write { try await $0.sendMessage(text: "Hello", threadId: 300, attachments: [part, part]) }
+                }
+            }
+            await transport.gate.waitUntilStarted()
+            await leave(model, how)
+            transport.gate.resume()
+            await #expect(throws: CancellationError.self) { try await send.value }
+            #expect(transport.base.writes.all.map(\.routeTemplate) == [upload])
+        }
+    }
+
+    /// What was already on its way arrived, so it is never reported as stopped.
+    @Test(arguments: Leaving.allCases) func aMessageOnItsWayWhenTheAccountIsLeftCountsAsSent(how: Leaving) async throws {
+        let transport = AnsweredThenHeldTransport(route: "instantmessages/v2")
+        try await withTestModel(transport: transport) { model in
+            transport.arm()
+            let send = Task { try await model.write { try await $0.sendMessage(text: "Hello", threadId: 300, attachments: []) } }
+            await transport.gate.waitUntilStarted()
+            await leave(model, how)
+            transport.gate.resume()
+            let thread = try await send.value
+            #expect(thread.threadId == 300)
+            #expect(transport.base.writes.all.count == 1)
+        }
+    }
+
+    private func leave(_ model: AppModel, _ how: Leaving) async {
+        switch how {
+        case .signOut: await model.signOut()
+        case .anotherAccount: await model.installVerifiedIdentityForTesting(Person(personId: 2002))
+        }
+    }
+}
+
+/// The fixture app's routes, where the test says what the site answers about whose token it is.
+final class OwnerTransport: WriteTransport, Sendable {
+    enum Owner: CaseIterable { case same, other, offline, routeFails }
+
+    let base = FixtureTransport()
+    private let state = OSAllocatedUnfairLock(initialState: (owner: Owner.same, checks: 0, signedLinks: [String]()))
+    var owner: Owner {
+        get { state.withLock { $0.owner } }
+        set { state.withLock { $0.owner = newValue } }
+    }
+    var checks: Int { state.withLock { $0.checks } }
+    /// The website addresses a signed-in link was asked for. None is given, so no test loads one.
+    var signedLinks: [String] { state.withLock { $0.signedLinks } }
+
+    func send(_ request: ReadRequest) async throws -> ReadResponse {
+        if request.routeTemplate == "sso/url/v1" {
+            state.withLock { $0.signedLinks += request.query.compactMap(\.value) }
+            throw APIError.offline
+        }
+        guard request.routeTemplate == "person/v1" else { return try await base.send(request) }
+        let owner = state.withLock { $0.checks += 1; return $0.owner }
+        switch owner {
+        case .same: return try await base.send(request)
+        case .other: return .json(#"{"PersonId":2002}"#)
+        case .offline: throw APIError.offline
+        case .routeFails: return .json("{}", status: 500)
+        }
+    }
+
+    func sendWrite(_ request: WriteRequest) async throws -> ReadResponse { try await base.sendWrite(request) }
 }
 
 struct SuspendedOperation: Sendable {
