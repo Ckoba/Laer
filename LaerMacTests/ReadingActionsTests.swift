@@ -73,7 +73,8 @@ struct ReadingActionsTests {
             await waitUntil { reading() != nil }
             try await quietRenders(in: host)
             let frame = window.convertFromScreen(try #require(reading()?.accessibilityFrame?()))
-            let place = CGPoint(x: frame.midX, y: frame.midY)
+            // On its words: beside them the row answers, whatever lies over the text.
+            let place = CGPoint(x: frame.minX + 60, y: frame.midY)
             #expect(Self.menu(at: place, in: host)?.items.first?.title == "Copy Reference")
             @MainActor func isSelectable() -> Bool {
                 host.layoutSubtreeIfNeeded()
@@ -87,7 +88,8 @@ struct ReadingActionsTests {
         }
     }
 
-    /// The menu AppKit would open: the view under the pointer is asked first, then those around it.
+    /// The menu of the view under the pointer. Only that view is asked: when it has none, macOS 15 gives the click to
+    /// the text, which selects itself and opens AppKit's menu.
     private static func menu(at place: CGPoint, in host: NSView) -> NSMenu? {
         guard let window = host.window, let event = NSEvent.mouseEvent(
             with: .rightMouseDown, location: place, modifierFlags: [], timestamp: 0,
@@ -96,11 +98,6 @@ struct ReadingActionsTests {
         // The queue makes it the application's current event, as a real click is.
         NSApp.postEvent(event, atStart: true)
         _ = NSApp.nextEvent(matching: .rightMouseDown, until: Date(timeIntervalSinceNow: 1), inMode: .default, dequeue: true)
-        var view = host.hitTest(place)
-        while let asked = view {
-            if let menu = asked.menu(for: event) { return menu }
-            view = asked.superview
-        }
-        return nil
+        return host.hitTest(place)?.menu(for: event)
     }
 }

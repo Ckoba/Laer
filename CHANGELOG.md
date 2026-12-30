@@ -4,6 +4,10 @@ Notable changes to Laer are listed here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+## [0.1.16] - 2026-12-30
+
+- Right-clicking a reading that is only text now offers Copy Reference and Search Library on macOS 15 too.
+
 ## [0.1.15] - 2026-12-29
 
 - A calmer look for the whole app: a paler frame, lighter shadows and shorter motion.
@@ -231,6 +235,7 @@ Bug fixes and polish.
 - A menu bar icon with upcoming lectures.
 
 [Unreleased]: https://github.com/Ckoba/Laer/compare/v0.1.15...HEAD
+[0.1.16]: https://github.com/Ckoba/Laer/releases/tag/v0.1.16
 [0.1.15]: https://github.com/Ckoba/Laer/releases/tag/v0.1.15
 [0.1.14]: https://github.com/Ckoba/Laer/releases/tag/v0.1.14
 [0.1.10]: https://github.com/Ckoba/Laer/releases/tag/v0.1.10

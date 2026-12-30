@@ -61,5 +61,11 @@ struct RightClickPastText: NSViewRepresentable {
                text.bounds.contains(text.convert(event.locationInWindow, from: nil)) { return nil }
             return hit
         }
+
+        /// The row's menu, from the view around this one that has it. Without a menu here AppKit passes the click up,
+        /// and SwiftUI in macOS 15 gives it to the text after all, which selects itself and opens AppKit's menu.
+        override func menu(for event: NSEvent) -> NSMenu? {
+            sequence(first: superview, next: { $0?.superview }).lazy.compactMap { $0?.menu(for: event) }.first
+        }
     }
 }
